@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodically terminate stale Docker CLI log/stats streams
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+AccuracySec=15s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

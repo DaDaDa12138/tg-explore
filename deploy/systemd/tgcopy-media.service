@@ -1,0 +1,19 @@
+[Unit]
+Description=rclone WebDAV mount for the tg-copy media library
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=simple
+User=root
+# Wait until tg-copy is healthy; rclone can start before the WebDAV backend.
+ExecStartPre=/usr/bin/curl --retry 60 --retry-delay 2 --retry-connrefused -fsS http://127.0.0.1:8000/healthz
+ExecStart=/usr/bin/rclone mount tgcopy: /mnt/tg-media --read-only --allow-other --vfs-cache-mode writes --dir-cache-time 1m --vfs-read-chunk-size 8M --vfs-read-ahead 64M
+# A restarted FUSE mount invalidates Docker bind mounts; recreate Jellyfin's view.
+ExecStartPost=-/usr/bin/docker restart jellyfin
+ExecStop=/bin/fusermount -u /mnt/tg-media
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

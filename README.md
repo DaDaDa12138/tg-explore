@@ -1,0 +1,736 @@
+# tg-explore：qBittorrent → Amane → Telegram → OpenList / Jellyfin
+
+一套可复现的自托管媒体流水线：
+
+```text
+qBittorrent 下载
+      │  完成且稳定
+      ▼
+qb_handoff（宿主机 systemd）
+      │  原子移动到 /mnt/qb/ready
+      ▼
+Amane 刮削 / 整理
+      │  move 到 finish；失败到 fail
+      ▼
+tg-copy 自动上传
+      │  分片写入 Telegram 私有频道；校验后删除本地源文件
+      ├──────────────► Telegram 频道（真正的存储）
+      │
+      ├── rclone WebDAV mount ──► Jellyfin 串流
+      └── OpenList WebDAV storage ──► 浏览 / 下载
+```
+
+核心原则是**单向、单槽位、可恢复**：
+
+- qBittorrent 不直接暴露给刮削器，完成项先由 handoff 原子移动到 `ready`；
+- Amane 只监听 `ready`，tg-copy 只监听 Amane 的 `finish` / `fail`；
+- 同一时间只允许一个 `ready` 槽位，避免多个半成品同时进入刮削；
+- 本地文件只是暂存，Telegram 频道才是长期存储；
+- Jellyfin 直接读只读 rclone mount；OpenList 只作为独立的 WebDAV 浏览层，不再重复 bind 同一个 FUSE 目录；
+- qB、Amane、OpenList 不直接暴露公网，默认只监听 `127.0.0.1`。
+
+本文从一台空 VPS 开始。全部命令默认在 Debian/Ubuntu 上执行，使用 Docker Compose v2。
+
+---
+
+## 1. 组件与端口
+
+| 组件 | 作用 | 默认监听 | 是否公网 |
+| --- | --- | --- | --- |
+| `qbittorrent` | 下载 | `127.0.0.1:8080`，`6881/tcp+udp` | 仅 6881 |
+| `amane` | 刮削、重命名、整理 | `127.0.0.1:8100` | 否 |
+| `tg-copy` | Telegram 上传 / WebDAV / 管理 UI | `127.0.0.1:8000` | 由 Caddy 代理 |
+| `openlist` | WebDAV 浏览层 | `127.0.0.1:5244` | 否 |
+| `jellyfin` | 媒体串流 | `127.0.0.1:8096` | 由 Caddy 代理 |
+| `caddy` | TLS / 反向代理 | `80`、`443` | 是 |
+| `tgcopy-media` | rclone 只读挂载 `/mnt/tg-media` | 宿主机 systemd | 否 |
+| `qb_handoff` | qB 完成项 → `ready` | 宿主机 systemd | 否 |
+| `media_capacity_guard` | 磁盘低水位保护 | 宿主机 systemd | 否 |
+| `amane_fail_mover` | 刮削失败 / 孤儿文件 → `fail` | 宿主机 systemd | 否 |
+| `qb_dead_reaper` | 清理长时间无进度的死种 | 宿主机 systemd timer | 否 |
+
+> 所有 `<...>` 都是占位符。不要把真实的 `api_id`、`api_hash`、WebDAV token、
+> qB 密码、Telegram session 或 `secret.key` 提交到 Git。
+
+---
+
+## 2. 前置条件
+
+- 一台能稳定访问 Telegram 的 VPS（建议 2 vCPU / 2 GB 内存 / 100 GB 磁盘起步）
+- Docker Engine 24+ 与 Docker Compose v2
+- 自己的 Telegram 应用：<https://my.telegram.org/apps>
+- 一个已登录的 Telegram 账号；该账号需要是媒体频道管理员
+- 两个域名（例如 `tgfile.example.com`、`jellyfin.example.com`）的 A/AAAA 记录
+- 可选：Cloudflare 只做 DNS；WebDAV 和视频串流建议 DNS-only，避免代理层额外限制
+
+安装基础软件：
+
+```bash
+sudo apt update
+sudo apt install -y docker.io docker-compose-v2 ffmpeg rclone curl ca-certificates
+sudo systemctl enable --now docker
+docker compose version
+ffprobe -version | head -1
+rclone version | head -1
+```
+
+如果使用 Docker 官方仓库，按官方文档安装 `docker-ce` / `docker-compose-plugin` 即可；
+只要 `docker compose version` 能正常输出即可。
+
+---
+
+## 3. 创建目录和权限
+
+所有容器统一使用 UID/GID `10001`（可在 `deploy/.env` 改 `PUID`/`PGID`）。
+
+```bash
+sudo mkdir -p /opt/tg-explore
+sudo mkdir -p /srv/media/{Movies,TV,Inbox}
+sudo mkdir -p /mnt/qb/{download,incomplete,ready,ready-stale,invalid}
+sudo mkdir -p /mnt/gx/complete/{finish,fail}
+sudo mkdir -p /mnt/tg-media
+
+sudo chown -R 10001:10001 /srv/media /mnt/qb /mnt/gx
+sudo chmod -R 775 /srv/media /mnt/qb /mnt/gx
+```
+
+`/mnt/qb/download`、`/mnt/qb/ready` 和 `/mnt/gx/complete` 必须在**同一个文件系统**上；
+handoff 使用 `os.replace()` 做原子移动，跨文件系统会退化成复制，失去单槽位保护。
+
+如果宿主机启用了 SELinux/AppArmor，按发行版文档给这些目录加相应标签；否则容器可能能读不能写。
+
+---
+
+## 4. 获取源码
+
+```bash
+cd /opt
+git clone https://github.com/DaDaDa12138/tg-explore.git
+cd tg-explore
+```
+
+如果仓库还是空的，先在本地把源码推上去，或者直接把当前目录复制到 VPS 的
+`/opt/tg-explore`。后文的路径都以 `/opt/tg-explore` 为准。
+
+---
+
+## 5. 配置环境变量
+
+### 5.1 全栈 `.env`
+
+```bash
+cd /opt/tg-explore/deploy
+cp .env.example .env
+chmod 600 .env
+```
+
+编辑 `deploy/.env`，至少修改：
+
+```ini
+TELEGRAM_API_ID=<YOUR_TELEGRAM_API_ID>
+TELEGRAM_API_HASH=<YOUR_TELEGRAM_API_HASH>
+TG_DOMAIN=tgfile.example.com
+JELLYFIN_DOMAIN=jellyfin.example.com
+PUBLIC_BASE_URL=https://tgfile.example.com
+JELLYFIN_URL=https://jellyfin.example.com
+AMANE_TOKEN=<GENERATE_A_LONG_RANDOM_TOKEN>
+TZ=Asia/Shanghai
+PUID=10001
+PGID=10001
+```
+
+生成 Amane token：
+
+```bash
+openssl rand -hex 32
+```
+
+`SECRET_KEY` 可以留空，首次启动会生成 `deploy/data/tg-copy/secret.key`。
+**这个文件必须备份**；丢失后所有 Telegram 登录会话都要重新登录。
+
+如果本机不能直连 Telegram，可填 `TELEGRAM_PROXY`（socks5/http/mtproxy），
+但更推荐在 Web 界面里配置并测试，数据库中的代理优先。
+
+### 5.2 宿主机 ops 配置
+
+```bash
+sudo install -d -m 755 /opt/media-stack /opt/qbittorrent /opt/media-capacity /opt/amane
+sudo install -d -m 755 /run/media-capacity
+sudo install -m 600 /opt/tg-explore/deploy/ops.env.example /opt/media-stack/ops.env
+sudo editor /opt/media-stack/ops.env
+```
+
+至少修改：
+
+```ini
+QB_PASS=<QB_WEBUI_PASSWORD>
+AMANE_TOKEN=<和 deploy/.env 完全相同>
+```
+
+并把 `QB_LOG_PATH` 改成实际 qB 日志路径。使用本文 compose 时默认是：
+
+```ini
+QB_LOG_PATH=/opt/tg-explore/deploy/data/qbittorrent/qBittorrent/logs/qbittorrent.log
+```
+
+`QB_REAPER_DRY_RUN` 先保持 `1`，确认候选合理后再改为 `0`。
+
+---
+
+## 6. 启动容器
+
+先创建数据目录并给需要写数据的容器授权：
+
+```bash
+cd /opt/tg-explore/deploy
+sudo mkdir -p data/{tg-copy,qbittorrent,amane,openlist,jellyfin/{config,cache},caddy/{data,config}}
+sudo chown -R 10001:10001 data/tg-copy data/qbittorrent data/amane data/jellyfin
+```
+
+校验 compose：
+
+```bash
+docker compose config >/dev/null
+docker compose up -d --build
+docker compose ps
+```
+
+首次构建会安装 Python/前端依赖，耗时取决于网络。等到：
+
+```bash
+curl -fsS http://127.0.0.1:8000/healthz
+```
+
+返回 `{"ok":true,...}` 后再继续。
+
+如果 80/443 已被其他 Caddy/Nginx 占用，删除或停用本 compose 的 `caddy` 服务，
+把 `deploy/Caddyfile` 的两段反向代理合并到你现有的代理配置即可。**不要同时启动两个
+占用 80/443 的容器。**
+
+---
+
+## 7. 初始化 qBittorrent
+
+qB WebUI 只监听本机，通过 SSH 隧道访问：
+
+```bash
+ssh -N -L 8080:127.0.0.1:8080 user@YOUR_VPS
+```
+
+浏览器打开 `http://127.0.0.1:8080`。
+
+1. 首次登录使用 qB 的初始账号。LinuxServer 镜像的临时密码可以看：
+
+   ```bash
+   cd /opt/tg-explore/deploy
+   timeout 20 docker compose logs qbittorrent | grep -i -E 'temporary|initial'
+   ```
+
+   如果日志没有，尝试 qBittorrent 默认的 `admin` / `adminadmin`，登录后立即修改。
+2. 设置 → 下载：
+   - 默认保存路径：`/downloads`
+   - 临时文件路径：关闭（`TempPathEnabled=false`）
+   - 不预分配磁盘空间（`Preallocation=false`）
+3. 设置 → BitTorrent / 队列：
+   - `MaxActiveDownloads=1`
+   - `MaxActiveTorrents=50`（必须大于日常队列长度）
+   - 队列系统开启
+   - `StartPaused=false`
+4. 端口转发：把公网 `6881/tcp` 和 `6881/udp` 转发到 VPS；qB 内监听端口保持 6881。
+5. 把刚才设置的 WebUI 用户名/密码写进 `/opt/media-stack/ops.env` 的 `QB_USER`/`QB_PASS`。
+
+不要开启“完成后运行外部程序”去调用 handoff；handoff 是常驻服务，自己轮询 qB API。
+
+---
+
+## 8. 初始化 Amane
+
+Amane 也只监听本机：
+
+```bash
+ssh -N -L 8100:127.0.0.1:8100 user@YOUR_VPS
+```
+
+浏览器打开 `http://127.0.0.1:8100`。首次登录/初始化按 Amane 页面提示完成，然后创建媒体库：
+
+| 设置 | 值 |
+| --- | --- |
+| 媒体库路径 | `/mnt/qb/ready` |
+| 自动化 | `scrape` |
+| 自动整理 | 开启 |
+| 整理方式 | `move`（不要 copy，否则 ready 会留下重复文件） |
+| 最小文件大小 | `52428800`（50 MiB） |
+| 视频输出模板 | `/mnt/gx/complete/finish/{year}/{number}/{number}-{title}[-CD{cd?}][-{sub?}].{ext}` |
+| 写 NFO / 图片 | 按需开启 |
+
+Amane 容器已经通过 `AMANE_SAFE_DIRS` 获得
+`/mnt/qb/download,/mnt/qb/ready,/mnt/gx/complete` 三个目录的访问权限。
+它的刮削结果必须落到 `/mnt/gx/complete/finish`；失败文件由 `amane-fail-mover`
+移动到 `/mnt/gx/complete/fail`。
+
+如果 Amane 的媒体库 ID 不是 1，把 `/opt/media-stack/ops.env` 的
+`AMANE_LIBRARY_ID` 改成实际 ID。可在 Amane API 或数据库里查看。
+
+---
+
+## 9. 初始化 tg-copy 媒体库
+
+### 9.1 登录管理 UI
+
+打开 `https://tgfile.example.com`（Caddy 自动申请证书；DNS 必须先生效）。
+
+1. 创建管理员账号（密码至少 8 位）。
+2. 「账号」→「登录 Telegram」：填手机号、验证码，必要时填两步验证密码。
+3. 新建一个**私有频道**作为媒体存储频道（也可以使用已有频道）。
+4. 「媒体库」→「新建媒体库」：
+   - 名称：例如 `Media Nas 2`
+   - 根目录：`/srv/media`
+   - 选择刚登录的账号和目标频道
+   - 校验模式：`sample`
+   - 开启 `dav_enabled`
+   - 如需通过 OpenList 写入，开启库的 `writable`，并同时设置
+     `LIBRARY_WRITE_ENABLED=true`；只读部署保持 `false`
+
+### 9.2 添加自动上传源
+
+在媒体库的「上传 → 自动上传源」中创建两个源：
+
+| 路径 | 目标前缀 | 稳定等待 | 上传后删除 |
+| --- | --- | --- | --- |
+| `/mnt/gx/complete/finish` | `Movies` | `180` 秒 | 开启 |
+| `/mnt/gx/complete/fail` | `Fail` | `180` 秒 | 开启 |
+
+路径必须落在 `deploy/.env` 的 `LIBRARY_WATCH_ROOTS` 里。本文 compose 已设置为
+`/mnt/gx/complete:/srv/media`。
+
+**不要**把 `/mnt/qb/download` 加为 watch source。qB 的临时文件、`.parts`、
+半截复制和广告占位会直接污染媒体库；完成项必须先经过 handoff → ready → Amane。
+
+可选的 `/srv/media/Inbox` 源用于手动投放文件；它不是主链路必需。
+
+### 9.3 生成 WebDAV token
+
+「媒体库」→「接入」→ 生成**总挂载令牌**。token 只显示一次，复制到安全位置：
+
+```text
+WebDAV URL: http://127.0.0.1:8000/dav/
+Username:   dav
+Password:   <TOKEN>
+```
+
+rclone 和 OpenList 都使用这个 token。重新生成后旧 token 立即失效，必须同步更新两边。
+
+---
+
+## 10. 配置 rclone 和 Jellyfin
+
+### 10.1 rclone remote
+
+在宿主机生成 obscured 密码：
+
+```bash
+rclone obscure '<TOKEN>'
+```
+
+创建 `/root/.config/rclone/rclone.conf`（或当前用户的配置）：
+
+```ini
+[tgcopy]
+type = webdav
+url = http://127.0.0.1:8000/dav/
+vendor = other
+user = dav
+pass = <OBSCURED_TOKEN>
+```
+
+验证：
+
+```bash
+rclone lsd tgcopy:
+```
+
+应能看到 `Media Nas 2` 等媒体库目录。
+
+### 10.2 启动只读挂载
+
+```bash
+sudo install -m 644 /opt/tg-explore/deploy/systemd/tgcopy-media.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now tgcopy-media
+mount | grep tg-media
+```
+
+如果没有 `allow_other` 权限，确认 `/etc/fuse.conf` 中有：
+
+```ini
+user_allow_other
+```
+
+`tgcopy-media` 会在挂载后执行 `docker restart jellyfin`。这是必要的：
+rclone FUSE 重启后，Docker 的 bind mount 可能仍指向旧 mount namespace，
+Jellyfin 会报 `Transport endpoint is not connected`。
+
+### 10.3 Jellyfin 媒体库
+
+打开 `https://jellyfin.example.com`，完成 Jellyfin 初始化，然后只添加两个库：
+
+| 库名 | 路径 | 类型 |
+| --- | --- | --- |
+| `Movies` | `/media/Media Nas 2/Movies` | 电影 |
+| `TV` | `/media/Media Nas 2/TV` | 电视节目 |
+
+不要添加 `/media/Media Nas 2` 根目录，也不要添加 `Fail` 或 `UploadTest`。
+根库会和 Movies/TV 重复扫描，Fail 会把刮削失败文件当成可播放媒体。
+
+Jellyfin 的实时监控对 rclone FUSE 不可靠。建议在
+「控制台 → 计划任务 → 扫描媒体库 → 触发器」设置为**每 30 分钟**；
+也可以在 tg-copy 上传完成后手动触发一次扫描。
+
+播放测试：
+
+```bash
+curl -I -H 'Range: bytes=0-1023' \
+  'https://jellyfin.example.com/Videos/<ITEM_ID>/stream?static=true'
+```
+
+应返回 `206` 和 `video/mp4`（或对应容器类型）。
+
+---
+
+## 11. 配置 OpenList
+
+OpenList 只监听本机：
+
+```bash
+ssh -N -L 5244:127.0.0.1:5244 user@YOUR_VPS
+```
+
+浏览器打开 `http://127.0.0.1:5244`。首次启动的临时管理员密码看：
+
+```bash
+cd /opt/tg-explore/deploy
+timeout 20 docker compose logs openlist | grep -i -A3 'initial'
+```
+
+登录后：
+
+1. 「存储」→「添加」→ 驱动选 `WebDAV`。
+2. 挂载路径：`/Telegram`
+3. WebDAV URL：`http://tg-copy:8000/dav/`
+4. 用户名：`dav`
+5. 密码：第 9.3 步生成的 token
+6. 根目录：`/`
+7. 打开「WebDAV 302 重定向」（对应测试环境的 `302_redirect`）
+
+OpenList 不需要 `/mnt/tg-media`，也不要给 OpenList 绑定 rclone mount。
+它和 Jellyfin 是两条独立的读取路径：OpenList 走 WebDAV，Jellyfin 走 rclone。
+这样 rclone 重启不会把 OpenList 一起拖垮。
+
+---
+
+## 12. 安装宿主机 ops 服务
+
+复制脚本和 systemd 单元：
+
+```bash
+sudo install -m 755 /opt/tg-explore/scripts/ops/qb_handoff.py /opt/qbittorrent/
+sudo install -m 755 /opt/tg-explore/scripts/ops/stop_finished.py /opt/qbittorrent/
+sudo install -m 755 /opt/tg-explore/scripts/ops/qb_dead_reaper.py /opt/qbittorrent/
+sudo install -m 755 /opt/tg-explore/scripts/ops/media_capacity_guard.py /opt/media-capacity/
+sudo install -m 755 /opt/tg-explore/scripts/ops/amane_fail_mover.py /opt/amane/fail_mover.py
+sudo install -m 755 /opt/tg-explore/scripts/ops/docker_client_guard.sh /usr/local/sbin/docker-client-guard
+sudo install -m 644 /opt/tg-explore/deploy/systemd/*.service /etc/systemd/system/
+sudo install -m 644 /opt/tg-explore/deploy/systemd/*.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+```
+
+启用核心服务：
+
+```bash
+sudo systemctl enable --now \
+  qbittorrent-handoff \
+  media-capacity-guard \
+  qbittorrent-stop-finished \
+  amane-fail-mover \
+  tgcopy-media
+```
+
+死种清理先保持 dry-run：
+
+```bash
+sudo systemctl enable --now qbittorrent-dead-reaper.timer
+sudo systemctl start qbittorrent-dead-reaper.service
+sudo tail -n 30 /opt/qbittorrent/reaper.log
+```
+
+确认日志中的 `would-delete` 候选确实是 0 进度死种后，把
+`/opt/media-stack/ops.env` 的 `QB_REAPER_DRY_RUN` 改成 `0`，再：
+
+```bash
+sudo systemctl restart qbittorrent-dead-reaper.timer
+```
+
+可选的 Docker 日志流保护：
+
+```bash
+sudo systemctl enable --now docker-client-guard.timer
+```
+
+> 不要在 qB 还在做种时让 tg-copy 删除源文件，除非你明确不需要继续做种。
+> 本文默认 `delete_after_upload=true`，适合“下载 → 上传 → 本地清理”的媒体库；
+> 如果要长期做种，关闭 watch source 的删除选项，并自行管理磁盘。
+
+---
+
+## 13. 验收整条链路
+
+### 13.1 容器与服务
+
+```bash
+cd /opt/tg-explore/deploy
+docker compose ps
+curl -fsS http://127.0.0.1:8000/healthz
+systemctl --no-pager --type=service --state=running | grep -E 'qbittorrent-handoff|media-capacity-guard|amane-fail-mover|tgcopy-media|qbittorrent-stop-finished'
+```
+
+### 13.2 用一个小种子走通
+
+1. 在 qB 添加一个测试种子，确认下载到 `/mnt/qb/download`。
+2. `qbittorrent-handoff` 会在完成且稳定后把它移动到 `/mnt/qb/ready`。
+3. Amane 扫描 ready，整理到 `/mnt/gx/complete/finish/<year>/<number>/`。
+4. tg-copy 在下一轮 watch 中入队上传；成功后删除 finish 里的源文件。
+5. 在 tg-copy「媒体库 → 任务」看到 `done`，在失败列表为 0。
+
+检查：
+
+```bash
+ls -la /mnt/qb/ready /mnt/gx/complete/finish /mnt/gx/complete/fail
+sudo journalctl -u qbittorrent-handoff -n 50 --no-pager
+sudo journalctl -u amane-fail-mover -n 30 --no-pager
+cd /opt/tg-explore/deploy
+timeout 20 docker compose logs --tail=80 tg-copy
+```
+
+### 13.3 Jellyfin 播放
+
+```bash
+rclone lsd tgcopy:
+rclone ls "tgcopy:Media Nas 2/Movies" | head
+mount | grep /mnt/tg-media
+```
+
+在 Jellyfin 里触发「扫描媒体库」，确认新片出现并能播放。
+如果新片不出现，先看 Jellyfin 的扫描任务，再看 rclone mount 是否仍是
+`Transport endpoint is not connected`。
+
+---
+
+## 14. 数据、备份与升级
+
+### 14.1 必须备份的内容
+
+```text
+/opt/tg-explore/deploy/.env                  # Telegram / 域名 / token
+/opt/media-stack/ops.env                     # qB 密码 / Amane token
+/opt/tg-explore/deploy/data/tg-copy/         # SQLite、secret.key、缓存
+/opt/tg-explore/deploy/data/qbittorrent/     # qB 配置
+/opt/tg-explore/deploy/data/amane/            # Amane 配置/数据库
+/opt/tg-explore/deploy/data/jellyfin/         # Jellyfin 配置/数据库
+/opt/tg-explore/deploy/data/openlist/         # OpenList 配置
+/root/.config/rclone/rclone.conf              # rclone remote
+```
+
+`deploy/data/tg-copy/secret.key` 丢失会导致所有 Telegram 会话无法解密。
+`tgcopy.db` 和 `secret.key` 必须一起备份、一起恢复。
+
+### 14.2 在线备份 tg-copy
+
+管理 UI 的「设置 → 系统与备份 → 下载备份」会通过 SQLite 在线备份 API
+生成一致的数据库快照；它不包含 `secret.key`，要另外复制。
+
+### 14.3 升级
+
+镜像使用固定 digest（tg-copy 由本仓库构建）。升级时：
+
+```bash
+cd /opt/tg-explore
+git pull
+cd deploy
+docker compose build tg-copy
+docker compose up -d
+docker compose ps
+```
+
+升级 qB/Amane/Jellyfin/OpenList 前先备份对应 data 目录，并**有意地**修改
+compose 中的 digest；不要让 watchtower 自动升级媒体组件。
+
+---
+
+## 15. 常见故障
+
+### `ready slot occupied`，qB 完成项不移动
+
+`/mnt/qb/ready` 里有残留文件（常见是 20 MB 假 `.mp4` 广告或图片包）。
+handoff 只允许一个 ready 槽位。检查：
+
+```bash
+ls -lah /mnt/qb/ready
+sudo journalctl -u qbittorrent-handoff -n 80 --no-pager
+```
+
+小于 `QB_HANDOFF_READY_MIN_BYTES`（默认 50 MiB，按最大单文件判断）且超过
+`QB_HANDOFF_READY_STALE_SECONDS` 的条目会被移到 `/mnt/qb/ready-stale`，不会删除。
+如果残留是正常媒体但一直不动，检查 `ffprobe`、磁盘空间和 Amane 是否在运行。
+
+### `moov atom not found` / Jellyfin 无法识别视频
+
+上传前 handoff 会对选中的视频执行 `ffprobe`。失败项移到
+`/mnt/qb/invalid`，qB 记录删除但不删除文件：
+
+```bash
+ls -lah /mnt/qb/invalid
+sudo journalctl -u qbittorrent-handoff -n 80 --no-pager
+```
+
+如果确认文件损坏，删除对应目录即可；不要让它进入 Amane 或 Telegram。
+
+### Jellyfin 报 `Transport endpoint is not connected`
+
+rclone FUSE 重启后 Docker bind mount 失效：
+
+```bash
+sudo systemctl restart tgcopy-media
+# 该 unit 的 ExecStartPost 会执行：
+# docker restart jellyfin
+```
+
+仍然失败时：
+
+```bash
+mount | grep /mnt/tg-media
+rclone lsd tgcopy:
+cd /opt/tg-explore/deploy && docker restart jellyfin
+```
+
+### WebDAV 401 / rclone 列出空目录
+
+- token 是否重新生成过？重新生成后必须更新 rclone 和 OpenList。
+- 用户名是否为 `dav`？
+- `PUBLIC_BASE_URL` 是否与访问域名一致？
+- 用宿主机本地地址测试，排除 Caddy/DNS：
+
+```bash
+curl -u 'dav:<TOKEN>' -X PROPFIND \
+  -H 'Depth: 1' http://127.0.0.1:8000/dav/ | head
+```
+
+### `Response content shorter than Content-Length`
+
+这通常是代理层或客户端超时。优先让 rclone 走
+`http://127.0.0.1:8000/dav/`，不要走公网 Caddy；确认 Caddy 没有过短的
+`response_header_timeout`/`read_timeout`；检查磁盘和 tg-copy 日志。
+
+### qB 下载完成后一直不 handoff
+
+- qB 状态必须是 `stoppedUP` 或 `pausedUP`，`progress=1`；
+- qB 文件必须已离开 `/incomplete`；
+- 选中文件实际大小与 qB 记录差不能超过 1 MiB；
+- `/mnt/qb/ready` 必须为空；
+- 检查 `systemctl status qbittorrent-handoff` 和
+  `/opt/qbittorrent/handoff_state.json`。
+
+### Amane 不整理
+
+- 媒体库路径是否为 `/mnt/qb/ready`？
+- `AMANE_SAFE_DIRS` 是否包含 ready 和 finish？
+- 文件是否大于 `min_file_size=50 MiB`？
+- 文件名是否可解析？无法解析的文件可由 `amane-fail-mover` 分流到 fail。
+- 检查 `AMANE_TOKEN` 与容器内是否一致。
+
+### 磁盘满
+
+```bash
+df -h /
+du -sh /mnt/qb/download /mnt/qb/ready /mnt/gx/complete/finish /mnt/gx/complete/fail
+cat /run/media-capacity/status.json
+```
+
+容量 guard 会在低水位停止 qB 下载队列；handoff 仍允许把已完成项移出。
+先让上传把 finish/fail 排空，再恢复下载。`/mnt/qb/ready-stale` 里的广告包
+可以直接确认后删除。
+
+---
+
+## 16. 设计说明：为什么这样拆
+
+### 为什么不让 Amane 直接看 qB 下载目录
+
+qB 的临时文件、`.parts`、预分配文件和广告占位会让刮削器读到半截文件；
+qB 完成后的移动也不是瞬时的。单槽位 handoff 把“完成”变成一个原子动作，
+Amane 永远只看完整目录。
+
+### 为什么先 handoff 再刮削
+
+handoff 负责 qB 状态、大小、稳定窗口、ffprobe 和磁盘余量；
+Amane 只负责刮削/重命名。职责分开后，任何一方失败都能从目录状态恢复，
+不会让 qB 记录和本地文件同时处于不确定状态。
+
+### 为什么 OpenList 不 bind rclone mount
+
+rclone FUSE 一旦断开，Docker bind mount 会变成 `Transport endpoint is not
+connected`，OpenList 也会一起坏。OpenList 直接走 tg-copy 的 WebDAV，
+Jellyfin 单独走只读 rclone；两条路径互不影响。
+
+### 为什么只让 Jellyfin 看 Movies/TV
+
+把媒体库根目录和 `Fail` 都加进 Jellyfin 会重复扫描、把失败文件当媒体、
+并让“扫描错误”掩盖真正的问题。Jellyfin 只应看到整理成功的库。
+
+### 为什么不建议 watchtower 自动升级
+
+媒体链路的镜像、qB WebAPI、Amane 数据结构和 Jellyfin 数据库都有版本耦合。
+自动升级会在半夜换掉一个组件，而 handoff/刮削/扫描没有对应的迁移。
+本仓库的 compose 使用固定 digest；升级应当是一次有备份的人工操作。
+
+---
+
+## 17. 进一步文档
+
+- [docs/library.md](docs/library.md)：媒体库、WebDAV、分片、校验、自动上传源的完整设计
+- [docs/deploy.md](docs/deploy.md)：tg-copy 单组件的详细环境变量和部署说明
+- [docs/architecture.md](docs/architecture.md)：tg-copy 的队列、投递、补偿架构
+- [scripts/ops/README.md](scripts/ops/README.md)：容量 guard、handoff、死种清理、fail mover 的参数和排障
+- [docs/tg-copy-features.md](docs/tg-copy-features.md)：原 tg-copy 功能清单（从旧 README 保留）
+
+---
+
+## 18. 安全清单
+
+- [ ] `deploy/.env`、`/opt/media-stack/ops.env` 权限 `0600`，不在 Git 中
+- [ ] `TELEGRAM_API_ID` / `TELEGRAM_API_HASH` 来自自己的应用，不是公共值
+- [ ] qB / Amane / OpenList 只监听 `127.0.0.1`，通过 SSH 隧道访问
+- [ ] Caddy 只公开 `tgfile` 和 `jellyfin`
+- [ ] qB、Amane、tg-copy、Jellyfin 管理员密码均为强密码
+- [ ] `COOKIE_SECURE=true`，Jellyfin/tg-copy 均走 HTTPS
+- [ ] `deploy/data/tg-copy/secret.key` 已离线备份
+- [ ] WebDAV token 泄露后可立即重新生成，并同步更新 rclone/OpenList
+- [ ] 不把 `data/`、`.env`、`*.session`、`secret.key`、`*.db` 提交到 Git
+
+---
+
+## 19. 最小可用检查表
+
+```text
+[ ] docker compose ps 全部 running/healthy
+[ ] curl http://127.0.0.1:8000/healthz 返回 ok
+[ ] qB WebUI 可登录，下载目录 /downloads
+[ ] qB 完成一个测试种子，/mnt/qb/ready 出现完整目录
+[ ] Amane 把 ready 整理到 finish
+[ ] tg-copy 任务 done，finish 源文件被删除
+[ ] rclone lsd tgcopy: 能列出媒体库
+[ ] Jellyfin 能扫描并播放 Movies 中的视频
+[ ] OpenList /Telegram 能浏览同一内容
+[ ] 低磁盘时 guard 停止 qB；上传完成后恢复
+```
+
+如果以上都通过，这条链路就可以按同一套 compose 在另一台 VPS 复现。

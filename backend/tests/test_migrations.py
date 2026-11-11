@@ -1,0 +1,141 @@
+"""Alembic owns the schema: fresh builds, legacy adoption and rollback.
+
+Revision 0001 is both the schema a fresh install gets and the one every existing /data
+volume already has. The second half is the delicate part: replaying CREATE TABLE on an
+occupied database would fail, so a pre-Alembic volume is repaired once and stamped.
+"""
+from __future__ import annotations
+
+import asyncio
+import sqlite3
+
+from alembic import command
+from app.db.models import Account, AdminUser, Base
+from app.db.session import Database
+from app.utils import now
+from sqlalchemy import inspect, select
+from sqlalchemy.ext.asyncio import create_async_engine
+
+
+async def _tables(database: Database) -> set[str]:
+    async with database.engine.connect() as conn:
+        return set(await conn.run_sync(lambda sync_conn: inspect(sync_conn).get_table_names()))
+
+
+async def _revision(database: Database) -> str | None:
+    async with database.engine.connect() as conn:
+        row = await conn.exec_driver_sql("SELECT version_num FROM alembic_version")
+        return row.scalar()
+
+
+def _snapshot(path) -> dict[str, dict]:
+    """Columns, foreign keys and indexes of every application table, for comparison."""
+    con = sqlite3.connect(path)
+    try:
+        tables = [
+            row[0]
+            for row in con.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+                " AND name NOT LIKE 'sqlite_%' AND name != 'alembic_version' ORDER BY name"
+            )
+        ]
+        snapshot = {}
+        for table in tables:
+            indexes = []
+            for row in con.execute(f'PRAGMA index_list("{table}")'):
+                name = row[1]
+                indexes.append(
+                    (name, row[2], row[3], tuple(tuple(r) for r in con.execute(f'PRAGMA index_info("{name}")')))
+                )
+            snapshot[table] = {
+                "columns": [tuple(row) for row in con.execute(f'PRAGMA table_info("{table}")')],
+                # Sort on the constraint itself: the leading id reflects declaration
+                # order, which differs between create_all and a migration.
+                "foreign_keys": sorted(
+                    tuple(row)[2:] for row in con.execute(f'PRAGMA foreign_key_list("{table}")')
+                ),
+                "indexes": sorted(indexes),
+            }
+        return snapshot
+    finally:
+        con.close()
+
+
+async def test_a_fresh_database_is_created_by_the_initial_revision(tmp_path):
+    database = Database(f"sqlite+aiosqlite:///{tmp_path}/fresh.db")
+    try:
+        await database.migrate()
+        assert await _revision(database) == "0005"
+        assert set(Base.metadata.tables) <= await _tables(database)
+    finally:
+        await database.close()
+
+
+async def test_a_pre_alembic_database_keeps_its_rows_and_is_stamped(tmp_path):
+    database = Database(f"sqlite+aiosqlite:///{tmp_path}/legacy.db")
+    try:
+        # The shape of a volume created before Alembic: all tables, no version row, and
+        # one column that only a later release introduced.
+        async with database.engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with database.write() as session:
+            session.add(AdminUser(username="admin", password_hash="x", last_login_at=now()))
+        async with database.engine.begin() as conn:
+            await conn.exec_driver_sql("ALTER TABLE admin_users DROP COLUMN session_version")
+
+        await database.migrate()
+
+        assert await _revision(database) == "0005"
+        async with database.read() as session:
+            user = (await session.scalars(select(AdminUser))).one()
+        assert user.username == "admin"
+        # The repair ran before the stamp, so the old row got the column and its default.
+        assert user.session_version == 0
+    finally:
+        await database.close()
+
+
+async def test_restarting_does_not_replay_the_initial_revision(tmp_path):
+    database = Database(f"sqlite+aiosqlite:///{tmp_path}/restart.db")
+    try:
+        await database.migrate()
+        async with database.write() as session:
+            session.add(Account(phone="+100"))
+        await database.migrate()
+        async with database.read() as session:
+            assert len((await session.scalars(select(Account))).all()) == 1
+        assert await _revision(database) == "0005"
+    finally:
+        await database.close()
+
+
+async def test_the_initial_revision_can_be_rolled_back(tmp_path):
+    database = Database(f"sqlite+aiosqlite:///{tmp_path}/rollback.db")
+    try:
+        await database.migrate()
+        await asyncio.to_thread(command.downgrade, database._alembic_config(), "base")
+        assert set(Base.metadata.tables).isdisjoint(await _tables(database))
+        await database.migrate()
+        assert set(Base.metadata.tables) <= await _tables(database)
+        assert await _revision(database) == "0005"
+    finally:
+        await database.close()
+
+
+async def test_the_initial_revision_matches_the_models(tmp_path):
+    migrated = Database(f"sqlite+aiosqlite:///{tmp_path}/migrated.db")
+    try:
+        await migrated.migrate()
+    finally:
+        await migrated.close()
+
+    models = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/models.db")
+    try:
+        async with models.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+    finally:
+        await models.dispose()
+
+    # Autogenerate only proves what it saw at generation time; this catches a model that
+    # is added later without a revision, which would otherwise fail in production only.
+    assert _snapshot(tmp_path / "migrated.db") == _snapshot(tmp_path / "models.db")

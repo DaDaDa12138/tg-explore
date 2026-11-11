@@ -1,0 +1,17 @@
+[Unit]
+Description=qBittorrent completed media handoff to Amane ready slot
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=simple
+User=root
+EnvironmentFile=/opt/qbittorrent/stop.env
+EnvironmentFile=-/opt/media-capacity/capacity.env
+ExecStart=/usr/bin/python3 /opt/qbittorrent/qb_handoff.py
+Restart=always
+RestartSec=10
+Nice=5
+
+[Install]
+WantedBy=multi-user.target

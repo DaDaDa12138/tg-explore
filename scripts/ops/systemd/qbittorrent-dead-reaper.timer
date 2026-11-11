@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the qBittorrent dead-torrent reaper every five minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+Persistent=true
+Unit=qbittorrent-dead-reaper.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,1331 @@
+"""Media library: path safety, part sizing, chunk cache, API and WebDAV surface."""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import os
+from types import SimpleNamespace
+
+import pytest
+from app.api import routes_library
+from app.db.models import (
+    LIB_FILE_DONE,
+    LIB_JOB_QUEUED,
+    Account,
+    Destination,
+    Library,
+    LibraryDir,
+    LibraryFile,
+    LibraryJob,
+    LibraryPart,
+    LibraryWatchSource,
+)
+from app.library import importer, jobs, scanner, uploader
+from app.library.cache import ChunkCache
+from app.library.runtime import AccountMismatch, library_runtime
+from sqlalchemy import func, select
+
+
+def test_clean_rel_rejects_escapes():
+    assert scanner.clean_rel("Movies/a.mkv") == "Movies/a.mkv"
+    for bad in ("../etc/passwd", "/etc/passwd", "Movies/../../etc/passwd", ".hidden/file.mkv"):
+        with pytest.raises(scanner.PathError):
+            scanner.clean_rel(bad)
+
+
+def test_source_matches_refuses_replaced_file(tmp_path):
+    path = tmp_path / "video.mp4"
+    path.write_bytes(b"a" * 16)
+    stat_result = path.stat()
+    assert jobs.source_matches(path, stat_result.st_size, stat_result.st_mtime_ns)
+
+    path.write_bytes(b"b" * 32)
+    assert not jobs.source_matches(path, stat_result.st_size, stat_result.st_mtime_ns)
+    assert jobs.source_matches(tmp_path / "already-gone.mp4", 1, 1)
+
+
+def test_resolve_rejects_symlink_escape(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    outside = tmp_path / "outside.mkv"
+    outside.write_bytes(b"secret")
+    (root / "link.mkv").symlink_to(outside)
+    with pytest.raises(scanner.PathError):
+        scanner.resolve(root, "link.mkv")
+
+
+def test_scan_skips_hidden_symlinks_and_empty_files(tmp_path):
+    root = tmp_path / "root"
+    (root / "Movies").mkdir(parents=True)
+    (root / "Movies" / "a.mkv").write_bytes(b"x" * 10)
+    (root / "Movies" / "empty.mkv").write_bytes(b"")
+    (root / ".hidden").write_bytes(b"x" * 10)
+    (root / "note.txt").write_text("not media")
+    outside = tmp_path / "outside.mkv"
+    outside.write_bytes(b"x" * 10)
+    (root / "Movies" / "link.mkv").symlink_to(outside)
+    items = list(scanner.iter_media(root, ["Movies"], max_files=100))
+    assert [item.rel_path for item in items] == ["Movies/a.mkv"]
+
+
+def test_explicit_non_media_file_is_indexed(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "note.md").write_text("hello")
+    (root / "other.exe").write_bytes(b"x" * 10)
+    items = list(scanner.iter_media(root, ["note.md", "other.exe"], max_files=10))
+    assert {item.rel_path for item in items} == {"note.md", "other.exe"}
+    assert {item.media_kind for item in items} == {"other"}
+    # A directory walk still ignores non-media files.
+    assert list(scanner.iter_media(root, [], max_files=10)) == []
+
+
+def test_scan_inbox_accepts_any_extension(tmp_path):
+    root = tmp_path / "root"
+    inbox = root / "Inbox"
+    (inbox / "nested").mkdir(parents=True)
+    (inbox / "movie.mkv").write_bytes(b"x" * 10)
+    (inbox / "notes.md").write_text("hello")
+    (inbox / "setup.exe").write_bytes(b"x" * 10)
+    (inbox / ".hidden").write_bytes(b"x" * 10)
+    (inbox / "empty.bin").write_bytes(b"")
+    outside = tmp_path / "outside.bin"
+    outside.write_bytes(b"x" * 10)
+    (inbox / "link.bin").symlink_to(outside)
+    (inbox / "nested" / "archive.zip").write_bytes(b"x" * 10)
+    items = scanner.scan_inbox(root, inbox, max_files=100)
+    assert {item.rel_path for item in items} == {
+        "Inbox/movie.mkv",
+        "Inbox/notes.md",
+        "Inbox/setup.exe",
+        "Inbox/nested/archive.zip",
+    }
+    assert {item.media_kind for item in items} >= {"video", "other"}
+
+
+def test_scan_source_skips_temporary_downloads(tmp_path):
+    root = tmp_path / "qb"
+    root.mkdir()
+    (root / "movie.mkv").write_bytes(b"x" * 10)
+    (root / "movie.mkv.part").write_bytes(b"x" * 10)
+    (root / "movie.mkv.!qB").write_bytes(b"x" * 10)
+    (root / "movie.mkv.tmp").write_bytes(b"x" * 10)
+    (root / "movie.mkv.crdownload").write_bytes(b"x" * 10)
+    (root / ".qBittorrent").mkdir()
+    (root / ".qBittorrent" / "hidden.mkv").write_bytes(b"x" * 10)
+    items = scanner.scan_source(root, include_mode="all", max_files=100)
+    assert [item.rel_path for item in items] == ["movie.mkv"]
+    media_items = scanner.scan_source(root, include_mode="media", max_files=100)
+    assert [item.rel_path for item in media_items] == ["movie.mkv"]
+
+
+def test_part_sizing_respects_telegram_limits():
+    assert uploader.choose_part_bytes(0, premium=False, max_upload_bytes=2 * 1024**3) == 1900 * 1024**2
+    assert uploader.choose_part_bytes(0, premium=True, max_upload_bytes=4 * 1024**3) == 3900 * 1024**2
+    # A configured value is capped, never trusted blindly.
+    assert uploader.choose_part_bytes(8 * 1024**3, premium=False, max_upload_bytes=2 * 1024**3) <= 1900 * 1024**2
+    assert uploader.part_count(2_500_000_000, 1900 * 1024**2) == 2
+    caption = uploader.part_caption("Movies/" + "x" * 1200, 0, 2, 1234, "a" * 64)
+    assert len(caption) <= 1024
+    assert "#tgcopy k=" in caption and "p=1/2" in caption
+
+
+async def test_chunk_cache_single_flight(tmp_path):
+    cache = ChunkCache(tmp_path, max_bytes=10 * 1024**2, chunk_bytes=1024, min_free_bytes=0)
+    calls = 0
+
+    async def loader() -> bytes:
+        nonlocal calls
+        calls += 1
+        await asyncio.sleep(0.05)
+        return b"x" * 1024
+
+    first, second = await asyncio.gather(
+        cache.get(library_id=1, sha256="a" * 64, part_idx=0, chunk_idx=0, loader=loader),
+        cache.get(library_id=1, sha256="a" * 64, part_idx=0, chunk_idx=0, loader=loader),
+    )
+    assert first == second == b"x" * 1024
+    assert calls == 1
+    assert cache.hits + cache.misses == 1
+
+
+def _seed(client):
+    async def seed():
+        db = client.app.state.db
+        async with db.write() as session:
+            account = Account(phone="+15550001", status="online")
+            session.add(account)
+            await session.flush()
+            destination = Destination(
+                account_id=account.id,
+                channel_id=777001,
+                access_hash=123456,
+                title="Library channel",
+                can_post=True,
+                dismissed=False,
+            )
+            session.add(destination)
+            await session.flush()
+            library = Library(
+                name="Test library",
+                account_id=account.id,
+                destination_id=destination.id,
+                channel_id=777001,
+                channel_access_hash=123456,
+                channel_title="Library channel",
+                verify_mode="sample",
+            )
+            session.add(library)
+            await session.flush()
+            return library.id
+
+    return client.portal.call(seed)
+
+
+def _set_library_root(client, library_id: int, root) -> None:
+    async def update():
+        db = client.app.state.db
+        async with db.write() as session:
+            row = await session.get(Library, library_id)
+            row.root = str(root)
+            row.writable = True
+    client.portal.call(update)
+
+
+def test_library_watch_settings_validate_root(client, admin, tmp_path):
+    library_id = _seed(client)
+    _set_library_root(client, library_id, tmp_path)
+    headers = {"x-csrf-token": admin}
+    inbox = tmp_path / "Inbox"
+    saved = client.patch(
+        f"/api/library/libraries/{library_id}",
+        json={"watch_dir": str(inbox), "watch_enabled": True},
+        headers=headers,
+    )
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["watch_dir"] == str(inbox.resolve())
+    assert saved.json()["watch_enabled"] is True
+    assert inbox.is_dir()
+
+    outside = client.patch(
+        f"/api/library/libraries/{library_id}",
+        json={"watch_dir": str(tmp_path.parent / "outside")},
+        headers=headers,
+    )
+    assert outside.status_code == 400
+    same_as_root = client.patch(
+        f"/api/library/libraries/{library_id}",
+        json={"watch_dir": str(tmp_path)},
+        headers=headers,
+    )
+    assert same_as_root.status_code == 400
+
+
+def test_watch_source_crud(client, admin, tmp_path):
+    library_id = _seed(client)
+    _set_library_root(client, library_id, tmp_path)
+    watch_root = tmp_path / "qb"
+    watch_root.mkdir()
+    client.app.state.settings.library_watch_roots = str(watch_root)
+    root_id = scanner.root_id(watch_root)
+    headers = {"x-csrf-token": admin}
+    payload = {
+        "root_id": root_id,
+        "subpath": "",
+        "label": "qBittorrent",
+        "target_prefix": "Movies",
+        "include_mode": "all",
+        "recursive": True,
+        "delete_after_upload": True,
+        "settle_seconds": 0,
+        "enabled": True,
+    }
+    created = client.post(
+        f"/api/library/libraries/{library_id}/watch-sources",
+        json=payload,
+        headers=headers,
+    )
+    assert created.status_code == 201, created.text
+    source = created.json()
+    assert source["path"] == str(watch_root)
+    assert source["root_id"] == root_id
+    assert source["target_prefix"] == "Movies"
+    assert source["include_mode"] == "all"
+
+    async def dir_paths():
+        async with client.app.state.db.read() as session:
+            return set(
+                (
+                    await session.execute(
+                        select(LibraryDir.rel_path).where(
+                            LibraryDir.library_id == library_id
+                        )
+                    )
+                ).scalars().all()
+            )
+
+    assert "Movies" in client.portal.call(dir_paths)
+
+    listed = client.get(f"/api/library/libraries/{library_id}/watch-sources")
+    assert listed.status_code == 200
+    assert listed.json()["items"][0]["id"] == source["id"]
+
+    duplicate = client.post(
+        f"/api/library/libraries/{library_id}/watch-sources",
+        json=payload,
+        headers=headers,
+    )
+    assert duplicate.status_code == 409
+
+    patched = client.patch(
+        f"/api/library/watch-sources/{source['id']}",
+        json={"label": "qB", "target_prefix": "TV", "enabled": False},
+        headers=headers,
+    )
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["label"] == "qB"
+    assert patched.json()["target_prefix"] == "TV"
+    assert patched.json()["enabled"] is False
+    assert "TV" in client.portal.call(dir_paths)
+
+    deleted = client.delete(
+        f"/api/library/watch-sources/{source['id']}", headers=headers
+    )
+    assert deleted.status_code == 200
+    assert client.get(
+        f"/api/library/libraries/{library_id}/watch-sources"
+    ).json()["items"] == []
+
+
+def test_remove_source_keeps_watch_dir(tmp_path):
+    root = tmp_path
+    inbox = root / "Inbox"
+    nested = inbox / "nested"
+    nested.mkdir(parents=True)
+    source = nested / "note.md"
+    source.write_text("hello")
+    worker = jobs.LibraryWorker(
+        settings=SimpleNamespace(library_watch_interval=20, library_max_scan_files=100, library_roots=[root]),
+        db=None,
+        runtimes=None,
+        streamer=None,
+        cache=None,
+    )
+    asyncio.run(worker._remove_source(root, "Inbox/nested/note.md", keep=inbox))
+    assert not source.exists()
+    assert not nested.exists()
+    assert inbox.is_dir()
+
+
+def test_library_watch_tick_queues_settled_files(client, admin, tmp_path):
+    library_id = _seed(client)
+    _set_library_root(client, library_id, tmp_path)
+    inbox = tmp_path / "Inbox"
+    inbox.mkdir()
+    (inbox / "note.md").write_text("hello")
+
+    async def enable_watch():
+        async with client.app.state.db.write() as session:
+            session.add(
+                LibraryWatchSource(
+                    library_id=library_id,
+                    path=str(inbox),
+                    label="Inbox",
+                    target_prefix="Movies",
+                    include_mode="all",
+                    recursive=True,
+                    delete_after_upload=True,
+                    settle_seconds=0,
+                    enabled=True,
+                    last_error="",
+                )
+            )
+
+    client.portal.call(enable_watch)
+    worker = jobs.LibraryWorker(
+        settings=SimpleNamespace(
+            library_watch_interval=20,
+            library_watch_settle=0,
+            library_watch_batch=50,
+            library_watch_min_free_bytes=0,
+            library_max_scan_files=100,
+            library_roots=[tmp_path],
+            watch_roots=[tmp_path],
+        ),
+        db=client.app.state.db,
+        runtimes=None,
+        streamer=None,
+        cache=None,
+    )
+    client.portal.call(worker._watch_tick)  # first sighting records size/mtime
+    client.portal.call(worker._watch_tick)  # settled -> queue
+
+    async def queued():
+        async with client.app.state.db.read() as session:
+            return list((await session.execute(select(LibraryJob))).scalars().all())
+
+    rows = client.portal.call(queued)
+    assert len(rows) == 1
+    assert rows[0].kind == "upload"
+    assert rows[0].paths_json == ["Movies/note.md"]
+    assert rows[0].options_json == {"source": "watch", "ephemeral": True}
+
+
+def test_library_watch_tick_scans_while_upload_job_active(client, admin, tmp_path):
+    inbox = tmp_path / "Inbox"
+    inbox.mkdir()
+    (inbox / "note.md").write_text("hello")
+    worker = _watch_worker(client, tmp_path, source_path=inbox)
+
+    async def add_active_job():
+        async with client.app.state.db.write() as session:
+            library = (await session.execute(select(Library))).scalars().one()
+            session.add(
+                LibraryJob(
+                    library_id=library.id,
+                    kind="upload",
+                    root=str(tmp_path),
+                    paths_json=[],
+                    options_json={},
+                    status=jobs.LIB_JOB_RUNNING,
+                    total=0,
+                    bytes_total=0,
+                )
+            )
+
+    client.portal.call(add_active_job)
+    client.portal.call(worker._watch_tick)
+    client.portal.call(worker._watch_tick)
+
+    async def state():
+        async with client.app.state.db.read() as session:
+            source = (await session.execute(select(LibraryWatchSource))).scalars().one()
+            files = list((await session.execute(select(LibraryFile))).scalars().all())
+            job_rows = list((await session.execute(select(LibraryJob))).scalars().all())
+            return source, files, job_rows
+
+    source, files, job_rows = client.portal.call(state)
+    assert source.last_scan_at is not None
+    assert len(job_rows) == 1  # the active upload is not duplicated
+    assert len(files) == 1
+    assert files[0].rel_path == "Movies/note.md"
+    assert files[0].status == "pending"
+
+
+def test_watch_tick_cleans_recreated_source_after_prior_delete(
+    client, admin, tmp_path
+):
+    inbox = tmp_path / "Inbox"
+    inbox.mkdir()
+    source = inbox / "note.md"
+    source.write_text("hello")
+    worker = _watch_worker(client, tmp_path, source_path=inbox)
+
+    client.portal.call(worker._watch_tick)
+    client.portal.call(worker._watch_tick)
+
+    async def mark_done():
+        async with client.app.state.db.write() as session:
+            row = (await session.execute(select(LibraryFile))).scalars().one()
+            row.status = LIB_FILE_DONE
+            row.job_id = None
+            row.source_deleted_at = jobs.now()
+            return row.size, row.mtime_ns
+
+    size, mtime_ns = client.portal.call(mark_done)
+    source.unlink()
+    source.write_text("hello")
+    os.utime(source, ns=(mtime_ns, mtime_ns))
+    assert source.stat().st_size == size
+
+    # First tick re-arms cleanup; the second tick deletes the re-created copy.
+    client.portal.call(worker._watch_tick)
+    client.portal.call(worker._watch_tick)
+
+    async def state():
+        async with client.app.state.db.read() as session:
+            row = (await session.execute(select(LibraryFile))).scalars().one()
+            return row.source_deleted_at, row.cleanup_error
+
+    deleted_at, cleanup_error = client.portal.call(state)
+    assert not source.exists()
+    assert deleted_at is not None
+    assert cleanup_error == ""
+
+
+def test_library_watch_tick_queues_pending_rows_after_active_job_finishes(
+    client, admin, tmp_path
+):
+    inbox = tmp_path / "Inbox"
+    inbox.mkdir()
+    (inbox / "note.md").write_text("hello")
+    worker = _watch_worker(client, tmp_path, source_path=inbox)
+
+    async def add_active_job():
+        async with client.app.state.db.write() as session:
+            library = (await session.execute(select(Library))).scalars().one()
+            session.add(
+                LibraryJob(
+                    library_id=library.id,
+                    kind="upload",
+                    root=str(tmp_path),
+                    paths_json=[],
+                    options_json={},
+                    status=jobs.LIB_JOB_RUNNING,
+                    total=0,
+                    bytes_total=0,
+                )
+            )
+
+    client.portal.call(add_active_job)
+    client.portal.call(worker._watch_tick)
+    client.portal.call(worker._watch_tick)
+
+    async def finish_active_job():
+        async with client.app.state.db.write() as session:
+            job = (await session.execute(select(LibraryJob))).scalars().one()
+            job.status = jobs.LIB_JOB_DONE
+
+    client.portal.call(finish_active_job)
+    client.portal.call(worker._watch_tick)
+
+    async def state():
+        async with client.app.state.db.read() as session:
+            job_rows = list(
+                (await session.execute(select(LibraryJob).order_by(LibraryJob.id)))
+                .scalars()
+                .all()
+            )
+            files = list((await session.execute(select(LibraryFile))).scalars().all())
+            return job_rows, files
+
+    job_rows, files = client.portal.call(state)
+    assert [job.status for job in job_rows] == [jobs.LIB_JOB_DONE, jobs.LIB_JOB_QUEUED]
+    assert job_rows[1].paths_json == ["Movies/note.md"]
+    assert len(files) == 1
+    assert files[0].status == "pending"
+    assert files[0].job_id == job_rows[1].id
+
+
+def _watch_worker(client, tmp_path, *, source_path, **overrides):
+    library_id = _seed(client)
+    _set_library_root(client, library_id, tmp_path)
+
+    async def enable_watch():
+        async with client.app.state.db.write() as session:
+            session.add(
+                LibraryWatchSource(
+                    library_id=library_id,
+                    path=str(source_path),
+                    label="Watch",
+                    target_prefix="Movies",
+                    include_mode="all",
+                    recursive=True,
+                    delete_after_upload=True,
+                    settle_seconds=0,
+                    enabled=True,
+                    last_error="",
+                )
+            )
+
+    client.portal.call(enable_watch)
+    settings = dict(
+        library_watch_interval=20,
+        library_watch_settle=0,
+        library_watch_batch=50,
+        library_watch_min_free_bytes=0,
+        library_watch_drain_min_free_bytes=0,
+        library_watch_max_staged_bytes=0,
+        library_drain_roots=[],
+        library_max_scan_files=100,
+        library_roots=[tmp_path],
+        watch_roots=[tmp_path],
+    )
+    settings.update(overrides)
+    return jobs.LibraryWorker(
+        settings=SimpleNamespace(**settings),
+        db=client.app.state.db,
+        runtimes=None,
+        streamer=None,
+        cache=None,
+    )
+
+
+def test_library_watch_tick_drains_below_ingress_watermark(
+    client, admin, tmp_path, monkeypatch
+):
+    finish = tmp_path / "finish"
+    finish.mkdir()
+    (finish / "note.md").write_text("hello")
+    worker = _watch_worker(
+        client,
+        tmp_path,
+        source_path=finish,
+        library_watch_min_free_bytes=12 * 1024**3,
+        library_watch_drain_min_free_bytes=1 * 1024**3,
+        drain_roots=[finish],
+    )
+    monkeypatch.setattr(
+        jobs.shutil, "disk_usage", lambda _path: SimpleNamespace(free=2 * 1024**3)
+    )
+    client.portal.call(worker._watch_tick)
+    client.portal.call(worker._watch_tick)
+
+    async def queued():
+        async with client.app.state.db.read() as session:
+            return list((await session.execute(select(LibraryJob))).scalars().all())
+
+    rows = client.portal.call(queued)
+    assert len(rows) == 1
+    assert rows[0].kind == "upload"
+
+
+def test_library_watch_tick_stops_at_staged_limit(client, admin, tmp_path):
+    inbox = tmp_path / "Inbox"
+    inbox.mkdir()
+    (inbox / "note.md").write_text("0123456789")
+    worker = _watch_worker(
+        client,
+        tmp_path,
+        source_path=inbox,
+        library_watch_max_staged_bytes=5,
+    )
+    client.portal.call(worker._watch_tick)
+    client.portal.call(worker._watch_tick)
+
+    async def source_row():
+        async with client.app.state.db.read() as session:
+            return (await session.execute(select(LibraryWatchSource))).scalars().one()
+
+    row = client.portal.call(source_row)
+    assert "exceeds limit" in row.last_error
+
+    async def queued():
+        async with client.app.state.db.read() as session:
+            return list((await session.execute(select(LibraryJob))).scalars().all())
+
+    assert client.portal.call(queued) == []
+
+
+def test_library_watch_tick_drain_ignores_staged_limit(client, admin, tmp_path):
+    finish = tmp_path / "finish"
+    finish.mkdir()
+    (finish / "note.md").write_text("0123456789")
+    worker = _watch_worker(
+        client,
+        tmp_path,
+        source_path=finish,
+        library_watch_max_staged_bytes=5,
+        drain_roots=[finish],
+    )
+    client.portal.call(worker._watch_tick)
+    client.portal.call(worker._watch_tick)
+
+    async def source_row():
+        async with client.app.state.db.read() as session:
+            return (await session.execute(select(LibraryWatchSource))).scalars().one()
+
+    row = client.portal.call(source_row)
+    assert "exceeds limit" not in row.last_error
+
+    async def queued():
+        async with client.app.state.db.read() as session:
+            return list((await session.execute(select(LibraryJob))).scalars().all())
+
+    assert len(client.portal.call(queued)) == 1
+
+
+def test_library_watch_tick_blocks_ingress_below_watermark(
+    client, admin, tmp_path, monkeypatch
+):
+    inbox = tmp_path / "Inbox"
+    inbox.mkdir()
+    (inbox / "note.md").write_text("hello")
+    worker = _watch_worker(
+        client,
+        tmp_path,
+        source_path=inbox,
+        library_watch_min_free_bytes=12 * 1024**3,
+    )
+    monkeypatch.setattr(
+        jobs.shutil, "disk_usage", lambda _path: SimpleNamespace(free=1 * 1024**3)
+    )
+    client.portal.call(worker._watch_tick)
+    client.portal.call(worker._watch_tick)
+
+    async def source_row():
+        async with client.app.state.db.read() as session:
+            return (await session.execute(select(LibraryWatchSource))).scalars().one()
+
+    row = client.portal.call(source_row)
+    assert "ingress" in row.last_error
+
+    async def queued():
+        async with client.app.state.db.read() as session:
+            return list((await session.execute(select(LibraryJob))).scalars().all())
+
+    assert client.portal.call(queued) == []
+
+
+def test_library_delete_keeps_channel_when_requested(client, admin):
+    library_id = _seed(client)
+    response = client.delete(
+        f"/api/library/libraries/{library_id}?delete_channel=false",
+        headers={"x-csrf-token": admin},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json() == {"ok": True, "channel_deleted": False}
+    assert client.get("/api/library/libraries").json()["items"] == []
+
+
+def test_library_delete_removes_telegram_channel(client, admin, monkeypatch):
+    library_id = _seed(client)
+    called: list[tuple[int, int | None]] = []
+
+    async def fake_delete(runtimes, row):
+        called.append((row.channel_id, row.destination_id))
+
+    monkeypatch.setattr(routes_library, "_delete_telegram_channel", fake_delete)
+    response = client.delete(
+        f"/api/library/libraries/{library_id}?delete_channel=true",
+        headers={"x-csrf-token": admin},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json() == {"ok": True, "channel_deleted": True}
+    assert called == [(777001, 1)]
+
+    async def destination_count():
+        async with client.app.state.db.read() as session:
+            return (
+                await session.execute(select(func.count()).select_from(Destination))
+            ).scalar_one()
+
+    assert client.portal.call(destination_count) == 0
+
+
+def test_create_library_rejects_foreign_destination(client, admin, tmp_path):
+    client.app.state.settings.library_import_roots = str(tmp_path)
+    _seed(client)
+
+    async def add_other():
+        async with client.app.state.db.write() as session:
+            other = Account(phone="<PHONE>", status="online")
+            session.add(other)
+            await session.flush()
+            destination = Destination(
+                account_id=other.id,
+                channel_id=777002,
+                access_hash=654321,
+                title="Other account channel",
+                can_post=True,
+                dismissed=False,
+            )
+            session.add(destination)
+            await session.flush()
+            return other.id, destination.id
+
+    other_id, other_destination = client.portal.call(add_other)
+    response = client.post(
+        "/api/library/libraries",
+        json={
+            "name": "Cross-account",
+            "account_id": 1,
+            "destination_id": other_destination,
+        },
+        headers={"x-csrf-token": admin},
+    )
+    assert response.status_code == 400, response.text
+    assert "another account" in response.json()["detail"]
+    assert other_id != 1
+
+
+def test_library_runtime_rejects_account_mismatch():
+    with pytest.raises(AccountMismatch):
+        library_runtime({1: SimpleNamespace(account_id=2)}, 1)
+    assert library_runtime({1: SimpleNamespace(account_id=1)}, 1).account_id == 1
+    assert library_runtime({}, 1) is None
+
+
+def test_library_api_and_token(client, admin):
+    library_id = _seed(client)
+    listed = client.get("/api/library/libraries")
+    assert listed.status_code == 200, listed.text
+    assert listed.json()["items"][0]["name"] == "Test library"
+
+    token = client.post(
+        f"/api/library/libraries/{library_id}/token", headers={"x-csrf-token": admin}
+    )
+    assert token.status_code == 200, token.text
+    secret = token.json()["token"]
+    assert token.json()["username"] == "dav"
+
+    stats = client.get(f"/api/library/libraries/{library_id}/stats")
+    assert stats.status_code == 200, stats.text
+    assert stats.json()["files"] == {}
+
+    roots = client.get("/api/library/roots")
+    assert roots.status_code == 200
+    assert roots.json()["roots"]
+
+    jobs = client.get(f"/api/library/jobs?library_id={library_id}")
+    assert jobs.status_code == 200 and jobs.json()["items"] == []
+
+    entries = client.get(f"/api/library/entries?library_id={library_id}")
+    assert entries.status_code == 200 and entries.json()["total"] == 0
+
+    # A fresh token is stored as a hash; the plaintext never comes back from the DB.
+    async def token_hash():
+        async with client.app.state.db.read() as session:
+            row = await session.get(Library, library_id)
+            return row.dav_token_hash
+
+    assert client.portal.call(token_hash) == hashlib.sha256(secret.encode()).hexdigest()
+
+
+def test_libraries_are_filtered_by_account(client, admin):
+    first_id = _seed(client)
+
+    async def add_second():
+        async with client.app.state.db.write() as session:
+            account = Account(phone="+15550199", status="online")
+            session.add(account)
+            await session.flush()
+            destination = Destination(
+                account_id=account.id,
+                channel_id=777099,
+                access_hash=999001,
+                title="Second channel",
+                can_post=True,
+                dismissed=False,
+            )
+            session.add(destination)
+            await session.flush()
+            library = Library(
+                name="Second library",
+                account_id=account.id,
+                destination_id=destination.id,
+                channel_id=777099,
+                channel_access_hash=999001,
+                channel_title="Second channel",
+                verify_mode="sample",
+            )
+            session.add(library)
+            await session.flush()
+            return account.id, library.id
+
+    second_account, second_id = client.portal.call(add_second)
+
+    first = client.get("/api/library/libraries?account_id=1")
+    assert first.status_code == 200, first.text
+    assert [row["id"] for row in first.json()["items"]] == [first_id]
+
+    second = client.get(f"/api/library/libraries?account_id={second_account}")
+    assert second.status_code == 200, second.text
+    assert [row["id"] for row in second.json()["items"]] == [second_id]
+
+    everything = client.get("/api/library/libraries")
+    assert {row["id"] for row in everything.json()["items"]} == {first_id, second_id}
+
+
+def test_webdav_range_and_propfind(client, admin):
+    library_id = _seed(client)
+    token = client.post(
+        f"/api/library/libraries/{library_id}/token", headers={"x-csrf-token": admin}
+    ).json()["token"]
+
+    async def add_file():
+        async with client.app.state.db.write() as session:
+            session.add(
+                LibraryFile(
+                    library_id=library_id,
+                    rel_path="movie.mp4",
+                    name="movie.mp4",
+                    media_kind="video",
+                    size=5,
+                    sha256="a" * 64,
+                    status=LIB_FILE_DONE,
+                    part_count=1,
+                    mime="video/mp4",
+                    parts_json=[],
+                )
+            )
+
+    client.portal.call(add_file)
+
+    async def fake_range(library, file_row, start, length):
+        yield b"hello"[start : start + length]
+
+    client.app.state.library_streamer.iter_range = fake_range
+
+    auth = ("dav", token)
+    unauth = client.get(f"/dav/{library_id}/movie.mp4")
+    assert unauth.status_code == 401
+    assert unauth.headers["www-authenticate"].startswith("Basic")
+
+    full = client.get(f"/dav/{library_id}/movie.mp4", auth=auth)
+    assert full.status_code == 200, full.text
+    assert full.content == b"hello"
+    assert full.headers["accept-ranges"] == "bytes"
+
+    part = client.get(f"/dav/{library_id}/movie.mp4", headers={"Range": "bytes=1-3"}, auth=auth)
+    assert part.status_code == 206
+    assert part.content == b"ell"
+    assert part.headers["content-range"] == "bytes 1-3/5"
+
+    prop = client.request(
+        "PROPFIND",
+        f"/dav/{library_id}/",
+        headers={"Depth": "1"},
+        auth=auth,
+    )
+    assert prop.status_code == 207, prop.text
+    assert "movie.mp4" in prop.text
+    assert "getcontentlength" in prop.text
+
+    put = client.put(f"/dav/{library_id}/movie.mp4", content=b"x", auth=auth)
+    assert put.status_code == 403
+
+
+def test_webdav_aggregate_mount(client, admin):
+    first = _seed(client)
+
+    async def add_second():
+        async with client.app.state.db.write() as session:
+            row = Library(
+                name="Second library",
+                account_id=1,
+                channel_id=777002,
+                channel_access_hash=123456,
+                channel_title="Second channel",
+                verify_mode="sample",
+            )
+            session.add(row)
+            await session.flush()
+            return row.id
+
+    second = client.portal.call(add_second)
+
+    status = client.get("/api/library/dav")
+    assert status.status_code == 200
+    assert status.json()["enabled"] is False
+    assert status.json()["url"] == "/dav/"
+
+    made = client.post("/api/library/dav-token", headers={"x-csrf-token": admin})
+    assert made.status_code == 200, made.text
+    global_token = made.json()["token"]
+    assert made.json()["url"] == "/dav/"
+
+    auth = ("dav", global_token)
+    unauth = client.request("PROPFIND", "/dav/", headers={"Depth": "1"})
+    assert unauth.status_code == 401
+
+    # A single-library token must not unlock the aggregate root.
+    single = client.post(
+        f"/api/library/libraries/{first}/token", headers={"x-csrf-token": admin}
+    ).json()["token"]
+    single_root = client.request(
+        "PROPFIND", "/dav/", headers={"Depth": "1"}, auth=("dav", single)
+    )
+    assert single_root.status_code == 401
+
+    root = client.request("PROPFIND", "/dav/", headers={"Depth": "1"}, auth=auth)
+    assert root.status_code == 207, root.text
+    assert "Test library" in root.text
+    assert "Second library" in root.text
+    assert "/dav/Test%20library/" in root.text
+
+    async def add_file():
+        async with client.app.state.db.write() as session:
+            session.add(
+                LibraryFile(
+                    library_id=first,
+                    rel_path="movie.mp4",
+                    name="movie.mp4",
+                    media_kind="video",
+                    size=5,
+                    sha256="a" * 64,
+                    status=LIB_FILE_DONE,
+                    part_count=1,
+                    mime="video/mp4",
+                    parts_json=[],
+                )
+            )
+
+    client.portal.call(add_file)
+
+    async def fake_range(library, file_row, start, length):
+        yield b"hello"[start : start + length]
+
+    client.app.state.library_streamer.iter_range = fake_range
+    by_name = client.get("/dav/Test%20library/movie.mp4", auth=auth)
+    assert by_name.status_code == 200, by_name.text
+    assert by_name.content == b"hello"
+
+    removed = client.delete(
+        f"/api/library/libraries/{second}?delete_channel=false",
+        headers={"x-csrf-token": admin},
+    )
+    assert removed.status_code == 200, removed.text
+    root2 = client.request("PROPFIND", "/dav/", headers={"Depth": "1"}, auth=auth)
+    assert root2.status_code == 207
+    assert "Second library" not in root2.text
+
+
+def test_webdav_write_roundtrip(client, admin, tmp_path):
+    from types import SimpleNamespace
+
+    library_id = _seed(client)
+
+    async def enable():
+        async with client.app.state.db.write() as session:
+            row = await session.get(Library, library_id)
+            row.root = str(tmp_path)
+            row.writable = True
+
+    # Keep the worker out of the way: this test asserts the queue row, not upload.
+    client.portal.call(client.app.state.library_worker.stop)
+    client.app.state.settings.library_write_enabled = True
+
+    deleted: list[int] = []
+
+    class FakeClient:
+        async def delete_messages(self, peer, ids):
+            deleted.extend(ids)
+
+    client.app.state.runtimes.get = lambda account_id: SimpleNamespace(client=FakeClient())
+    client.portal.call(enable)
+
+    token = client.post(
+        f"/api/library/libraries/{library_id}/token", headers={"x-csrf-token": admin}
+    ).json()["token"]
+    auth = ("dav", token)
+
+    put = client.put(
+        f"/dav/{library_id}/Inbox/new.bin", content=b"hello", auth=auth
+    )
+    assert put.status_code == 201, put.text
+    assert (tmp_path / "Inbox" / "new.bin").read_bytes() == b"hello"
+    assert put.headers["x-tgcopy-job"]
+
+    jobs = client.get(f"/api/library/jobs?library_id={library_id}").json()["items"]
+    assert jobs[0]["kind"] == "upload"
+    assert jobs[0]["paths"] == ["Inbox/new.bin"]
+
+    made = client.request("MKCOL", f"/dav/{library_id}/Empty", auth=auth)
+    assert made.status_code == 201, made.text
+    prop = client.request(
+        "PROPFIND", f"/dav/{library_id}/", headers={"Depth": "1"}, auth=auth
+    )
+    assert prop.status_code == 207
+    assert "Empty" in prop.text
+
+    moved = client.request(
+        "MOVE",
+        f"/dav/{library_id}/Inbox/new.bin",
+        headers={"Destination": f"/dav/{library_id}/Inbox/moved.bin"},
+        auth=auth,
+    )
+    assert moved.status_code == 201, moved.text
+    assert not (tmp_path / "Inbox" / "new.bin").exists()
+    assert (tmp_path / "Inbox" / "moved.bin").read_bytes() == b"hello"
+
+    removed = client.delete(f"/dav/{library_id}/Inbox/moved.bin", auth=auth)
+    assert removed.status_code == 204, removed.text
+    assert not (tmp_path / "Inbox" / "moved.bin").exists()
+
+
+def test_webdav_write_requires_library_flag(client, admin, tmp_path):
+    library_id = _seed(client)
+
+    async def set_root():
+        async with client.app.state.db.write() as session:
+            row = await session.get(Library, library_id)
+            row.root = str(tmp_path)
+            row.writable = False
+
+    client.portal.call(set_root)
+    client.app.state.settings.library_write_enabled = True
+    token = client.post(
+        f"/api/library/libraries/{library_id}/token", headers={"x-csrf-token": admin}
+    ).json()["token"]
+    response = client.put(f"/dav/{library_id}/x.bin", content=b"x", auth=("dav", token))
+    assert response.status_code == 403
+
+
+def _manifest_payload(rel_path: str, size: int, parts: list[dict]) -> bytes:
+    import json
+
+    return json.dumps(
+        {
+            "format": "tgcopy-library-manifest/1",
+            "files": [
+                {
+                    "rel_path": rel_path,
+                    "size": size,
+                    "sha256": "a" * 64,
+                    "mime": "video/mp4",
+                    "parts": parts,
+                }
+            ],
+        }
+    ).encode()
+
+
+def test_import_manifest_parses_and_normalises_parts():
+    payload = _manifest_payload(
+        "Movies/a.mp4",
+        10,
+        [
+            {"idx": 1, "offset": 5, "length": 5, "message_id": 11},
+            {"idx": 0, "offset": 0, "length": 5, "message_id": 10},
+        ],
+    )
+    parsed = importer.parse_manifest(payload, source_id=99)
+    assert parsed.errors == []
+    assert len(parsed.files) == 1
+    file = parsed.files[0]
+    assert file.rel_path == "Movies/a.mp4"
+    assert [part.idx for part in file.parts] == [0, 1]
+    assert [part.offset for part in file.parts] == [0, 5]
+    assert file.source_id == 99
+
+
+def test_import_manifest_rejects_path_escape():
+    payload = _manifest_payload(
+        "../outside.mp4",
+        5,
+        [{"idx": 0, "offset": 0, "length": 5, "message_id": 10}],
+    )
+    parsed = importer.parse_manifest(payload)
+    assert parsed.files == []
+    assert parsed.errors
+
+
+def test_import_caption_fallback_parses_parts():
+    first = SimpleNamespace(
+        id=10,
+        caption=uploader.part_caption("Movies/a.mp4", 0, 2, 5, "b" * 64),
+        document=SimpleNamespace(size=5),
+    )
+    second = SimpleNamespace(
+        id=11,
+        caption=uploader.part_caption("Movies/a.mp4", 1, 2, 5, "b" * 64),
+        document=SimpleNamespace(size=5),
+    )
+    parsed = importer.parse_caption_messages([second, first])
+    assert parsed.errors == []
+    assert len(parsed.files) == 1
+    assert parsed.files[0].size == 10
+    assert [part.message_id for part in parsed.files[0].parts] == [10, 11]
+    assert parsed.files[0].sha256 == ""
+
+
+def test_import_merge_prefers_newest_manifest():
+    old = importer.ImportFile("a.mp4", 5, "", "", (importer.ImportPart(0, 0, 5, 1),), source_id=10)
+    new = importer.ImportFile("a.mp4", 6, "", "", (importer.ImportPart(0, 0, 6, 2),), source_id=20)
+    merged = importer.merge_files([old, new])
+    assert len(merged) == 1
+    assert merged[0].size == 6
+
+
+async def test_import_replace_file_index_is_idempotent(client):
+    library_id = _seed(client)
+    file = importer.ImportFile(
+        "Movies/a.mp4",
+        10,
+        "a" * 64,
+        "video/mp4",
+        (
+            importer.ImportPart(0, 0, 5, 100),
+            importer.ImportPart(1, 5, 5, 101),
+        ),
+    )
+    async with client.app.state.db.write() as session:
+        first = await importer.replace_file_index(
+            session, library_id=library_id, job_id=None, file=file
+        )
+    assert first == "done"
+    async with client.app.state.db.read() as session:
+        row = (
+            await session.execute(
+                select(LibraryFile).where(
+                    LibraryFile.library_id == library_id,
+                    LibraryFile.rel_path == "Movies/a.mp4",
+                )
+            )
+        ).scalar_one()
+        assert row.status == LIB_FILE_DONE
+        assert row.part_count == 2
+        assert row.message_ids == [100, 101]
+        parts = list(
+            (
+                await session.execute(
+                    select(LibraryPart).where(LibraryPart.file_id == row.id).order_by(LibraryPart.idx)
+                )
+            ).scalars()
+        )
+        assert [part.message_id for part in parts] == [100, 101]
+    async with client.app.state.db.write() as session:
+        second = await importer.replace_file_index(
+            session, library_id=library_id, job_id=None, file=file
+        )
+    assert second == "skipped"
+
+
+def test_import_api_queues_job(client, admin, tmp_path):
+    library_id = _seed(client)
+    _set_library_root(client, library_id, tmp_path)
+    client.app.state.settings.library_import_roots = str(tmp_path)
+    response = client.post(
+        f"/api/library/libraries/{library_id}/import",
+        json={"mode": "auto"},
+        headers={"x-csrf-token": admin},
+    )
+    assert response.status_code == 201, response.text
+    job = response.json()
+    assert job["kind"] == "import"
+    assert job["status"] == "queued"
+    assert job["library_id"] == library_id
+
+
+async def test_import_job_rebuilds_from_manifest(client, tmp_path):
+    library_id = _seed(client)
+    payload = _manifest_payload(
+        "Movies/a.mp4",
+        10,
+        [
+            {"idx": 0, "offset": 0, "length": 5, "message_id": 100},
+            {"idx": 1, "offset": 5, "length": 5, "message_id": 101},
+        ],
+    )
+    manifest = SimpleNamespace(id=500, document=SimpleNamespace(size=len(payload)))
+    part_a = SimpleNamespace(id=100, document=SimpleNamespace(size=5))
+    part_b = SimpleNamespace(id=101, document=SimpleNamespace(size=5))
+
+    class FakeClient:
+        async def iter_messages(self, peer, **kwargs):
+            yield manifest
+
+        async def download_media(self, message, file):
+            return payload
+
+        async def get_messages(self, peer, ids):
+            return [message for message in (part_a, part_b) if message.id in ids]
+
+    fake_runtime = SimpleNamespace(account_id=1, client=FakeClient())
+    worker = jobs.LibraryWorker(
+        settings=client.app.state.settings,
+        db=client.app.state.db,
+        runtimes=SimpleNamespace(get=lambda account_id: fake_runtime),
+        streamer=None,
+        cache=None,
+    )
+    async with client.app.state.db.write() as session:
+        library = await session.get(Library, library_id)
+        job = LibraryJob(
+            library_id=library_id,
+            kind="import",
+            root=str(tmp_path),
+            options_json={"mode": "manifest"},
+            status=LIB_JOB_QUEUED,
+        )
+        session.add(job)
+        await session.flush()
+        job_id = job.id
+        library_obj = library
+    async with client.app.state.db.read() as session:
+        job = await session.get(LibraryJob, job_id)
+        library_obj = await session.get(Library, library_id)
+    await worker._import_job(job, library_obj, tmp_path)
+    await worker._finish_job(job_id)
+    async with client.app.state.db.read() as session:
+        row = (
+            await session.execute(
+                select(LibraryFile).where(
+                    LibraryFile.library_id == library_id,
+                    LibraryFile.rel_path == "Movies/a.mp4",
+                )
+            )
+        ).scalar_one()
+        job = await session.get(LibraryJob, job_id)
+    assert row.status == LIB_FILE_DONE
+    assert row.part_count == 2
+    assert row.message_ids == [100, 101]
+    assert job.status == "done"
+    assert job.done == 1
+    assert job.failed == 0
+
+
+async def test_process_file_skips_done_file_before_missing_source(client, tmp_path):
+    library_id = _seed(client)
+
+    async def add_rows():
+        async with client.app.state.db.write() as session:
+            job = LibraryJob(
+                library_id=library_id,
+                kind="upload",
+                root=str(tmp_path),
+                options_json={"source": "watch"},
+                status=LIB_JOB_QUEUED,
+            )
+            session.add(job)
+            await session.flush()
+            row = LibraryFile(
+                library_id=library_id,
+                job_id=job.id,
+                rel_path="Movies/missing.mp4",
+                name="missing.mp4",
+                ext="mp4",
+                media_kind="video",
+                size=10,
+                mtime_ns=1,
+                status=LIB_FILE_DONE,
+                part_count=1,
+                message_ids=[123],
+                parts_json=[
+                    {
+                        "idx": 0,
+                        "offset": 0,
+                        "length": 10,
+                        "message_id": 123,
+                        "status": "verified",
+                    }
+                ],
+                source_path=str(tmp_path / "missing.mp4"),
+                mime="video/mp4",
+            )
+            session.add(row)
+            await session.flush()
+            return job.id, row.id
+
+    job_id, file_id = client.portal.call(add_rows)
+    worker = jobs.LibraryWorker(
+        settings=client.app.state.settings,
+        db=client.app.state.db,
+        runtimes=SimpleNamespace(get=lambda account_id: None),
+        streamer=None,
+        cache=None,
+    )
+    result = await worker._process_file(file_id, job_id, library_id, tmp_path)
+    assert result == {"status": "skipped", "bytes": 0}
+    async with client.app.state.db.read() as session:
+        row = await session.get(LibraryFile, file_id)
+    assert row.status == LIB_FILE_DONE
+    assert row.error == ""
+
+
+async def test_import_check_parts_detects_missing_message():
+    file = importer.ImportFile(
+        "a.mp4",
+        10,
+        "",
+        "",
+        (importer.ImportPart(0, 0, 5, 100), importer.ImportPart(1, 5, 5, 101)),
+    )
+
+    class FakeClient:
+        async def get_messages(self, peer, ids):
+            return [SimpleNamespace(id=100, document=SimpleNamespace(size=5))]
+
+    error = await jobs.LibraryWorker._check_import_parts(None, FakeClient(), None, file)
+    assert "missing part message 101" in error

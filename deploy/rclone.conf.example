@@ -1,0 +1,12 @@
+# ~/.config/rclone/rclone.conf (or /root/.config/rclone/rclone.conf for the
+# systemd unit). Generate the obscured <OBSCURED_PASSWORD> with:
+#
+#   rclone obscure '<the token generated in tg-copy -> Access>'
+#
+# Do not put the raw WebDAV token in this file.
+[tgcopy]
+type = webdav
+url = http://127.0.0.1:8000/dav/
+vendor = other
+user = dav
+pass = <RCLONE_OBSCURED_TOKEN>

@@ -1,0 +1,224 @@
+from __future__ import annotations
+
+import importlib.util
+import os
+import subprocess
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+SPEC = importlib.util.spec_from_file_location(
+    "qb_handoff", ROOT / "scripts" / "ops" / "qb_handoff.py"
+)
+assert SPEC and SPEC.loader
+qb_handoff = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(qb_handoff)
+
+
+def test_selected_actual_size_ignores_priority_zero_ad(tmp_path: Path) -> None:
+    source = tmp_path / "NACT-205"
+    source.mkdir()
+    video = source / "video.mp4"
+    video.write_bytes(b"v" * 100)
+    (source / "ad.mp4").write_bytes(b"a" * 20)
+    selected = [
+        {"name": "NACT-205/video.mp4", "size": 100, "priority": 1},
+        {"name": "NACT-205/ad.mp4", "size": 20, "priority": 0},
+    ]
+
+    size, newest = qb_handoff.selected_actual_size(source, selected)
+
+    assert size == 100
+    assert newest == video.stat().st_mtime_ns
+
+
+def test_resolve_torrent_file_handles_nested_root_and_rejects_traversal(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "NACT-205"
+    source.mkdir()
+    video = source / "video.mp4"
+    video.write_bytes(b"v")
+
+    assert qb_handoff.resolve_torrent_file(source, "NACT-205/video.mp4") == video
+    assert qb_handoff.resolve_torrent_file(source, "../outside.mp4") is None
+    assert qb_handoff.resolve_torrent_file(source, "/etc/passwd") is None
+
+
+def test_remove_unselected_deletes_only_priority_zero_files(tmp_path: Path) -> None:
+    source = tmp_path / "NACT-205"
+    source.mkdir()
+    video = source / "video.mp4"
+    video.write_bytes(b"v")
+    ad = source / "ad.mp4"
+    ad.write_bytes(b"a")
+    files = [
+        {"name": "NACT-205/video.mp4", "priority": 1},
+        {"name": "NACT-205/ad.mp4", "priority": 0},
+    ]
+
+    removed = qb_handoff.remove_unselected(source, files)
+
+    assert removed == 1
+    assert video.exists()
+    assert not ad.exists()
+
+
+def test_remove_orphan_partials_keeps_active_and_removes_unknown(
+    tmp_path: Path, monkeypatch
+) -> None:
+    active = "a" * 40
+    orphan = "b" * 40
+    active_path = tmp_path / f".{active}.parts"
+    orphan_path = tmp_path / f".{orphan}.parts"
+    active_path.write_bytes(b"active")
+    orphan_path.write_bytes(b"orphan")
+    os.utime(orphan_path, (0, 0))
+    monkeypatch.setattr(qb_handoff, "DOWNLOAD_ROOT", tmp_path)
+    monkeypatch.setattr(qb_handoff, "ORPHAN_PARTIAL_SECONDS", 60)
+
+    removed = qb_handoff.remove_orphan_partials({active})
+
+    assert removed == 1
+    assert active_path.exists()
+    assert not orphan_path.exists()
+
+
+def test_quarantine_uses_separate_ready_media_threshold(
+    tmp_path: Path, monkeypatch
+) -> None:
+    ready = tmp_path / "ready"
+    stale = tmp_path / "ready-stale"
+    small = ready / "start-663"
+    small.mkdir(parents=True)
+    (small / "fake.mp4").write_bytes(b"a" * 2048)
+    (small / "ad.url").write_bytes(b"u")
+    large = ready / "REAL-001"
+    large.mkdir()
+    (large / "video.mp4").write_bytes(b"v" * 8192)
+    os.utime(small / "fake.mp4", (1_000_000, 1_000_000))
+    os.utime(small / "ad.url", (1_000_000, 1_000_000))
+    os.utime(small, (1_000_000, 1_000_000))
+    os.utime(large / "video.mp4", (1_000_000, 1_000_000))
+    os.utime(large, (1_000_000, 1_000_000))
+
+    monkeypatch.setattr(qb_handoff, "READY_ROOT", ready)
+    monkeypatch.setattr(qb_handoff, "READY_STALE_ROOT", stale)
+    monkeypatch.setattr(qb_handoff, "READY_STALE_SECONDS", 60)
+    monkeypatch.setattr(qb_handoff, "READY_STALE_MIN_BYTES", 4096)
+    monkeypatch.setattr(qb_handoff, "alert", lambda *args, **kwargs: None)
+
+    qb_handoff.quarantine_stale_ready()
+
+    assert not small.exists()
+    assert large.exists()
+    moved = list(stale.iterdir())
+    assert len(moved) == 1
+    assert moved[0].name.startswith("start-663.")
+
+
+def test_quarantine_uses_largest_file_not_total_size(
+    tmp_path: Path, monkeypatch
+) -> None:
+    ready = tmp_path / "ready"
+    stale = tmp_path / "ready-stale"
+    pack = ready / "AD-PACK"
+    pack.mkdir(parents=True)
+    for index in range(40):
+        child = pack / f"ad-{index}.mp4"
+        child.write_bytes(b"a" * 512)
+        os.utime(child, (1_000_000, 1_000_000))
+    os.utime(pack, (1_000_000, 1_000_000))
+    monkeypatch.setattr(qb_handoff, "READY_ROOT", ready)
+    monkeypatch.setattr(qb_handoff, "READY_STALE_ROOT", stale)
+    monkeypatch.setattr(qb_handoff, "READY_STALE_SECONDS", 60)
+    monkeypatch.setattr(qb_handoff, "READY_STALE_MIN_BYTES", 4096)
+    monkeypatch.setattr(qb_handoff, "alert", lambda *args, **kwargs: None)
+
+    qb_handoff.quarantine_stale_ready()
+
+    assert not pack.exists()
+    assert len(list(stale.iterdir())) == 1
+
+
+def test_probe_selected_media_rejects_missing_video_stream(
+    tmp_path: Path, monkeypatch
+) -> None:
+    source = tmp_path / "BROKEN-001"
+    source.mkdir()
+    video = source / "video.mp4"
+    video.write_bytes(b"x")
+    selected = [{"name": "BROKEN-001/video.mp4", "priority": 1}]
+    monkeypatch.setattr(qb_handoff, "MIN_MEDIA_BYTES", 1)
+    monkeypatch.setattr(
+        qb_handoff.subprocess,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(
+            args, 1, "", "moov atom not found"
+        ),
+    )
+
+    ok, reason = qb_handoff.probe_selected_media(source, selected)
+
+    assert not ok
+    assert "moov atom not found" in reason
+
+
+def test_probe_selected_media_accepts_video_stream(tmp_path: Path, monkeypatch) -> None:
+    source = tmp_path / "GOOD-001"
+    source.mkdir()
+    video = source / "video.mkv"
+    video.write_bytes(b"x")
+    selected = [{"name": "GOOD-001/video.mkv", "priority": 1}]
+    monkeypatch.setattr(qb_handoff, "MIN_MEDIA_BYTES", 1)
+    monkeypatch.setattr(
+        qb_handoff.subprocess,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(args, 0, "video\n", ""),
+    )
+
+    ok, reason = qb_handoff.probe_selected_media(source, selected)
+
+    assert ok
+    assert reason == "ok"
+
+
+def test_probe_selected_media_ignores_small_ad(tmp_path: Path, monkeypatch) -> None:
+    source = tmp_path / "AD-001"
+    source.mkdir()
+    (source / "ad.mp4").write_bytes(b"a")
+    selected = [{"name": "AD-001/ad.mp4", "priority": 1}]
+    monkeypatch.setattr(qb_handoff, "MIN_MEDIA_BYTES", 1024)
+    monkeypatch.setattr(
+        qb_handoff.subprocess,
+        "run",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("must not probe")),
+    )
+
+    ok, reason = qb_handoff.probe_selected_media(source, selected)
+
+    assert ok
+    assert reason == "ok"
+
+
+def test_quarantine_invalid_removes_record_and_moves_media(
+    tmp_path: Path, monkeypatch
+) -> None:
+    source = tmp_path / "download" / "BROKEN-002"
+    source.mkdir(parents=True)
+    (source / "video.mp4").write_bytes(b"x")
+    invalid = tmp_path / "invalid"
+    state = {"abc": {"size": 1}}
+    client = type("Client", (), {"delete": lambda self, hash_: True})()
+    monkeypatch.setattr(qb_handoff, "INVALID_ROOT", invalid)
+    monkeypatch.setattr(qb_handoff, "STATE_PATH", tmp_path / "state.json")
+    monkeypatch.setattr(qb_handoff, "alert", lambda *args, **kwargs: None)
+
+    ok, detail = qb_handoff.quarantine_invalid(
+        source, "abc", client, state, "bad container"
+    )
+
+    assert ok
+    assert not source.exists()
+    assert Path(detail).exists()
+    assert state == {}
+

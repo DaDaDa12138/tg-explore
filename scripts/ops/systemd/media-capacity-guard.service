@@ -1,0 +1,17 @@
+[Unit]
+Description=Media pipeline capacity guard (qBittorrent/Amane/tg-copy)
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=simple
+User=root
+EnvironmentFile=/opt/qbittorrent/stop.env
+EnvironmentFile=-/opt/media-capacity/capacity.env
+ExecStart=/usr/bin/python3 /opt/media-capacity/media_capacity_guard.py
+Restart=always
+RestartSec=10
+Nice=5
+
+[Install]
+WantedBy=multi-user.target

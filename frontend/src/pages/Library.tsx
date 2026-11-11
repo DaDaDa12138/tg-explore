@@ -1,0 +1,1941 @@
+import { useEffect, useMemo, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  ChevronRight,
+  Database,
+  FileVideo,
+  Folder,
+  FolderOpen,
+  HardDrive,
+  KeyRound,
+  Link2,
+  ListChecks,
+  Pause,
+  Pencil,
+  Play,
+  Plus,
+  RefreshCw,
+  Server,
+  Trash2,
+  Upload,
+  X,
+} from "lucide-react";
+import { api, errorMessage } from "../api";
+import { Badge } from "../components/ui/badge";
+import { Button } from "../components/ui/button";
+import { Card, CardBody, CardHeader } from "../components/ui/card";
+import { CopyButton } from "../components/ui/copy-button";
+import { Dialog } from "../components/ui/dialog";
+import { EmptyState, ErrorState, SkeletonList } from "../components/ui/feedback";
+import { Field, Input, Select } from "../components/ui/input";
+import { PageHeader } from "../components/ui/page-header";
+import { ProgressBar } from "../components/ui/progress";
+import { Switch } from "../components/ui/switch";
+import { Table, TableEmpty, Td, Th, Tr } from "../components/ui/table";
+import { Tabs } from "../components/ui/tabs";
+import { toast } from "../components/ui/toast";
+import { useDestinations } from "../data/queries";
+import { cn } from "../lib/cn";
+import { fmtAgo, fmtBytes, fmtDate, fmtNumber } from "../lib/format";
+import { useAccount } from "../providers/account-provider";
+import type {
+  Destination,
+  LibraryBrowse,
+  LibraryDav,
+  LibraryEntryRow,
+  LibraryFileRow,
+  LibraryJob,
+  LibraryRoot,
+  LibraryRow,
+  LibraryStats,
+  LibraryWatchSource,
+} from "../types";
+
+type TabKey = "upload" | "content" | "access" | "jobs";
+
+const ACTIVE_JOB = new Set(["queued", "scanning", "running", "paused"]);
+const STATUS_TONE: Record<string, "neutral" | "primary" | "success" | "warn" | "danger" | "info"> = {
+  pending: "neutral",
+  hashing: "info",
+  uploading: "primary",
+  verifying: "info",
+  done: "success",
+  failed: "danger",
+  skipped: "warn",
+  queued: "neutral",
+  scanning: "info",
+  running: "primary",
+  paused: "warn",
+  cancelled: "neutral",
+};
+const STATUS_LABEL: Record<string, string> = {
+  pending: "待处理",
+  hashing: "校验中",
+  uploading: "上传中",
+  verifying: "复核中",
+  done: "已完成",
+  failed: "失败",
+  skipped: "跳过",
+  queued: "排队",
+  scanning: "扫描",
+  running: "运行",
+  paused: "暂停",
+  cancelled: "已取消",
+};
+const JOB_LABEL: Record<string, string> = {
+  upload: "上传",
+  reindex: "重建索引",
+  verify: "校验",
+  cleanup: "清理",
+  import: "导入频道",
+};
+
+function toneFor(status: string) {
+  return STATUS_TONE[status] ?? "neutral";
+}
+
+function labelFor(status: string) {
+  return STATUS_LABEL[status] ?? status;
+}
+
+function progressOf(job: LibraryJob | null | undefined): number {
+  if (!job) return 0;
+  if (job.bytes_total > 0) return Math.min(100, (job.bytes_done / job.bytes_total) * 100);
+  if (job.total > 0) return Math.min(100, (job.done / job.total) * 100);
+  return 0;
+}
+
+function LibraryPicker({
+  libraries,
+  value,
+  onChange,
+  onCreate,
+}: {
+  libraries: LibraryRow[];
+  value: number | null;
+  onChange: (id: number) => void;
+  onCreate: () => void;
+}) {
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      <Select
+        aria-label="选择媒体库"
+        className="w-auto min-w-[15rem]"
+        value={value ?? ""}
+        onChange={(event) => onChange(Number(event.target.value))}
+      >
+        {libraries.length === 0 ? <option value="">还没有媒体库</option> : null}
+        {libraries.map((row) => (
+          <option key={row.id} value={row.id}>
+            {row.name} · {fmtBytes(row.bytes)} · {row.channel_title}
+          </option>
+        ))}
+      </Select>
+      <Button icon={Plus} variant="secondary" onClick={onCreate}>
+        新建媒体库
+      </Button>
+    </div>
+  );
+}
+
+function Breadcrumb({
+  path,
+  onNavigate,
+}: {
+  path: string;
+  onNavigate: (next: string) => void;
+}) {
+  const parts = path ? path.split("/") : [];
+  return (
+    <div className="flex flex-wrap items-center gap-1 text-xs text-fg-muted">
+      <button type="button" className="rounded px-1 py-0.5 hover:bg-surface-2 hover:text-fg" onClick={() => onNavigate("")}>
+        根目录
+      </button>
+      {parts.map((part, index) => {
+        const target = parts.slice(0, index + 1).join("/");
+        return (
+          <span key={target} className="flex items-center gap-1">
+            <ChevronRight className="h-3 w-3 text-fg-subtle" aria-hidden />
+            <button
+              type="button"
+              className="rounded px-1 py-0.5 hover:bg-surface-2 hover:text-fg"
+              onClick={() => onNavigate(target)}
+            >
+              {part}
+            </button>
+          </span>
+        );
+      })}
+    </div>
+  );
+}
+
+function BrowseList({
+  data,
+  selected,
+  onToggle,
+  onOpen,
+}: {
+  data: LibraryBrowse;
+  selected: Set<string>;
+  onToggle: (path: string) => void;
+  onOpen: (path: string) => void;
+}) {
+  if (data.entries.length === 0) {
+    return <EmptyState compact icon={FolderOpen} title="这个目录是空的" description="换一个目录，或把媒体文件放进服务器上的根目录。" />;
+  }
+  return (
+    <div className="divide-y divide-line/70">
+      {data.entries.map((entry: LibraryEntryRow) => {
+        const selectable = !entry.is_dir;
+        return (
+          <div key={entry.path} className="flex items-center gap-3 px-3 py-2 hover:bg-surface-2/60">
+            {entry.is_dir ? (
+              <button
+                type="button"
+                className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                onClick={() => onOpen(entry.path)}
+              >
+                <Folder className="h-4 w-4 shrink-0 text-warn" aria-hidden />
+                <span className="truncate text-sm text-fg">{entry.name}</span>
+                <ChevronRight className="h-3.5 w-3.5 shrink-0 text-fg-subtle" aria-hidden />
+              </button>
+            ) : (
+              <>
+                <input
+                  type="checkbox"
+                  className="h-4 w-4 shrink-0 accent-[var(--color-primary)]"
+                  checked={selected.has(entry.path)}
+                  disabled={!selectable}
+                  onChange={() => onToggle(entry.path)}
+                  aria-label={`选择 ${entry.name}`}
+                />
+                <FileVideo className={cn("h-4 w-4 shrink-0", selectable ? "text-primary" : "text-fg-subtle")} aria-hidden />
+                <div className="min-w-0 flex-1">
+                  <p className={cn("truncate text-sm", selectable ? "text-fg" : "text-fg-muted")}>{entry.name}</p>
+                  <p className="text-[11px] text-fg-subtle">
+                    {fmtBytes(entry.size)} · {entry.media_kind}
+                  </p>
+                </div>
+              </>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+export default function LibraryPage() {
+  const { accounts, selectedId, loading: accountsLoading } = useAccount();
+  const client = useQueryClient();
+  const [tab, setTab] = useState<TabKey>("upload");
+  const [libraryId, setLibraryId] = useState<number | null>(null);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [token, setToken] = useState<{ token: string; url: string; username: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  const [deleteChannel, setDeleteChannel] = useState(true);
+  const [deleting, setDeleting] = useState(false);
+
+  const libraries = useQuery({
+    queryKey: ["library-libraries", selectedId],
+    queryFn: ({ signal }) =>
+      api<{ items: LibraryRow[] }>("/api/library/libraries", {
+        query: { account_id: selectedId },
+        signal,
+      }),
+    enabled: Boolean(selectedId),
+    refetchInterval: 15000,
+  });
+  const rows = useMemo(() => libraries.data?.items ?? [], [libraries.data]);
+  const library = useMemo(
+    () => rows.find((row) => row.id === libraryId && row.account_id === selectedId) ?? null,
+    [rows, libraryId, selectedId],
+  );
+  const activeLibraryId = library?.id ?? null;
+
+  useEffect(() => {
+    setLibraryId(null);
+    setToken(null);
+    setDeleteOpen(false);
+    setCreateOpen(false);
+  }, [selectedId]);
+
+  useEffect(() => {
+    if (rows.length === 0) {
+      if (libraryId !== null) setLibraryId(null);
+      return;
+    }
+    if (!rows.some((row) => row.id === libraryId)) setLibraryId(rows[0].id);
+  }, [rows, libraryId]);
+
+  const jobs = useQuery({
+    queryKey: ["library-jobs", activeLibraryId],
+    queryFn: ({ signal }) =>
+      api<{ items: LibraryJob[] }>("/api/library/jobs", {
+        query: { library_id: activeLibraryId ?? 0, limit: 50 },
+        signal,
+      }),
+    enabled: Boolean(activeLibraryId),
+    refetchInterval: 3000,
+  });
+  const latestJob = jobs.data?.items[0] ?? null;
+  const jobActive = latestJob ? ACTIVE_JOB.has(latestJob.status) : false;
+
+  const stats = useQuery({
+    queryKey: ["library-stats", activeLibraryId],
+    queryFn: ({ signal }) => api<LibraryStats>(`/api/library/libraries/${activeLibraryId}/stats`, { signal }),
+    enabled: Boolean(activeLibraryId),
+    refetchInterval: jobActive ? 5000 : false,
+  });
+  const watchSources = useQuery({
+    queryKey: ["library-watch-sources", activeLibraryId],
+    queryFn: ({ signal }) =>
+      api<{ items: LibraryWatchSource[] }>(
+        `/api/library/libraries/${activeLibraryId}/watch-sources`,
+        { signal },
+      ),
+    enabled: Boolean(activeLibraryId),
+    refetchInterval: 15000,
+  });
+  const watchRows = watchSources.data?.items ?? [];
+  const enabledWatchCount = watchRows.filter((row) => row.enabled).length;
+
+  async function refreshLibrary() {
+    await Promise.all([
+      client.invalidateQueries({ queryKey: ["library-libraries"] }),
+      client.invalidateQueries({ queryKey: ["library-jobs", activeLibraryId] }),
+      client.invalidateQueries({ queryKey: ["library-stats", activeLibraryId] }),
+      client.invalidateQueries({ queryKey: ["library-entries", activeLibraryId] }),
+    ]);
+  }
+
+  async function deleteLibrary() {
+    if (!library) return;
+    setDeleting(true);
+    try {
+      await api(`/api/library/libraries/${library.id}?delete_channel=${deleteChannel}`, {
+        method: "DELETE",
+      });
+      toast.success(deleteChannel ? "媒体库与 Telegram 频道已删除" : "媒体库已删除，频道保留");
+      setDeleteOpen(false);
+      setLibraryId(null);
+      setToken(null);
+      await client.invalidateQueries({ queryKey: ["library-libraries"] });
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      setDeleting(false);
+    }
+  }
+
+  async function createToken() {
+    if (!library) return;
+    setBusy(true);
+    try {
+      const created = await api<{ token: string; url: string; username: string }>(
+        `/api/library/libraries/${library.id}/token`,
+        { method: "POST" },
+      );
+      setToken(created);
+      await refreshLibrary();
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const tabs = [
+    { value: "upload", label: "上传", icon: Upload },
+    { value: "content", label: "内容", icon: Database, count: stats.data?.files?.done ?? library?.files },
+    { value: "access", label: "接入", icon: Link2 },
+    { value: "jobs", label: "任务", icon: ListChecks, count: jobs.data?.items.length },
+  ];
+
+  return (
+    <div>
+      <PageHeader
+        title="媒体库"
+        description={`当前账号：${accounts.find((row) => row.id === selectedId)?.display_name ?? "未选择"}。这里只显示该账号绑定的媒体库；上传、下载、校验和删除都使用同一个账号。`}
+        actions={
+          <div className="flex items-center gap-2">
+            <LibraryPicker
+              libraries={rows}
+              value={libraryId}
+              onChange={setLibraryId}
+              onCreate={() => setCreateOpen(true)}
+            />
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              title="删除媒体库"
+              disabled={!library}
+              onClick={() => {
+                setDeleteChannel(true);
+                setDeleteOpen(true);
+              }}
+            >
+              <Trash2 className="h-4 w-4" />
+            </Button>
+          </div>
+        }
+      />
+
+      {accountsLoading ? (
+        <SkeletonList rows={4} />
+      ) : !selectedId ? (
+        <Card>
+          <EmptyState
+            icon={HardDrive}
+            title="没有可用的 Telegram 账号"
+            description="先到账号页登录一个 Telegram 账号，媒体库必须绑定到具体账号。"
+          />
+        </Card>
+      ) : libraries.error ? (
+        <ErrorState message={errorMessage(libraries.error)} onRetry={() => void libraries.refetch()} />
+      ) : libraries.isLoading ? (
+        <SkeletonList rows={4} />
+      ) : rows.length === 0 ? (
+        <Card>
+          <EmptyState
+            icon={HardDrive}
+            title="当前账号还没有媒体库"
+            description="先在页面顶部切换到目标 Telegram 账号，再为这个账号绑定频道和服务器媒体目录。媒体库创建后不会跨账号复用。"
+            action={
+              <Button variant="primary" icon={Plus} onClick={() => setCreateOpen(true)}>
+                新建媒体库
+              </Button>
+            }
+          />
+        </Card>
+      ) : (
+        <>
+          <Tabs items={tabs} value={tab} onChange={(value) => setTab(value as TabKey)} className="mb-4" />
+          {library ? (
+            <Card className="mb-4">
+              <CardBody className="grid grid-cols-2 gap-3 text-xs text-fg-muted sm:grid-cols-5">
+                <div>
+                  <p className="text-fg-subtle">总占用</p>
+                  <p className="mt-0.5 text-base font-semibold text-fg">{fmtBytes(stats.data?.bytes ?? library.bytes)}</p>
+                </div>
+                <div>
+                  <p className="text-fg-subtle">已完成文件</p>
+                  <p className="mt-0.5 text-base font-semibold text-fg">{fmtNumber(stats.data?.files?.done ?? library.files)}</p>
+                </div>
+                <div>
+                  <p className="text-fg-subtle">失败</p>
+                  <p className={cn("mt-0.5 text-base font-semibold", (stats.data?.files?.failed ?? library.failed) ? "text-danger" : "text-fg")}>
+                    {fmtNumber(stats.data?.files?.failed ?? library.failed)}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-fg-subtle">绑定账号</p>
+                  <p className="mt-0.5 truncate text-base font-semibold text-fg">
+                    {accounts.find((row) => row.id === library.account_id)?.display_name ?? `#${library.account_id}`}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-fg-subtle">自动上传</p>
+                  <p className="mt-0.5 text-base font-semibold text-fg">
+                    {enabledWatchCount > 0 ? `${enabledWatchCount} 个源` : "未开启"}
+                  </p>
+                  {watchRows.length > 0 ? (
+                    <p className="mt-0.5 truncate text-[10px] text-fg-subtle">
+                      共 {watchRows.length} 个监听目录
+                    </p>
+                  ) : null}
+                </div>
+              </CardBody>
+            </Card>
+          ) : null}
+          {tab === "upload" ? (
+            <UploadTab library={library} recentJobs={jobs.data?.items ?? []} onQueued={refreshLibrary} />
+          ) : tab === "content" ? (
+            <ContentTab library={library} active={jobActive} onChanged={refreshLibrary} />
+          ) : tab === "access" ? (
+            <AccessTab
+              library={library}
+              token={token}
+              busy={busy}
+              onGenerate={() => void createToken()}
+              onDismiss={() => setToken(null)}
+              onChanged={refreshLibrary}
+              onDelete={() => {
+                setDeleteChannel(true);
+                setDeleteOpen(true);
+              }}
+            />
+          ) : (
+            <JobsTab jobs={jobs.data?.items ?? []} loading={jobs.isLoading} onChanged={refreshLibrary} />
+          )}
+        </>
+      )}
+
+      <CreateLibraryDialog
+        open={createOpen}
+        onClose={() => setCreateOpen(false)}
+        defaultAccountId={selectedId ?? accounts[0]?.id ?? 0}
+        onCreated={(created) => {
+          setLibraryId(created.id);
+          setCreateOpen(false);
+          void refreshLibrary();
+        }}
+      />
+
+      <Dialog
+        open={deleteOpen}
+        onClose={() => {
+          if (!deleting) setDeleteOpen(false);
+        }}
+        title="删除媒体库"
+        description={library ? `将删除「${library.name}」的索引、任务和分片记录。` : ""}
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setDeleteOpen(false)} disabled={deleting}>取消</Button>
+            <Button variant="danger" loading={deleting} onClick={() => void deleteLibrary()}>确认删除</Button>
+          </>
+        }
+      >
+        <div className="space-y-3 text-sm text-fg-muted">
+          <p>本地宿主目录和源文件不会被删除。请确认是否同时删除 Telegram 频道。</p>
+          <div className="rounded-control border border-danger/30 bg-danger/5 p-3">
+            <Switch
+              checked={deleteChannel}
+              onChange={setDeleteChannel}
+              label="同时删除 Telegram 频道"
+              description="频道及其全部消息会被永久删除；需要账号拥有频道管理权限。"
+            />
+          </div>
+          {deleteChannel ? (
+            <p className="text-xs text-danger">该操作不可恢复。如果频道仍被转发规则或其他媒体库使用，会拒绝删除。</p>
+          ) : (
+            <p className="text-xs text-fg-subtle">频道会保留，之后可以在目标频道列表里重新使用。</p>
+          )}
+        </div>
+      </Dialog>
+    </div>
+  );
+}
+
+function UploadTab({
+  library,
+  recentJobs,
+  onQueued,
+}: {
+  library: LibraryRow | null;
+  recentJobs: LibraryJob[];
+  onQueued: () => Promise<void>;
+}) {
+  const roots = useQuery({
+    queryKey: ["library-roots"],
+    queryFn: ({ signal }) => api<{ roots: LibraryRoot[] }>("/api/library/roots", { signal }),
+  });
+  const [rootId, setRootId] = useState("");
+  const [path, setPath] = useState("");
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [manualOpen, setManualOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+
+  const rootRows = useMemo(() => roots.data?.roots ?? [], [roots.data]);
+  useEffect(() => {
+    if (!rootId && rootRows.length > 0) setRootId(rootRows[0].id);
+  }, [rootId, rootRows]);
+
+  const browse = useQuery({
+    queryKey: ["library-browse", rootId, path],
+    queryFn: ({ signal }) =>
+      api<LibraryBrowse>("/api/library/browse", { query: { root_id: rootId, path, limit: 500 }, signal }),
+    enabled: Boolean(rootId) && manualOpen,
+  });
+
+  const currentRoot = rootRows.find((row) => row.id === rootId);
+  const mediaFiles = (browse.data?.entries ?? []).filter((entry) => !entry.is_dir);
+  const uploadJobs = recentJobs.filter((job) => job.kind === "upload");
+  const currentJob = uploadJobs[0] ?? null;
+  const olderJobs = currentJob
+    ? recentJobs.filter((job) => job.id !== currentJob.id).slice(0, 5)
+    : recentJobs.slice(0, 5);
+
+  function toggle(next: string) {
+    setSelected((old) => {
+      const copy = new Set(old);
+      if (copy.has(next)) copy.delete(next);
+      else copy.add(next);
+      return copy;
+    });
+  }
+
+  async function queue(paths: string[]) {
+    if (!library) return;
+    setBusy(true);
+    try {
+      await api<LibraryJob>("/api/library/jobs", {
+        json: { library_id: library.id, kind: "upload", root_id: rootId, paths },
+      });
+      toast.success("已加入上传队列", {
+        description: paths.length ? `${paths.length} 个文件` : "整个根目录",
+      });
+      setSelected(new Set());
+      setManualOpen(false);
+      await onQueued();
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (!library) return null;
+
+  return (
+    <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_22rem]">
+      <Card>
+        <CardHeader
+          title="上传详情"
+          description="自动上传源与手动任务的进度、文件计数和最近执行记录。"
+          icon={ListChecks}
+          actions={
+            <Button size="sm" variant="ghost" icon={RefreshCw} onClick={() => void onQueued()}>
+              刷新
+            </Button>
+          }
+        />
+        <CardBody className="space-y-4">
+          {currentJob ? (
+            <>
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Badge tone={toneFor(currentJob.status)} dot>
+                      {labelFor(currentJob.status)}
+                    </Badge>
+                    <span className="text-sm font-medium text-fg">{JOB_LABEL[currentJob.kind] ?? currentJob.kind}</span>
+                    <span className="text-xs text-fg-subtle">#{currentJob.id}</span>
+                  </div>
+                  <p className="mt-1 truncate text-xs text-fg-muted">{currentJob.root || "—"}</p>
+                </div>
+                <span className="text-xs text-fg-subtle">
+                  {currentJob.started_at ? fmtAgo(currentJob.started_at) : "尚未开始"}
+                </span>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-xs text-fg-muted">
+                  <span>总进度</span>
+                  <span className="font-medium text-fg">{progressOf(currentJob).toFixed(0)}%</span>
+                </div>
+                <ProgressBar value={progressOf(currentJob)} tone={currentJob.status === "failed" ? "danger" : "primary"} />
+              </div>
+
+              <div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-4">
+                <div className="rounded-control border border-line p-2.5">
+                  <p className="text-fg-subtle">文件</p>
+                  <p className="mt-1 font-semibold text-fg">
+                    {fmtNumber(currentJob.done)} / {fmtNumber(currentJob.total)}
+                  </p>
+                </div>
+                <div className="rounded-control border border-line p-2.5">
+                  <p className="text-fg-subtle">数据量</p>
+                  <p className="mt-1 font-semibold text-fg">
+                    {fmtBytes(currentJob.bytes_done)} / {fmtBytes(currentJob.bytes_total)}
+                  </p>
+                </div>
+                <div className="rounded-control border border-line p-2.5">
+                  <p className="text-fg-subtle">失败</p>
+                  <p className={cn("mt-1 font-semibold", currentJob.failed ? "text-danger" : "text-fg")}>
+                    {fmtNumber(currentJob.failed)}
+                  </p>
+                </div>
+                <div className="rounded-control border border-line p-2.5">
+                  <p className="text-fg-subtle">跳过</p>
+                  <p className="mt-1 font-semibold text-fg">{fmtNumber(currentJob.skipped)}</p>
+                </div>
+              </div>
+
+              {currentJob.error ? (
+                <p className="rounded-control border border-danger/30 bg-danger/5 p-2.5 text-xs leading-relaxed text-danger">
+                  {currentJob.error}
+                </p>
+              ) : null}
+
+              <div className="border-t border-line pt-3">
+                <div className="mb-2 flex items-center justify-between">
+                  <p className="text-xs font-medium text-fg">最近任务</p>
+                  <span className="text-[11px] text-fg-subtle">最近 5 条</span>
+                </div>
+                {olderJobs.length > 0 ? (
+                  <div className="space-y-2">
+                    {olderJobs.map((job) => (
+                      <div key={job.id} className="rounded-control border border-line px-3 py-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex min-w-0 items-center gap-2">
+                            <Badge tone={toneFor(job.status)}>{labelFor(job.status)}</Badge>
+                            <span className="truncate text-xs text-fg-muted">
+                              {JOB_LABEL[job.kind] ?? job.kind} · #{job.id}
+                            </span>
+                          </div>
+                          <span className="shrink-0 text-[11px] text-fg-subtle">{progressOf(job).toFixed(0)}%</span>
+                        </div>
+                        <ProgressBar
+                          className="mt-2"
+                          value={progressOf(job)}
+                          tone={job.status === "failed" ? "danger" : "primary"}
+                        />
+                        <p className="mt-1.5 truncate text-[11px] text-fg-subtle">
+                          {fmtNumber(job.done)} / {fmtNumber(job.total)} 文件 · 失败 {fmtNumber(job.failed)} ·{" "}
+                          {job.started_at ? fmtAgo(job.started_at) : "—"}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-xs text-fg-subtle">暂无更早的任务记录。</p>
+                )}
+              </div>
+            </>
+          ) : (
+            <EmptyState
+              compact
+              icon={Upload}
+              title="还没有上传任务"
+              description="启用右侧的自动上传源后，任务和文件进度会显示在这里。"
+            />
+          )}
+        </CardBody>
+      </Card>
+
+      <div className="space-y-4">
+        <Card>
+          <CardHeader title="上传选项" icon={Upload} />
+          <CardBody className="space-y-3 text-xs text-fg-muted">
+            <div className="flex justify-between gap-3">
+              <span>目标频道</span>
+              <span className="truncate text-fg">{library.channel_title}</span>
+            </div>
+            <div className="flex justify-between gap-3">
+              <span>分片大小</span>
+              <span className="text-fg">{library.part_bytes ? fmtBytes(library.part_bytes) : "自动（按账号上限）"}</span>
+            </div>
+            <div className="flex justify-between gap-3">
+              <span>上传后校验</span>
+              <span className="text-fg">{library.verify_mode === "full" ? "全量 SHA-256" : library.verify_mode === "sample" ? "首/中/尾抽样" : "仅大小"}</span>
+            </div>
+            <div className="flex flex-col gap-2 pt-1">
+              <Button
+                variant="primary"
+                icon={FolderOpen}
+                disabled={rootRows.length === 0}
+                onClick={() => setManualOpen(true)}
+              >
+                手动选择文件
+              </Button>
+              <Button
+                variant="secondary"
+                icon={Folder}
+                loading={busy}
+                disabled={!rootId}
+                onClick={() => void queue([])}
+              >
+                上传整个根目录
+              </Button>
+            </div>
+            {rootRows.length === 0 ? (
+              <p className="text-[11px] leading-relaxed text-fg-subtle">
+                未配置导入根目录；自动上传源仍可正常工作。
+              </p>
+            ) : null}
+            <p className="text-[11px] leading-relaxed text-fg-subtle">
+              上传在后台任务里执行，关掉页面不会中断。分片按顺序发送到目标频道；每个分片带 <code>#tgcopy</code> 标记，重启后可以认领。
+            </p>
+          </CardBody>
+        </Card>
+
+        <WatchSourcesCard library={library} onChanged={onQueued} />
+      </div>
+
+      <Dialog
+        open={manualOpen}
+        onClose={() => setManualOpen(false)}
+        title="手动上传"
+        description="从服务器挂载目录选择文件；上传后由后台任务执行。"
+        size="xl"
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setManualOpen(false)} disabled={busy}>
+              取消
+            </Button>
+            <Button
+              variant="primary"
+              icon={Upload}
+              loading={busy}
+              disabled={selected.size === 0}
+              onClick={() => void queue([...selected])}
+            >
+              上传所选（{selected.size}）
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-3">
+          {roots.error ? (
+            <ErrorState message={errorMessage(roots.error)} onRetry={() => void roots.refetch()} />
+          ) : rootRows.length === 0 ? (
+            <EmptyState
+              compact
+              icon={Server}
+              title="没有可用的导入根目录"
+              description="在服务器 .env 里设置 LIBRARY_IMPORT_ROOTS，并把目录以只读方式挂进容器。"
+            />
+          ) : (
+            <>
+              <div className="flex flex-wrap items-center gap-2">
+                <Select
+                  aria-label="媒体根目录"
+                  className="w-auto min-w-[12rem]"
+                  value={rootId}
+                  onChange={(event) => {
+                    setRootId(event.target.value);
+                    setPath("");
+                    setSelected(new Set());
+                  }}
+                >
+                  {rootRows.map((root) => (
+                    <option key={root.id} value={root.id}>
+                      {root.name} {root.exists ? "" : "（不存在）"}
+                    </option>
+                  ))}
+                </Select>
+                {currentRoot ? <span className="truncate text-xs text-fg-subtle">{currentRoot.path}</span> : null}
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <Breadcrumb path={path} onNavigate={setPath} />
+                <div className="flex items-center gap-2">
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() =>
+                      setSelected((old) => {
+                        const copy = new Set(old);
+                        mediaFiles.forEach((entry) => copy.add(entry.path));
+                        return copy;
+                      })
+                    }
+                    disabled={mediaFiles.length === 0}
+                  >
+                    全选本页
+                  </Button>
+                  <Button size="sm" variant="ghost" onClick={() => setSelected(new Set())} disabled={selected.size === 0}>
+                    清空
+                  </Button>
+                </div>
+              </div>
+              {browse.isLoading ? (
+                <SkeletonList rows={6} />
+              ) : browse.error ? (
+                <ErrorState message={errorMessage(browse.error)} onRetry={() => void browse.refetch()} />
+              ) : browse.data ? (
+                <div className="overflow-hidden rounded-control border border-line">
+                  <BrowseList data={browse.data} selected={selected} onToggle={toggle} onOpen={setPath} />
+                </div>
+              ) : null}
+              <p className="text-xs text-fg-subtle">已选 {selected.size} 个文件</p>
+            </>
+          )}
+        </div>
+      </Dialog>
+    </div>
+  );
+}
+
+function ContentTab({
+  library,
+  active,
+  onChanged,
+}: {
+  library: LibraryRow | null;
+  active: boolean;
+  onChanged: () => Promise<void>;
+}) {
+  const [query, setQuery] = useState("");
+  const [status, setStatus] = useState("");
+  const [offset, setOffset] = useState(0);
+  const [busy, setBusy] = useState<number | null>(null);
+  const limit = 100;
+
+  const entries = useQuery({
+    queryKey: ["library-entries", library?.id, query, status, offset],
+    queryFn: ({ signal }) =>
+      api<{ total: number; items: LibraryFileRow[] }>("/api/library/entries", {
+        query: {
+          library_id: library?.id ?? 0,
+          q: query.trim() || undefined,
+          status_filter: status || undefined,
+          limit,
+          offset,
+        },
+        signal,
+      }),
+    enabled: Boolean(library),
+    refetchInterval: active ? 5000 : false,
+  });
+
+  async function verify(row: LibraryFileRow) {
+    setBusy(row.id);
+    try {
+      await api<LibraryJob>(`/api/library/entries/${row.id}/verify`, { method: "POST" });
+      toast.success("已加入校验队列", { description: row.rel_path });
+      await onChanged();
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function remove(row: LibraryFileRow) {
+    if (!window.confirm(`从索引中删除「${row.rel_path}」？Telegram 上的分片不会删除。`)) return;
+    setBusy(row.id);
+    try {
+      await api(`/api/library/entries/${row.id}`, { method: "DELETE" });
+      toast.success("索引已删除");
+      await onChanged();
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  if (!library) return null;
+
+  return (
+    <Card>
+      <CardHeader
+        title="已索引内容"
+        description="只有完成校验的文件才会出现在 WebDAV 目录里。删除索引不会删除 Telegram 上的消息。"
+        icon={Database}
+        actions={
+          <div className="flex flex-wrap items-center gap-2">
+            <Input
+              className="h-8 w-44"
+              placeholder="搜索路径或文件名"
+              value={query}
+              onChange={(event) => {
+                setQuery(event.target.value);
+                setOffset(0);
+              }}
+            />
+            <Select
+              className="h-8 w-32"
+              value={status}
+              onChange={(event) => {
+                setStatus(event.target.value);
+                setOffset(0);
+              }}
+            >
+              <option value="">全部状态</option>
+              <option value="done">已完成</option>
+              <option value="failed">失败</option>
+              <option value="uploading">上传中</option>
+              <option value="verifying">复核中</option>
+              <option value="pending">待处理</option>
+            </Select>
+          </div>
+        }
+      />
+      <CardBody className="p-0">
+        {entries.error ? (
+          <div className="p-4">
+            <ErrorState message={errorMessage(entries.error)} onRetry={() => void entries.refetch()} />
+          </div>
+        ) : entries.isLoading ? (
+          <div className="p-4">
+            <SkeletonList rows={5} />
+          </div>
+        ) : (
+          <>
+            <Table scrollable>
+              <thead>
+                <tr>
+                  <Th>路径</Th>
+                  <Th>大小</Th>
+                  <Th>状态</Th>
+                  <Th>分片</Th>
+                  <Th>上传时间</Th>
+                  <Th className="text-right">操作</Th>
+                </tr>
+              </thead>
+              <tbody>
+                {(entries.data?.items ?? []).length === 0 ? (
+                  <TableEmpty colSpan={6}>还没有索引。到「上传」页选择一个目录开始。</TableEmpty>
+                ) : (
+                  (entries.data?.items ?? []).map((row) => (
+                    <Tr key={row.id}>
+                      <Td className="max-w-[26rem]">
+                        <p className="truncate text-sm" title={row.rel_path}>{row.rel_path}</p>
+                        {row.error ? <p className="mt-0.5 truncate text-[11px] text-danger">{row.error}</p> : null}
+                      </Td>
+                      <Td className="whitespace-nowrap text-xs text-fg-muted">{fmtBytes(row.size)}</Td>
+                      <Td>
+                        <Badge tone={toneFor(row.status)} dot>
+                          {labelFor(row.status)}
+                        </Badge>
+                      </Td>
+                      <Td className="text-xs text-fg-muted">{row.part_count}</Td>
+                      <Td className="whitespace-nowrap text-xs text-fg-muted">{row.uploaded_at ? fmtDate(row.uploaded_at) : "—"}</Td>
+                      <Td>
+                        <div className="flex justify-end gap-1">
+                          <Button size="icon-sm" variant="ghost" title="校验" loading={busy === row.id} onClick={() => void verify(row)}>
+                            <RefreshCw className="h-4 w-4" />
+                          </Button>
+                          <Button size="icon-sm" variant="ghost" title="删除索引" loading={busy === row.id} onClick={() => void remove(row)}>
+                            <Trash2 className="h-4 w-4" />
+                          </Button>
+                        </div>
+                      </Td>
+                    </Tr>
+                  ))
+                )}
+              </tbody>
+            </Table>
+            <div className="flex items-center justify-between gap-2 border-t border-line px-4 py-3 text-xs text-fg-muted">
+              <span>共 {fmtNumber(entries.data?.total ?? 0)} 条</span>
+              <div className="flex gap-2">
+                <Button size="sm" variant="secondary" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - limit))}>
+                  上一页
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={offset + limit >= (entries.data?.total ?? 0)}
+                  onClick={() => setOffset(offset + limit)}
+                >
+                  下一页
+                </Button>
+              </div>
+            </div>
+          </>
+        )}
+      </CardBody>
+    </Card>
+  );
+}
+
+type WatchForm = {
+  root_id: string;
+  subpath: string;
+  label: string;
+  target_prefix: string;
+  include_mode: "media" | "all";
+  recursive: boolean;
+  delete_after_upload: boolean;
+  settle_seconds: string;
+  enabled: boolean;
+};
+
+function WatchSourcesCard({
+  library,
+  onChanged,
+}: {
+  library: LibraryRow;
+  onChanged: () => Promise<void>;
+}) {
+  const queryClient = useQueryClient();
+  const roots = useQuery({
+    queryKey: ["library-watch-roots"],
+    queryFn: ({ signal }) => api<{ roots: LibraryRoot[] }>("/api/library/watch-roots", { signal }),
+  });
+  const sources = useQuery({
+    queryKey: ["library-watch-sources", library.id],
+    queryFn: ({ signal }) =>
+      api<{ items: LibraryWatchSource[] }>(`/api/library/libraries/${library.id}/watch-sources`, { signal }),
+  });
+  const [open, setOpen] = useState(false);
+  const [editing, setEditing] = useState<LibraryWatchSource | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [form, setForm] = useState<WatchForm>({
+    root_id: "",
+    subpath: "",
+    label: "",
+    target_prefix: "",
+    include_mode: "media",
+    recursive: true,
+    delete_after_upload: true,
+    settle_seconds: "30",
+    enabled: true,
+  });
+  const rootRows = useMemo(() => roots.data?.roots ?? [], [roots.data]);
+  const sourceRows = sources.data?.items ?? [];
+
+  useEffect(() => {
+    if (open && !form.root_id && rootRows.length > 0) {
+      setForm((old) => ({ ...old, root_id: rootRows[0].id }));
+    }
+  }, [open, form.root_id, rootRows]);
+
+  function openCreate() {
+    setEditing(null);
+    setForm({
+      root_id: rootRows[0]?.id ?? "",
+      subpath: "",
+      label: "",
+      target_prefix: "",
+      include_mode: "media",
+      recursive: true,
+      delete_after_upload: true,
+      settle_seconds: "30",
+      enabled: true,
+    });
+    setOpen(true);
+  }
+
+  function openEdit(row: LibraryWatchSource) {
+    setEditing(row);
+    setForm({
+      root_id: row.root_id,
+      subpath: row.subpath,
+      label: row.label,
+      target_prefix: row.target_prefix,
+      include_mode: row.include_mode,
+      recursive: row.recursive,
+      delete_after_upload: row.delete_after_upload,
+      settle_seconds: String(row.settle_seconds),
+      enabled: row.enabled,
+    });
+    setOpen(true);
+  }
+
+  async function save() {
+    setBusy(true);
+    try {
+      const payload = {
+        root_id: form.root_id,
+        subpath: form.subpath.trim(),
+        label: form.label.trim(),
+        target_prefix: form.target_prefix.trim(),
+        include_mode: form.include_mode,
+        recursive: form.recursive,
+        delete_after_upload: form.delete_after_upload,
+        settle_seconds: Number(form.settle_seconds || 30),
+        enabled: form.enabled,
+      };
+      if (editing) {
+        await api(`/api/library/watch-sources/${editing.id}`, { method: "PATCH", json: payload });
+        toast.success("自动上传源已更新");
+      } else {
+        await api(`/api/library/libraries/${library.id}/watch-sources`, {
+          method: "POST",
+          json: payload,
+        });
+        toast.success("自动上传源已添加");
+      }
+      setOpen(false);
+      await queryClient.invalidateQueries({ queryKey: ["library-watch-sources", library.id] });
+      await onChanged();
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function remove(row: LibraryWatchSource) {
+    if (!window.confirm(`删除自动上传源「${row.label}」？不会删除已上传到 Telegram 的文件。`)) return;
+    try {
+      await api(`/api/library/watch-sources/${row.id}`, { method: "DELETE" });
+      toast.success("自动上传源已删除");
+      await queryClient.invalidateQueries({ queryKey: ["library-watch-sources", library.id] });
+      await onChanged();
+    } catch (error) {
+      toast.error(errorMessage(error));
+    }
+  }
+
+  return (
+    <Card>
+      <CardHeader
+        title="自动上传源"
+        description="监听 qBittorrent 或刮削器目录；文件稳定且上传校验成功后删除源文件。"
+        icon={FolderOpen}
+        actions={
+          <Button size="sm" variant="secondary" icon={Plus} onClick={openCreate}>
+            添加源
+          </Button>
+        }
+      />
+      <CardBody className="space-y-3">
+        {sources.isLoading ? (
+          <SkeletonList rows={3} />
+        ) : sources.error ? (
+          <ErrorState message={errorMessage(sources.error)} onRetry={() => void sources.refetch()} />
+        ) : sourceRows.length === 0 ? (
+          <EmptyState
+            compact
+            icon={FolderOpen}
+            title="还没有自动上传源"
+            description="添加 qBittorrent 下载目录或刮削器完成目录，文件会自动进入当前媒体库。"
+          />
+        ) : (
+          sourceRows.map((row) => (
+            <div key={row.id} className="rounded-control border border-line px-3 py-2">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-medium text-fg">{row.label}</span>
+                    <Badge tone={row.enabled ? "success" : "neutral"} dot>
+                      {row.enabled ? "监听中" : "已停用"}
+                    </Badge>
+                    <Badge tone="neutral">{row.include_mode === "all" ? "全部文件" : "媒体"}</Badge>
+                  </div>
+                  <p className="mt-1 break-all font-mono text-[11px] text-fg-subtle">{row.path}</p>
+                  <p className="mt-1 text-[11px] text-fg-muted">
+                    目标：{row.target_prefix || "库根"} · 稳定 {row.settle_seconds}s
+                    {row.last_scan_at ? ` · 上次扫描 ${fmtAgo(row.last_scan_at)}` : ""}
+                  </p>
+                  {row.last_error ? <p className="mt-1 text-[11px] text-danger">{row.last_error}</p> : null}
+                </div>
+                <div className="flex shrink-0 gap-1">
+                  <Button size="sm" variant="ghost" icon={Pencil} onClick={() => openEdit(row)} />
+                  <Button size="sm" variant="ghost" icon={Trash2} onClick={() => void remove(row)} />
+                </div>
+              </div>
+            </div>
+          ))
+        )}
+      </CardBody>
+
+      <Dialog
+        open={open}
+        onClose={() => !busy && setOpen(false)}
+        title={editing ? "编辑自动上传源" : "添加自动上传源"}
+        description="监听目录必须位于 LIBRARY_WATCH_ROOTS 配置的根目录下。"
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setOpen(false)}>取消</Button>
+            <Button variant="primary" loading={busy} onClick={() => void save()}>
+              {editing ? "保存" : "添加"}
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-3">
+          <Field label="监听根目录">
+            <Select
+              value={form.root_id}
+              onChange={(event) => setForm((old) => ({ ...old, root_id: event.target.value }))}
+            >
+              {rootRows.map((root) => (
+                <option key={root.id} value={root.id}>
+                  {root.name} · {root.path} {root.exists ? "" : "（不存在）"}
+                </option>
+              ))}
+            </Select>
+          </Field>
+          <Field label="子路径" hint="留空表示监听整个根目录；例如 qbittorrent 的 download。">
+            <Input
+              value={form.subpath}
+              onChange={(event) => setForm((old) => ({ ...old, subpath: event.target.value }))}
+              placeholder="download 或留空"
+              className="font-mono text-xs"
+            />
+          </Field>
+          <Field label="名称">
+            <Input
+              value={form.label}
+              onChange={(event) => setForm((old) => ({ ...old, label: event.target.value }))}
+              placeholder="qBittorrent"
+            />
+          </Field>
+          <Field label="库内目标前缀" hint="例如 Movies、TV；留空则直接放在库根。">
+            <Input
+              value={form.target_prefix}
+              onChange={(event) => setForm((old) => ({ ...old, target_prefix: event.target.value }))}
+              placeholder="Movies"
+            />
+          </Field>
+          <Field label="文件范围">
+            <Select
+              value={form.include_mode}
+              onChange={(event) =>
+                setForm((old) => ({ ...old, include_mode: event.target.value as "media" | "all" }))
+              }
+            >
+              <option value="media">媒体与字幕</option>
+              <option value="all">全部文件（含 .nfo、封面等）</option>
+            </Select>
+          </Field>
+          <Field label="稳定等待（秒）" hint="文件大小和修改时间连续稳定这么久才上传，避免读取未完成文件。">
+            <Input
+              type="number"
+              min={0}
+              max={3600}
+              value={form.settle_seconds}
+              onChange={(event) => setForm((old) => ({ ...old, settle_seconds: event.target.value }))}
+            />
+          </Field>
+          <Switch
+            checked={form.recursive}
+            onChange={(value) => setForm((old) => ({ ...old, recursive: value }))}
+            label="递归子目录"
+          />
+          <Switch
+            checked={form.delete_after_upload}
+            onChange={(value) => setForm((old) => ({ ...old, delete_after_upload: value }))}
+            label="上传校验成功后删除源文件"
+            description="qBittorrent 仍在做种时请关闭，否则会中断做种。"
+          />
+          <Switch
+            checked={form.enabled}
+            onChange={(value) => setForm((old) => ({ ...old, enabled: value }))}
+            label="启用这个源"
+          />
+        </div>
+      </Dialog>
+    </Card>
+  );
+}
+
+function AccessTab({
+  library,
+  token,
+  busy,
+  onGenerate,
+  onDismiss,
+  onChanged,
+  onDelete,
+}: {
+  library: LibraryRow | null;
+  token: { token: string; url: string; username: string } | null;
+  busy: boolean;
+  onGenerate: () => void;
+  onDismiss: () => void;
+  onChanged: () => Promise<void>;
+  onDelete: () => void;
+}) {
+  const global = useQuery({
+    queryKey: ["library-dav"],
+    queryFn: ({ signal }) => api<LibraryDav>("/api/library/dav", { signal }),
+  });
+  const [globalToken, setGlobalToken] = useState<{ token: string; url: string; username: string } | null>(null);
+  const [globalBusy, setGlobalBusy] = useState(false);
+  const [importBusy, setImportBusy] = useState(false);
+  if (!library) return null;
+  const currentLibraryId = library.id;
+  const davUrl = `${window.location.origin}/dav/${library.id}/`;
+  const globalUrl = `${window.location.origin}${global.data?.url ?? "/dav/"}`;
+  const globalRclone = `rclone config create tgcopy webdav url ${globalUrl} vendor other user dav pass $(rclone obscure TOKEN)`;
+  const writable = Boolean(library.writable && global.data?.write_enabled);
+  const mount = `rclone mount tgcopy: /mnt/tg-media ${writable ? "" : "--read-only "}--allow-other --vfs-cache-mode writes --dir-cache-time 1m --vfs-read-chunk-size 8M --vfs-read-ahead 64M`;
+
+  async function toggleWritable(value: boolean) {
+    try {
+      await api(`/api/library/libraries/${library?.id}`, {
+        method: "PATCH",
+        json: { writable: value },
+      });
+      toast.success(value ? "已开启写入" : "已关闭写入");
+      await onChanged();
+    } catch (error) {
+      toast.error(errorMessage(error));
+    }
+  }
+
+  async function rebuildIndex() {
+    setImportBusy(true);
+    try {
+      await api(`/api/library/libraries/${currentLibraryId}/import`, { json: { mode: "auto" } });
+      toast.success("已开始从频道重建索引", { description: "优先读取 manifest，找不到时回退到 #tgcopy 分片消息。" });
+      await onChanged();
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      setImportBusy(false);
+    }
+  }
+
+  async function createGlobalToken() {
+    setGlobalBusy(true);
+    try {
+      const created = await api<{ token: string; url: string; username: string }>(
+        "/api/library/dav-token",
+        { method: "POST" },
+      );
+      setGlobalToken(created);
+      await global.refetch();
+      toast.success("总挂载令牌已生成");
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      setGlobalBusy(false);
+    }
+  }
+
+  return (
+    <div className="grid gap-4 lg:grid-cols-2">
+      <div className="space-y-4">
+        <Card>
+          <CardHeader
+            title="全部媒体库（总挂载）"
+            description="一个 WebDAV 地址列出所有已启用的媒体库；新增、删除、改名后目录会自动变化，不需要在 OpenList 里反复加存储。"
+            icon={HardDrive}
+            actions={
+              <Button size="sm" variant="secondary" icon={KeyRound} loading={globalBusy} onClick={() => void createGlobalToken()}>
+                {global.data?.enabled ? "重新生成令牌" : "生成总挂载令牌"}
+              </Button>
+            }
+          />
+          <CardBody className="space-y-3 text-sm">
+            <Field label="总挂载地址">
+              <div className="flex items-center gap-2">
+                <Input readOnly value={globalUrl} className="font-mono text-xs" />
+                <CopyButton value={globalUrl} />
+              </div>
+            </Field>
+            <Field label="用户名">
+              <Input readOnly value={global.data?.username ?? "dav"} className="font-mono text-xs" />
+            </Field>
+            <Field
+              label="令牌"
+              hint={
+                globalToken?.token
+                  ? "令牌只显示这一次，请立即保存。"
+                  : global.data?.hint
+                    ? `当前令牌前缀：${global.data.hint}`
+                    : "还没有生成总挂载令牌。"
+              }
+            >
+              <Input readOnly value={globalToken?.token ?? "（只显示一次）"} className="font-mono text-xs" />
+            </Field>
+            {globalToken ? (
+              <div className="rounded-control border border-success/30 bg-success/5 p-3 text-xs text-fg-muted">
+                <p className="font-medium text-fg">令牌已生成，只显示这一次。</p>
+                <div className="mt-2 flex items-center gap-2">
+                  <code className="min-w-0 flex-1 break-all font-mono text-[11px]">{globalToken.token}</code>
+                  <CopyButton value={globalToken.token} />
+                </div>
+                <Button size="sm" variant="ghost" className="mt-2" onClick={() => setGlobalToken(null)}>
+                  我已保存
+                </Button>
+              </div>
+            ) : null}
+            <div>
+              <p className="mb-1 text-xs font-medium text-fg">rclone 配置（总挂载）</p>
+              <pre className="overflow-x-auto rounded-control bg-surface-2 p-3 font-mono text-[11px] leading-relaxed text-fg">{globalRclone}</pre>
+              <CopyButton value={globalRclone} label="复制命令" className="mt-1" />
+            </div>
+          </CardBody>
+        </Card>
+
+        <Card>
+        <CardHeader
+          title="单库直连（可选）"
+          description="只访问当前库的地址。令牌只显示一次，服务端只保存 SHA-256。"
+          icon={KeyRound}
+          actions={
+            <Button size="sm" variant="secondary" icon={KeyRound} loading={busy} onClick={onGenerate}>
+              {library.dav_token_hint ? "重新生成令牌" : "生成令牌"}
+            </Button>
+          }
+        />
+        <CardBody className="space-y-3 text-sm">
+          <Field label="地址">
+            <div className="flex items-center gap-2">
+              <Input readOnly value={davUrl} className="font-mono text-xs" />
+              <CopyButton value={davUrl} />
+            </div>
+          </Field>
+          <Field label="用户名">
+            <div className="flex items-center gap-2">
+              <Input readOnly value="dav" className="font-mono text-xs" />
+              <CopyButton value="dav" />
+            </div>
+          </Field>
+          <Field label="令牌" hint={library.dav_token_hint ? `当前令牌前缀：${library.dav_token_hint}` : "还没有生成令牌，生成后请立即保存。"}>
+            <Input readOnly value={token?.token ?? "（只显示一次）"} className="font-mono text-xs" />
+          </Field>
+          {token ? (
+            <div className="rounded-control border border-success/30 bg-success/5 p-3 text-xs text-fg-muted">
+              <p className="font-medium text-fg">令牌已生成，只显示这一次。</p>
+              <div className="mt-2 flex items-center gap-2">
+                <code className="min-w-0 flex-1 break-all font-mono text-[11px]">{token.token}</code>
+                <CopyButton value={token.token} />
+              </div>
+              <Button size="sm" variant="ghost" className="mt-2" onClick={onDismiss}>
+                我已保存
+              </Button>
+            </div>
+          ) : null}
+        </CardBody>
+        </Card>
+      </div>
+
+      <div className="space-y-4">
+        <Card>
+          <CardHeader title="消费端接入（总挂载）" icon={Server} />
+          <CardBody className="space-y-4 text-xs text-fg-muted">
+            <div>
+              <p className="mb-1 font-medium text-fg">1. 在宿主机创建 rclone 配置</p>
+              <pre className="overflow-x-auto rounded-control bg-surface-2 p-3 font-mono text-[11px] leading-relaxed text-fg">{globalRclone}</pre>
+              <CopyButton value={globalRclone} label="复制命令" className="mt-1" />
+            </div>
+            <div>
+              <p className="mb-1 font-medium text-fg">2. 挂载目录（{writable ? "可写" : "只读"}）</p>
+              <pre className="overflow-x-auto rounded-control bg-surface-2 p-3 font-mono text-[11px] leading-relaxed text-fg">{mount}</pre>
+              <CopyButton value={mount} label="复制命令" className="mt-1" />
+            </div>
+            <div>
+              <p className="mb-1 font-medium text-fg">3. 让消费端读取</p>
+              <p className="leading-relaxed">
+                OpenList 只添加一个 Local Storage：根目录填挂载点，挂载路径填 <code>/Telegram</code>；每个媒体库会以子文件夹出现
+                （如 <code>/Telegram/Media NAS 1</code>）。Jellyfin 把挂载点以只读方式映射为 <code>/media</code>，媒体库指向
+                <code> /media/&lt;库名&gt;/Movies</code>。库增删改后，目录树由总挂载自动反映。
+                {writable ? " 当前库已开启写入：PUT/MKCOL/MOVE/DELETE 会写宿主目录并同步索引；DELETE 会删除 Telegram 分片，不可恢复。" : " 当前库只读；要写入需在库设置里开启，并由运维开启 LIBRARY_WRITE_ENABLED。"}
+              </p>
+            </div>
+          </CardBody>
+        </Card>
+
+        <Card>
+          <CardHeader title="库信息" icon={HardDrive} />
+          <CardBody className="grid grid-cols-2 gap-3 text-xs text-fg-muted">
+            <div>
+              <p className="text-fg-subtle">频道</p>
+              <p className="truncate text-fg">{library.channel_title}</p>
+            </div>
+            <div>
+              <p className="text-fg-subtle">频道 ID</p>
+              <p className="font-mono text-fg">{library.channel_id}</p>
+            </div>
+            <div>
+              <p className="text-fg-subtle">已完成</p>
+              <p className="text-fg">{fmtNumber(library.files)} 个 · {fmtBytes(library.bytes)}</p>
+            </div>
+            <div>
+              <p className="text-fg-subtle">失败</p>
+              <p className={library.failed ? "text-danger" : "text-fg"}>{fmtNumber(library.failed)}</p>
+            </div>
+            <div>
+              <p className="text-fg-subtle">最近上传</p>
+              <p className="text-fg">{library.last_upload_at ? fmtAgo(library.last_upload_at) : "—"}</p>
+            </div>
+            <div>
+              <p className="text-fg-subtle">WebDAV</p>
+              <p className="text-fg">{library.dav_enabled ? "已启用" : "未启用"}</p>
+            </div>
+            <div className="col-span-2 flex items-center justify-between gap-3 rounded-control border border-border px-3 py-2">
+              <div>
+                <p className="text-fg">允许写入</p>
+                <p className="text-[11px] text-fg-subtle">总开关由 LIBRARY_WRITE_ENABLED 控制；删除会清 Telegram 分片。</p>
+              </div>
+              <Switch
+                checked={library.writable}
+                disabled={!global.data?.write_enabled}
+                onChange={(value) => void toggleWritable(value)}
+              />
+            </div>
+          </CardBody>
+        </Card>
+
+        <Card>
+          <CardHeader
+            title="索引恢复"
+            description="换主机或空数据库时，从当前频道已有的 manifest / #tgcopy 分片消息重建索引，不重新上传媒体。"
+            icon={RefreshCw}
+          />
+          <CardBody className="space-y-3 text-xs text-fg-muted">
+            <p>优先读取上传任务写下的 manifest；没有 manifest 时回退扫描分片 caption。缺失分片会标记失败，不会生成不可播放的完整文件。</p>
+            <Button variant="secondary" icon={RefreshCw} loading={importBusy} onClick={() => void rebuildIndex()}>
+              从频道重建索引
+            </Button>
+          </CardBody>
+        </Card>
+
+        <Card>
+          <CardHeader title="删除媒体库" description="删除索引与任务，并选择是否同时删除 Telegram 频道。" icon={Trash2} />
+          <CardBody className="space-y-3 text-xs text-fg-muted">
+            <p>删除媒体库不会删除宿主目录里的源文件；Telegram 频道是否删除由确认对话框控制。</p>
+            <Button variant="danger" icon={Trash2} onClick={onDelete}>删除媒体库</Button>
+          </CardBody>
+        </Card>
+      </div>
+    </div>
+  );
+}
+
+function JobsTab({
+  jobs,
+  loading,
+  onChanged,
+}: {
+  jobs: LibraryJob[];
+  loading: boolean;
+  onChanged: () => Promise<void>;
+}) {
+  const [busy, setBusy] = useState<number | null>(null);
+
+  async function act(job: LibraryJob, action: "pause" | "resume" | "cancel") {
+    setBusy(job.id);
+    try {
+      await api(`/api/library/jobs/${job.id}/${action}`, { method: "POST" });
+      toast.success(action === "cancel" ? "任务已取消" : action === "pause" ? "任务已暂停" : "任务已恢复");
+      await onChanged();
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  return (
+    <Card>
+      <CardHeader title="任务历史" description="上传、重建索引、校验和清理都在同一个队列里串行执行。" icon={ListChecks} />
+      <CardBody className="p-0">
+        {loading ? (
+          <div className="p-4">
+            <SkeletonList rows={4} />
+          </div>
+        ) : (
+          <Table>
+            <thead>
+              <tr>
+                <Th>任务</Th>
+                <Th>状态</Th>
+                <Th>进度</Th>
+                <Th>创建</Th>
+                <Th className="text-right">操作</Th>
+              </tr>
+            </thead>
+            <tbody>
+              {jobs.length === 0 ? (
+                <TableEmpty colSpan={5}>还没有任务。</TableEmpty>
+              ) : (
+                jobs.map((job) => (
+                  <Tr key={job.id}>
+                    <Td>
+                      <p className="text-sm text-fg">{JOB_LABEL[job.kind] ?? job.kind} #{job.id}</p>
+                      <p className="truncate text-[11px] text-fg-subtle">{job.paths.length ? job.paths.join("、") : "整个根目录"}</p>
+                    </Td>
+                    <Td>
+                      <Badge tone={toneFor(job.status)} dot>{labelFor(job.status)}</Badge>
+                    </Td>
+                    <Td className="min-w-[10rem]">
+                      <ProgressBar value={progressOf(job)} tone={job.status === "failed" ? "danger" : "primary"} />
+                      <p className="mt-1 text-[11px] text-fg-subtle">
+                        {job.done}/{job.total} · {fmtBytes(job.bytes_done)} / {fmtBytes(job.bytes_total)}
+                      </p>
+                    </Td>
+                    <Td className="whitespace-nowrap text-xs text-fg-muted">{job.created_at ? fmtDate(job.created_at) : "—"}</Td>
+                    <Td>
+                      <div className="flex justify-end gap-1">
+                        {job.status === "paused" ? (
+                          <Button size="icon-sm" variant="ghost" title="恢复" loading={busy === job.id} onClick={() => void act(job, "resume")}>
+                            <Play className="h-4 w-4" />
+                          </Button>
+                        ) : (
+                          <Button
+                            size="icon-sm"
+                            variant="ghost"
+                            title="暂停"
+                            loading={busy === job.id}
+                            disabled={!ACTIVE_JOB.has(job.status)}
+                            onClick={() => void act(job, "pause")}
+                          >
+                            <Pause className="h-4 w-4" />
+                          </Button>
+                        )}
+                        <Button
+                          size="icon-sm"
+                          variant="ghost"
+                          title="取消"
+                          loading={busy === job.id}
+                          disabled={!ACTIVE_JOB.has(job.status)}
+                          onClick={() => void act(job, "cancel")}
+                        >
+                          <X className="h-4 w-4" />
+                        </Button>
+                      </div>
+                    </Td>
+                  </Tr>
+                ))
+              )}
+            </tbody>
+          </Table>
+        )}
+      </CardBody>
+    </Card>
+  );
+}
+
+interface CreateForm {
+  name: string;
+  account_id: number;
+  destination_id: number;
+  create_channel: boolean;
+  import_existing: boolean;
+  existing_channel_id: string;
+  channel_title: string;
+  root_id: string;
+  writable: boolean;
+  part_bytes: number;
+  verify_mode: "size" | "sample" | "full";
+}
+
+function CreateLibraryDialog({
+  open,
+  onClose,
+  defaultAccountId,
+  onCreated,
+}: {
+  open: boolean;
+  onClose: () => void;
+  defaultAccountId: number;
+  onCreated: (row: LibraryRow) => void;
+}) {
+  const { accounts } = useAccount();
+  const boundAccount = accounts.find((row) => row.id === defaultAccountId);
+  const [form, setForm] = useState<CreateForm>({
+    name: "",
+    account_id: defaultAccountId,
+    destination_id: 0,
+    create_channel: false,
+    import_existing: false,
+    existing_channel_id: "",
+    channel_title: "",
+    root_id: "",
+    writable: false,
+    part_bytes: 0,
+    verify_mode: "sample",
+  });
+  const [busy, setBusy] = useState(false);
+  const destinations = useDestinations(form.account_id || undefined);
+  const roots = useQuery({
+    queryKey: ["library-roots"],
+    queryFn: ({ signal }) => api<{ roots: LibraryRoot[] }>("/api/library/roots", { signal }),
+    enabled: open,
+  });
+
+  useEffect(() => {
+    if (!open) return;
+    setForm((old) => ({
+      ...old,
+      name: "",
+      account_id: defaultAccountId || accounts[0]?.id || 0,
+      destination_id: 0,
+      create_channel: false,
+      import_existing: false,
+      existing_channel_id: "",
+      channel_title: "",
+      root_id: "",
+      writable: false,
+      part_bytes: 0,
+      verify_mode: "sample",
+    }));
+  }, [open, defaultAccountId, accounts]);
+
+  useEffect(() => {
+    const first = roots.data?.roots.find((row) => row.exists);
+    if (open && first && !form.root_id) {
+      setForm((old) => ({ ...old, root_id: first.id }));
+    }
+  }, [open, roots.data, form.root_id]);
+
+  const available = (destinations.data ?? []).filter((row: Destination) => row.can_post);
+
+  async function submit() {
+    if (!form.name.trim()) return toast.error("请填写媒体库名称");
+    if (!form.account_id) return toast.error("请选择账号");
+    if (form.import_existing) {
+      if (!form.existing_channel_id.trim()) return toast.error("请填写已有频道 ID");
+    } else if (!form.create_channel && !form.destination_id) {
+      return toast.error("请选择目标频道，或勾选新建私有频道");
+    }
+    setBusy(true);
+    try {
+      let destinationId = form.create_channel ? null : form.destination_id || null;
+      if (form.import_existing) {
+        const raw = form.existing_channel_id.trim().replace(/^-100/, "");
+        const channelId = Number(raw);
+        if (!Number.isSafeInteger(channelId) || channelId <= 0) {
+          throw new Error("频道 ID 必须是正整数，不要带 -100 前缀");
+        }
+        const existing = (destinations.data ?? []).find((row) => row.channel_id === channelId);
+        if (existing) {
+          destinationId = existing.id;
+        } else {
+          const added = await api<{ id: number }>("/api/destinations", {
+            json: { account_id: form.account_id, channel_id: channelId },
+          });
+          destinationId = added.id;
+        }
+      }
+      const created = await api<LibraryRow>("/api/library/libraries", {
+        json: {
+          name: form.name.trim(),
+          account_id: form.account_id,
+          destination_id: destinationId,
+          create_channel: form.import_existing ? false : form.create_channel,
+          channel_title: form.channel_title.trim(),
+          root_id: form.root_id || null,
+          writable: form.writable,
+          part_bytes: form.part_bytes,
+          verify_mode: form.verify_mode,
+        },
+      });
+      if (form.import_existing) {
+        await api(`/api/library/libraries/${created.id}/import`, { json: { mode: "auto" } });
+        toast.success("媒体库已创建，正在导入历史索引", { description: created.channel_title });
+      } else {
+        toast.success("媒体库已创建", { description: created.channel_title });
+      }
+      onCreated(created);
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Dialog
+      open={open}
+      onClose={onClose}
+      title="新建媒体库"
+      description="一个媒体库对应一个 Telegram 频道；频道只存分片，目录树和索引留在本地 SQLite。"
+      footer={
+        <>
+          <Button variant="ghost" onClick={onClose}>取消</Button>
+          <Button variant="primary" loading={busy} onClick={() => void submit()}>创建</Button>
+        </>
+      }
+    >
+      <div className="space-y-3">
+        <Field label="名称" required>
+          <Input
+            value={form.name}
+            onChange={(event) => setForm({ ...form, name: event.target.value })}
+            placeholder="例如：Movies"
+            maxLength={128}
+          />
+        </Field>
+        <Field label="Telegram 账号" required hint="媒体库固定绑定当前账号；要换账号，请先在页面顶部切换账号后再新建。">
+          <div className="rounded-control border border-line bg-surface-2/40 px-3 py-2 text-sm text-fg">
+            {boundAccount ? (
+              <>
+                {boundAccount.display_name || boundAccount.phone}
+                <span className="ml-2 text-xs text-fg-subtle">
+                  {boundAccount.status === "online" ? "在线" : boundAccount.status}
+                </span>
+              </>
+            ) : (
+              <span className="text-fg-muted">未选择账号</span>
+            )}
+          </div>
+        </Field>
+        <div className="rounded-control border border-line p-3">
+          <Switch
+            checked={form.import_existing}
+            onChange={(checked) => setForm({ ...form, import_existing: checked, create_channel: false, destination_id: checked ? 0 : form.destination_id })}
+            label="已有频道，创建后导入"
+            description="频道里已经有本项目的 manifest 或 #tgcopy 分片；创建空库后从频道重建索引，不重新上传文件。"
+          />
+        </div>
+        {form.import_existing ? (
+          <Field
+            label="已有频道 ID"
+            required
+            hint="填数字频道 ID，不要带 -100 前缀。账号必须已经在频道内；创建后会排队导入。"
+          >
+            <Input
+              value={form.existing_channel_id}
+              onChange={(event) => setForm({ ...form, existing_channel_id: event.target.value })}
+              placeholder="例如 4452022718"
+              inputMode="numeric"
+            />
+          </Field>
+        ) : (
+          <>
+            <div className="rounded-control border border-line p-3">
+              <Switch
+                checked={form.create_channel}
+                onChange={(checked) => setForm({ ...form, create_channel: checked, destination_id: checked ? 0 : form.destination_id })}
+                label="新建私有频道"
+                description="用该账号创建一个广播频道；也可以复用下面已有的目标频道。"
+              />
+            </div>
+            {form.create_channel ? (
+              <Field label="新频道标题">
+                <Input
+                  value={form.channel_title}
+                  onChange={(event) => setForm({ ...form, channel_title: event.target.value })}
+                  placeholder={form.name || "tg-copy media"}
+                  maxLength={128}
+                />
+              </Field>
+            ) : (
+              <Field label="目标频道" required hint="只列出该账号有发帖权限的目标。">
+                <Select
+                  value={form.destination_id}
+                  onChange={(event) => setForm({ ...form, destination_id: Number(event.target.value) })}
+                >
+                  <option value={0}>请选择</option>
+                  {available.map((row) => (
+                    <option key={row.id} value={row.id}>
+                      {row.title} {row.username ? `@${row.username}` : `#${row.channel_id}`}
+                    </option>
+                  ))}
+                </Select>
+              </Field>
+            )}
+          </>
+        )}
+        <div className="grid gap-3 sm:grid-cols-2">
+          <Field label="宿主目录" hint="上传/写入从这个目录读取；库创建后不建议更改。">
+            <Select
+              value={form.root_id}
+              onChange={(event) => setForm({ ...form, root_id: event.target.value })}
+            >
+              <option value="">默认（第一个导入根）</option>
+              {(roots.data?.roots ?? []).map((root) => (
+                <option key={root.id} value={root.id} disabled={!root.exists}>
+                  {root.name} · {root.path}{root.exists ? "" : "（不存在）"}
+                </option>
+              ))}
+            </Select>
+          </Field>
+          <div className="flex items-center justify-between gap-3 rounded-control border border-border px-3 py-2">
+            <div>
+              <p className="text-sm font-medium text-fg">允许通过 WebDAV 写入</p>
+              <p className="text-xs text-fg-muted">还需要服务端开启 LIBRARY_WRITE_ENABLED；删除会同时删除 Telegram 分片。</p>
+            </div>
+            <Switch checked={form.writable} onChange={(value) => setForm({ ...form, writable: value })} />
+          </div>
+          <Field label="分片大小" hint="自动会按账号上限留出余量。">
+            <Select
+              value={form.part_bytes}
+              onChange={(event) => setForm({ ...form, part_bytes: Number(event.target.value) })}
+            >
+              <option value={0}>自动</option>
+              <option value={512 * 1024 ** 2}>512 MiB</option>
+              <option value={1024 * 1024 ** 2}>1 GiB</option>
+              <option value={1900 * 1024 ** 2}>1900 MiB（非 Premium 上限）</option>
+              <option value={3900 * 1024 ** 2}>3900 MiB（Premium）</option>
+            </Select>
+          </Field>
+          <Field label="上传后校验">
+            <Select
+              value={form.verify_mode}
+              onChange={(event) => setForm({ ...form, verify_mode: event.target.value as CreateForm["verify_mode"] })}
+            >
+              <option value="size">仅大小</option>
+              <option value="sample">首/中/尾抽样</option>
+              <option value="full">全量 SHA-256</option>
+            </Select>
+          </Field>
+        </div>
+        {destinations.error ? <p className="text-xs text-danger">{errorMessage(destinations.error)}</p> : null}
+      </div>
+    </Dialog>
+  );
+}

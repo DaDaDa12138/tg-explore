@@ -1,0 +1,12 @@
+[Unit]
+Description=Delete incomplete qBittorrent torrents that stopped making progress
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/opt/media-stack/ops.env
+ExecStart=/usr/bin/python3 /opt/qbittorrent/qb_dead_reaper.py
+Nice=10
+NoNewPrivileges=true
+PrivateTmp=true

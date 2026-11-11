@@ -1,0 +1,54 @@
+services:
+  tg-copy:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: tg-copy:latest
+    container_name: tg-copy
+    restart: unless-stopped
+    # Long enough for uvicorn to close WebSockets and cancel transfers on its own,
+    # so a stop or a deploy never ends in SIGKILL.
+    stop_grace_period: 30s
+    env_file:
+      - .env
+    environment:
+      DATA_DIR: /data
+      HOST: 0.0.0.0
+      PORT: "8000"
+      TZ: Asia/Shanghai
+      LIBRARY_IMPORT_ROOTS: /srv/media
+      LIBRARY_WRITE_ENABLED: "false"
+      LIBRARY_WATCH_ROOTS: /mnt/qb/download:/mnt/gx/complete:/srv/media
+      LIBRARY_WATCH_INTERVAL: "20"
+      LIBRARY_WATCH_SETTLE: "30"
+      LIBRARY_WATCH_BATCH: "50"
+      LIBRARY_WATCH_MIN_FREE_BYTES: "5368709120"
+      LIBRARY_IMPORT_MAX_MESSAGES: "200000"
+      LIBRARY_IMPORT_MAX_MANIFESTS: "5000"
+      LIBRARY_IMPORT_MANIFEST_MAX_BYTES: "8388608"
+    ports:
+      - "${PORT:-8000}:8000"
+    volumes:
+      - tgcopy-data:/data
+      # Read-only host tree the media library imports from. Override on a real
+      # host with LIBRARY_HOST_DIR=/srv/media (or wherever the files live).
+      # Switch to :rw only when LIBRARY_WRITE_ENABLED=true and a library is writable.
+      - ${LIBRARY_HOST_DIR:-./data/library-import}:/srv/media:ro
+      # qBittorrent / scraper completion directories. On the server override
+      # these with /mnt/qb/download and /mnt/gx/complete (or bind them directly).
+      - ${LIBRARY_QB_DIR:-./data/qb-download}:/mnt/qb/download:rw
+      - ${LIBRARY_GX_DIR:-./data/gx-complete}:/mnt/gx/complete:rw
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=4)"]
+      interval: 30s
+      timeout: 6s
+      retries: 3
+      start_period: 25s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  tgcopy-data:

@@ -1,0 +1,366 @@
+@import 'tailwindcss';
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --color-bg: hsl(var(--bg));
+
+  --color-surface-2: hsl(var(--surface-2));
+  --color-surface-3: hsl(var(--surface-3));
+  --color-surface: hsl(var(--surface));
+
+  --color-fg: hsl(var(--fg));
+  --color-fg-muted: hsl(var(--fg-muted));
+  --color-fg-subtle: hsl(var(--fg-subtle));
+
+  --color-line: hsl(var(--border));
+  --color-line-strong: hsl(var(--border-strong));
+  --color-line-control: hsl(var(--border-control));
+  --color-line-control-hover: hsl(var(--border-control-hover));
+
+  --color-primary: hsl(var(--primary));
+  --color-primary-fg: hsl(var(--primary-fg));
+  --color-primary-soft: hsl(var(--primary-soft));
+
+  /* The QR code needs a fixed light surface even in dark mode. */
+  --color-qr-bg: #ffffff;
+  --color-qr-fg: #475569;
+
+  --color-success: hsl(var(--success));
+  --color-success-soft: hsl(var(--success-soft));
+
+  --color-warn: hsl(var(--warn));
+  --color-warn-soft: hsl(var(--warn-soft));
+
+  --color-danger: hsl(var(--danger));
+  --color-danger-soft: hsl(var(--danger-soft));
+
+  --color-info: hsl(var(--info));
+  --color-info-soft: hsl(var(--info-soft));
+
+  --color-chart-1: hsl(var(--chart-1));
+  --color-chart-2: hsl(var(--chart-2));
+  --color-chart-3: hsl(var(--chart-3));
+  --color-chart-4: hsl(var(--chart-4));
+  --color-chart-5: hsl(var(--chart-5));
+  --color-chart-6: hsl(var(--chart-6));
+
+  --color-ink-600: #33405f;
+  --color-ink-700: #232d47;
+  --color-ink-800: #182034;
+  --color-ink-850: #121829;
+  --color-ink-900: #0d1220;
+  --color-ink-950: #080b12;
+
+  --color-accent-400: #5eead4;
+  --color-accent-500: #2dd4bf;
+  --color-accent-600: #14b8a6;
+
+  --radius-card: 14px;
+  --radius-control: 9px;
+
+  --font-sans:
+    system-ui, -apple-system, Segoe UI, PingFang SC, Hiragino Sans GB,
+    Microsoft YaHei, Noto Sans SC, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, JetBrains Mono, Menlo, monospace;
+
+  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+
+  --animate-shimmer: shimmer 1.6s infinite;
+  --animate-fade-in: fade-in 160ms ease-out;
+  --animate-fade-up: fade-up 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  --animate-slide-in-right: slide-in-right 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  --animate-slide-in-bottom: slide-in-bottom 240ms
+    cubic-bezier(0.22, 1, 0.36, 1);
+  --animate-pop: pop 140ms ease-out;
+  --animate-pulse-dot: pulse-dot 1.8s ease-in-out infinite;
+
+  @keyframes shimmer {
+    100% {
+      transform: translateX(100%);
+    }
+  }
+  @keyframes fade-in {
+    from {
+      opacity: 0;
+      transform: translateY(4px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+  @keyframes fade-up {
+    from {
+      opacity: 0;
+      transform: translateY(10px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+  @keyframes slide-in-right {
+    from {
+      opacity: 0;
+      transform: translateX(16px);
+    }
+    to {
+      opacity: 1;
+      transform: translateX(0);
+    }
+  }
+  @keyframes slide-in-bottom {
+    from {
+      opacity: 0;
+      transform: translateY(100%);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+  @keyframes pop {
+    from {
+      opacity: 0;
+      transform: scale(0.96);
+    }
+    to {
+      opacity: 1;
+      transform: scale(1);
+    }
+  }
+  @keyframes pulse-dot {
+    0%,
+    100% {
+      opacity: 1;
+    }
+    50% {
+      opacity: 0.35;
+    }
+  }
+}
+
+/* Shadow utilities read a separate variable so light/dark can differ without
+   Tailwind folding the dark value into the theme root. */
+@utility shadow-card {
+  box-shadow: var(--tg-shadow-card);
+}
+@utility shadow-lift {
+  box-shadow: var(--tg-shadow-lift);
+}
+@utility shadow-pop {
+  box-shadow: var(--tg-shadow-pop);
+}
+
+/*
+  The default border color has changed to `currentcolor` in Tailwind CSS v4,
+  so we've added these compatibility styles to make sure everything still
+  looks the same as it did with Tailwind CSS v3.
+
+  If we ever want to remove these styles, we need to add an explicit border
+  color utility to any element that depends on these defaults.
+*/
+@layer base {
+  *,
+  ::after,
+  ::before,
+  ::backdrop,
+  ::file-selector-button {
+    border-color: var(--color-gray-200, currentcolor);
+  }
+}
+
+@utility tg-dialog {
+  /* Dialogs have to fit the *visible* viewport. Mobile browsers still count the
+     collapsing URL bar in 100vh, so a tall dialog ends up with its footer (and
+     the submit button) behind the browser chrome and impossible to tap. dvh is
+     the real visible height; the vh declaration above it is the fallback. */
+  max-height: calc(100vh - 3rem);
+  max-height: calc(100dvh - 3rem);
+}
+
+@utility tg-dialog-body {
+  max-height: calc(100vh - 3rem);
+  max-height: calc(100dvh - 3rem);
+}
+
+@utility scrollbar-thin {
+  scrollbar-width: thin;
+}
+
+@utility text-balance {
+  text-wrap: balance;
+}
+
+@utility no-scrollbar {
+  &::-webkit-scrollbar {
+    display: none;
+  }
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+@utility glass {
+  /* Frosted chrome for the sticky top bar; falls back to a solid surface. */
+  background-color: hsl(var(--surface) / 0.72);
+  backdrop-filter: blur(16px) saturate(160%);
+  -webkit-backdrop-filter: blur(16px) saturate(160%);
+}
+
+@utility glass-bg {
+  background-color: hsl(var(--bg) / 0.78);
+  backdrop-filter: blur(16px) saturate(160%);
+  -webkit-backdrop-filter: blur(16px) saturate(160%);
+}
+
+@utility mask-fade-b {
+  /* Fades the bottom of a scroll container instead of hard-cutting rows. */
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    #000 calc(100% - 16px),
+    transparent
+  );
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 16px), transparent);
+}
+
+@layer base {
+  :root {
+    --bg: 210 40% 97.5%;
+    --surface: 0 0% 100%;
+    --surface-2: 210 40% 98.6%;
+    --surface-3: 210 33% 95.6%;
+    --fg: 205 44% 11%;
+    --fg-muted: 205 18% 36%;
+    --fg-subtle: 205 14% 43%;
+    --border: 210 33% 90.5%;
+    --border-strong: 210 24% 82%;
+    --border-control: 210 10% 56%;
+    --border-control-hover: 210 10% 46%;
+    --primary: 199 85% 34.7%;
+    --primary-fg: 0 0% 100%;
+    --primary-soft: 199 90% 95%;
+    --success: 152 55% 31.3%;
+    --success-soft: 152 55% 93%;
+    --warn: 32 88% 33.9%;
+    --warn-soft: 40 95% 92%;
+    --danger: 356 72% 42%;
+    --danger-soft: 356 85% 96%;
+    --info: 210 85% 42.7%;
+    --info-soft: 210 90% 95%;
+    --ring: 199 85% 34.7%;
+    --chart-1: 199 85% 55%;
+    --chart-2: 152 50% 45%;
+    --chart-3: 32 88% 56%;
+    --chart-4: 262 60% 62%;
+    --chart-5: 340 72% 56%;
+    --chart-6: 178 55% 40%;
+    --tg-shadow-card: 0 1px 2px hsl(205 44% 11% / 0.04),
+      0 12px 32px -20px hsl(205 44% 11% / 0.28);
+    --tg-shadow-lift: 0 2px 4px hsl(205 44% 11% / 0.05),
+      0 18px 36px -22px hsl(205 44% 11% / 0.32);
+    --tg-shadow-pop: 0 12px 28px -12px hsl(205 44% 11% / 0.22),
+      0 2px 6px hsl(205 44% 11% / 0.08);
+    color-scheme: light;
+  }
+
+  .dark {
+    --bg: 210 30% 8%;
+    --surface: 208 30% 13%;
+    --surface-2: 208 27% 16.5%;
+    --surface-3: 208 25% 21%;
+    --fg: 205 40% 92%;
+    --fg-muted: 205 20% 63%;
+    --fg-subtle: 205 15% 56.6%;
+    --border: 208 22% 22%;
+    --border-strong: 208 20% 32%;
+    --border-control: 210 12% 47%;
+    --border-control-hover: 210 12% 56%;
+    --primary: 199 85% 63%;
+    --primary-fg: 208 45% 10%;
+    --primary-soft: 205 45% 20%;
+    --success: 152 45% 62%;
+    --success-soft: 152 30% 17%;
+    --warn: 38 85% 62%;
+    --warn-soft: 38 35% 19%;
+    --danger: 356 70% 66%;
+    --danger-soft: 356 32% 21%;
+    --info: 205 80% 66%;
+    --info-soft: 205 40% 19%;
+    --ring: 199 85% 63%;
+    --chart-1: 199 85% 63%;
+    --chart-2: 152 45% 58%;
+    --chart-3: 38 85% 62%;
+    --chart-4: 262 55% 70%;
+    --chart-5: 340 75% 70%;
+    --chart-6: 178 45% 58%;
+    color-scheme: dark;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    @apply bg-bg text-fg antialiased;
+    font-family: var(--font-sans);
+    -webkit-tap-highlight-color: transparent;
+    text-rendering: optimizeLegibility;
+  }
+
+  /* v4 Preflight uses cursor: default on buttons; keep the v3 pointer affordance. */
+  button:not(:disabled),
+  [role="button"]:not(:disabled) {
+    cursor: pointer;
+  }
+
+  /* Respect the OS "reduce motion" switch for every decorative animation. */
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
+
+  ::selection {
+    background: hsl(var(--primary) / 0.28);
+  }
+
+  :focus-visible {
+    outline: 2px solid hsl(var(--ring) / 0.75);
+    outline-offset: 2px;
+  }
+
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: hsl(var(--border-strong));
+    border: 2px solid transparent;
+    border-radius: 999px;
+    background-clip: content-box;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: hsl(var(--fg-subtle));
+    background-clip: content-box;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+}
+
+/* Theme-dependent shadows live outside @theme: if they are declared inside the
+   theme block Tailwind folds the last (dark) value into :root and light mode
+   loses its softer shadows. */
+.dark {
+  --tg-shadow-card: 0 1px 2px hsl(0 0% 0% / 0.28), 0 16px 40px -24px hsl(0 0% 0% / 0.7);
+  --tg-shadow-lift: 0 2px 6px hsl(0 0% 0% / 0.32), 0 22px 44px -26px hsl(0 0% 0% / 0.8);
+  --tg-shadow-pop: 0 14px 32px -14px hsl(0 0% 0% / 0.7), 0 2px 8px hsl(0 0% 0% / 0.45);
+}

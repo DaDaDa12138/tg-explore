@@ -1,0 +1,273 @@
+import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { api } from "../api";
+import type {
+  Account,
+  AuthState,
+  BackupList,
+  BackfillJob,
+  CompareResult,
+  DebugMessage,
+  DeliveryPage,
+  DeliveryReasons,
+  Destination,
+  FolderInfo,
+  Route as RouteModel,
+  RouteDetail,
+  RoutePreview,
+  RssPickableChannel,
+  RssPreview,
+  RssSubscription,
+  SettingsSummary,
+  Source,
+  Stats,
+  SystemInfo,
+  TotpStatus,
+  TrafficOverview,
+} from "../types";
+
+export function useAuthState() {
+  return useQuery({
+    queryKey: ["auth-state"],
+    queryFn: ({ signal }) => api<AuthState>("/api/auth/state", { signal }),
+    staleTime: 30000,
+    // The session cookie can expire while the tab is open; without a poll the
+    // shell keeps claiming to be logged in and every page turns into a 401.
+    refetchInterval: 60000,
+  });
+}
+
+export function useAccounts() {
+  return useQuery({
+    queryKey: ["accounts"],
+    queryFn: ({ signal }) => api<Account[]>("/api/accounts", { signal }),
+    refetchInterval: 15000,
+  });
+}
+
+export function useFolders(accountId?: number) {
+  return useQuery({
+    queryKey: ["folders", accountId],
+    queryFn: ({ signal }) => api<FolderInfo[]>("/api/folders", { query: { account_id: accountId }, signal }),
+    enabled: Boolean(accountId),
+  });
+}
+
+export function useSources(accountId?: number, folderId?: number) {
+  return useQuery({
+    queryKey: ["sources", accountId, folderId],
+    queryFn: ({ signal }) => api<Source[]>("/api/sources", { query: { account_id: accountId, folder_id: folderId }, signal }),
+    enabled: Boolean(accountId),
+  });
+}
+
+export function useDestinations(accountId?: number) {
+  return useQuery({
+    queryKey: ["destinations", accountId],
+    queryFn: ({ signal }) => api<Destination[]>("/api/destinations", { query: { account_id: accountId }, signal }),
+    enabled: Boolean(accountId),
+  });
+}
+
+export function useRoutes(accountId?: number) {
+  return useQuery({
+    queryKey: ["routes", accountId],
+    queryFn: ({ signal }) => api<RouteModel[]>("/api/routes", { query: { account_id: accountId }, signal }),
+    enabled: Boolean(accountId),
+    refetchInterval: 20000,
+  });
+}
+
+export function useRouteDetail(routeId?: number) {
+  return useQuery({
+    queryKey: ["route", routeId],
+    queryFn: ({ signal }) => api<RouteDetail>(`/api/routes/${routeId}`, { signal }),
+    enabled: Boolean(routeId),
+    refetchInterval: 10000,
+  });
+}
+
+export function useStats(accountId?: number) {
+  return useQuery({
+    queryKey: ["stats", accountId],
+    queryFn: ({ signal }) => api<Stats>("/api/stats", { query: { account_id: accountId }, signal }),
+    refetchInterval: 5000,
+  });
+}
+
+export interface DeliveryFilters {
+  status?: string;
+  route_id?: number;
+  destination_id?: number;
+  origin?: string;
+  q?: string;
+  /** Prefix of the error text, e.g. PROTECTED or FILTERED. */
+  reason?: string;
+  account_id?: number;
+}
+
+/** Why rows were skipped or failed, grouped by error code (not one row at a time). */
+export function useDeliveryReasons(days: number, accountId?: number) {
+  return useQuery({
+    queryKey: ["delivery-reasons", days, accountId],
+    queryFn: ({ signal }) =>
+      api<DeliveryReasons>("/api/deliveries/reasons", { query: { days, account_id: accountId }, signal }),
+    staleTime: 30000,
+  });
+}
+
+export function useDeliveries(filters: DeliveryFilters) {
+  return useInfiniteQuery({
+    queryKey: ["deliveries", filters],
+    initialPageParam: undefined as number | undefined,
+    queryFn: ({ pageParam, signal }) =>
+      api<DeliveryPage>("/api/deliveries", {
+        query: {
+          status_filter: filters.status,
+          route_id: filters.route_id,
+          destination_id: filters.destination_id,
+          origin: filters.origin,
+          q: filters.q,
+          reason: filters.reason,
+          // Deliveries only carry channel ids, which two accounts can share.
+          account_id: filters.account_id,
+          before_id: pageParam,
+          limit: 30,
+        },
+        signal,
+      }),
+    getNextPageParam: (last) => (last.has_more ? last.items[last.items.length - 1]?.id : undefined),
+  });
+}
+
+export function useSettings() {
+  return useQuery({
+    queryKey: ["settings"],
+    queryFn: ({ signal }) => api<SettingsSummary>("/api/settings", { signal }),
+    staleTime: 10000,
+  });
+}
+
+export function useTotpStatus() {
+  return useQuery({
+    queryKey: ["totp"],
+    queryFn: ({ signal }) => api<TotpStatus>("/api/auth/totp", { signal }),
+    staleTime: 30000,
+  });
+}
+
+export function useSystemInfo() {
+  return useQuery({
+    queryKey: ["system-info"],
+    queryFn: ({ signal }) => api<SystemInfo>("/api/system/info", { signal }),
+    refetchInterval: 30000,
+  });
+}
+
+export function useBackups() {
+  return useQuery({
+    queryKey: ["backups"],
+    queryFn: ({ signal }) => api<BackupList>("/api/system/backups", { signal }),
+    refetchInterval: 60000,
+  });
+}
+
+export function useTraffic(days: number) {
+  return useQuery({
+    queryKey: ["traffic", days],
+    queryFn: ({ signal }) => api<TrafficOverview>("/api/traffic", { query: { days }, signal }),
+    refetchInterval: 30000,
+  });
+}
+
+export function useRssFeeds(accountId?: number) {
+  return useQuery({
+    queryKey: ["rss-feeds", accountId],
+    queryFn: ({ signal }) => api<{ feeds: RssSubscription[] }>("/api/rss/feeds", { query: { account_id: accountId }, signal }),
+    enabled: Boolean(accountId),
+    staleTime: 10000,
+  });
+}
+
+export function useRssFeed(feedId?: number | null) {
+  return useQuery({
+    queryKey: ["rss-feed", feedId],
+    queryFn: ({ signal }) => api<RssSubscription>(`/api/rss/feeds/${feedId}`, { signal }),
+    enabled: Boolean(feedId),
+    staleTime: 10000,
+    // The first seed runs in the background (history reads can hit a FloodWait), so
+    // poll until it lands instead of showing an empty feed until the user reloads.
+    refetchInterval: (query) => (query.state.data && !query.state.data.seeded_at ? 4000 : false),
+  });
+}
+
+export function useRssPreview(feedId: number | null | undefined, enabled: boolean) {
+  return useQuery({
+    queryKey: ["rss-preview", feedId],
+    queryFn: ({ signal }) => api<RssPreview>(`/api/rss/feeds/${feedId}/preview`, { query: { limit: 8 }, signal, timeoutMs: 60_000 }),
+    enabled: Boolean(feedId) && enabled,
+    staleTime: 15000,
+  });
+}
+
+export function useRssChannels(accountId?: number, q = "") {
+  return useQuery({
+    queryKey: ["rss-channels", accountId, q],
+    queryFn: ({ signal }) => api<{ channels: RssPickableChannel[] }>("/api/rss/channels", { query: { account_id: accountId, q }, signal }),
+    enabled: Boolean(accountId),
+    staleTime: 30000,
+  });
+}
+
+export function useDebugMessage(params: { accountId?: number; channelId?: string; msgId?: string }, enabled: boolean) {
+  return useQuery({
+    queryKey: ["debug-message", params],
+    queryFn: ({ signal }) =>
+      api<DebugMessage>("/api/debug/message", {
+        query: { account_id: params.accountId, channel_id: params.channelId, msg_id: params.msgId },
+        signal,
+      }),
+    enabled,
+    retry: false,
+  });
+}
+
+/**
+ * Backfill jobs of one account (optionally of a single rule).
+ *
+ * A job scans a few hundred messages, so progress only exists as these rows: poll
+ * while something is running and go quiet once everything has finished.
+ */
+export function useBackfills(accountId?: number, routeId?: number) {
+  return useQuery({
+    queryKey: ["backfills", accountId ?? null, routeId ?? null],
+    queryFn: ({ signal }) =>
+      api<{ items: BackfillJob[] }>("/api/backfills", {
+        query: { account_id: accountId, route_id: routeId, limit: 50 },
+        signal,
+      }),
+    enabled: Boolean(accountId),
+    refetchInterval: (query) =>
+      (query.state.data?.items ?? []).some((job) => job.status === "running") ? 3000 : false,
+  });
+}
+
+/** Dry run: how this rule would classify the posts it last delivered. */
+export function useRoutePreview(routeId: number | null, enabled: boolean) {
+  return useQuery({
+    queryKey: ["route-preview", routeId],
+    queryFn: ({ signal }) => api<RoutePreview>(`/api/routes/${routeId}/preview`, { query: { limit: 30 }, signal, timeoutMs: 120_000 }),
+    enabled: Boolean(routeId) && enabled,
+    retry: false,
+    staleTime: 0,
+    gcTime: 0,
+  });
+}
+
+export function useCompare(params: Record<string, string | number | undefined>, enabled: boolean) {
+  return useQuery({
+    queryKey: ["compare", params],
+    queryFn: ({ signal }) => api<CompareResult>("/api/debug/compare", { query: params, signal, timeoutMs: 120_000 }),
+    enabled,
+    retry: false,
+  });
+}

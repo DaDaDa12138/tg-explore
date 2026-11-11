@@ -1,0 +1,13 @@
+[Unit]
+Description=Terminate stale Docker CLI log/stats streams
+Documentation=file:/opt/docker-guard/README.md
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+Environment=MAX_AGE_SECONDS=300
+ExecStart=/usr/local/sbin/docker-client-guard
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7

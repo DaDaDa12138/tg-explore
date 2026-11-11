@@ -1,0 +1,26 @@
+# python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+.pytest_cache/
+
+# node
+node_modules/
+frontend/dist/
+
+# runtime data (root only: frontend/src/data is source code)
+/data/
+/deploy/data/
+*.db
+*.db-wal
+*.db-shm
+.env
+/deploy/.env
+*.session
+*.session-journal
+*.key
+
+# misc
+.DS_Store
+*.tsbuildinfo

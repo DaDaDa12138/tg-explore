@@ -1,0 +1,19 @@
+.git
+.venv
+# Docker 的 .dockerignore 不是 gitignore：裸目录名只匹配根层。
+# 本地跑过 pytest/ruff 后，嵌套的 __pycache__ 会被 COPY backend 带进镜像（实测 +4.5 MB）。
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+**/.ruff_cache
+data
+*.db
+*.db-wal
+*.db-shm
+.env
+frontend/node_modules
+frontend/dist
+frontend/.vite
+docs
+frontend/tsconfig.tsbuildinfo
+*.tsbuildinfo

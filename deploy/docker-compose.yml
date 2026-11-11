@@ -1,0 +1,197 @@
+# Full media stack: qBittorrent -> Amane -> tg-copy -> OpenList / Jellyfin.
+#
+# Run from this directory:
+#   cp .env.example .env
+#   docker compose up -d --build
+#
+# Only Caddy publishes 80/443. qBittorrent, Amane, OpenList and Jellyfin are
+# bound to 127.0.0.1 and are meant to be reached through an SSH tunnel.
+name: media-stack
+
+services:
+  tg-copy:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: tg-copy:media-stack
+    container_name: tg-copy
+    restart: unless-stopped
+    stop_grace_period: 30s
+    env_file:
+      - .env
+    environment:
+      DATA_DIR: /data
+      HOST: 0.0.0.0
+      PORT: "8000"
+      COOKIE_SECURE: "true"
+      TZ: ${TZ:-Asia/Shanghai}
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:?set PUBLIC_BASE_URL in deploy/.env}
+      LIBRARY_IMPORT_ROOTS: /srv/media
+      LIBRARY_WRITE_ENABLED: "false"
+      LIBRARY_WATCH_ROOTS: /mnt/gx/complete:/srv/media
+      LIBRARY_DRAIN_ROOTS: /mnt/gx/complete/finish:/mnt/gx/complete/fail
+      LIBRARY_WATCH_INTERVAL: "20"
+      LIBRARY_WATCH_SETTLE: "30"
+      LIBRARY_WATCH_BATCH: "200"
+      LIBRARY_WATCH_MIN_FREE_BYTES: "12884901888"
+      LIBRARY_WATCH_DRAIN_MIN_FREE_BYTES: "1073741824"
+      LIBRARY_WATCH_MAX_STAGED_BYTES: "30064771072"
+      LIBRARY_CACHE_BYTES: "2147483648"
+      LIBRARY_CACHE_MIN_FREE_BYTES: "8589934592"
+      LIBRARY_UPLOAD_CONCURRENCY: "1"
+      LIBRARY_STREAM_CONCURRENCY: "2"
+      LIBRARY_SEND_INTERVAL: "3"
+      LIBRARY_VERIFY_MODE: "sample"
+      LIBRARY_DAV_USERNAME: "dav"
+    volumes:
+      - ./data/tg-copy:/data
+      - /srv/media:/srv/media:rw
+      - /mnt/gx/complete:/mnt/gx/complete:rw
+    ports:
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=4)"]
+      interval: 30s
+      timeout: 6s
+      retries: 3
+      start_period: 25s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - media
+
+  qbittorrent:
+    # Tested digest. Update deliberately, never through watchtower.
+    image: lscr.io/linuxserver/qbittorrent@sha256:05c1454f9a32967affc1f34f67f8cc0cc57dd805dca45489fe797095a6286556
+    container_name: qbittorrent
+    restart: unless-stopped
+    environment:
+      PUID: ${PUID:-10001}
+      PGID: ${PGID:-10001}
+      TZ: ${TZ:-Asia/Shanghai}
+      WEBUI_PORT: "8080"
+      TORRENTING_PORT: "6881"
+    volumes:
+      - ./data/qbittorrent:/config
+      - /mnt/qb/download:/downloads
+      - /mnt/qb/incomplete:/incomplete
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "6881:6881"
+      - "6881:6881/udp"
+    mem_limit: 1g
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - media
+
+  amane:
+    image: ghcr.io/sqzw-x/amane@sha256:bf456156e523c88b5fb645e3bcef71e5efa094a86e00100d1fc52ccbc243d423
+    container_name: amane
+    restart: unless-stopped
+    user: "${PUID:-10001}:${PGID:-10001}"
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      AMANE_DATA_DIR: /data
+      AMANE_SAFE_DIRS: /mnt/qb/download,/mnt/qb/ready,/mnt/gx/complete
+      AMANE_SUPERVISED: "1"
+      AMANE_TOKEN: ${AMANE_TOKEN:?set AMANE_TOKEN in deploy/.env}
+    volumes:
+      - ./data/amane:/data
+      - /mnt/qb/download:/mnt/qb/download
+      - /mnt/qb/ready:/mnt/qb/ready
+      - /mnt/gx/complete:/mnt/gx/complete
+    ports:
+      - "127.0.0.1:8100:8000"
+    mem_limit: 1g
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - media
+
+  openlist:
+    image: openlistteam/openlist@sha256:897563beb674e7ad04edff14b0037dc8443ca3978570614005519df7eae06434
+    container_name: openlist
+    restart: unless-stopped
+    # OpenList's image manages its own data directory; the tested deployment
+    # runs it as root. Do not bind the rclone mount here: use the WebDAV storage.
+    user: "0:0"
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      UMASK: "022"
+    volumes:
+      - ./data/openlist:/opt/openlist/data
+    ports:
+      - "127.0.0.1:5244:5244"
+    mem_limit: 384m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - media
+
+  jellyfin:
+    image: lscr.io/linuxserver/jellyfin@sha256:b7eabe1f098f4e850bfd63d6721369117195410a471db1a41748ab768b81a639
+    container_name: jellyfin
+    restart: unless-stopped
+    environment:
+      PUID: ${PUID:-10001}
+      PGID: ${PGID:-10001}
+      TZ: ${TZ:-Asia/Shanghai}
+      JELLYFIN_PublishedServerUrl: ${JELLYFIN_URL:?set JELLYFIN_URL in deploy/.env}
+    volumes:
+      - ./data/jellyfin/config:/config
+      - ./data/jellyfin/cache:/cache
+      # rclone mount; the tgcopy-media systemd unit mounts this before Jellyfin
+      # is restarted. Keep it read-only: writes go through OpenList/WebDAV.
+      - /mnt/tg-media:/media:ro
+    ports:
+      - "127.0.0.1:8096:8096"
+    mem_limit: 1g
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - media
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: media-caddy
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./data/caddy/data:/data
+      - ./data/caddy/config:/config
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    depends_on:
+      - tg-copy
+      - jellyfin
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - media
+
+networks:
+  media:
+    name: media-stack

@@ -1,0 +1,27 @@
+# Caddy terminates TLS for the two public endpoints only.
+# qBittorrent, Amane and OpenList are intentionally not published here.
+#
+# Required env vars (from deploy/.env):
+#   TG_DOMAIN, JELLYFIN_DOMAIN
+
+(security_headers) {
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "SAMEORIGIN"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		-Server
+	}
+}
+
+{$TG_DOMAIN} {
+	import security_headers
+	# tg-copy admin UI + WebDAV; /dav/ is used by rclone and OpenList.
+	reverse_proxy tg-copy:8000
+}
+
+{$JELLYFIN_DOMAIN} {
+	import security_headers
+	reverse_proxy jellyfin:8096
+}

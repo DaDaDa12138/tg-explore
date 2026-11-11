@@ -1,0 +1,387 @@
+"""Rebuild a library index from messages that already exist in a channel.
+
+Uploads write a ``tgcopy-library-manifest/1`` JSON document into the channel and
+give every part a ``#tgcopy`` caption. A fresh deployment has an empty SQLite
+database but the channel still has those messages, so this module parses either
+source and recreates ``LibraryFile``/``LibraryPart`` rows without downloading
+the media again.
+"""
+from __future__ import annotations
+
+import json
+import re
+from collections import defaultdict
+from dataclasses import dataclass, field
+from pathlib import PurePosixPath
+from typing import Any, Iterable
+
+from sqlalchemy import delete, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.db.models import LIB_FILE_DONE, LIB_FILE_FAILED, LIB_PART_SENT, LibraryDir, LibraryFile, LibraryPart
+from app.library import scanner
+from app.utils import now
+
+MANIFEST_FORMAT = "tgcopy-library-manifest/1"
+MAX_PART_COUNT = 1_000_000
+_SHA_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_CAPTION_TOKEN_RE = re.compile(
+    r"#tgcopy\s+k=(?P<sha>[0-9a-fA-F]{1,64})\s+p=(?P<idx>\d+)/(?P<total>\d+)\s+s=(?P<size>\d+)"
+)
+_CAPTION_PART_RE = re.compile(r"^part\s+(?P<idx>\d+)/(?P<total>\d+)\s+·\s+(?P<size>\d+)\s+bytes$")
+
+
+class ImportError(ValueError):
+    """A manifest or caption cannot be trusted."""
+
+
+@dataclass(frozen=True)
+class ImportPart:
+    idx: int
+    offset: int
+    length: int
+    message_id: int
+
+
+@dataclass(frozen=True)
+class ImportFile:
+    rel_path: str
+    size: int
+    sha256: str
+    mime: str
+    parts: tuple[ImportPart, ...]
+    source_id: int = 0
+
+
+@dataclass
+class ParsedImport:
+    files: list[ImportFile] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+
+
+def _clean_rel(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ImportError("path is not a string")
+    try:
+        cleaned = scanner.clean_rel(value)
+    except scanner.PathError as exc:
+        raise ImportError(str(exc)) from exc
+    if not cleaned:
+        raise ImportError("empty path")
+    if cleaned.startswith("../") or cleaned == ".." or "/../" in f"/{cleaned}/":
+        raise ImportError("path escapes the library root")
+    if len(cleaned) > 1024:
+        raise ImportError("path is too long")
+    return cleaned
+
+
+def _normalise_parts(parts: Iterable[ImportPart], size: int) -> tuple[ImportPart, ...]:
+    ordered = sorted(parts, key=lambda part: (part.offset, part.idx))
+    if not ordered:
+        raise ImportError("file has no parts")
+    normalised: list[ImportPart] = []
+    expected = 0
+    for index, part in enumerate(ordered):
+        if part.offset != expected:
+            raise ImportError("parts are not contiguous")
+        if part.length <= 0 or part.message_id <= 0:
+            raise ImportError("part has an invalid length or message id")
+        normalised.append(ImportPart(index, part.offset, part.length, part.message_id))
+        expected += part.length
+    if expected != size:
+        raise ImportError("parts do not add up to the file size")
+    return tuple(normalised)
+
+
+def validate_file(file: ImportFile) -> str | None:
+    try:
+        if not file.rel_path or not file.size or file.size <= 0:
+            return "empty path or size"
+        _clean_rel(file.rel_path)
+        if file.sha256 and not _SHA_RE.match(file.sha256):
+            return "invalid sha256"
+        _normalise_parts(file.parts, file.size)
+    except (ImportError, TypeError, ValueError) as exc:
+        return str(exc)
+    return None
+
+
+def parse_manifest(
+    payload: bytes,
+    *,
+    source_id: int = 0,
+    max_files: int = 200_000,
+) -> ParsedImport:
+    """Parse one manifest document. Invalid entries are reported, not raised."""
+    parsed = ParsedImport()
+    try:
+        data = json.loads(payload.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ImportError(f"invalid manifest JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ImportError("manifest is not an object")
+    if data.get("format") != MANIFEST_FORMAT:
+        raise ImportError("unsupported manifest format")
+    raw_files = data.get("files")
+    if not isinstance(raw_files, list):
+        raise ImportError("manifest has no files list")
+
+    seen: set[str] = set()
+    for position, item in enumerate(raw_files):
+        if len(parsed.files) >= max_files:
+            parsed.errors.append(f"manifest has more than {max_files} files")
+            break
+        if not isinstance(item, dict):
+            parsed.errors.append(f"file #{position}: not an object")
+            continue
+        try:
+            rel_path = _clean_rel(item.get("rel_path"))
+        except ImportError as exc:
+            parsed.errors.append(f"file #{position}: {exc}")
+            continue
+        if rel_path in seen:
+            parsed.errors.append(f"{rel_path}: duplicate path in manifest")
+            continue
+        seen.add(rel_path)
+        try:
+            size = int(item.get("size") or 0)
+            raw_parts = item.get("parts")
+            if not isinstance(raw_parts, list):
+                raise ImportError("parts is not a list")
+            if len(raw_parts) > MAX_PART_COUNT:
+                raise ImportError("too many parts")
+            parts: list[ImportPart] = []
+            for part in raw_parts:
+                if not isinstance(part, dict):
+                    raise ImportError("part is not an object")
+                parts.append(
+                    ImportPart(
+                        idx=int(part.get("idx") or 0),
+                        offset=int(part.get("offset") or 0),
+                        length=int(part.get("length") or 0),
+                        message_id=int(part.get("message_id") or 0),
+                    )
+                )
+            file = ImportFile(
+                rel_path=rel_path,
+                size=size,
+                sha256=str(item.get("sha256") or "").lower(),
+                mime=str(item.get("mime") or "")[:128],
+                parts=_normalise_parts(parts, size),
+                source_id=source_id,
+            )
+        except (ImportError, TypeError, ValueError) as exc:
+            parsed.errors.append(f"{rel_path}: {exc}")
+            continue
+        error = validate_file(file)
+        if error:
+            parsed.errors.append(f"{rel_path}: {error}")
+            continue
+        parsed.files.append(file)
+    return parsed
+
+
+class CaptionCollector:
+    """Incrementally collect part captions without retaining Telethon messages."""
+
+    def __init__(self, *, max_files: int = 200_000) -> None:
+        self.max_files = max_files
+        self._groups: dict[str, list[tuple[int, int, int, int]]] = defaultdict(list)
+        self._errors: list[str] = []
+
+    def add(self, message_id: int, caption: str | None, document_size: int | None) -> None:
+        if not caption or not document_size or document_size <= 0:
+            return
+        lines = [line.strip() for line in caption.splitlines() if line.strip()]
+        if len(lines) < 3 or lines[0].startswith("tgcopy manifest"):
+            return
+        match = _CAPTION_PART_RE.match(lines[1])
+        token = _CAPTION_TOKEN_RE.search(caption)
+        if match is None or token is None:
+            return
+        try:
+            rel_path = _clean_rel(lines[0])
+            idx = int(match.group("idx"))
+            total = int(match.group("total"))
+            size = int(match.group("size"))
+        except (ImportError, ValueError):
+            return
+        if idx <= 0 or total <= 0 or idx > total or size != document_size:
+            return
+        if token.group("idx") != str(idx) or token.group("total") != str(total):
+            return
+        if int(token.group("size")) != size:
+            return
+        if len(self._groups) >= self.max_files and rel_path not in self._groups:
+            self._errors.append(f"caption scan has more than {self.max_files} files")
+            return
+        self._groups[rel_path].append((idx, total, message_id, size))
+
+    def finish(self) -> ParsedImport:
+        parsed = ParsedImport(errors=list(self._errors))
+        for rel_path, rows in self._groups.items():
+            total = rows[0][1]
+            if any(row[1] != total for row in rows):
+                parsed.errors.append(f"{rel_path}: inconsistent part totals")
+                continue
+            by_idx = {row[0]: row for row in rows}
+            if len(by_idx) != total:
+                parsed.errors.append(f"{rel_path}: missing caption parts")
+                continue
+            parts: list[ImportPart] = []
+            offset = 0
+            for idx in range(1, total + 1):
+                row = by_idx.get(idx)
+                if row is None:
+                    parts = []
+                    break
+                parts.append(ImportPart(idx - 1, offset, row[3], row[2]))
+                offset += row[3]
+            if not parts:
+                parsed.errors.append(f"{rel_path}: missing caption parts")
+                continue
+            file = ImportFile(
+                rel_path=rel_path,
+                size=offset,
+                sha256="",
+                mime="",
+                parts=tuple(parts),
+                source_id=max(row[2] for row in rows),
+            )
+            error = validate_file(file)
+            if error:
+                parsed.errors.append(f"{rel_path}: {error}")
+                continue
+            parsed.files.append(file)
+        parsed.files.sort(key=lambda item: item.rel_path)
+        return parsed
+
+
+def parse_caption_messages(messages: Iterable[Any], *, max_files: int = 200_000) -> ParsedImport:
+    collector = CaptionCollector(max_files=max_files)
+    for message in messages:
+        document = getattr(message, "document", None)
+        collector.add(
+            int(getattr(message, "id", 0) or 0),
+            getattr(message, "caption", None),
+            int(getattr(document, "size", 0) or 0) if document is not None else None,
+        )
+    return collector.finish()
+
+
+def merge_files(files: Iterable[ImportFile]) -> list[ImportFile]:
+    """Keep the newest manifest record for each path."""
+    best: dict[str, ImportFile] = {}
+    for file in files:
+        old = best.get(file.rel_path)
+        if old is None or file.source_id > old.source_id:
+            best[file.rel_path] = file
+    return sorted(best.values(), key=lambda item: item.rel_path)
+
+
+async def ensure_dirs(
+    session: AsyncSession,
+    library_id: int,
+    rel_path: str,
+    *,
+    include_self: bool = False,
+) -> None:
+    """Create missing ``LibraryDir`` rows for a path's ancestors."""
+    cleaned = scanner.clean_rel(rel_path or "")
+    if not cleaned:
+        return
+    parts = cleaned.split("/")
+    count = len(parts) if include_self else len(parts) - 1
+    for index in range(1, count + 1):
+        current = "/".join(parts[:index])
+        exists = await session.execute(
+            select(LibraryDir.id).where(
+                LibraryDir.library_id == library_id,
+                LibraryDir.rel_path == current,
+            )
+        )
+        if exists.scalar_one_or_none() is None:
+            session.add(LibraryDir(library_id=library_id, rel_path=current))
+    await session.flush()
+
+
+async def replace_file_index(
+    session: AsyncSession,
+    *,
+    library_id: int,
+    job_id: int | None,
+    file: ImportFile,
+    error: str = "",
+) -> str:
+    """Insert/update one file and its parts. Returns done/skipped/failed."""
+    await ensure_dirs(session, library_id, file.rel_path)
+    row = (
+        await session.execute(
+            select(LibraryFile).where(
+                LibraryFile.library_id == library_id,
+                LibraryFile.rel_path == file.rel_path,
+            )
+        )
+    ).scalar_one_or_none()
+
+    if row is not None and row.status == LIB_FILE_DONE:
+        # Never overwrite a playable record. A differing manifest is reported by
+        # the caller as a skipped conflict, not silently merged.
+        return "skipped"
+
+    if row is None:
+        name = PurePosixPath(file.rel_path).name
+        row = LibraryFile(
+            library_id=library_id,
+            job_id=job_id,
+            rel_path=file.rel_path,
+            name=name[:255],
+            ext=PurePosixPath(name).suffix.lower().lstrip(".")[:16],
+            media_kind=scanner.kind_of(name),
+        )
+        session.add(row)
+        await session.flush()
+    else:
+        await session.execute(delete(LibraryPart).where(LibraryPart.file_id == row.id))
+
+    row.job_id = job_id
+    row.size = file.size
+    row.sha256 = file.sha256
+    row.mime = file.mime
+    if error:
+        row.part_count = 0
+        row.message_ids = []
+        row.parts_json = []
+        row.status = LIB_FILE_FAILED
+        row.error = error[:2000]
+        row.verified_at = None
+        row.uploaded_at = None
+        return "failed"
+    row.part_count = len(file.parts)
+    row.message_ids = [part.message_id for part in file.parts]
+    row.parts_json = [
+        {
+            "idx": part.idx,
+            "offset": part.offset,
+            "length": part.length,
+            "message_id": part.message_id,
+            "status": LIB_PART_SENT,
+        }
+        for part in file.parts
+    ]
+    row.status = LIB_FILE_DONE
+    row.error = ""
+    row.verified_at = now()
+    row.uploaded_at = row.verified_at
+    for part in file.parts:
+        session.add(
+            LibraryPart(
+                file_id=row.id,
+                idx=part.idx,
+                offset=part.offset,
+                length=part.length,
+                message_id=part.message_id,
+                status=LIB_PART_SENT,
+            )
+        )
+    return "done"

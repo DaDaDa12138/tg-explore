@@ -1,0 +1,16 @@
+[Unit]
+Description=Stop qBittorrent torrents after their files leave /incomplete
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=simple
+User=root
+EnvironmentFile=/opt/media-stack/ops.env
+ExecStart=/usr/bin/python3 /opt/qbittorrent/stop_finished.py
+Restart=always
+RestartSec=10
+Nice=5
+
+[Install]
+WantedBy=multi-user.target

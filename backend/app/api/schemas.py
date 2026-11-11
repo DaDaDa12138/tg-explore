@@ -1,0 +1,1141 @@
+"""Pydantic response models for the endpoints the UI depends on.
+
+Responses used to be plain dicts, so nothing verified the shape the frontend
+parses: a renamed key shipped silently and only showed up as a blank cell. Models
+are added endpoint by endpoint, and each one must describe the *existing* payload
+exactly — FastAPI filters the result through the model, so a forgotten field does
+not fail loudly, it simply disappears from the response.
+
+Only endpoints whose payload is stable live here; the remaining dict returns are
+still covered by backend/tests/test_api_contract.py (timestamps, error bodies).
+"""
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+
+class AuthStateOut(BaseModel):
+    """GET /api/auth/state — the boot gate in frontend/src/App.tsx."""
+
+    needs_setup: bool
+    authenticated: bool
+    public_api: bool
+    api_id: int
+    app_name: str
+
+
+class BackfillJobOut(BaseModel):
+    """One row of GET /api/backfills and the payload of the cancel endpoint."""
+
+    id: int
+    route_id: int
+    status: str
+    total: int
+    done: int
+    skipped: int
+    error: str | None = None
+    created_at: str | None = None
+    finished_at: str | None = None
+
+
+class BackfillListOut(BaseModel):
+    items: list[BackfillJobOut]
+
+
+class BackfillCancelOut(BaseModel):
+    ok: bool
+    status: str
+
+
+class DeliveryThreadProgressOut(BaseModel):
+    posted: bool
+    upto: int
+    done: int
+
+
+class DeliveryOut(BaseModel):
+    """One delivery as /api/deliveries and /api/stats.recent return it.
+
+    Every key is always present in the dict `_serialise_delivery` builds; the model
+    therefore declares nullable fields as `T | None` instead of optional, so the
+    generated TypeScript has no `?` for values that never go missing.
+    """
+
+    id: int
+    route_id: int
+    account_id: int | None
+    source_title: str
+    destination_title: str
+    destination_username: str | None
+    status: str
+    strategy: str
+    origin: str
+    attempts: int
+    error: str | None
+    preview: str | None
+    next_attempt_at: str | None
+    sent_at: str | None
+    received_at: str | None
+    thread: bool
+    recheck: int
+    src_channel_id: int | None
+    src_msg_id: int | None
+    dst_channel_id: int | None
+    dst_msg_ids: list[int]
+    media: str | None
+    thread_progress: DeliveryThreadProgressOut | None
+    down_bytes: int
+    up_bytes: int
+    first_claim_at: str | None
+    started_at: str | None
+    busy_ms: int
+
+
+class DeliveryPageOut(BaseModel):
+    items: list[DeliveryOut]
+    has_more: bool
+
+
+class QueueCountsOut(BaseModel):
+    pending: int
+    sending: int
+    sent: int
+    failed: int
+    skipped: int
+
+
+class SeriesPointOut(BaseModel):
+    """An hourly bucket; `hour` is already formatted in the operator's timezone."""
+
+    hour: str
+    sent: int
+    failed: int
+
+
+class PerDestinationOut(BaseModel):
+    """Traffic per destination channel.
+
+    Counters default to zero because the SQL groups by status and simply omits the
+    statuses a channel has not seen; without the defaults those keys would vanish
+    from the payload and the dashboard would render blanks.
+    """
+
+    channel_id: int
+    account_id: int | None
+    title: str
+    pending: int = 0
+    sending: int = 0
+    sent: int = 0
+    failed: int = 0
+    skipped: int = 0
+
+
+class StatsOut(BaseModel):
+    queue: QueueCountsOut
+    sent_24h: int
+    failed_24h: int
+    success_rate_24h: float | None
+    avg_latency_seconds: float | None
+    median_latency_seconds: float | None
+    p95_latency_seconds: float | None
+    transfer_median_seconds: float | None
+    queue_median_seconds: float | None
+    series: list[SeriesPointOut]
+    sources: int
+    routes: int
+    destinations: int
+    per_destination: list[PerDestinationOut]
+    recent: list[DeliveryOut]
+
+
+class RouteFolderOut(BaseModel):
+    id: int
+    folder_id: int
+    title: str
+
+
+class RouteSourceOut(BaseModel):
+    id: int
+    title: str
+
+
+class RouteDestinationOut(BaseModel):
+    id: int
+    channel_id: int
+    title: str
+    username: str | None
+    slowmode_seconds: int
+
+
+class RouteTrafficOut(BaseModel):
+    down: int
+    up: int
+    total: int
+
+
+class RouteStatsOut(BaseModel):
+    sent_24h: int
+    failed_24h: int
+    pending: int
+    last_sent_at: str | None
+    # The list endpoint fills this in; the bare `_serialise` default does not.
+    traffic: RouteTrafficOut | None = None
+
+
+class RouteOut(BaseModel):
+    """GET /api/routes — one row per forwarding rule."""
+
+    id: int
+    account_id: int
+    folder: RouteFolderOut | None
+    source: RouteSourceOut | None
+    destination: RouteDestinationOut
+    mode: Literal["forward", "copy", "reupload"]
+    enabled: bool
+    auto_reupload: bool
+    attribution: bool
+    dedupe: bool
+    include_comments: bool
+    stats: RouteStatsOut
+    filter_json: dict[str, Any] | None
+    transform_json: dict[str, Any] | None
+    paused_reason: str | None
+    last_delivery_at: str | None
+
+class AccountTransferOut(BaseModel):
+    """Live transfer settings, learned at login; null while the runtime is down."""
+
+    upload_streams: int
+    download_streams: int
+    download_gate: int
+    send_slots: int
+    thread_slots: int
+    download_rate: float
+    upload_rate: float
+
+
+class AccountOut(BaseModel):
+    """GET /api/accounts — one row per logged-in account."""
+
+    id: int
+    phone: str
+    display_name: str
+    username: str | None
+    tg_user_id: int | None
+    dc_id: int | None
+    is_premium: bool
+    premium_until: str | None
+    max_upload_bytes: int
+    status: str
+    paused: bool
+    flood_until: str | None
+    flood_remaining: int
+    last_error: str | None
+    last_event_at: str | None
+    last_heartbeat_at: str | None
+    connected: bool
+    sensitive_enabled: bool | None
+    transfer: AccountTransferOut | None
+    sources: int
+    routes: int
+    pending: int
+    unreadable_sources: int
+
+
+class DestinationStatsOut(BaseModel):
+    routes: int
+    sent_24h: int
+    last_sent_at: str | None
+
+
+class DestinationOut(BaseModel):
+    """GET /api/destinations — audit stays free-form, the UI narrows it."""
+
+    id: int
+    channel_id: int
+    title: str
+    username: str | None
+    can_post: bool
+    slowmode_seconds: int
+    last_synced_at: str | None
+    last_error: str | None
+    last_audit_at: str | None
+    audit: dict[str, Any] | None
+    stats: DestinationStatsOut
+
+
+class SourceOut(BaseModel):
+    """A channel the account follows, as /api/sources and /api/folders return it."""
+
+    id: int
+    channel_id: int
+    title: str
+    username: str | None
+    kind: str
+    is_member: bool
+    can_read: bool
+    noforwards: bool
+    restricted: bool
+    unreadable: bool
+    block_reason: str | None
+    enabled: bool
+    last_msg_id: int
+    head_msg_id: int
+    lag: int
+    last_synced_at: str | None
+    last_error: str | None
+
+
+class FolderOut(BaseModel):
+    """GET /api/folders — a Telegram folder with its channels inlined."""
+
+    id: int
+    folder_id: int
+    kind: str
+    title: str
+    emoticon: str | None
+    peer_count: int
+    synced_at: str | None
+    channels: list[SourceOut]
+
+
+class FeedStorageOut(BaseModel):
+    files: int
+    bytes: int
+    thumbs: int
+    originals: int
+    original_bytes: int
+
+
+class RssChannelOut(BaseModel):
+    id: int
+    channel_id: int
+    title: str
+    username: str | None
+    enabled: bool
+    unreadable: bool
+
+
+class RssPickableChannelOut(RssChannelOut):
+    feeds: list[int]
+
+
+class RssFeedOut(BaseModel):
+    """One subscription; title/description are nullable because empty is stored as NULL."""
+
+    id: int
+    route_id: int | None
+    account_id: int
+    channel_count: int | None
+    block_ads: bool
+    enabled: bool
+    token: str
+    url: str
+    title: str | None
+    description: str | None
+    language: str
+    max_items: int
+    include_media: bool
+    media_max_bytes: int
+    media_max_bytes_limit: int
+    items: int
+    fetch_count: int
+    last_fetched_at: str | None
+    seeded_at: str | None
+    seeding: bool
+    storage: FeedStorageOut | None
+    retention_days: int | None
+    original_days: int | None
+    created_at: str | None
+
+
+class RssFeedDetailOut(RssFeedOut):
+    channels: list[RssChannelOut]
+
+
+class RssFeedListOut(BaseModel):
+    feeds: list[RssFeedOut]
+
+
+class RssChannelListOut(BaseModel):
+    channels: list[RssPickableChannelOut]
+
+
+class RssPreviewItemOut(BaseModel):
+    id: int
+    title: str
+    published_at: str | None
+    channel: str | None
+    kinds: list[str]
+    summary: str
+    link: str | None
+
+
+class RssPreviewOut(BaseModel):
+    feed_id: int
+    items: list[RssPreviewItemOut]
+    shown: int
+
+
+class TrafficPairOut(BaseModel):
+    down: int
+    up: int
+    total: int
+
+
+class TrafficCycleOut(BaseModel):
+    """The provider's billing window, already resolved to concrete instants."""
+
+    start: str
+    end: str
+    reset_day: int
+    timezone: str
+
+
+class TrafficWindowOut(BaseModel):
+    down: int
+    up: int
+    total: int
+    days: int
+    bucket: Literal["hour", "day"]
+
+
+class TrafficTotalsOut(BaseModel):
+    cycle: TrafficPairOut
+    lifetime: TrafficPairOut
+    window: TrafficWindowOut
+
+
+class TrafficForecastOut(BaseModel):
+    """Pace projection; absent until the cycle is six hours old (see traffic_store)."""
+
+    per_day: int
+    projected: int
+    remaining: int
+    days_elapsed: float
+    days_total: float
+    days_left: float | None
+    exhausts_at: str | None
+    over: bool
+    ratio: float
+
+
+class TrafficQuotaOut(BaseModel):
+    bytes: int
+    direction: str
+    used: int
+    ratio: float
+    # "host" once the sampler reports, "project" while only this process is measured.
+    basis: Literal["host", "project"]
+    calibrated_at: str | None
+    offset: int
+    forecast: TrafficForecastOut | None
+
+
+class TrafficHostCycleOut(BaseModel):
+    down: int
+    up: int
+    measured: int
+    offset: int
+    total: int
+
+
+class TrafficHostOut(BaseModel):
+    available: bool
+    stale: bool
+    last_sample_at: str | None
+    iface: str | None
+    cycle: TrafficHostCycleOut
+    lifetime: TrafficPairOut
+
+
+class DiskVolumeOut(BaseModel):
+    total: int
+    used: int
+    free: int
+    percent: float
+    tone: str
+
+
+class DiskCategoryOut(BaseModel):
+    key: str
+    bytes: int
+    files: int
+
+
+class DiskProjectOut(BaseModel):
+    bytes: int
+    files: int
+    share: float
+    server: bool
+    partial: bool
+    errors: int
+    categories: list[DiskCategoryOut]
+
+
+class DiskThumbsOut(BaseModel):
+    oldest_at: str | None
+
+
+class DiskRetentionOut(BaseModel):
+    thumbs_days: int
+    deliveries_days: int
+    traffic_days: int
+
+
+class DiskThresholdsOut(BaseModel):
+    warn: float
+    danger: float
+
+
+class DiskDockerOut(BaseModel):
+    """What Docker holds on the host; only the sampler can see it."""
+
+    images: int
+    images_reclaimable: int
+    containers: int
+    volumes: int
+    cache: int
+
+
+class DiskHostOut(BaseModel):
+    available: bool
+    stale: bool
+    last_sample_at: str | None
+    path: str | None
+    total: int
+    used: int
+    free: int
+    docker: DiskDockerOut | None
+
+
+class TrafficDiskOut(BaseModel):
+    path: str
+    volume: DiskVolumeOut
+    project: DiskProjectOut
+    thumbs: DiskThumbsOut
+    retention: DiskRetentionOut
+    thresholds: DiskThresholdsOut
+    scanned_at: str
+    host: DiskHostOut
+
+
+class TrafficRowOut(BaseModel):
+    """One line of the per-account or per-rule table; account rows have no account_id."""
+
+    id: int
+    name: str
+    account_id: int | None = None
+    down: int
+    up: int
+    total: int
+    share: float
+
+
+class TrafficSeriesOut(BaseModel):
+    label: str
+    down: int
+    up: int
+    total: int
+
+
+class TrafficMeterOut(BaseModel):
+    pending: int
+    flush_seconds: int
+    retention_days: int
+
+
+class TrafficOverviewOut(BaseModel):
+    """GET /api/traffic — everything the traffic page draws, in one payload."""
+
+    updated_at: str
+    cycle: TrafficCycleOut
+    totals: TrafficTotalsOut
+    quota: TrafficQuotaOut
+    host: TrafficHostOut
+    disk: TrafficDiskOut
+    other: int
+    accounts: list[TrafficRowOut]
+    routes: list[TrafficRowOut]
+    series: list[TrafficSeriesOut]
+    meter: TrafficMeterOut
+
+
+class ProxyPublicOut(BaseModel):
+    """The proxy as the UI may see it: secrets are booleans, never values."""
+
+    mode: str
+    host: str
+    port: int
+    username: str
+    password_set: bool
+    secret_set: bool
+
+
+class ApiInfoOut(BaseModel):
+    api_id: int
+    public_api: bool
+
+
+class TransferSettingsOut(BaseModel):
+    """Read-only tuning knobs, so the settings page can explain what is in force."""
+
+    upload_streams: int
+    download_streams: int
+    download_gate: int
+    premium_upload_streams: int
+    premium_download_streams: int
+    premium_download_gate: int
+    stream_transfers: bool
+    catchup_interval: float
+    folder_sync_interval: float
+    destination_sync_interval: float
+    per_dest_rate: float
+    per_account_rate: float
+    max_attempts: int
+    worker_concurrency: int
+    dedupe_window_days: int
+
+
+class SettingsSummaryOut(BaseModel):
+    """GET /api/settings — the proxy plus the effective configuration."""
+
+    proxy: ProxyPublicOut
+    api: ApiInfoOut
+    transfer: TransferSettingsOut
+    env_proxy: bool
+
+
+class SystemDatabaseOut(BaseModel):
+    url: str
+    file: str | None
+    size_bytes: int
+    server: bool
+
+
+class SystemDiskOut(BaseModel):
+    total_bytes: int
+    free_bytes: int
+    used_bytes: int
+    percent: float
+    tone: str
+
+
+class SystemCountsOut(BaseModel):
+    accounts: int
+    sources: int
+    destinations: int
+    routes: int
+    deliveries: int
+    pending: int
+
+
+class SystemInstanceOut(BaseModel):
+    lock: str
+    owner: str
+    multi_instance_allowed: bool
+
+
+class SystemInfoOut(BaseModel):
+    """GET /api/system/info; maintenance and backups stay free-form on purpose."""
+
+    version: str
+    python: str
+    platform: str
+    started_at: str | None
+    uptime_seconds: int
+    data_dir: str
+    database: SystemDatabaseOut
+    disk: SystemDiskOut
+    counts: SystemCountsOut
+    instance: SystemInstanceOut
+    api: ApiInfoOut
+    maintenance: dict[str, Any]
+    backups: dict[str, Any]
+
+
+class BackupFileOut(BaseModel):
+    name: str
+    bytes: int
+    at: str
+
+
+class BackupListOut(BaseModel):
+    folder: str
+    enabled: bool
+    interval: float
+    keep: int
+    total_bytes: int
+    items: list[BackupFileOut]
+    state: dict[str, Any]
+
+
+class RouteDetailSourceOut(BaseModel):
+    """A channel the rule reads; the detail page shows lag and readability per row."""
+
+    id: int
+    channel_id: int
+    title: str
+    username: str | None
+    enabled: bool
+    unreadable: bool
+    block_reason: str | None
+    lag: int
+    last_synced_at: str | None
+
+
+class RouteStrategiesOut(BaseModel):
+    forward: int
+    # "copy" is the JSON key the UI reads, but as a Python attribute it would shadow
+    # BaseModel.copy, which pydantic warns about on every import.
+    copy_count: int = Field(alias="copy")
+    reupload: int
+
+
+class RouteThreadsOut(BaseModel):
+    pending: int
+    sending: int
+
+
+class RouteErrorOut(BaseModel):
+    id: int
+    status: str
+    error: str | None
+    received_at: str | None
+
+
+class RouteDetailOut(BaseModel):
+    """GET /api/routes/{route_id} — one rule page in a single request."""
+
+    route: RouteOut
+    sources: list[RouteDetailSourceOut]
+    series: list[SeriesPointOut]
+    strategies: RouteStrategiesOut
+    recent: list[DeliveryOut]
+    errors: list[RouteErrorOut]
+    threads: RouteThreadsOut
+
+
+class RoutePreviewItemOut(BaseModel):
+    channel_id: int
+    msg_id: int
+    media: str
+    caption: str
+    caption_length: int
+    width: int | None
+    height: int | None
+    size: int | None
+    action: Literal["send", "filtered", "ad", "unknown"]
+    reason: str
+    score: float | None
+
+
+class RoutePreviewCountsOut(BaseModel):
+    send: int
+    filtered: int
+    ad: int
+    unknown: int
+
+
+class RoutePreviewOut(BaseModel):
+    """GET /api/routes/{route_id}/preview — a dry run, nothing is queued."""
+
+    route_id: int
+    sampled: int
+    threshold: float
+    enabled: bool
+    counts: RoutePreviewCountsOut
+    items: list[RoutePreviewItemOut]
+    estimated: bool
+
+
+class ProxyTestOut(BaseModel):
+    """POST /api/settings/proxy/test — the probe result shown in the settings card."""
+
+    ok: bool
+    latency_ms: int | None = None
+    dc: int | None = None
+    nearest_dc: int | None = None
+    country: str | None = None
+    code: str | None = None
+    error: str | None = None
+
+
+class ProxyUpdateOut(BaseModel):
+    """PUT /api/settings/proxy — the saved config plus how many runtimes restarted."""
+
+    proxy: ProxyPublicOut
+    restarted: int
+
+
+class TrafficSettingsOut(BaseModel):
+    """PUT /api/traffic/settings — the stored record after the write.
+
+    offset_cycle stays out: it is an internal key (a naive local cycle stamp)
+    used to expire the calibration offset, never read by the UI. Publishing it
+    would put a second time format back into the API.
+    """
+
+    ok: bool
+    quota_gb: float
+    quota_bytes: int
+    quota_direction: str
+    reset_day: int
+    offset_bytes: int
+    calibrated_at: str
+
+
+class CalibrateOut(BaseModel):
+    """POST /api/traffic/calibrate — measured bytes, the panel's number, the delta."""
+
+    ok: bool
+    measured: int
+    target: int
+    offset: int
+
+
+class HostSampleOut(BaseModel):
+    """POST /api/traffic/host — one accepted sampler reading."""
+
+    ok: bool
+    taken_at: str
+    down: int
+    up: int
+
+
+class FolderSyncItemOut(BaseModel):
+    """One folder in a sync summary; a broken folder reports error instead."""
+
+    folder_id: int
+    title: str
+    channels: int = 0
+    added: int = 0
+    baselined: int = 0
+    error: str | None = None
+
+
+class FolderSyncOut(BaseModel):
+    """POST /api/folders/sync — one summary per folder, failures included."""
+
+    folders: list[FolderSyncItemOut]
+
+
+class BulkSourceOut(BaseModel):
+    """POST /api/sources/bulk — how many rows the account-scoped update touched."""
+
+    updated: int
+
+
+class HideUnreadableOut(BaseModel):
+    """POST /api/sources/hide-unreadable — how many sources were switched off."""
+
+    hidden: int
+
+
+class DestinationAddOut(BaseModel):
+    """POST /api/destinations — an existing channel added by id or link."""
+
+    id: int
+    title: str
+    can_post: bool
+    slowmode_seconds: int
+
+
+class DestinationCreateOut(BaseModel):
+    """POST /api/destinations/create — a channel created through the account."""
+
+    id: int
+    title: str
+    channel_id: int
+    can_post: bool
+
+
+class DestinationSyncOut(BaseModel):
+    """POST /api/destinations/sync — what the rescan changed in the destination table."""
+
+    added: int
+    updated: int
+    lost: int
+    total: int
+    failed: int = 0
+
+
+class TestMessageOut(BaseModel):
+    """POST /api/destinations/{destination_id}/test — a real message was posted."""
+
+    ok: bool
+    message_id: int
+
+
+class OkOut(BaseModel):
+    """Endpoints that only report success (sync, delete, cancel)."""
+
+    ok: bool
+
+
+class BackfillStartOut(BaseModel):
+    """POST /api/routes/{route_id}/backfill — the job id to poll, or why not."""
+
+    job_id: int | None = None
+    status: str | None = None
+    error: str | None = None
+
+
+class RetryOut(BaseModel):
+    """POST /api/deliveries/retry — how many rows were put back in the queue."""
+
+    retried: int
+
+
+class DeliveryActionOut(BaseModel):
+    """POST /api/deliveries/{id}/retry and /skip — the row after the change."""
+
+    id: int
+    status: str
+
+class SetupOut(BaseModel):
+    """POST /api/auth/setup — the first admin exists and is signed in."""
+
+    ok: bool
+    username: str
+
+
+class LoginOut(BaseModel):
+    """POST /api/auth/login — the session cookie is set; totp says a code was used."""
+
+    ok: bool
+    totp: bool
+
+
+class MeOut(BaseModel):
+    """GET /api/auth/me — who the cookie belongs to."""
+
+    id: int
+    username: str
+    totp_enabled: bool
+
+
+class TotpStatusOut(BaseModel):
+    """GET /api/auth/totp — enforced, or a secret waiting to be confirmed."""
+
+    enabled: bool
+    pending: bool
+
+
+class TotpSetupOut(BaseModel):
+    """POST /api/auth/totp/setup — the secret and the one-time recovery codes."""
+
+    secret: str
+    otpauth_url: str
+    recovery_codes: list[str]
+
+
+class TotpToggleOut(BaseModel):
+    """POST /api/auth/totp/enable and /disable — the switch after the change."""
+
+    ok: bool
+    enabled: bool
+
+
+class AccountBriefOut(BaseModel):
+    """The four fields a finished login hands back.
+
+    Never the session string: the account row is stored, and the browser only needs
+    enough to show "signed in as ..." before the account list is refetched.
+    """
+
+    id: int
+    phone: str
+    display_name: str
+    username: str | None = None
+
+
+class LoginStartOut(BaseModel):
+    """POST /api/accounts/login/start — a code is on its way.
+
+    next_send_at is when Telegram will accept a resend; it is UTC with a Z.
+    """
+
+    status: str
+    phone: str
+    code_type: str
+    email_pattern: str | None = None
+    next_send_at: str | None = None
+    length: int | None = None
+
+
+class LoginStepOut(BaseModel):
+    """POST /api/accounts/login/verify-code and /verify-password.
+
+    Either status="password_required" with the Telegram hint, or status="authorized"
+    with the account that was just stored.
+    """
+
+    status: str
+    hint: str | None = None
+    account: AccountBriefOut | None = None
+
+
+class QrLoginOut(BaseModel):
+    """POST/GET /api/accounts/login/qr — the tg:// URL to render as a QR code.
+
+    account stays None until the scan is confirmed; the response model also filters
+    out the raw session payload the login manager keeps internally.
+    """
+
+    login_id: str
+    status: str
+    url: str
+    expires_at: str
+    hint: str | None = None
+    code: str = ""
+    message: str = ""
+    account: AccountBriefOut | None = None
+
+
+class AccountPauseOut(BaseModel):
+    """POST /api/accounts/{account_id}/pause and /resume."""
+
+    ok: bool
+    paused: bool
+
+
+class SensitiveContentOut(BaseModel):
+    """POST /api/accounts/{account_id}/sensitive-content — cleared counts the re-probes."""
+
+    ok: bool
+    sensitive_enabled: bool
+    cleared: int
+
+
+class DestinationAuditOut(BaseModel):
+    """POST /api/destinations/{destination_id}/audit — ledger vs channel.
+
+    missing and foreign are truncated to the ids the UI shows; the *_count fields
+    carry the real totals.
+    """
+
+    at: str
+    scanned: int
+    oldest: int
+    newest: int
+    baseline: int
+    missing: list[int]
+    missing_count: int
+    foreign: list[int]
+    foreign_count: int
+    busy: bool
+
+
+class DestinationCandidateOut(BaseModel):
+    """GET /api/destinations/candidates — channels the account can post to."""
+
+    channel_id: int
+    title: str
+    username: str | None = None
+    broadcast: bool
+    megagroup: bool
+    participants: int | None = None
+
+
+class RawFolderOut(BaseModel):
+    """One DialogFilter as Telegram returns it, plus the getDialogs probe."""
+
+    type: str
+    id: int | None = None
+    title: str
+    peers: int
+    get_dialogs: str | None = None
+
+
+class RawFolderProbeOut(BaseModel):
+    """One raw folder id asked for directly, and what GetDialogs said."""
+
+    folder_id: int
+    ok: bool
+    count: int | None = None
+    error: str | None = None
+
+
+class RawFoldersOut(BaseModel):
+    """GET /api/folders/raw — diagnostics only, no database rows involved."""
+
+    filters: list[RawFolderOut]
+    probes: list[RawFolderProbeOut]
+
+
+class RoutePurgeOut(BaseModel):
+    """POST /api/routes/{route_id}/queue/purge — frozen rows that went away."""
+
+    ok: bool
+    removed: int
+
+
+class DeliveryReasonOut(BaseModel):
+    """One error code and how often it hit, for GET /api/deliveries/reasons."""
+
+    code: str
+    status: str
+    count: int
+    sample: str | None = None
+    latest_at: str | None = None
+    routes: int
+
+
+class DeliveryReasonsOut(BaseModel):
+    """GET /api/deliveries/reasons — the week's failures grouped by reason."""
+
+    days: int
+    total: int
+    items: list[DeliveryReasonOut]
+
+
+class LogRecordOut(BaseModel):
+    """One line of GET /api/logs, straight from the in-process ring buffer."""
+
+    id: int
+    ts: str
+    level: str
+    scope: str
+    message: str
+
+
+class RssDeleteOut(BaseModel):
+    """DELETE /api/rss/feeds/{feed_id} — the rows and stored files that went with it."""
+
+    ok: bool
+    items: int
+    media: int
+
+
+class RssSeedOut(BaseModel):
+    """POST /api/rss/feeds/{feed_id}/seed — what the history walk added."""
+
+    added: int
+    channels: int
+    items: int
+
+
+class RssRepairOut(BaseModel):
+    """POST /api/rss/feeds/{feed_id}/repair — items rewritten, items emptied out."""
+
+    items: int
+    changed: int
+    dropped: int
+
+
+class BackupCreateOut(BaseModel):
+    """POST /api/system/backups — the copy just written and what rotation removed."""
+
+    file: BackupFileOut
+    removed: list[str]
+    total_bytes: int
+
+
+class BackupDeleteOut(BaseModel):
+    """DELETE /api/system/backups/{name} — the file that is no longer on disk."""
+
+    removed: str
+

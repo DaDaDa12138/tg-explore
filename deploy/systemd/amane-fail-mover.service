@@ -1,0 +1,17 @@
+[Unit]
+Description=Move Amane scrape failures and orphans into the fail tree
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=simple
+User=10001
+Group=10001
+EnvironmentFile=/opt/media-stack/ops.env
+ExecStart=/usr/bin/python3 /opt/amane/fail_mover.py
+Restart=always
+RestartSec=10
+Nice=5
+
+[Install]
+WantedBy=multi-user.target

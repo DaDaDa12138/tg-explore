@@ -1,0 +1,16 @@
+{
+  "name": "tg-copy 转发台",
+  "short_name": "tg-copy",
+  "description": "把 Telegram 频道分组里的内容稳定转发到你自己的频道",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#0E1621",
+  "theme_color": "#2AABEE",
+  "lang": "zh-CN",
+  "icons": [
+    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

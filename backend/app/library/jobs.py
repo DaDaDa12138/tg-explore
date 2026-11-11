@@ -1,0 +1,1552 @@
+"""The background worker that turns a local folder into Telegram parts.
+
+One job at a time. A job scans the selected paths, writes the file rows, uploads
+each file as a sequence of independent documents, verifies what landed and
+finally publishes a manifest message. Every step is checkpointed in SQLite, so a
+restart resumes at the next part instead of starting the folder again.
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import shutil
+import time
+from datetime import timedelta
+from pathlib import Path
+
+from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from telethon import errors
+from telethon.tl import types
+
+from app.db.models import (
+    LIB_FILE_DONE,
+    LIB_FILE_FAILED,
+    LIB_FILE_HASHING,
+    LIB_FILE_PENDING,
+    LIB_FILE_SKIPPED,
+    LIB_FILE_UPLOADING,
+    LIB_FILE_VERIFYING,
+    LIB_JOB_CANCELLED,
+    LIB_JOB_DONE,
+    LIB_JOB_FAILED,
+    LIB_JOB_PAUSED,
+    LIB_JOB_QUEUED,
+    LIB_JOB_RUNNING,
+    LIB_JOB_SCANNING,
+    LIB_PART_PENDING,
+    LIB_PART_SENT,
+    LIB_PART_UPLOADING,
+    LIB_PART_VERIFIED,
+    Account,
+    Library,
+    LibraryFile,
+    LibraryJob,
+    LibraryPart,
+    LibraryTraffic,
+    LibraryWatchSource,
+)
+from app.library import importer, scanner, uploader
+from app.library.runtime import library_runtime
+from app.utils import human_bytes, now, utc_iso
+
+log = logging.getLogger(__name__)
+
+SAMPLE_BYTES = 1024 * 1024
+PART_ATTEMPTS = 4
+VERIFY_TIMEOUT = 180.0
+VERIFY_MIN_RATE = 1 * 1024 * 1024  # bytes/s floor for full-part hash timeouts
+WATCH_SETTLE_SECONDS = 5.0
+ACTIVE_JOB_STATUSES = {LIB_JOB_QUEUED, LIB_JOB_SCANNING, LIB_JOB_RUNNING, LIB_JOB_PAUSED}
+ACTIVE_FILE_STATUSES = {
+    LIB_FILE_PENDING,
+    LIB_FILE_HASHING,
+    LIB_FILE_UPLOADING,
+    LIB_FILE_VERIFYING,
+}
+
+
+def source_matches(path: Path, size: int, mtime_ns: int) -> bool:
+    """Return True when the source still matches the uploaded file row.
+
+    A watch source can be rewritten by Amane or another downloader between
+    upload and cleanup.  Unlinking the path unconditionally would delete that
+    newer file, so compare size and mtime before removing it.  A missing path
+    is already deleted and counts as a match.
+    """
+    try:
+        stat_result = path.stat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return (
+        int(stat_result.st_size) == int(size)
+        and int(stat_result.st_mtime_ns) == int(mtime_ns)
+    )
+
+
+class RetryLater(RuntimeError):
+    """The account or channel is not usable right now; put the job back."""
+
+
+class LibraryWorker:
+    def __init__(self, *, settings, db, runtimes, streamer, cache) -> None:
+        self.settings = settings
+        self.db = db
+        self.runtimes = runtimes
+        self.streamer = streamer
+        self.cache = cache
+        self._task: asyncio.Task | None = None
+        self._watch_task: asyncio.Task | None = None
+        self._running = False
+        self._last_send = 0.0
+        # (watch_source_id, relative_path) -> (size, mtime_ns, first_seen_monotonic)
+        self._watch_seen: dict[tuple[int, str], tuple[int, int, float]] = {}
+
+    def start(self) -> None:
+        if self._task is not None:
+            return
+        self._running = True
+        self._task = asyncio.create_task(self._run_forever(), name="library-worker")
+        self._watch_task = asyncio.create_task(self._watch_forever(), name="library-watch")
+
+    async def stop(self) -> None:
+        self._running = False
+        tasks = [task for task in (self._task, self._watch_task) if task is not None]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._task = None
+        self._watch_task = None
+
+    async def _recover_stale_jobs(self) -> None:
+        """A job cannot survive a restart, but its sent parts can.
+
+        Put interrupted jobs back in the queue: `_process_file` skips parts that
+        already have a message id, so recovery resumes instead of re-uploading.
+        """
+        async with self.db.write() as session:
+            result = await session.execute(
+                update(LibraryJob)
+                .where(LibraryJob.status.in_({LIB_JOB_SCANNING, LIB_JOB_RUNNING}))
+                .values(status=LIB_JOB_QUEUED, started_at=None, next_run_at=now())
+            )
+        if result.rowcount:
+            log.info("library: requeued %s interrupted job(s)", result.rowcount)
+
+    async def _run_forever(self) -> None:
+        # Account runtimes connect in the lifespan just before this worker starts;
+        # a short grace period avoids claiming a job before the first client is up.
+        await asyncio.sleep(5)
+        await self._recover_stale_jobs()
+        while self._running:
+            try:
+                job_id = await self._claim()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("library worker could not claim a job")
+                await asyncio.sleep(5)
+                continue
+            if job_id is None:
+                await asyncio.sleep(3)
+                continue
+            try:
+                await self._run(job_id)
+            except asyncio.CancelledError:
+                raise
+            except RetryLater as exc:
+                await self._retry(job_id, str(exc))
+            except Exception as exc:
+                log.exception("library job %s failed", job_id)
+                await self._fail_job(job_id, exc)
+
+    async def _watch_forever(self) -> None:
+        # The inbox watcher is independent from the one-job upload worker: it
+        # only inserts queued jobs, so a long upload cannot delay discovery.
+        await asyncio.sleep(5)
+        interval = max(5.0, float(self.settings.library_watch_interval or 20.0))
+        while self._running:
+            try:
+                await asyncio.sleep(interval)
+                await self._watch_tick()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("library inbox watcher failed")
+
+    async def _watch_source_root(self, source: LibraryWatchSource) -> Path:
+        roots = [path.resolve() for path in self.settings.watch_roots]
+        try:
+            path = Path(source.path).expanduser().resolve()
+        except OSError as exc:
+            raise ValueError(f"cannot resolve watch path: {exc}") from exc
+        if not any(path == root or path.is_relative_to(root) for root in roots):
+            raise ValueError("watch path is outside LIBRARY_WATCH_ROOTS")
+        if not path.is_dir():
+            raise ValueError("watch path is not a directory")
+        return path
+
+    async def _set_source(self, source_id: int, **fields) -> None:
+        async with self.db.write() as session:
+            row = await session.get(LibraryWatchSource, source_id)
+            if row is None:
+                return
+            for key, value in fields.items():
+                setattr(row, key, value)
+
+    async def _cleanup_source(self, source: LibraryWatchSource) -> None:
+        """Retry deletions of already-verified files from one source."""
+        async with self.db.read() as session:
+            rows = list(
+                (
+                    await session.execute(
+                        select(LibraryFile)
+                        .where(
+                            LibraryFile.watch_source_id == source.id,
+                            LibraryFile.status == LIB_FILE_DONE,
+                            LibraryFile.source_deleted_at.is_(None),
+                        )
+                        .limit(max(1, int(self.settings.library_watch_batch)))
+                    )
+                ).scalars().all()
+            )
+        for row in rows:
+            await self._delete_watch_source(row, source)
+
+    async def _delete_watch_source(self, file_row: LibraryFile, source: LibraryWatchSource) -> None:
+        if not source.delete_after_upload or not file_row.source_path:
+            return
+        try:
+            source_root = Path(source.path).expanduser().resolve()
+            path = Path(file_row.source_path).expanduser().resolve()
+        except OSError as exc:
+            await self._set_file(file_row.id, cleanup_error=str(exc))
+            return
+        if not uploader.ensure_under_root(source_root, path):
+            await self._set_file(file_row.id, cleanup_error="source path escapes watch root")
+            return
+        expected_size = int(file_row.size or 0)
+        expected_mtime = int(file_row.mtime_ns or 0)
+        if not await asyncio.to_thread(source_matches, path, expected_size, expected_mtime):
+            await self._set_file(
+                file_row.id,
+                cleanup_error="source changed after upload; refusing to delete",
+            )
+            return
+        try:
+            await asyncio.to_thread(path.unlink)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            log.warning("library source %s could not be removed: %s", path, exc)
+            await self._set_file(file_row.id, cleanup_error=str(exc))
+            return
+        parent = path.parent
+        while parent != source_root and parent.is_relative_to(source_root):
+            try:
+                await asyncio.to_thread(parent.rmdir)
+            except OSError:
+                break
+            parent = parent.parent
+        await self._set_file(file_row.id, source_deleted_at=now(), cleanup_error="")
+
+    def _target_rel(self, source: LibraryWatchSource, rel_path: str) -> str:
+        prefix = scanner.clean_rel(source.target_prefix or "")
+        rel = scanner.clean_rel(rel_path)
+        return f"{prefix}/{rel}" if prefix else rel
+
+    async def _queue_watch_items(
+        self,
+        library: Library,
+        source: LibraryWatchSource,
+        items: list[tuple[scanner.ScanItem, str]],
+    ) -> list[str]:
+        """Create/update file rows and return the target paths to upload."""
+        paths: list[str] = []
+        stamp = now()
+        async with self.db.write() as session:
+            for item, target in items:
+                row = (
+                    await session.execute(
+                        select(LibraryFile).where(
+                            LibraryFile.library_id == library.id,
+                            LibraryFile.rel_path == target,
+                        )
+                    )
+                ).scalars().first()
+                if row is not None:
+                    if row.watch_source_id not in (None, source.id):
+                        source.last_error = f"target path is owned by another source: {target}"
+                        continue
+                    if row.status in ACTIVE_FILE_STATUSES:
+                        # Rows created while another upload was running are
+                        # intentionally left pending with no job_id.  Once the
+                        # active job finishes they must be eligible for the next
+                        # watch job instead of being skipped forever.
+                        if not (row.status == LIB_FILE_PENDING and row.job_id is None):
+                            continue
+                    if (
+                        row.status == LIB_FILE_DONE
+                        and row.size == item.size
+                        and row.mtime_ns == item.mtime_ns
+                    ):
+                        # The cleanup loop handles this row; do not upload again.
+                        # A source can be re-created after the first copy was
+                        # deleted (for example Amane re-copies a sidecar from
+                        # qB with preserved mtime).  Re-arm cleanup so the new
+                        # local copy cannot sit in finish forever.
+                        if row.source_deleted_at is not None:
+                            row.source_deleted_at = None
+                            row.cleanup_error = ""
+                        continue
+                    if row.status == LIB_FILE_FAILED and row.next_attempt_at and row.next_attempt_at > stamp:
+                        continue
+                    changed = row.size != item.size or row.mtime_ns != item.mtime_ns
+                    if changed:
+                        await session.execute(delete(LibraryPart).where(LibraryPart.file_id == row.id))
+                        row.sha256 = ""
+                        row.part_count = 0
+                        row.message_ids = None
+                        row.parts_json = None
+                        row.verified_at = None
+                        row.uploaded_at = None
+                        row.source_deleted_at = None
+                    row.job_id = None
+                    row.watch_source_id = source.id
+                    row.source_path = str(item.abs_path)
+                    row.name = Path(target).name
+                    row.ext = item.ext
+                    row.media_kind = item.media_kind
+                    row.size = item.size
+                    row.mtime_ns = item.mtime_ns
+                    row.status = LIB_FILE_PENDING
+                    row.error = ""
+                    row.cleanup_error = ""
+                    row.mime = uploader.library_file_mime(target)
+                else:
+                    row = LibraryFile(
+                        library_id=library.id,
+                        job_id=None,
+                        rel_path=target,
+                        name=Path(target).name,
+                        ext=item.ext,
+                        media_kind=item.media_kind,
+                        size=item.size,
+                        mtime_ns=item.mtime_ns,
+                        status=LIB_FILE_PENDING,
+                        watch_source_id=source.id,
+                        source_path=str(item.abs_path),
+                        mime=uploader.library_file_mime(target),
+                    )
+                    session.add(row)
+                paths.append(target)
+            await session.flush()
+
+            if not paths:
+                return []
+            active = (
+                await session.execute(
+                    select(func.count())
+                    .select_from(LibraryJob)
+                    .where(
+                        LibraryJob.library_id == library.id,
+                        LibraryJob.status.in_(ACTIVE_JOB_STATUSES),
+                    )
+                )
+            ).scalar_one()
+            if active:
+                return []
+            job = LibraryJob(
+                library_id=library.id,
+                kind="upload",
+                root=str(Path(library.root).expanduser().resolve()),
+                paths_json=paths,
+                options_json={"source": "watch", "ephemeral": True},
+                status=LIB_JOB_QUEUED,
+                next_run_at=stamp,
+                total=len(paths),
+                bytes_total=sum(
+                    int(row.size)
+                    for row in (
+                        await session.execute(
+                            select(LibraryFile).where(
+                                LibraryFile.library_id == library.id,
+                                LibraryFile.rel_path.in_(paths),
+                            )
+                        )
+                    ).scalars().all()
+                ),
+            )
+            session.add(job)
+            await session.flush()
+            await session.execute(
+                update(LibraryFile)
+                .where(
+                    LibraryFile.library_id == library.id,
+                    LibraryFile.rel_path.in_(paths),
+                )
+                .values(job_id=job.id)
+            )
+        return paths
+
+    async def _watch_tick(self) -> None:
+        async with self.db.read() as session:
+            sources = list(
+                (
+                    await session.execute(
+                        select(LibraryWatchSource, Library)
+                        .join(Library, Library.id == LibraryWatchSource.library_id)
+                        .where(
+                            Library.enabled.is_(True),
+                            LibraryWatchSource.enabled.is_(True),
+                        )
+                        .order_by(LibraryWatchSource.id)
+                    )
+                ).all()
+            )
+        if not sources:
+            return
+        batch = max(1, int(self.settings.library_watch_batch))
+        for source, library in sources:
+            # Keep scanning while an upload is running.  The queue helper still
+            # refuses to create a second job, but new files must enter the
+            # settle window now so they are ready as soon as the active job ends.
+            await self._cleanup_source(source)
+            try:
+                source_root = await self._watch_source_root(source)
+            except ValueError as exc:
+                await self._set_source(source.id, last_error=str(exc))
+                continue
+            try:
+                free = await asyncio.to_thread(shutil.disk_usage, source_root)
+            except OSError as exc:
+                await self._set_source(source.id, last_error=str(exc))
+                continue
+            # finish/fail are drains: the bytes already exist, and uploading them
+            # is how the host recovers free space. Do not deadlock at the ingress
+            # watermark while waiting for a drain that the watermark itself blocks.
+            drain_roots = list(getattr(self.settings, "drain_roots", []) or [])
+            is_drain = any(
+                source_root == root or root in source_root.parents
+                for root in drain_roots
+            )
+            min_free = (
+                int(
+                    getattr(
+                        self.settings,
+                        "library_watch_drain_min_free_bytes",
+                        1024 * 1024 * 1024,
+                    )
+                )
+                if is_drain
+                else int(self.settings.library_watch_min_free_bytes)
+            )
+            if free.free < min_free:
+                await self._set_source(
+                    source.id,
+                    last_error=(
+                        "not enough free disk space for "
+                        + ("drain" if is_drain else "ingress")
+                    ),
+                )
+                continue
+            try:
+                items = await asyncio.to_thread(
+                    lambda path=source_root, source=source: scanner.scan_source(
+                        path,
+                        include_mode=source.include_mode,
+                        recursive=bool(source.recursive),
+                        max_files=max(1, int(self.settings.library_max_scan_files)),
+                    )
+                )
+            except OSError as exc:
+                await self._set_source(source.id, last_error=str(exc))
+                continue
+            max_staged = int(
+                getattr(self.settings, "library_watch_max_staged_bytes", 0) or 0
+            )
+            staged = sum(item.size for item in items)
+            if max_staged > 0 and not is_drain and staged > max_staged:
+                await self._set_source(
+                    source.id,
+                    last_error=(
+                        f"staged {staged} exceeds limit {max_staged}; "
+                        "waiting for uploads to drain"
+                    ),
+                )
+                continue
+            mono = time.monotonic()
+            settle = max(
+                0.0,
+                float(
+                    source.settle_seconds
+                    if source.settle_seconds is not None
+                    else self.settings.library_watch_settle
+                ),
+            )
+            current = {item.rel_path for item in items}
+            ready: list[tuple[scanner.ScanItem, str]] = []
+            for item in items:
+                key = (source.id, item.rel_path)
+                previous = self._watch_seen.get(key)
+                if previous is None or previous[0] != item.size or previous[1] != item.mtime_ns:
+                    self._watch_seen[key] = (item.size, item.mtime_ns, mono)
+                    continue
+                if mono - previous[2] < settle:
+                    continue
+                try:
+                    target = self._target_rel(source, item.rel_path)
+                except scanner.PathError as exc:
+                    await self._set_source(source.id, last_error=str(exc))
+                    continue
+                if len(ready) < batch:
+                    ready.append((item, target))
+            for key in [key for key in self._watch_seen if key[0] == source.id and key[1] not in current]:
+                self._watch_seen.pop(key, None)
+            await self._set_source(source.id, last_scan_at=now(), last_error="")
+            if not ready:
+                continue
+            paths = await self._queue_watch_items(library, source, ready)
+            if paths:
+                log.info("library %s queued %s watch file(s)", library.id, len(paths))
+
+    async def _claim(self) -> int | None:
+        async with self.db.write() as session:
+            job = (
+                await session.execute(
+                    select(LibraryJob)
+                    .where(
+                        LibraryJob.status == LIB_JOB_QUEUED,
+                        or_(LibraryJob.next_run_at.is_(None), LibraryJob.next_run_at <= now()),
+                    )
+                    .order_by(LibraryJob.id)
+                    .limit(1)
+                )
+            ).scalars().first()
+            if job is None:
+                return None
+            job.status = LIB_JOB_SCANNING
+            job.started_at = now()
+            job.error = ""
+            job.finished_at = None
+            await session.flush()
+            return int(job.id)
+
+    async def _run(self, job_id: int) -> None:
+        async with self.db.read() as session:
+            job = await session.get(LibraryJob, job_id)
+            if job is None:
+                return
+            library = await session.get(Library, job.library_id)
+            if library is None:
+                raise RuntimeError("library no longer exists")
+            account = await session.get(Account, library.account_id)
+        if job.status in {LIB_JOB_PAUSED, LIB_JOB_CANCELLED}:
+            return
+        root = Path(job.root).expanduser().resolve()
+        configured = {path.resolve() for path in self.settings.library_roots}
+        if root not in configured:
+            raise RuntimeError(f"job root is not a configured library root: {root}")
+        runtime = library_runtime(self.runtimes, library.account_id)
+        if runtime is None or runtime.client is None or runtime.sender is None:
+            raise RetryLater("account is not connected")
+        if account is None or account.paused:
+            raise RetryLater("account is paused")
+        await self._set_job(job_id, status=LIB_JOB_RUNNING)
+        if job.kind == "upload":
+            await self._upload_job(job, library, root)
+        elif job.kind == "reindex":
+            await self._reindex_job(job, library, root)
+        elif job.kind == "import":
+            await self._import_job(job, library, root)
+        elif job.kind == "verify":
+            await self._verify_job(job, library, root)
+        else:
+            await self._cleanup_job(job, library)
+        if await self._job_state(job_id) in {LIB_JOB_PAUSED, LIB_JOB_CANCELLED}:
+            return
+        await self._finish_job(job_id)
+
+    async def _upload_job(self, job: LibraryJob, library: Library, root: Path) -> None:
+        options = dict(job.options_json or {})
+        if options.get("source") == "watch":
+            await self._watch_upload_job(job, library, root)
+            return
+        paths = [str(item) for item in (job.paths_json or [])]
+        items = await asyncio.to_thread(
+            lambda: list(
+                scanner.iter_media(root, paths, max_files=max(1, self.settings.library_max_scan_files))
+            )
+        )
+        await self._set_job(
+            job.id,
+            total=len(items),
+            bytes_total=sum(item.size for item in items),
+        )
+        file_ids = await self._upsert_files(job.id, library.id, items)
+        ephemeral = bool(options.get("ephemeral"))
+        await self._run_file_ids(job, library, root, file_ids, ephemeral=ephemeral)
+
+    async def _watch_upload_job(self, job: LibraryJob, library: Library, root: Path) -> None:
+        """Process rows the watcher already created; never rescan the source."""
+        async with self.db.read() as session:
+            rows = list(
+                (
+                    await session.execute(
+                        select(LibraryFile)
+                        .where(LibraryFile.job_id == job.id)
+                        .order_by(LibraryFile.id)
+                    )
+                ).scalars().all()
+            )
+        await self._set_job(
+            job.id,
+            total=len(rows),
+            bytes_total=sum(int(row.size) for row in rows),
+        )
+        await self._run_file_ids(
+            job,
+            library,
+            root,
+            [int(row.id) for row in rows],
+            ephemeral=True,
+        )
+
+    async def _run_file_ids(
+        self,
+        job: LibraryJob,
+        library: Library,
+        root: Path,
+        file_ids: list[int],
+        *,
+        ephemeral: bool,
+    ) -> None:
+        semaphore = asyncio.Semaphore(max(1, int(self.settings.library_upload_concurrency)))
+
+        async def one(file_id: int) -> None:
+            async with semaphore:
+                if await self._job_state(job.id) in {LIB_JOB_PAUSED, LIB_JOB_CANCELLED}:
+                    return
+                result = await self._process_file(
+                    file_id, job.id, library.id, root, ephemeral=ephemeral
+                )
+                await self._bump(job.id, result)
+
+        tasks = [asyncio.create_task(one(file_id)) for file_id in file_ids]
+        try:
+            await asyncio.gather(*tasks)
+        except BaseException:
+            # A RetryLater from one file must not leave the other uploads
+            # running after the job has already been put back in the queue.
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        if await self._job_state(job.id) not in {LIB_JOB_PAUSED, LIB_JOB_CANCELLED}:
+            await self._write_manifest(job.id, library.id, root)
+
+    async def _upsert_files(self, job_id: int, library_id: int, items: list[scanner.ScanItem]) -> list[int]:
+        ids: list[int] = []
+        for start in range(0, len(items), 500):
+            batch = items[start : start + 500]
+            async with self.db.write() as session:
+                for item in batch:
+                    row = (
+                        await session.execute(
+                            select(LibraryFile).where(
+                                LibraryFile.library_id == library_id,
+                                LibraryFile.rel_path == item.rel_path,
+                            )
+                        )
+                    ).scalars().first()
+                    if row is None:
+                        row = LibraryFile(
+                            library_id=library_id,
+                            job_id=job_id,
+                            rel_path=item.rel_path,
+                            name=Path(item.rel_path).name,
+                            ext=item.ext,
+                            media_kind=item.media_kind,
+                            size=item.size,
+                            mtime_ns=item.mtime_ns,
+                            status=LIB_FILE_PENDING,
+                            mime=uploader.library_file_mime(item.rel_path),
+                        )
+                        session.add(row)
+                        await session.flush()
+                    else:
+                        changed = row.size != item.size or row.mtime_ns != item.mtime_ns
+                        if changed:
+                            await session.execute(
+                                delete(LibraryPart).where(LibraryPart.file_id == row.id)
+                            )
+                            row.sha256 = ""
+                            row.part_count = 0
+                            row.message_ids = None
+                            row.parts_json = None
+                            row.verified_at = None
+                            row.uploaded_at = None
+                        if changed or row.status in {LIB_FILE_FAILED, LIB_FILE_SKIPPED}:
+                            row.status = LIB_FILE_PENDING
+                            row.error = ""
+                            row.attempts = 0
+                            row.next_attempt_at = None
+                        row.job_id = job_id
+                        row.size = item.size
+                        row.mtime_ns = item.mtime_ns
+                        row.media_kind = item.media_kind
+                        row.mime = uploader.library_file_mime(item.rel_path)
+                    ids.append(int(row.id))
+            await asyncio.sleep(0)
+        return ids
+
+    @staticmethod
+    def _is_complete_file(file_row: LibraryFile) -> bool:
+        """Return True when a done row already has all verified Telegram parts."""
+        if file_row.status != LIB_FILE_DONE:
+            return False
+        part_count = int(file_row.part_count or 0)
+        if part_count <= 0 or not file_row.message_ids:
+            return False
+        parts = file_row.parts_json or []
+        if len(parts) != part_count:
+            return False
+        return all(
+            isinstance(part, dict)
+            and bool(part.get("message_id"))
+            and part.get("status") == LIB_PART_VERIFIED
+            for part in parts
+        )
+
+    async def _process_file(
+        self, file_id: int, job_id: int, library_id: int, root: Path, *, ephemeral: bool = False
+    ) -> dict:
+        async with self.db.read() as session:
+            file_row = await session.get(LibraryFile, file_id)
+            library = await session.get(Library, library_id)
+            account = await session.get(Account, library.account_id) if library else None
+            source = (
+                await session.get(LibraryWatchSource, file_row.watch_source_id)
+                if file_row is not None and file_row.watch_source_id
+                else None
+            )
+        if file_row is None or library is None or account is None:
+            return {"status": "failed", "bytes": 0}
+        state = await self._job_state(job_id)
+        if state in {LIB_JOB_PAUSED, LIB_JOB_CANCELLED}:
+            return {"status": "paused", "bytes": 0}
+        if self._is_complete_file(file_row):
+            return {"status": "skipped", "bytes": 0}
+        runtime = library_runtime(self.runtimes, library.account_id)
+        if runtime is None or runtime.client is None or runtime.sender is None or account.paused:
+            raise RetryLater("account is not connected")
+        if source is not None:
+            if not file_row.source_path:
+                await self._fail_file(file_id, "watch source path is missing")
+                return {"status": "failed", "bytes": 0}
+            try:
+                source_root = Path(source.path).expanduser().resolve()
+                path = Path(file_row.source_path).expanduser().resolve()
+            except OSError as exc:
+                await self._fail_file(file_id, f"watch source path is invalid: {exc}")
+                return {"status": "failed", "bytes": 0}
+            if not uploader.ensure_under_root(source_root, path):
+                await self._fail_file(file_id, "path escapes the watch source")
+                return {"status": "failed", "bytes": 0}
+        else:
+            path = (root / file_row.rel_path).resolve()
+            if not uploader.ensure_under_root(root, path):
+                await self._fail_file(file_id, "path escapes the library root")
+                return {"status": "failed", "bytes": 0}
+        try:
+            stat = path.stat()
+        except OSError as exc:
+            await self._fail_file(file_id, f"local file is gone: {exc}")
+            return {"status": "failed", "bytes": 0}
+        if (
+            file_row.status == LIB_FILE_DONE
+            and file_row.size == stat.st_size
+            and file_row.mtime_ns == stat.st_mtime_ns
+        ):
+            return {"status": "skipped", "bytes": 0}
+
+        await self._set_file(
+            file_id,
+            status=LIB_FILE_HASHING,
+            size=int(stat.st_size),
+            mtime_ns=int(stat.st_mtime_ns),
+            error="",
+        )
+        sha = ""
+        limit = int(self.settings.library_hash_max_bytes or 0)
+        if file_row.sha256 and file_row.size == stat.st_size and file_row.mtime_ns == stat.st_mtime_ns:
+            sha = file_row.sha256
+        elif limit <= 0 or stat.st_size <= limit:
+            sha = await uploader.sha256_file(str(path))
+        token = sha or hashlib.sha256(
+            f"{library.id}:{file_row.rel_path}:{stat.st_size}".encode("utf-8")
+        ).hexdigest()
+
+        part_bytes = uploader.choose_part_bytes(
+            int(library.part_bytes or 0),
+            premium=bool(account.is_premium),
+            max_upload_bytes=int(account.max_upload_bytes),
+        )
+        count = uploader.part_count(stat.st_size, part_bytes)
+        # A whole MP4/MOV can be rendered by Telegram's video player without
+        # transcoding. Split parts are byte ranges, and images must keep their
+        # exact bytes, so both stay documents.
+        video_meta = None
+        if uploader.can_send_as_video(file_row.media_kind, count, file_row.ext):
+            video_meta = await asyncio.to_thread(uploader.probe_video, str(path))
+        await self._ensure_parts(file_id, stat.st_size, part_bytes, count)
+        await self._set_file(
+            file_id,
+            status=LIB_FILE_UPLOADING,
+            sha256=sha,
+            part_count=count,
+            attempts=int(file_row.attempts or 0) + 1,
+        )
+        try:
+            peer = await self._peer(runtime, library)
+            sent_messages: dict[int, types.Message] = {}
+            for idx in range(count):
+                if await self._job_state(job_id) in {LIB_JOB_PAUSED, LIB_JOB_CANCELLED}:
+                    return {"status": "paused", "bytes": 0}
+                part = await self._part(file_id, idx)
+                if part is None:
+                    raise RuntimeError(f"part {idx} disappeared")
+                if part.message_id and part.status in {LIB_PART_SENT, LIB_PART_VERIFIED}:
+                    continue
+                if part.status == LIB_PART_UPLOADING and not part.message_id:
+                    if await self._claim_part(runtime, peer, part, token, count):
+                        continue
+                offset = idx * part_bytes
+                length = min(part_bytes, stat.st_size - offset)
+                handle = None
+                message = None
+                for attempt in range(PART_ATTEMPTS):
+                    try:
+                        await self._pace()
+                        part_name = uploader.part_name(file_row.name, idx, count)
+                        # A single-part video needs no .part001 suffix; its own
+                        # filename is what the Telegram player displays.
+                        send_name = file_row.name if video_meta else part_name
+                        handle = await runtime.sender.upload_library_range(
+                            str(path),
+                            offset,
+                            length,
+                            name=part_name,
+                        )
+                        await self._pace()
+                        message = await runtime.sender.send_library_document(
+                            peer,
+                            handle,
+                            name=send_name,
+                            caption=uploader.part_caption(
+                                file_row.rel_path, idx, count, length, token
+                            ),
+                            mime=uploader.video_mime(file_row.ext)
+                            if video_meta
+                            else "application/octet-stream",
+                            playable=bool(video_meta),
+                            duration=video_meta.duration if video_meta else 0,
+                            width=video_meta.width if video_meta else 0,
+                            height=video_meta.height if video_meta else 0,
+                        )
+                        break
+                    except errors.FloodError as exc:
+                        wait = int(getattr(exc, "seconds", 0) or 5)
+                        log.info(
+                            "library %s part %s/%s flood wait %ss",
+                            library.id,
+                            idx + 1,
+                            count,
+                            wait,
+                        )
+                        await asyncio.sleep(min(300, wait + 1))
+                    except (errors.RPCError, ConnectionError, TimeoutError, OSError) as exc:
+                        if attempt + 1 >= PART_ATTEMPTS:
+                            raise
+                        await asyncio.sleep(min(30, 2 ** (attempt + 1)))
+                        log.info("library part retry (%s)", exc)
+                if message is None:
+                    raise RuntimeError(f"part {idx} was not stored")
+                await self._save_part(part.id, int(message.id), LIB_PART_SENT)
+                await self._sync_parts(file_id)
+                sent_messages[int(message.id)] = message
+            await self._traffic(library.id, up=int(stat.st_size))
+            await self._verify_file(
+                file_row, library, path, job_id, known_messages=sent_messages
+            )
+            await self._set_file(
+                file_id,
+                status=LIB_FILE_DONE,
+                uploaded_at=now(),
+                verified_at=now(),
+                next_attempt_at=None,
+            )
+            await self._sync_parts(file_id)
+            await self._set_library(library.id, last_upload_at=now())
+            removed = False
+            if ephemeral:
+                if source is not None:
+                    if source.delete_after_upload:
+                        await self._delete_watch_source(file_row, source)
+                        removed = True
+                else:
+                    await self._remove_source(
+                        root,
+                        file_row.rel_path,
+                        keep=Path(library.watch_dir) if library.watch_dir else None,
+                    )
+                    removed = True
+            log.info(
+                "library %s stored %s (%s, %d parts%s)",
+                library.id,
+                file_row.rel_path,
+                human_bytes(stat.st_size),
+                count,
+                ", source removed" if removed else "",
+            )
+            return {"status": "done", "bytes": int(stat.st_size)}
+        except RetryLater:
+            raise
+        except Exception as exc:
+            log.warning("library file %s failed: %s", file_row.rel_path, exc)
+            await self._fail_file(file_id, str(exc))
+            return {"status": "failed", "bytes": 0}
+
+    async def _remove_source(
+        self, root: Path, rel_path: str, *, keep: Path | None = None
+    ) -> None:
+        """Delete a WebDAV-uploaded source after Telegram verification.
+
+        Only the WebDAV/OpenList path sets `ephemeral`; importing an existing
+        server folder leaves the operator's files alone.
+        """
+        try:
+            path = (root / rel_path).resolve()
+        except OSError:
+            return
+        if not uploader.ensure_under_root(root, path):
+            return
+        try:
+            await asyncio.to_thread(path.unlink)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            log.warning("library %s could not remove source %s: %s", root, rel_path, exc)
+            return
+        # Remove empty parent directories, but never the library root itself or
+        # the configured watch folder: the inbox must survive to receive more files.
+        try:
+            keep_dir = keep.resolve() if keep is not None else None
+        except OSError:
+            keep_dir = keep
+        parent = path.parent
+        while parent != root and parent.is_relative_to(root):
+            if keep_dir is not None and parent == keep_dir:
+                break
+            try:
+                await asyncio.to_thread(parent.rmdir)
+            except OSError:
+                break
+            parent = parent.parent
+
+    async def _ensure_parts(self, file_id: int, size: int, part_bytes: int, count: int) -> None:
+        async with self.db.write() as session:
+            rows = list(
+                (
+                    await session.execute(
+                        select(LibraryPart).where(LibraryPart.file_id == file_id).order_by(LibraryPart.idx)
+                    )
+                ).scalars().all()
+            )
+            layout_ok = len(rows) == count and all(
+                row.idx == index
+                and int(row.offset) == index * part_bytes
+                and int(row.length) == min(part_bytes, size - index * part_bytes)
+                for index, row in enumerate(rows)
+            )
+            if not layout_ok:
+                await session.execute(delete(LibraryPart).where(LibraryPart.file_id == file_id))
+                for index in range(count):
+                    offset = index * part_bytes
+                    session.add(
+                        LibraryPart(
+                            file_id=file_id,
+                            idx=index,
+                            offset=offset,
+                            length=min(part_bytes, size - offset),
+                            status=LIB_PART_PENDING,
+                        )
+                    )
+            file_row = await session.get(LibraryFile, file_id)
+            if file_row is not None:
+                file_row.part_count = count
+
+    async def _part(self, file_id: int, idx: int) -> LibraryPart | None:
+        async with self.db.read() as session:
+            return (
+                await session.execute(
+                    select(LibraryPart).where(
+                        LibraryPart.file_id == file_id, LibraryPart.idx == idx
+                    )
+                )
+            ).scalars().first()
+
+    async def _save_part(self, part_id: int, message_id: int, status: str) -> None:
+        async with self.db.write() as session:
+            part = await session.get(LibraryPart, part_id)
+            if part is not None:
+                part.message_id = int(message_id)
+                part.status = status
+                part.error = ""
+
+    async def _sync_parts(self, file_id: int) -> None:
+        async with self.db.write() as session:
+            parts = list(
+                (
+                    await session.execute(
+                        select(LibraryPart).where(LibraryPart.file_id == file_id).order_by(LibraryPart.idx)
+                    )
+                ).scalars().all()
+            )
+            file_row = await session.get(LibraryFile, file_id)
+            if file_row is None:
+                return
+            stored = [part for part in parts if part.message_id]
+            file_row.parts_json = [
+                {
+                    "idx": part.idx,
+                    "offset": int(part.offset),
+                    "length": int(part.length),
+                    "message_id": int(part.message_id),
+                    "status": part.status,
+                }
+                for part in stored
+            ]
+            file_row.message_ids = [int(part.message_id) for part in stored]
+            file_row.part_count = len(parts)
+
+    async def _claim_part(self, runtime, peer, part: LibraryPart, token: str, count: int) -> bool:
+        """Adopt a part whose send succeeded before the process died."""
+        search = f"#tgcopy k={token[:16]} p={part.idx + 1}/{count}"
+        try:
+            messages = await runtime.client.get_messages(peer, search=search, limit=20)
+        except Exception:
+            return False
+        for message in messages or []:
+            if getattr(message, "document", None) is not None:
+                await self._save_part(part.id, int(message.id), LIB_PART_SENT)
+                await self._sync_parts(part.file_id)
+                log.info("library adopted part %s/%s as message %s", part.idx + 1, count, message.id)
+                return True
+        return False
+
+    async def _traffic(self, library_id: int, *, down: int = 0, up: int = 0) -> None:
+        if down <= 0 and up <= 0:
+            return
+        bucket = now().replace(minute=0, second=0, microsecond=0)
+        down = max(0, int(down))
+        up = max(0, int(up))
+        stamp = now()
+        async with self.db.write() as session:
+            await session.execute(
+                sqlite_insert(LibraryTraffic)
+                .values(
+                    library_id=library_id,
+                    bucket=bucket,
+                    down_bytes=down,
+                    up_bytes=up,
+                    created_at=stamp,
+                    updated_at=stamp,
+                )
+                .on_conflict_do_update(
+                    index_elements=["library_id", "bucket"],
+                    set_={
+                        "down_bytes": LibraryTraffic.down_bytes + down,
+                        "up_bytes": LibraryTraffic.up_bytes + up,
+                        "updated_at": stamp,
+                    },
+                )
+            )
+
+    async def _verify_file(
+        self,
+        file_row: LibraryFile,
+        library: Library,
+        path: Path,
+        job_id: int,
+        *,
+        known_messages: dict[int, types.Message] | None = None,
+    ) -> None:
+        async with self.db.read() as session:
+            job = await session.get(LibraryJob, job_id)
+            parts = list(
+                (
+                    await session.execute(
+                        select(LibraryPart)
+                        .where(LibraryPart.file_id == file_row.id)
+                        .order_by(LibraryPart.idx)
+                    )
+                ).scalars().all()
+            )
+        if not parts or any(not part.message_id for part in parts):
+            raise RuntimeError("not every part has a Telegram message")
+        # The caller loaded this row before the last part was saved; keep the
+        # in-memory view in sync so stream.hash_range does not use a stale
+        # one-part parts_json for the tail sample.
+        file_row.parts_json = [
+            {
+                "idx": int(part.idx),
+                "offset": int(part.offset),
+                "length": int(part.length),
+                "message_id": int(part.message_id or 0),
+                "status": part.status,
+            }
+            for part in parts
+        ]
+        file_row.part_count = len(parts)
+        file_row.message_ids = [int(part.message_id or 0) for part in parts]
+        total = sum(int(part.length) for part in parts)
+        if total != int(file_row.size):
+            raise RuntimeError(f"part sizes add up to {total}, expected {file_row.size}")
+        runtime = library_runtime(self.runtimes, library.account_id)
+        if runtime is None:
+            raise RetryLater("account is not connected")
+        log.info("library %s verify %s (%d part(s))", library.id, file_row.rel_path, len(parts))
+        known_messages = known_messages or {}
+        for part in parts:
+            message = known_messages.get(int(part.message_id))
+            if message is None:
+                try:
+                    async with asyncio.timeout(VERIFY_TIMEOUT):
+                        message = await self.streamer.messages.get(
+                            runtime, library, int(part.message_id)
+                        )
+                except TimeoutError as exc:
+                    raise RuntimeError(f"part {part.idx} metadata timed out") from exc
+            document = getattr(message, "document", None)
+            remote_size = getattr(document, "size", None) if document is not None else None
+            if remote_size is None or int(remote_size) != int(part.length):
+                raise RuntimeError(f"part {part.idx} document size does not match")
+        options = (job.options_json if job is not None else None) or {}
+        mode = str(options.get("verify_mode") or library.verify_mode or "sample")
+        down_bytes = 0
+        if mode == "full":
+            for part in parts:
+                local = await uploader.sha256_range(str(path), int(part.offset), int(part.length))
+                timeout = max(
+                    VERIFY_TIMEOUT, int(part.length) / VERIFY_MIN_RATE + 60
+                )
+                try:
+                    async with asyncio.timeout(timeout):
+                        remote = await self.streamer.hash_range(
+                            library, file_row, int(part.offset), int(part.length)
+                        )
+                except TimeoutError as exc:
+                    raise RuntimeError(
+                        f"part {part.idx} hash timed out after {int(timeout)}s"
+                    ) from exc
+                if local != remote:
+                    raise RuntimeError(f"part {part.idx} hash mismatch")
+                down_bytes += int(part.length)
+        elif mode != "size":
+            points: list[tuple[int, int]] = [(0, min(SAMPLE_BYTES, int(file_row.size)))]
+            if file_row.size > SAMPLE_BYTES:
+                middle = max(0, int(file_row.size) // 2 - SAMPLE_BYTES // 2)
+                points.append((middle, min(SAMPLE_BYTES, int(file_row.size) - middle)))
+            if file_row.size > 2 * SAMPLE_BYTES:
+                last = max(0, int(file_row.size) - SAMPLE_BYTES)
+                points.append((last, int(file_row.size) - last))
+            for offset, length in points:
+                local = await uploader.sha256_range(str(path), offset, length)
+                try:
+                    async with asyncio.timeout(VERIFY_TIMEOUT):
+                        remote = await self.streamer.hash_range(library, file_row, offset, length)
+                except TimeoutError as exc:
+                    raise RuntimeError(f"sample at {offset} timed out") from exc
+                if local != remote:
+                    raise RuntimeError(f"sample at {offset} does not match")
+                down_bytes += length
+        if down_bytes:
+            await self._traffic(library.id, down=down_bytes)
+        async with self.db.write() as session:
+            for part in parts:
+                row = await session.get(LibraryPart, part.id)
+                if row is not None:
+                    row.status = LIB_PART_VERIFIED
+
+    async def _import_job(self, job: LibraryJob, library: Library, root: Path) -> None:
+        """Rebuild DB rows from a channel's manifests or part captions."""
+        options = dict(job.options_json or {})
+        mode = str(options.get("mode") or "auto")
+        if mode not in {"auto", "manifest", "scan"}:
+            raise RuntimeError(f"unsupported import mode: {mode}")
+        runtime = library_runtime(self.runtimes, library.account_id)
+        if runtime is None or runtime.client is None:
+            raise RetryLater("account is not connected")
+        peer = await self._peer(runtime, library)
+        await self._set_job(
+            job.id, total=0, bytes_total=0, done=0, failed=0, skipped=0, error=""
+        )
+
+        parsed = importer.ParsedImport()
+        used_scan = mode == "scan"
+        if mode in {"auto", "manifest"}:
+            try:
+                parsed = await self._read_manifests(runtime, peer, job)
+            except Exception as exc:
+                if mode == "manifest":
+                    raise
+                log.warning("library import manifest scan failed, falling back: %s", exc)
+                parsed = importer.ParsedImport()
+            if not parsed.files and mode == "manifest":
+                detail = parsed.errors[0] if parsed.errors else "no manifest found"
+                raise RuntimeError(f"manifest import failed: {detail}")
+
+        if not parsed.files and mode in {"auto", "scan"}:
+            used_scan = True
+            parsed = await self._scan_captions(runtime, peer, job)
+
+        files = importer.merge_files(parsed.files)
+        errors = list(parsed.errors)
+        if not files and not errors:
+            raise RuntimeError("未找到可导入的 manifest 或 #tgcopy 分片消息")
+
+        await self._set_job(
+            job.id,
+            total=len(files) + len(errors),
+            bytes_total=sum(file.size for file in files),
+        )
+        for message in errors:
+            log.info("library import skipped invalid entry: %s", message)
+            await self._bump(job.id, {"status": "failed", "bytes": 0})
+
+        verify_parts = not used_scan
+        for file in files:
+            error = ""
+            if verify_parts:
+                error = await self._check_import_parts(runtime.client, peer, file)
+            async with self.db.write() as session:
+                outcome = await importer.replace_file_index(
+                    session,
+                    library_id=library.id,
+                    job_id=job.id,
+                    file=file,
+                    error=error,
+                )
+            await self._bump(
+                job.id,
+                {
+                    "status": outcome,
+                    "bytes": file.size if outcome == "done" else 0,
+                },
+            )
+
+    async def _read_manifests(self, runtime, peer, job: LibraryJob) -> importer.ParsedImport:
+        """Download every manifest message; the newest record for a path wins."""
+        limit = max(1, int(self.settings.library_import_max_manifests or 1))
+        max_bytes = max(1, int(self.settings.library_import_manifest_max_bytes or 1))
+        files: list[importer.ImportFile] = []
+        errors: list[str] = []
+        found = 0
+        async for message in runtime.client.iter_messages(
+            peer, search="tgcopy manifest", limit=limit
+        ):
+            document = getattr(message, "document", None)
+            if document is None:
+                continue
+            found += 1
+            if int(getattr(document, "size", 0) or 0) > max_bytes:
+                errors.append(f"manifest message {message.id}: too large")
+                continue
+            try:
+                payload = await runtime.client.download_media(message, bytes)
+                if not isinstance(payload, (bytes, bytearray)):
+                    raise ValueError("manifest download returned no bytes")
+                parsed = importer.parse_manifest(
+                    bytes(payload),
+                    source_id=int(message.id),
+                    max_files=max(1, int(self.settings.library_import_max_messages or 1)),
+                )
+            except Exception as exc:
+                errors.append(f"manifest message {message.id}: {exc}")
+                continue
+            files.extend(parsed.files)
+            errors.extend(parsed.errors)
+        if not found:
+            return importer.ParsedImport(errors=["no manifest messages found"])
+        return importer.ParsedImport(files=files, errors=errors)
+
+    async def _scan_captions(self, runtime, peer, job: LibraryJob) -> importer.ParsedImport:
+        """Fallback for channels that predate manifests but have #tgcopy captions."""
+        limit = max(1, int(self.settings.library_import_max_messages or 1))
+        collector = importer.CaptionCollector(max_files=limit)
+        async for message in runtime.client.iter_messages(peer, limit=limit):
+            document = getattr(message, "document", None)
+            collector.add(
+                int(getattr(message, "id", 0) or 0),
+                getattr(message, "caption", None),
+                int(getattr(document, "size", 0) or 0) if document is not None else None,
+            )
+        return collector.finish()
+
+    async def _check_import_parts(self, client, peer, file: importer.ImportFile) -> str:
+        """Verify that every referenced document still exists with the right size."""
+        ids = [part.message_id for part in file.parts]
+        found: dict[int, object] = {}
+        for start in range(0, len(ids), 100):
+            chunk = ids[start : start + 100]
+            messages = await client.get_messages(peer, ids=chunk)
+            if messages is None:
+                continue
+            if not isinstance(messages, (list, tuple)):
+                messages = [messages]
+            for message in messages:
+                if message is not None:
+                    found[int(getattr(message, "id", 0) or 0)] = message
+        for part in file.parts:
+            message = found.get(part.message_id)
+            document = getattr(message, "document", None) if message is not None else None
+            if document is None:
+                return f"missing part message {part.message_id}"
+            if int(getattr(document, "size", 0) or 0) != part.length:
+                return f"part {part.idx} has the wrong document size"
+        return ""
+
+    async def _reindex_job(self, job: LibraryJob, library: Library, root: Path) -> None:
+        paths = [str(item) for item in (job.paths_json or [])]
+        items = await asyncio.to_thread(
+            lambda: list(
+                scanner.iter_media(root, paths, max_files=max(1, self.settings.library_max_scan_files))
+            )
+        )
+        await self._set_job(job.id, total=len(items), bytes_total=sum(item.size for item in items))
+        ids = await self._upsert_files(job.id, library.id, items)
+        for file_id in ids:
+            async with self.db.read() as session:
+                row = await session.get(LibraryFile, file_id)
+            if row is None:
+                continue
+            await self._bump(job.id, {"status": "skipped" if row.status == LIB_FILE_DONE else "done", "bytes": 0})
+
+    async def _verify_job(self, job: LibraryJob, library: Library, root: Path) -> None:
+        paths = [str(item) for item in (job.paths_json or [])]
+        async with self.db.read() as session:
+            statement = select(LibraryFile).where(LibraryFile.library_id == library.id)
+            if paths:
+                statement = statement.where(LibraryFile.rel_path.in_(paths))
+            rows = list((await session.execute(statement)).scalars().all())
+        await self._set_job(job.id, total=len(rows))
+        for row in rows:
+            path = (root / row.rel_path).resolve()
+            if not uploader.ensure_under_root(root, path):
+                await self._fail_file(row.id, "path escapes the library root")
+                await self._bump(job.id, {"status": "failed", "bytes": 0})
+                continue
+            await self._set_file(row.id, status=LIB_FILE_VERIFYING)
+            try:
+                await self._verify_file(row, library, path, job.id)
+                await self._set_file(
+                    row.id, status=LIB_FILE_DONE, verified_at=now(), error=""
+                )
+                await self._bump(job.id, {"status": "done", "bytes": 0})
+            except Exception as exc:
+                await self._fail_file(row.id, str(exc))
+                await self._bump(job.id, {"status": "failed", "bytes": 0})
+
+    async def _cleanup_job(self, job: LibraryJob, library: Library) -> None:
+        # Removing a row never deletes the Telegram messages: the channel is the
+        # last-resort recovery path, and an accidental cleanup must be reversible.
+        await self._set_job(job.id, done=0, failed=0, skipped=0)
+
+    async def _write_manifest(self, job_id: int, library_id: int, root: Path) -> None:
+        async with self.db.read() as session:
+            library = await session.get(Library, library_id)
+            if library is None:
+                return
+            rows = list(
+                (
+                    await session.execute(
+                        select(LibraryFile)
+                        .where(LibraryFile.job_id == job_id, LibraryFile.status == LIB_FILE_DONE)
+                        .order_by(LibraryFile.rel_path)
+                    )
+                ).scalars().all()
+            )
+            parts = list(
+                (
+                    await session.execute(
+                        select(LibraryPart)
+                        .where(LibraryPart.file_id.in_([row.id for row in rows]))
+                        .order_by(LibraryPart.file_id, LibraryPart.idx)
+                    )
+                ).scalars().all()
+            ) if rows else []
+        by_file: dict[int, list[dict]] = {}
+        for part in parts:
+            by_file.setdefault(int(part.file_id), []).append(
+                {
+                    "idx": part.idx,
+                    "offset": int(part.offset),
+                    "length": int(part.length),
+                    "message_id": part.message_id,
+                    "status": part.status,
+                }
+            )
+        payload = {
+            "format": "tgcopy-library-manifest/1",
+            "library_id": library_id,
+            "library_name": getattr(library, "name", ""),
+            "job_id": job_id,
+            "root": str(root),
+            "created_at": utc_iso(now()),
+            "files": [
+                {
+                    "rel_path": row.rel_path,
+                    "size": int(row.size),
+                    "sha256": row.sha256,
+                    "mime": row.mime,
+                    "part_count": int(row.part_count),
+                    "parts": by_file.get(int(row.id), []),
+                }
+                for row in rows
+            ],
+        }
+        path = self.settings.library_manifest_dir / f"tgcopy-manifest-{library_id}-{job_id}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        text = json.dumps(payload, ensure_ascii=False, indent=2)
+        await asyncio.to_thread(path.write_text, text, encoding="utf-8")
+        runtime = library_runtime(self.runtimes, int(getattr(library, "account_id", 0)))
+        if runtime is None or runtime.sender is None:
+            return
+        try:
+            peer = await self._peer(runtime, library)
+            message = await runtime.sender.send_library_document(
+                peer,
+                str(path),
+                name=path.name,
+                caption=f"tgcopy manifest {library.name} job {job_id}",
+                mime="application/json",
+            )
+            await self._set_job(job_id, manifest_message_id=int(message.id))
+        except Exception as exc:
+            log.warning("manifest %s was written but not sent: %s", path, exc)
+
+    async def _peer(self, runtime, library: Library) -> types.InputPeerChannel:
+        if not library.channel_access_hash:
+            entity = await runtime.client.get_entity(types.PeerChannel(int(library.channel_id)))
+            library.channel_access_hash = int(getattr(entity, "access_hash", 0) or 0)
+            async with self.db.write() as session:
+                row = await session.get(Library, library.id)
+                if row is not None:
+                    row.channel_access_hash = library.channel_access_hash
+        return types.InputPeerChannel(int(library.channel_id), int(library.channel_access_hash or 0))
+
+    async def _pace(self) -> None:
+        interval = max(0.0, float(self.settings.library_send_interval or 0))
+        wait = interval - (time.monotonic() - self._last_send)
+        if wait > 0:
+            await asyncio.sleep(wait)
+        self._last_send = time.monotonic()
+
+    async def _job_state(self, job_id: int) -> str:
+        async with self.db.read() as session:
+            job = await session.get(LibraryJob, job_id)
+            return job.status if job is not None else LIB_JOB_CANCELLED
+
+    async def _set_job(self, job_id: int, **fields) -> None:
+        async with self.db.write() as session:
+            await session.execute(update(LibraryJob).where(LibraryJob.id == job_id).values(**fields))
+
+    async def _set_library(self, library_id: int, **fields) -> None:
+        async with self.db.write() as session:
+            await session.execute(update(Library).where(Library.id == library_id).values(**fields))
+
+    async def _set_file(self, file_id: int, **fields) -> None:
+        async with self.db.write() as session:
+            await session.execute(update(LibraryFile).where(LibraryFile.id == file_id).values(**fields))
+
+    async def _fail_file(self, file_id: int, error: str) -> None:
+        async with self.db.write() as session:
+            row = await session.get(LibraryFile, file_id)
+            if row is None:
+                return
+            row.status = LIB_FILE_FAILED
+            row.error = str(error)[:2000]
+            row.attempts = int(row.attempts or 0) + 1
+            row.next_attempt_at = now() + timedelta(seconds=min(1800, 30 * (2 ** min(6, row.attempts))))
+
+    async def _bump(self, job_id: int, result: dict) -> None:
+        status = result.get("status")
+        size = int(result.get("bytes") or 0)
+        values: dict = {}
+        if status == "done":
+            values["done"] = LibraryJob.done + 1
+            values["bytes_done"] = LibraryJob.bytes_done + size
+        elif status == "skipped":
+            values["skipped"] = LibraryJob.skipped + 1
+        elif status == "failed":
+            values["failed"] = LibraryJob.failed + 1
+        if not values:
+            return
+        async with self.db.write() as session:
+            await session.execute(update(LibraryJob).where(LibraryJob.id == job_id).values(**values))
+
+    async def _finish_job(self, job_id: int) -> None:
+        async with self.db.read() as session:
+            job = await session.get(LibraryJob, job_id)
+            if job is None:
+                return
+            counts = dict(
+                (
+                    await session.execute(
+                        select(LibraryFile.status, func.count())
+                        .where(LibraryFile.job_id == job_id)
+                        .group_by(LibraryFile.status)
+                    )
+                ).all()
+            )
+        values = {
+            "status": LIB_JOB_DONE,
+            "finished_at": now(),
+            "next_run_at": None,
+        }
+        # A verify job touches files owned by earlier upload jobs, so counting by
+        # job_id would always come back empty. Keep the counters that _bump wrote.
+        if job.kind not in {"verify", "import"}:
+            values.update(
+                done=int(counts.get(LIB_FILE_DONE, 0)),
+                skipped=int(counts.get(LIB_FILE_SKIPPED, 0)),
+                failed=int(counts.get(LIB_FILE_FAILED, 0)),
+            )
+        async with self.db.write() as session:
+            await session.execute(
+                update(LibraryJob).where(LibraryJob.id == job_id).values(**values)
+            )
+
+    async def _fail_job(self, job_id: int, exc: BaseException) -> None:
+        async with self.db.write() as session:
+            job = await session.get(LibraryJob, job_id)
+            if job is None:
+                return
+            job.status = LIB_JOB_FAILED
+            job.error = str(exc)[:2000]
+            job.finished_at = now()
+
+    async def _retry(self, job_id: int, message: str) -> None:
+        async with self.db.write() as session:
+            job = await session.get(LibraryJob, job_id)
+            if job is None:
+                return
+            job.status = LIB_JOB_QUEUED
+            job.error = str(message)[:2000]
+            job.next_run_at = now() + timedelta(seconds=60)
