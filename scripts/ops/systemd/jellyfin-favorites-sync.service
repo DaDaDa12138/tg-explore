@@ -1,0 +1,23 @@
+[Unit]
+Description=Mirror Jellyfin favorites into a tg-copy watch-source inbox
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=amane
+Group=amane
+WorkingDirectory=/opt/jellyfin-favorites
+EnvironmentFile=/opt/jellyfin-favorites/sync.env
+ExecStart=/usr/bin/python3 /opt/jellyfin-favorites/jellyfin_favorites_sync.py
+Restart=always
+RestartSec=60
+TimeoutStopSec=30
+Nice=10
+IOSchedulingClass=idle
+UMask=0002
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

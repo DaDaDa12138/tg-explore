@@ -110,7 +110,7 @@ docker compose logs -f     # 观察启动日志
 | `LIBRARY_CACHE_MIN_FREE_BYTES` | `8589934592`（8 GiB） | 读缓存保留的最低可用空间；低于该值时 `ChunkCache` 主动删除最旧分块，给上传/刮削让路 |
 | `LIBRARY_CACHE_CHUNK` | `4194304`（4 MiB） | WebDAV 读取与缓存块大小 |
 | `LIBRARY_UPLOAD_CONCURRENCY` | `1` | 同时上传的文件数；单文件内部仍按账号 `upload_streams` 并发 |
-| `LIBRARY_STREAM_CONCURRENCY` | `2` | 同时进行的 WebDAV 读流数 |
+| `LIBRARY_STREAM_CONCURRENCY` | `8` | 同时进行的 WebDAV 读流数；槽位在整个响应体期间占用，取 2 时两条长命读流就会让其余请求「头已发、体不来」 |
 | `LIBRARY_SEND_INTERVAL` | `3` | 同一媒体库相邻分片的最小间隔（秒），给转发投递让路 |
 | `LIBRARY_MAX_SCAN_FILES` | `20000` | 单次扫描的文件上限 |
 | `LIBRARY_HASH_MAX_BYTES` | `0` | 超过该字节数跳过上传前 SHA-256；`0` 不限制 |

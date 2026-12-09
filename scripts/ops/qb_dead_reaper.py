@@ -7,6 +7,8 @@ is tight.  This reaper therefore measures *no progress*, not total age:
 
 * one hour with no progress and no seeds is treated as dead;
 * six hours with no progress even with seeds is treated as dead;
+* an active download below 50 KiB/s averaged over 30 minutes, with less than
+  50% progress, is treated as slow and deleted after a 15 minute grace period;
 * completed, queued, checking and (by default) user-stopped torrents are left
   alone;
 * nothing is deleted while the capacity guard has qBittorrent paused.
@@ -41,6 +43,55 @@ GUARD_STATUS = Path(
 STALL_SECONDS = float(os.environ.get("QB_REAPER_STALL_SECONDS", "3600"))
 HARD_STALL_SECONDS = float(os.environ.get("QB_REAPER_HARD_STALL_SECONDS", "21600"))
 MIN_PROGRESS_BYTES = int(os.environ.get("QB_REAPER_MIN_PROGRESS_BYTES", "1048576"))
+# num_complete == 0 means nobody in the swarm holds the whole file, so waiting
+# cannot finish it.  A short grace lets DHT/tracker counts settle, then the
+# single download slot is handed to a torrent that can actually complete.
+SEEDLESS_GRACE_SECONDS = float(
+    os.environ.get("QB_REAPER_SEEDLESS_GRACE_SECONDS", "1800")
+)
+# Slow-download policy.  This uses average bytes gained over a window, not the
+# instantaneous qB speed, so a task that briefly reports 0 B/s is not killed.
+SLOW_SPEED_BYTES = int(os.environ.get("QB_REAPER_SLOW_SPEED_BYTES", "51200"))
+SLOW_SECONDS = float(os.environ.get("QB_REAPER_SLOW_SECONDS", "1800"))
+SLOW_GRACE_SECONDS = float(os.environ.get("QB_REAPER_SLOW_GRACE_SECONDS", "900"))
+SLOW_MAX_PROGRESS = float(os.environ.get("QB_REAPER_SLOW_MAX_PROGRESS", "0.5"))
+# Never throw away a nearly finished file just because the last few peers
+# disappeared.  The remaining bytes are cheap to keep and expensive to redownload.
+KEEP_PROGRESS = float(os.environ.get("QB_REAPER_KEEP_PROGRESS", "0.90"))
+# A magnet whose metadata never arrives has size 0 and can never download, yet
+# it keeps a queue slot.  Give the metadata fetch a hard window; forty dead
+# magnets once filled the whole queue and blocked every real download.
+# Only a magnet that is actually fetching (metaDL) is judged on this window:
+# qB never fetches metadata for a torrent that is still queued, so silence in
+# queuedDL proves nothing.  Queued entries get a much longer queue TTL instead.
+NO_METADATA_SECONDS = float(os.environ.get("QB_REAPER_NO_METADATA_SECONDS", "21600"))
+QUEUE_TTL_SECONDS = float(os.environ.get("QB_REAPER_QUEUE_TTL_SECONDS", "2592000"))
+# A swarm that lost its seeds decays into a crowd of leechers parked at the same
+# percentage: nobody ahead of us holds the missing pieces, so the speed falls to
+# zero and never recovers.  Waiting the full hard-stall window only keeps the
+# single download slot busy, so park the torrent as soon as the frontier is
+# visible and let the next one try.
+FRONTIER_MARGIN = float(os.environ.get("QB_REAPER_FRONTIER_MARGIN", "0.01"))
+FRONTIER_SECONDS = float(os.environ.get("QB_REAPER_FRONTIER_SECONDS", "900"))
+# Rotation: with one download slot, a torrent crawling at 10 KiB/s holds the
+# whole queue hostage for days.  When a torrent stays under ROTATE_SPEED_BYTES
+# for ROTATE_SECONDS while other torrents wait for the slot, it is parked
+# (partial files kept) so the slot moves on; cold retry brings it back later.
+ROTATE_SPEED_BYTES = int(os.environ.get("QB_REAPER_ROTATE_SPEED_BYTES", "262144"))
+ROTATE_SECONDS = float(os.environ.get("QB_REAPER_ROTATE_SECONDS", "1800"))
+ROTATE_MAX_PROGRESS = float(
+    os.environ.get("QB_REAPER_ROTATE_MAX_PROGRESS", "0.98")
+)
+# Deleting a half-downloaded torrent throws away every byte already paid for.
+# Park it stopped (cold) instead, retry later, and only delete the files after
+# the attempt budget or the age budget is exhausted.
+COLD_ATTEMPTS = int(os.environ.get("QB_REAPER_COLD_ATTEMPTS", "3"))
+COLD_RETRY_SECONDS = float(os.environ.get("QB_REAPER_COLD_RETRY_SECONDS", "43200"))
+COLD_MAX_BYTES = int(os.environ.get("QB_REAPER_COLD_MAX_BYTES", "21474836480"))
+COLD_MAX_AGE_SECONDS = float(
+    os.environ.get("QB_REAPER_COLD_MAX_AGE_SECONDS", "604800")
+)
+COLD_PATH = Path(os.environ.get("QB_REAPER_COLD", "/opt/qbittorrent/cold.json"))
 DRY_RUN = os.environ.get("QB_REAPER_DRY_RUN", "0").strip().lower() in {
     "1",
     "true",
@@ -64,8 +115,23 @@ SKIP_STATES = {
     "queuedForChecking",
 }
 PAUSED_STATES = {"stoppedDL", "pausedDL"}
+# States in which the torrent is not trying: queued for a slot, waiting for
+# metadata, paused, or not started yet.  Time spent here must not count as a
+# stall, otherwise a magnet that waited four hours in the queue is deleted on
+# the first pass after it finally starts.
+INACTIVE_STATES = PAUSED_STATES | {
+    "queuedDL",
+    "metaDL",
+    "forcedMetaDL",
+    "checkingResumeData",
+    "queuedForChecking",
+    "queuedUP",
+    "stoppedUP",
+    "pausedUP",
+}
 COMPLETE_STATES = {"stoppedUP", "pausedUP", "uploading", "stalledUP", "queuedUP"}
 DEAD_STATES = {"stalledDL", "metaDL", "forcedMetaDL", "missingFiles"}
+SLOW_SKIP_STATES = SKIP_STATES | PAUSED_STATES | COMPLETE_STATES | {"queuedDL"}
 
 jar = http.cookiejar.CookieJar()
 opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
@@ -180,6 +246,189 @@ def progressed(record: dict[str, Any], torrent: dict[str, Any]) -> bool:
     ) + 1e-9
 
 
+def swarm_seedless(torrent: dict[str, Any]) -> bool:
+    """True when the swarm has no seeds at all, not merely no connections."""
+    swarm = _as_int(torrent.get("num_complete"), -1)
+    if swarm >= 0:
+        return swarm == 0
+    return _as_int(torrent.get("num_seeds")) == 0
+
+
+def peer_progress_max(peers: dict[str, Any] | None) -> float | None:
+    """Highest progress among the connected peers, or None when unknown."""
+    if not isinstance(peers, dict):
+        return None
+    best: float | None = None
+    for peer in peers.values():
+        if not isinstance(peer, dict):
+            continue
+        value = _as_float(peer.get("progress"), -1.0)
+        if value < 0:
+            continue
+        if best is None or value > best:
+            best = value
+    return best
+
+
+def frontier_stalled(
+    torrent: dict[str, Any],
+    peers: dict[str, Any] | None,
+    record: dict[str, Any],
+    at: float,
+) -> tuple[bool, str]:
+    """True when the swarm cannot give us another byte.
+
+    Every leecher sits at the same percentage and no seed is connected, so the
+    missing pieces are simply not in the swarm.  The download crawls up to that
+    frontier and stops for good.
+    """
+    if str(torrent.get("state") or "") != "downloading":
+        return False, "not-active"
+    progress = _as_float(torrent.get("progress"))
+    if progress >= KEEP_PROGRESS:
+        return False, "near-complete-kept"
+    best = peer_progress_max(peers)
+    if best is None:
+        return False, "no-peer-data"
+    if best - progress >= FRONTIER_MARGIN or _as_int(torrent.get("num_seeds")) > 0:
+        record.pop("frontier_since", None)
+        return False, "peer-ahead"
+    since = _as_float(record.get("frontier_since"), 0.0)
+    if since <= 0:
+        record["frontier_since"] = at
+        return False, "frontier-grace"
+    if at - since < FRONTIER_SECONDS:
+        return False, "frontier-wait"
+    return True, "frontier-stalled"
+
+
+def fetch_peers(torrent_hash: str) -> dict[str, Any] | None:
+    """Return qB's connected peer table, or None when it cannot be read."""
+    try:
+        payload = json.loads(
+            api("/api/v2/sync/torrentPeers?hash=" + urllib.parse.quote(torrent_hash))
+            or b"{}"
+        )
+    except (urllib.error.URLError, ValueError):
+        return None
+    return payload.get("peers") if isinstance(payload, dict) else None
+
+
+def slow_delete_reason(
+    torrent: dict[str, Any],
+    record: dict[str, Any],
+    at: float,
+) -> tuple[bool, str]:
+    """Return true when an active task has a persistently slow average speed.
+
+    A single low qB ``dlspeed`` sample is noisy, so this compares the bytes
+    remaining at the start and end of a full window.  High-progress tasks are
+    left to finish; deleting an 80% complete torrent to save a little bandwidth
+    is worse than keeping it.
+    """
+    progress = _as_float(torrent.get("progress"))
+    if progress >= 0.999999:
+        return False, "complete"
+    state = str(torrent.get("state") or "")
+    if state in SLOW_SKIP_STATES:
+        return False, "slow-skip-state"
+    if progress >= SLOW_MAX_PROGRESS:
+        return False, "slow-but-high-progress"
+
+    left = _as_int(torrent.get("amount_left"), -1)
+    if left <= 0:
+        return False, "unknown-remaining"
+
+    first_seen = _as_float(record.get("first_seen"), at)
+    if at - first_seen < SLOW_GRACE_SECONDS:
+        return False, "slow-grace"
+
+    speed_since = _as_float(record.get("speed_since"), at)
+    speed_left = _as_int(record.get("speed_left"), left)
+    elapsed = at - speed_since
+    if elapsed < SLOW_SECONDS:
+        return False, "slow-window"
+    gained = speed_left - left
+    if gained < 0:
+        return False, "slow-reset"
+    average = gained / elapsed if elapsed > 0 else 0.0
+    if average < SLOW_SPEED_BYTES:
+        return True, f"slow-average-{int(average)}Bps"
+    return False, "slow-fast-enough"
+
+
+def rotate_stalled(
+    record: dict[str, Any],
+    torrent: dict[str, Any],
+    at: float,
+    queue_waiting: bool,
+) -> tuple[bool, str]:
+    """Park a crawling torrent so the single download slot can rotate.
+
+    Only an active torrent that has stayed under ROTATE_SPEED_BYTES for the
+    whole window counts, and only while another torrent is waiting for the
+    slot: with an empty queue there is nothing to rotate to.  Nothing is
+    discarded -- cold_park keeps the partial files.  A nearly finished torrent
+    is left alone, its last megabytes are worth more than a fresh start.
+    """
+    if not queue_waiting:
+        record.pop("rotate_since", None)
+        return False, "rotate-no-queue"
+    if _as_float(torrent.get("progress")) >= ROTATE_MAX_PROGRESS:
+        record.pop("rotate_since", None)
+        return False, "rotate-near-complete"
+    if str(torrent.get("state") or "") not in {
+        "downloading",
+        "stalledDL",
+        "forcedDL",
+    }:
+        record.pop("rotate_since", None)
+        return False, "rotate-not-active"
+    speed = _as_int(torrent.get("dlspeed"), 0)
+    if speed >= ROTATE_SPEED_BYTES:
+        record.pop("rotate_since", None)
+        return False, "rotate-fast-enough"
+    since = _as_float(record.setdefault("rotate_since", at), at)
+    if at - since < ROTATE_SECONDS:
+        return False, "rotate-window"
+    return True, f"rotate-slow-{speed}Bps"
+
+
+def refresh_speed_window(
+    record: dict[str, Any],
+    torrent: dict[str, Any],
+    at: float,
+) -> None:
+    """Open a new averaging window after the old one has been consumed."""
+    left = _as_int(torrent.get("amount_left"), -1)
+    if left <= 0:
+        return
+    since = _as_float(record.get("speed_since"), at)
+    if at - since >= SLOW_SECONDS:
+        record["speed_since"] = at
+        record["speed_left"] = left
+
+
+def reset_stall_clock(
+    record: dict[str, Any],
+    torrent: dict[str, Any],
+    at: float,
+) -> None:
+    """Count only time the torrent was actually allowed to run.
+
+    A torrent that waited hours in queuedDL carries an old start stamp; without
+    this reset it would be judged "no progress for three hours" the moment it
+    finally starts.
+    """
+    state = str(torrent.get("state") or "")
+    if state in INACTIVE_STATES:
+        record.setdefault("inactive_since", at)
+        return
+    if "inactive_since" in record:
+        record.pop("inactive_since", None)
+        record["since"] = at
+
+
 def should_delete(
     torrent: dict[str, Any],
     record: dict[str, Any],
@@ -194,12 +443,44 @@ def should_delete(
         return False, "complete-state"
     if state in SKIP_STATES:
         return False, "transient-state"
+    age = at - _as_float(record.get("since"), at)
+    size = torrent.get("size")
+    if size is not None and _as_int(size) <= 0:
+        # A metadata-less magnet has never downloaded a byte.  In queuedDL it
+        # has not been given a slot, and qB only fetches metadata for started
+        # torrents, so queue time is not evidence of death: those entries get
+        # the queue TTL instead.  Only metaDL is actually trying.
+        if state in PAUSED_STATES:
+            return False, "paused"
+        if state in {"metaDL", "forcedMetaDL"}:
+            if age >= NO_METADATA_SECONDS:
+                return True, "no-metadata"
+            return False, "metadata-pending"
+        if state == "queuedDL":
+            if at - _as_float(record.get("first_seen"), at) >= QUEUE_TTL_SECONDS:
+                return True, "queue-ttl"
+            return False, "queued"
+        return False, "metadata-pending"
     if state == "queuedDL":
-        return False, "queued"
+        # Metadata is in hand: this torrent is only waiting for qB's single
+        # download slot.  A restore backlog can keep it queued for days without
+        # anything being wrong, so queue age is not evidence against it; it gets
+        # judged once qB promotes it to an active state.
+        return False, "queued-for-slot"
     if state in PAUSED_STATES and not INCLUDE_STOPPED:
         return False, "paused-by-user-or-guard"
-
-    age = at - _as_float(record.get("since"), at)
+    if progress >= KEEP_PROGRESS:
+        # Near-complete is normally sacred, but a seedless swarm will never
+        # deliver the last bytes: keeping gigabytes hostage deadlocks the
+        # download queue.
+        if swarm_seedless(torrent) and age >= HARD_STALL_SECONDS:
+            return True, "near-complete-no-seeds"
+        return False, "near-complete-kept"
+    if state not in PAUSED_STATES and swarm_seedless(torrent):
+        if age >= SEEDLESS_GRACE_SECONDS:
+            # Nobody holds the complete file: no amount of waiting finishes it.
+            return True, "swarm-seedless"
+        return False, "seedless-grace"
     if age < STALL_SECONDS:
         return False, "young"
     seeds = _as_int(torrent.get("num_seeds"))
@@ -210,10 +491,15 @@ def should_delete(
     return False, "slow-but-has-seeds"
 
 
-def delete_torrent(torrent_hash: str, torrent: dict[str, Any], reason: str) -> bool:
+def delete_torrent(
+    torrent_hash: str,
+    torrent: dict[str, Any],
+    reason: str,
+    delete_files: bool = True,
+) -> bool:
     payload = {
         "hashes": torrent_hash,
-        "deleteFiles": "true",
+        "deleteFiles": "true" if delete_files else "false",
     }
     event = {
         "ts": iso(),
@@ -242,25 +528,346 @@ def delete_torrent(torrent_hash: str, torrent: dict[str, Any], reason: str) -> b
     return True
 
 
+def stop_torrent(torrent_hash: str) -> None:
+    """Pause a torrent across qB 4.x and 5.x endpoint names."""
+    try:
+        api("/api/v2/torrents/stop", {"hashes": torrent_hash})
+    except (OSError, urllib.error.URLError):
+        api("/api/v2/torrents/pause", {"hashes": torrent_hash})
+
+
+def start_torrent(torrent_hash: str) -> None:
+    try:
+        api("/api/v2/torrents/start", {"hashes": torrent_hash})
+    except (OSError, urllib.error.URLError):
+        api("/api/v2/torrents/resume", {"hashes": torrent_hash})
+
+
+def load_cold() -> dict[str, Any]:
+    try:
+        data = json.loads(COLD_PATH.read_text("utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_cold(cold: dict[str, Any]) -> None:
+    try:
+        COLD_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp = COLD_PATH.with_suffix(".tmp")
+        tmp.write_text(
+            json.dumps(cold, ensure_ascii=False, sort_keys=True, indent=1),
+            "utf-8",
+        )
+        tmp.replace(COLD_PATH)
+    except OSError as exc:
+        print(f"cold write failed: {exc}", file=sys.stderr, flush=True)
+
+
+def cold_park(
+    torrent_hash: str,
+    torrent: dict[str, Any],
+    reason: str,
+    cold: dict[str, Any],
+    at: float,
+) -> str:
+    """Keep a partial download instead of deleting it, and retry later.
+
+    Returns "parked", "deleted", or "failed".  A torrent with nothing
+    downloaded has nothing to preserve, so it is deleted outright.
+    """
+    size = _as_int(torrent.get("size"))
+    left = _as_int(torrent.get("amount_left"))
+    done = max(size - left, 0)
+    entry = cold.get(torrent_hash)
+    if not isinstance(entry, dict):
+        entry = {"attempts": 0, "first_cold_at": at}
+    entry["name"] = torrent.get("name") or entry.get("name") or ""
+    entry["reason"] = reason
+    entry["bytes_done"] = done
+    entry["size"] = size
+    entry["parked_at"] = at
+    entry["attempts"] = _as_int(entry.get("attempts")) + 1
+    entry["retry_at"] = at + COLD_RETRY_SECONDS
+    entry["state"] = "cold"
+    expired = entry["attempts"] >= COLD_ATTEMPTS or (
+        at - _as_float(entry.get("first_cold_at"), at) >= COLD_MAX_AGE_SECONDS
+    )
+    if done <= 0 or expired:
+        cold.pop(torrent_hash, None)
+        if DRY_RUN:
+            log_event(
+                {
+                    "ts": iso(at),
+                    "hash": torrent_hash,
+                    "name": entry.get("name") or "",
+                    "reason": reason,
+                    "attempts": entry["attempts"],
+                    "action": "would-delete",
+                }
+            )
+            return "deleted"
+        if delete_torrent(torrent_hash, torrent, reason):
+            log_event(
+                {
+                    "ts": iso(at),
+                    "hash": torrent_hash,
+                    "name": entry.get("name") or "",
+                    "reason": reason,
+                    "attempts": entry["attempts"],
+                    "bytes_done": done,
+                    "action": "deleted",
+                }
+            )
+            return "deleted"
+        return "failed"
+    cold[torrent_hash] = entry
+    if DRY_RUN:
+        log_event(
+            {
+                "ts": iso(at),
+                "hash": torrent_hash,
+                "name": entry.get("name") or "",
+                "reason": reason,
+                "attempts": entry["attempts"],
+                "bytes_done": done,
+                "action": "would-cold-park",
+            }
+        )
+        return "parked"
+    try:
+        stop_torrent(torrent_hash)
+    except (OSError, urllib.error.URLError) as exc:
+        log_event(
+            {
+                "ts": iso(at),
+                "hash": torrent_hash,
+                "name": entry.get("name") or "",
+                "reason": reason,
+                "error": str(exc),
+                "action": "cold-park-failed",
+            }
+        )
+        return "failed"
+    log_event(
+        {
+            "ts": iso(at),
+            "hash": torrent_hash,
+            "name": entry.get("name") or "",
+            "reason": reason,
+            "attempts": entry["attempts"],
+            "bytes_done": done,
+            "action": "cold-parked",
+        }
+    )
+    return "parked"
+
+
+def retry_cold(
+    cold: dict[str, Any],
+    torrents: dict[str, dict[str, Any]],
+    records: dict[str, Any],
+    at: float,
+) -> int:
+    """Restart parked torrents whose retry time has come."""
+    started = 0
+    for torrent_hash, entry in list(cold.items()):
+        if not isinstance(entry, dict):
+            cold.pop(torrent_hash, None)
+            continue
+        if at < _as_float(entry.get("retry_at"), 0):
+            continue
+        torrent = torrents.get(torrent_hash)
+        if torrent is None:
+            cold.pop(torrent_hash, None)
+            continue
+        if DRY_RUN:
+            entry["retry_at"] = at + COLD_RETRY_SECONDS
+            started += 1
+            continue
+        try:
+            start_torrent(torrent_hash)
+        except (OSError, urllib.error.URLError):
+            continue
+        entry["retry_at"] = at + COLD_RETRY_SECONDS
+        entry["last_retry_at"] = at
+        entry["state"] = "warm"
+        records.pop(torrent_hash, None)
+        started += 1
+    return started
+
+
+def release_started_cold(
+    cold: dict[str, Any],
+    torrents: dict[str, dict[str, Any]],
+) -> int:
+    """Mark cold entries whose torrent was started by someone else as warm.
+
+    Only the reaper may start a parked torrent.  The metadata warm-up, a guard
+    resume or a qB restart can start one anyway, and while the entry still says
+    "cold" the main loop skips it ("parked on purpose") -- so a torrent that is
+    actually running never gets rotated again and can sit stalled forever
+    (2026-12-09: three cold torrents ran with no rotation after the old warm-up
+    restarted them).
+    """
+    released = 0
+    for torrent_hash, entry in cold.items():
+        if not isinstance(entry, dict) or entry.get("state") != "cold":
+            continue
+        torrent = torrents.get(torrent_hash)
+        if torrent is None:
+            continue
+        if str(torrent.get("state") or "") in PAUSED_STATES:
+            continue
+        entry["state"] = "warm"
+        released += 1
+    return released
+
+
+def enforce_cold_budget(
+    cold: dict[str, Any],
+    torrents: dict[str, dict[str, Any]],
+    at: float,
+) -> int:
+    """Delete the oldest parked torrents when the cold cache outgrows its cap."""
+    total = sum(
+        _as_int(entry.get("bytes_done"))
+        for entry in cold.values()
+        if isinstance(entry, dict)
+    )
+    if total <= COLD_MAX_BYTES:
+        return 0
+    evicted = 0
+    order = sorted(
+        (item for item in cold.items() if isinstance(item[1], dict)),
+        key=lambda item: _as_float(item[1].get("parked_at"), 0),
+    )
+    for torrent_hash, entry in order:
+        if total <= COLD_MAX_BYTES:
+            break
+        torrent = torrents.get(torrent_hash) or {
+            "hash": torrent_hash,
+            "name": entry.get("name") or "",
+        }
+        if not DRY_RUN and not delete_torrent(
+            torrent_hash, torrent, "cold-budget"
+        ):
+            continue
+        total -= _as_int(entry.get("bytes_done"))
+        cold.pop(torrent_hash, None)
+        evicted += 1
+        log_event(
+            {
+                "ts": iso(at),
+                "hash": torrent_hash,
+                "name": entry.get("name") or "",
+                "bytes_done": _as_int(entry.get("bytes_done")),
+                "reason": "cold-budget",
+                "action": "deleted",
+            }
+        )
+    return evicted
+
+
+def reclaim_frozen(
+    records: dict[str, Any],
+    at: float,
+    cold: dict[str, Any] | None = None,
+) -> int:
+    """Reclaim seedless torrents while the capacity guard holds downloads."""
+    cold = cold if cold is not None else {}
+    login()
+    payload = json.loads(api("/api/v2/torrents/info") or b"[]")
+    torrents = payload if isinstance(payload, list) else []
+    alive: set[str] = set()
+    removed = 0
+    for torrent in torrents:
+        if not isinstance(torrent, dict):
+            continue
+        torrent_hash = str(torrent.get("hash") or "")
+        if not torrent_hash:
+            continue
+        progress = _as_float(torrent.get("progress"))
+        left = _as_int(torrent.get("amount_left"))
+        if progress >= 0.999999 or left <= 0:
+            records.pop(torrent_hash, None)
+            continue
+        alive.add(torrent_hash)
+        record = records.get(torrent_hash)
+        if not isinstance(record, dict) or record.get("frozen_left") != left:
+            records[torrent_hash] = {
+                "name": torrent.get("name") or "",
+                "amount_left": left,
+                "progress": progress,
+                "since": at,
+                "last_progress": at,
+                "first_seen": at,
+                "speed_since": at,
+                "speed_left": left,
+                "frozen_left": left,
+                "frozen_since": at,
+            }
+            continue
+        if not swarm_seedless(torrent):
+            continue
+        if at - _as_float(record.get("frozen_since"), at) < HARD_STALL_SECONDS:
+            continue
+        outcome = cold_park(
+            torrent_hash, torrent, "frozen-no-swarm-seeds", cold, at
+        )
+        if outcome != "failed":
+            records.pop(torrent_hash, None)
+            removed += 1
+    for torrent_hash in list(records):
+        if torrent_hash not in alive:
+            records.pop(torrent_hash, None)
+    return removed
+
+
 def run() -> int:
     state = load_state()
     records = state.setdefault("torrents", {})
+    cold = load_cold()
     at = now()
 
     if guard_paused():
-        # Downloads are frozen on purpose.  Do not count that pause as a
-        # stall; restart the clock for every incomplete torrent.
-        for record in records.values():
-            if isinstance(record, dict):
-                record["since"] = at
-                record["last_progress"] = at
+        # Downloads are frozen on purpose, so a pause is not a stall.  Still
+        # reclaim torrents whose swarm has no seeds at all once they have sat
+        # unchanged for a hard window, otherwise a frozen queue can never
+        # shrink and the capacity guard never resumes.
+        reclaimed = reclaim_frozen(records, at, cold)
+        enforce_cold_budget(cold, {}, at)
+        save_cold(cold)
         save_state(state)
-        log_event({"ts": iso(at), "action": "skip", "reason": "capacity-guard-paused"})
+        log_event(
+            {
+                "ts": iso(at),
+                "action": "frozen",
+                "reason": "capacity-guard-paused",
+                "reclaimed": reclaimed,
+            }
+        )
         return 0
 
     login()
     payload = json.loads(api("/api/v2/torrents/info") or b"[]")
     torrents = payload if isinstance(payload, list) else []
+    by_hash = {
+        str(item.get("hash")): item
+        for item in torrents
+        if isinstance(item, dict) and item.get("hash")
+    }
+    queue_waiting = any(
+        str(item.get("state") or "") == "queuedDL"
+        and _as_int(item.get("size")) > 0
+        for item in by_hash.values()
+    )
+    restarted = retry_cold(cold, by_hash, records, at)
+    if restarted:
+        log_event({"ts": iso(at), "action": "cold-retry", "started": restarted})
+    released = release_started_cold(cold, by_hash)
+    if released:
+        log_event({"ts": iso(at), "action": "cold-released", "count": released})
     seen: set[str] = set()
 
     for torrent in torrents:
@@ -273,20 +880,57 @@ def run() -> int:
         progress = _as_float(torrent.get("progress"))
         if progress >= 0.999999:
             records.pop(torrent_hash, None)
+            cold.pop(torrent_hash, None)
+            continue
+
+        parked = cold.get(torrent_hash)
+        if isinstance(parked, dict) and parked.get("state") == "cold":
+            # Parked on purpose: stopped, files kept, waiting for its retry.
             continue
 
         record = records.get(torrent_hash)
         if not isinstance(record, dict):
+            left = _as_int(torrent.get("amount_left"))
             records[torrent_hash] = {
                 "name": torrent.get("name") or "",
-                "amount_left": _as_int(torrent.get("amount_left")),
+                "amount_left": left,
                 "progress": progress,
                 "since": at,
                 "last_progress": at,
+                "first_seen": at,
+                "speed_since": at,
+                "speed_left": left,
             }
             continue
 
+        reset_stall_clock(record, torrent, at)
+
+        remove, reason = slow_delete_reason(torrent, record, at)
+        if remove:
+            if cold_park(torrent_hash, torrent, reason, cold, at) != "failed":
+                records.pop(torrent_hash, None)
+            else:
+                refresh_speed_window(record, torrent, at)
+            continue
+
+        refresh_speed_window(record, torrent, at)
+
+        rotate, rotate_reason = rotate_stalled(record, torrent, at, queue_waiting)
+        if rotate:
+            if cold_park(torrent_hash, torrent, rotate_reason, cold, at) != "failed":
+                records.pop(torrent_hash, None)
+                continue
+            record.pop("rotate_since", None)
+
+        if "first_seen" not in record:
+            record["first_seen"] = _as_float(record.get("since"), at)
+        if "speed_since" not in record:
+            record["speed_since"] = at
+        if "speed_left" not in record:
+            record["speed_left"] = _as_int(torrent.get("amount_left"), 0)
+
         if progressed(record, torrent):
+            record.pop("frontier_since", None)
             record.update(
                 {
                     "name": torrent.get("name") or "",
@@ -298,9 +942,17 @@ def run() -> int:
             )
             continue
 
+        stalled, frontier_reason = frontier_stalled(
+            torrent, fetch_peers(torrent_hash), record, at
+        )
+        if stalled:
+            if cold_park(torrent_hash, torrent, frontier_reason, cold, at) != "failed":
+                records.pop(torrent_hash, None)
+            continue
+
         remove, reason = should_delete(torrent, record, at)
         if remove:
-            if delete_torrent(torrent_hash, torrent, reason):
+            if cold_park(torrent_hash, torrent, reason, cold, at) != "failed":
                 records.pop(torrent_hash, None)
             continue
 
@@ -315,7 +967,12 @@ def run() -> int:
     for torrent_hash in list(records):
         if torrent_hash not in seen:
             records.pop(torrent_hash, None)
+    for torrent_hash in list(cold):
+        if torrent_hash not in seen:
+            cold.pop(torrent_hash, None)
 
+    enforce_cold_budget(cold, by_hash, at)
+    save_cold(cold)
     save_state(state)
     return 0
 

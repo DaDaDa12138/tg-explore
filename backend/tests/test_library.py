@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
+import struct
 from types import SimpleNamespace
 
 import pytest
@@ -1329,3 +1330,63 @@ async def test_import_check_parts_detects_missing_message():
 
     error = await jobs.LibraryWorker._check_import_parts(None, FakeClient(), None, file)
     assert "missing part message 101" in error
+
+
+def _mp4_box(name, payload=b""):
+    return struct.pack(">I", 8 + len(payload)) + name + payload
+
+
+def _valid_mp4(size=128 * 1024):
+    head = _mp4_box(b"ftyp", b"isom" + struct.pack(">I", 512) + b"isomiso2")
+    head += _mp4_box(b"moov", b"\x00" * 32)
+    return head + struct.pack(">I", 0) + b"mdat" + b"\x00" * (size - len(head) - 8)
+
+
+def _truncated_mp4(size=128 * 1024):
+    head = _mp4_box(b"ftyp", b"isom" + struct.pack(">I", 512) + b"isomiso2")
+    return head + struct.pack(">I", size * 4) + b"mdat" + b"\x00" * (size - len(head) - 8)
+
+
+def test_watch_tick_quarantines_truncated_video(client, admin, tmp_path):
+    inbox = tmp_path / "Inbox"
+    inbox.mkdir()
+    (inbox / "good.mp4").write_bytes(_valid_mp4())
+    (inbox / "cut.mp4").write_bytes(_truncated_mp4())
+    worker = _watch_worker(client, tmp_path, source_path=inbox)
+    client.portal.call(worker._watch_tick)  # first sighting records size/mtime
+    client.portal.call(worker._watch_tick)  # settled -> integrity gate
+
+    async def state():
+        async with client.app.state.db.read() as session:
+            source = (await session.execute(select(LibraryWatchSource))).scalars().one()
+            job_rows = list((await session.execute(select(LibraryJob))).scalars().all())
+            return source, job_rows
+
+    source, job_rows = client.portal.call(state)
+    assert not (inbox / "cut.mp4").exists()
+    quarantined = inbox / jobs.QUARANTINE_DIR / "cut.mp4.bad"
+    assert quarantined.is_file()
+    assert (inbox / "good.mp4").is_file()
+    assert len(job_rows) == 1
+    assert job_rows[0].paths_json == ["Movies/good.mp4"]
+    assert source.last_error.startswith("quarantined truncated file(s)")
+    assert "past EOF" in source.last_error
+
+
+def test_watch_tick_keeps_uploading_when_integrity_is_off(client, admin, tmp_path):
+    inbox = tmp_path / "Inbox"
+    inbox.mkdir()
+    (inbox / "cut.mp4").write_bytes(_truncated_mp4())
+    worker = _watch_worker(
+        client, tmp_path, source_path=inbox, library_watch_integrity="off"
+    )
+    client.portal.call(worker._watch_tick)
+    client.portal.call(worker._watch_tick)
+
+    async def queued():
+        async with client.app.state.db.read() as session:
+            return list((await session.execute(select(LibraryJob))).scalars().all())
+
+    rows = client.portal.call(queued)
+    assert len(rows) == 1
+    assert rows[0].paths_json == ["Movies/cut.mp4"]

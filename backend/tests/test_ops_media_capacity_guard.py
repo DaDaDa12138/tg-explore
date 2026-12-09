@@ -27,6 +27,7 @@ class FakeQB:
         self.start_effective = start_effective
         self.started: list[str] = []
         self.stopped: list[str] = []
+        self.deleted: list[str] = []
 
     def torrents(self) -> list[dict[str, Any]]:
         return [dict(t) for t in self._torrents.values()]
@@ -42,6 +43,12 @@ class FakeQB:
         self.stopped.extend(hashes)
         for hash_ in hashes:
             self._torrents[hash_]["state"] = "stoppedDL"
+        return True
+
+    def delete(self, hashes: list[str], delete_files: bool = True) -> bool:
+        self.deleted.extend(hashes)
+        for hash_ in hashes:
+            self._torrents.pop(hash_, None)
         return True
 
 
@@ -117,12 +124,398 @@ def test_enforce_limits_blocks_oversize_but_not_extra_active() -> None:
     client = FakeQB(
         [
             {"hash": "a", "state": "downloading", "size": 1},
-            {"hash": "b", "state": "downloading", "size": guard.MAX_SINGLE_BYTES + 1},
+            {"hash": "b", "state": "downloading", "size": guard.MAX_SINGLE_BYTES - 1},
         ]
     )
     state: dict[str, Any] = {}
 
-    guard.enforce_limits(client, client.torrents(), state)
+    guard.enforce_limits(client, client.torrents(), state, free=0)
 
     assert client.stopped == ["b"]
-    assert state["blocked_hashes"] == ["b"]
+    # Blocks are timestamped now so they can expire.
+    assert list(state["blocked_hashes"]) == ["b"]
+    assert state["blocked_hashes"]["b"] > 0
+
+
+def test_enforce_limits_restops_blocked_torrent_that_got_restarted() -> None:
+    client = FakeQB(
+        [
+            {"hash": "b", "state": "queuedDL", "size": guard.MAX_SINGLE_BYTES - 1},
+        ]
+    )
+    stamp = guard.time.time() - 60
+    state: dict[str, Any] = {"blocked_hashes": {"b": stamp}}
+
+    guard.enforce_limits(client, client.torrents(), state, free=0)
+
+    # The cap must survive an external "start" of an already blocked hash.
+    assert client.stopped == ["b"]
+    assert state["blocked_hashes"]["b"] == stamp
+
+
+def test_enforce_limits_leaves_blocked_torrent_alone_when_stopped() -> None:
+    client = FakeQB(
+        [
+            {"hash": "b", "state": "stoppedDL", "size": guard.MAX_SINGLE_BYTES - 1},
+        ]
+    )
+    stamp = guard.time.time() - 60
+    state: dict[str, Any] = {"blocked_hashes": {"b": stamp}}
+
+    guard.enforce_limits(client, client.torrents(), state, free=0)
+
+    assert client.stopped == []
+    assert state["blocked_hashes"]["b"] == stamp
+def test_enforce_limits_drops_hashes_of_removed_torrents() -> None:
+    client = FakeQB([{"hash": "a", "state": "downloading", "size": 1}])
+    stamp = guard.time.time() - 60
+    state: dict[str, Any] = {"blocked_hashes": {"gone": stamp}}
+
+    guard.enforce_limits(client, client.torrents(), state, free=0)
+
+    assert state["blocked_hashes"] == {}
+
+
+def test_enforce_limits_admits_oversize_when_room_allows() -> None:
+    left = guard.MAX_SINGLE_BYTES - 1
+    client = FakeQB(
+        [{"hash": "b", "state": "stoppedDL", "size": left, "amount_left": left}]
+    )
+    stamp = guard.time.time() - 60
+    state: dict[str, Any] = {"blocked_hashes": {"b": stamp}}
+    free = guard.RESERVE_BYTES + left + guard.RESUME_HEADROOM_BYTES
+
+    guard.enforce_limits(client, client.torrents(), state, free)
+
+    assert client.started == ["b"]
+    assert client.stopped == []
+    assert state["blocked_hashes"] == {}
+
+
+def test_enforce_limits_keeps_block_without_headroom() -> None:
+    left = guard.MAX_SINGLE_BYTES - 1
+    client = FakeQB(
+        [{"hash": "b", "state": "stoppedDL", "size": left, "amount_left": left}]
+    )
+    stamp = guard.time.time() - 60
+    state: dict[str, Any] = {"blocked_hashes": {"b": stamp}}
+    free = guard.RESERVE_BYTES + left + 1
+
+    guard.enforce_limits(client, client.torrents(), state, free)
+
+    assert client.started == []
+    assert state["blocked_hashes"]["b"] == stamp
+
+
+def test_enforce_limits_stops_oversize_that_no_longer_fits() -> None:
+    left = guard.MAX_SINGLE_BYTES - 1
+    client = FakeQB(
+        [{"hash": "b", "state": "downloading", "size": left, "amount_left": left}]
+    )
+    state: dict[str, Any] = {}
+
+    guard.enforce_limits(client, client.torrents(), state, free=1)
+
+    assert client.stopped == ["b"]
+    assert "b" in state["blocked_hashes"]
+
+
+def test_enforce_limits_leaves_running_oversize_that_still_fits() -> None:
+    left = guard.MAX_SINGLE_BYTES - 1
+    client = FakeQB(
+        [{"hash": "b", "state": "downloading", "size": left, "amount_left": left}]
+    )
+    state: dict[str, Any] = {}
+
+    guard.enforce_limits(client, client.torrents(), state, guard.RESERVE_BYTES + left)
+
+    assert client.stopped == []
+    assert state.get("blocked_hashes", {}) == {}
+
+
+def test_enforce_limits_gates_a_torrent_just_above_the_gate() -> None:
+    left = guard.GATE_ABOVE_BYTES + 1
+    client = FakeQB(
+        [{"hash": "b", "state": "downloading", "size": left, "amount_left": left}]
+    )
+    state: dict[str, Any] = {}
+
+    guard.enforce_limits(client, client.torrents(), state, free=1)
+
+    # Below the ceiling, but the disk cannot hold it: still stopped.
+    assert client.stopped == ["b"]
+    assert "b" in state["blocked_hashes"]
+
+
+def test_enforce_limits_leaves_torrent_at_the_gate_alone() -> None:
+    size = guard.GATE_ABOVE_BYTES
+    client = FakeQB(
+        [{"hash": "b", "state": "downloading", "size": size, "amount_left": size}]
+    )
+    state: dict[str, Any] = {}
+
+    guard.enforce_limits(client, client.torrents(), state, free=1)
+
+    assert client.stopped == []
+    assert state.get("blocked_hashes", {}) == {}
+
+
+def test_enforce_limits_never_starts_torrent_above_the_ceiling(
+    monkeypatch: Any,
+) -> None:
+    alerts: list[str] = []
+    monkeypatch.setattr(guard, "alert", lambda key, text: alerts.append(key))
+    size = guard.MAX_SINGLE_BYTES + 1
+    client = FakeQB(
+        [{"hash": "b", "state": "queuedDL", "size": size, "amount_left": size}]
+    )
+    state: dict[str, Any] = {}
+
+    # Free space far beyond what the torrent needs must not unlock it.
+    guard.enforce_limits(
+        client,
+        client.torrents(),
+        state,
+        free=guard.RESERVE_BYTES + size + 10 * guard.GiB,
+    )
+
+    assert client.started == []
+    assert client.stopped == ["b"]
+    assert "b" in state["blocked_hashes"]
+    assert alerts and alerts[0].startswith("oversize-hard:")
+
+
+def test_enforce_limits_blocks_ceiling_torrent_without_repeating_alert(
+    monkeypatch: Any,
+) -> None:
+    alerts: list[str] = []
+    monkeypatch.setattr(guard, "alert", lambda key, text: alerts.append(key))
+    size = guard.MAX_SINGLE_BYTES + 1
+    client = FakeQB(
+        [{"hash": "b", "state": "stoppedDL", "size": size, "amount_left": size}]
+    )
+    state: dict[str, Any] = {"blocked_hashes": {"b": guard.time.time() - 60}}
+
+    guard.enforce_limits(client, client.torrents(), state, free=0)
+
+    assert client.stopped == []
+    assert alerts == []
+
+
+def test_oversize_slack_ignores_bytes_already_on_disk() -> None:
+    torrent = {"size": 10 * guard.GiB, "progress": 0.5, "amount_left": 5 * guard.GiB}
+
+    assert guard.oversize_slack(guard.RESERVE_BYTES + 6 * guard.GiB, torrent) == guard.GiB
+
+
+def test_amount_left_prefers_the_reported_field() -> None:
+    assert guard.amount_left({"amount_left": 4096, "size": 1 << 30, "progress": 0.0}) == 4096
+
+
+def test_amount_left_falls_back_to_size_and_progress() -> None:
+    torrent = {"size": 1000, "progress": 0.25}
+    assert guard.amount_left(torrent) == 750
+    assert guard.amount_left({"size": 1000, "progress": 1.0}) == 0
+
+
+def test_download_need_counts_only_writing_torrents() -> None:
+    torrents = [
+        {"hash": "a", "state": "downloading", "amount_left": 100},
+        {"hash": "b", "state": "queuedDL", "amount_left": 900},
+        {"hash": "c", "state": "pausedDL", "amount_left": 500},
+        {"hash": "d", "state": "stalledDL", "amount_left": 50},
+    ]
+    # Only one torrent downloads at a time: reserve for the largest one, not
+    # for every entry qB happens to have started.
+    assert guard.download_need(torrents) == 100
+
+
+def test_download_need_scales_with_the_download_slot_count(monkeypatch) -> None:
+    monkeypatch.setattr(guard, "ACTIVE_SLOTS", 2)
+    torrents = [
+        {"hash": "a", "state": "downloading", "amount_left": 100},
+        {"hash": "b", "state": "stalledDL", "amount_left": 90},
+        {"hash": "c", "state": "stalledDL", "amount_left": 50},
+    ]
+    assert guard.download_need(torrents) == 190
+
+
+def test_admission_pauses_when_running_torrents_outgrow_the_disk() -> None:
+    # Room above the reserve is smaller than the bytes the running torrents owe.
+    free = guard.RESERVE_BYTES + 30 * guard.GiB
+    need = 40 * guard.GiB
+    assert guard.admission_paused(free, False, need)
+    assert not guard.admission_resumed(free, need)
+    # Enough for everything still owed plus the headroom: resume.
+    assert not guard.admission_paused(free + 20 * guard.GiB, False, need)
+    assert guard.admission_resumed(free + 20 * guard.GiB, need)
+
+
+def test_admission_ignores_staged_on_resume() -> None:
+    # A staged total above the cap pauses new downloads but never blocks the
+    # resume path, otherwise the pause can deadlock itself.
+    free = guard.RESERVE_BYTES + guard.RESUME_HEADROOM_BYTES + 1
+    assert guard.admission_paused(free, True, 0)
+    assert guard.admission_resumed(free, 0)
+
+
+def test_admission_floor_still_wins() -> None:
+    free = guard.PAUSE_BYTES - 1
+    assert guard.admission_paused(free, False, 0)
+    assert not guard.admission_resumed(free, 0)
+
+def test_download_need_counts_torrents_the_guard_paused() -> None:
+    torrents = [
+        {"hash": "a", "state": "stoppedDL", "amount_left": 700},
+        {"hash": "b", "state": "queuedDL", "amount_left": 900},
+        {"hash": "c", "state": "stoppedDL", "amount_left": 120},
+    ]
+    # A guard pause stops every torrent; the requirement must not drop to zero.
+    assert guard.download_need(torrents, {"a", "c"}) == 700
+    assert guard.download_need(torrents) == 0
+
+
+def test_guard_pause_does_not_flip_back_to_resume() -> None:
+    free = guard.RESERVE_BYTES + 5 * guard.GiB
+    torrents = [{"hash": "a", "state": "stoppedDL", "amount_left": 9 * guard.GiB}]
+    need = guard.download_need(torrents, {"a"})
+    assert need == 9 * guard.GiB
+    # Room is short: the guard keeps them stopped instead of resuming them and
+    # pausing again on the next cycle.
+    assert guard.admission_paused(free, False, need)
+    assert not guard.admission_resumed(free, need)
+    # The moment the pipeline frees the difference it resumes, once.
+    room = guard.RESERVE_BYTES + need
+    assert not guard.admission_paused(room, False, need)
+    assert guard.admission_resumed(room, need)
+
+
+def test_alert_timestamps_live_outside_state(tmp_path, monkeypatch: Any) -> None:
+    alerts = tmp_path / "alerts.json"
+    state = tmp_path / "state.json"
+    monkeypatch.setattr(guard, "ALERTS_PATH", alerts)
+    monkeypatch.setattr(guard, "STATE_PATH", state)
+    monkeypatch.setattr(guard, "ALERT_LOG", tmp_path / "alerts.log")
+    monkeypatch.setattr(guard, "ALERT_INTERVAL", 1800)
+    monkeypatch.setattr(guard, "run_command", lambda args: (0, ""))
+    monkeypatch.setattr(guard.time, "time", lambda: 1_000_000)
+
+    guard.alert("capacity-recovered", "first")
+    guard.alert("capacity-recovered", "second")
+
+    stored = guard.read_json(alerts, {})
+    assert stored == {"capacity-recovered": 1_000_000}
+    # The dedupe state no longer depends on the run_once snapshot of state.json.
+    assert not state.exists()
+    assert len((tmp_path / "alerts.log").read_text().splitlines()) == 1
+
+
+def test_alert_migrates_legacy_state_timestamps(tmp_path, monkeypatch: Any) -> None:
+    alerts = tmp_path / "alerts.json"
+    state = tmp_path / "state.json"
+    guard.write_json(state, {"alerts": {"capacity-critical": 999_000}})
+    monkeypatch.setattr(guard, "ALERTS_PATH", alerts)
+    monkeypatch.setattr(guard, "STATE_PATH", state)
+    monkeypatch.setattr(guard, "ALERT_LOG", tmp_path / "alerts.log")
+    monkeypatch.setattr(guard, "ALERT_INTERVAL", 1800)
+    monkeypatch.setattr(guard, "run_command", lambda args: (0, ""))
+    monkeypatch.setattr(guard.time, "time", lambda: 1_000_000)
+
+    guard.alert("capacity-critical", "should be deduped")
+
+    assert not alerts.exists()
+    assert not (tmp_path / "alerts.log").exists()
+
+
+def test_blocked_hashes_prunes_expired_entries(monkeypatch: Any) -> None:
+    monkeypatch.setattr(guard, "BLOCK_TTL_SECONDS", 7 * 86400)
+    now = 10_000_000.0
+    state = {
+        "blocked_hashes": {
+            "fresh": now - 86400,
+            "stale": now - 8 * 86400,
+        }
+    }
+    blocked = guard.blocked_hashes(state, now)
+    assert blocked == {"fresh": now - 86400}
+    assert state["blocked_hashes"] == {"fresh": now - 86400}
+
+
+def test_blocked_hashes_migrates_legacy_list(monkeypatch: Any) -> None:
+    monkeypatch.setattr(guard, "BLOCK_TTL_SECONDS", 7 * 86400)
+    now = 10_000_000.0
+    state = {"blocked_hashes": ["abc", "def"]}
+    blocked = guard.blocked_hashes(state, now)
+    # Legacy entries get a timestamp now instead of blocking forever.
+    assert blocked == {"abc": now, "def": now}
+    assert guard.blocked_hashes(state, now + 86400) == {"abc": now, "def": now}
+    assert guard.blocked_hashes(state, now + 8 * 86400) == {}
+
+
+def test_clear_stale_amane_flag() -> None:
+    state = {"amane_paused": True}
+    assert guard.clear_stale_amane_flag(state, "running") is True
+    assert state["amane_paused"] is False
+
+    state = {"amane_paused": True}
+    assert guard.clear_stale_amane_flag(state, "paused") is False
+    assert state["amane_paused"] is True
+
+    state: dict[str, Any] = {}
+    assert guard.clear_stale_amane_flag(state, "running") is False
+
+def test_start_pipeline_drops_markers_for_running_units(monkeypatch: Any) -> None:
+    active = {"already.service"}
+    started: list[str] = []
+
+    monkeypatch.setattr(guard, "service_active", lambda unit: unit in active)
+
+    def fake_action(action: str, unit: str) -> bool:
+        started.append(unit)
+        active.add(unit)
+        return True
+
+    monkeypatch.setattr(guard, "systemd_action", fake_action)
+    state: dict[str, Any] = {
+        "stopped_services": ["already.service", "down.service"]
+    }
+
+    assert guard.start_pipeline(state) == ["down.service"]
+    # The unit that was already running must not keep the pipeline marked as
+    # stopped, otherwise the partial-recovery branch fires on every pass.
+    assert state["stopped_services"] == []
+    assert started == ["down.service"]
+
+
+def test_oversize_torrent_blocked_past_the_ttl_is_deleted() -> None:
+    size = guard.MAX_SINGLE_BYTES - 1
+    client = FakeQB(
+        [{"hash": "b", "state": "stoppedDL", "size": size, "amount_left": size}]
+    )
+    stamp = guard.time.time() - guard.OVERSIZE_TTL_SECONDS - 60
+    state: dict[str, Any] = {"blocked_hashes": {"b": stamp}}
+
+    guard.enforce_limits(client, client.torrents(), state, free=guard.RESERVE_BYTES)
+
+    # Six hours of "blocked and still does not fit" means it will never run on
+    # this disk; keeping it only hides the backlog.
+    assert client.deleted == ["b"]
+    assert client.stopped == []
+    assert state["blocked_hashes"] == {}
+
+
+def test_oversize_torrent_that_fits_again_is_admitted_not_deleted() -> None:
+    left = guard.MAX_SINGLE_BYTES - 1
+    client = FakeQB(
+        [{"hash": "b", "state": "stoppedDL", "size": left, "amount_left": left}]
+    )
+    stamp = guard.time.time() - guard.OVERSIZE_TTL_SECONDS - 60
+    state: dict[str, Any] = {"blocked_hashes": {"b": stamp}}
+    free = guard.RESERVE_BYTES + left + guard.RESUME_HEADROOM_BYTES
+
+    guard.enforce_limits(client, client.torrents(), state, free)
+
+    assert client.deleted == []
+    assert client.started == ["b"]
+    assert state["blocked_hashes"] == {}
+

@@ -48,7 +48,7 @@ from app.db.models import (
     LibraryTraffic,
     LibraryWatchSource,
 )
-from app.library import importer, scanner, uploader
+from app.library import importer, integrity, scanner, uploader
 from app.library.runtime import library_runtime
 from app.utils import human_bytes, now, utc_iso
 
@@ -59,6 +59,9 @@ PART_ATTEMPTS = 4
 VERIFY_TIMEOUT = 180.0
 VERIFY_MIN_RATE = 1 * 1024 * 1024  # bytes/s floor for full-part hash timeouts
 WATCH_SETTLE_SECONDS = 5.0
+# Hidden directory under a watch source that holds files rejected by the
+# integrity gate. Hidden names are skipped by scanner.scan_source.
+QUARANTINE_DIR = ".quarantine"
 ACTIVE_JOB_STATUSES = {LIB_JOB_QUEUED, LIB_JOB_SCANNING, LIB_JOB_RUNNING, LIB_JOB_PAUSED}
 ACTIVE_FILE_STATUSES = {
     LIB_FILE_PENDING,
@@ -105,6 +108,8 @@ class LibraryWorker:
         self._last_send = 0.0
         # (watch_source_id, relative_path) -> (size, mtime_ns, first_seen_monotonic)
         self._watch_seen: dict[tuple[int, str], tuple[int, int, float]] = {}
+        # (watch_source_id, relative_path) -> (size, mtime_ns, problem)
+        self._integrity_seen: dict[tuple[int, str], tuple[int, int, str]] = {}
 
     def start(self) -> None:
         if self._task is not None:
@@ -190,6 +195,53 @@ class LibraryWorker:
         if not path.is_dir():
             raise ValueError("watch path is not a directory")
         return path
+
+    def _watch_integrity_problem(
+        self, source: LibraryWatchSource, item: scanner.ScanItem, source_root: Path
+    ) -> str:
+        """Return why a settled watch file must not be uploaded, or "".
+
+        A cross-device copy exposes its final name from the first byte, so a copy
+        that stalls on a full disk looks settled. The container check catches the
+        resulting prefix before it reaches Telegram; the file is moved to the
+        hidden ".quarantine" directory of its source so it stops being queued.
+        """
+        mode = getattr(self.settings, "watch_integrity", None)
+        if mode is None:
+            mode = str(
+                getattr(self.settings, "library_watch_integrity", integrity.MODE_MP4)
+                or integrity.MODE_MP4
+            )
+        if mode not in integrity.MODES:
+            mode = integrity.MODE_MP4
+        if mode == integrity.MODE_OFF or not integrity.checked_ext(item.ext):
+            return ""
+        key = (source.id, item.rel_path)
+        cached = self._integrity_seen.get(key)
+        if cached is not None and cached[0] == item.size and cached[1] == item.mtime_ns:
+            return cached[2]
+        reason = integrity.problem(item.abs_path, ext=item.ext, size=item.size, mode=mode)
+        self._integrity_seen[key] = (item.size, item.mtime_ns, reason or "")
+        if not reason:
+            return ""
+        # Move it out of the way instead of deleting: the operator may want the
+        # bytes for a re-download. The quarantine directory is hidden so the
+        # scanner never lists it again, whatever the include mode is.
+        target = source_root / QUARANTINE_DIR / (item.rel_path + ".bad")
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            item.abs_path.rename(target)
+        except OSError as exc:
+            log.warning(
+                "watch file %s failed the integrity check (%s) and could not be "
+                "quarantined: %s",
+                item.rel_path,
+                reason,
+                exc,
+            )
+            return reason
+        log.warning("watch file %s quarantined as %s: %s", item.rel_path, target, reason)
+        return reason
 
     async def _set_source(self, source_id: int, **fields) -> None:
         async with self.db.write() as session:
@@ -491,6 +543,7 @@ class LibraryWorker:
             )
             current = {item.rel_path for item in items}
             ready: list[tuple[scanner.ScanItem, str]] = []
+            quarantined: list[str] = []
             for item in items:
                 key = (source.id, item.rel_path)
                 previous = self._watch_seen.get(key)
@@ -504,11 +557,28 @@ class LibraryWorker:
                 except scanner.PathError as exc:
                     await self._set_source(source.id, last_error=str(exc))
                     continue
-                if len(ready) < batch:
-                    ready.append((item, target))
+                if len(ready) >= batch:
+                    continue
+                problem = await asyncio.to_thread(
+                    self._watch_integrity_problem, source, item, source_root
+                )
+                if problem:
+                    quarantined.append(f"{item.rel_path} ({problem})")
+                    continue
+                ready.append((item, target))
             for key in [key for key in self._watch_seen if key[0] == source.id and key[1] not in current]:
                 self._watch_seen.pop(key, None)
-            await self._set_source(source.id, last_scan_at=now(), last_error="")
+            for key in [key for key in self._integrity_seen if key[0] == source.id and key[1] not in current]:
+                self._integrity_seen.pop(key, None)
+            await self._set_source(
+                source.id,
+                last_scan_at=now(),
+                last_error=(
+                    "quarantined truncated file(s): " + "; ".join(quarantined[:3])
+                    if quarantined
+                    else ""
+                ),
+            )
             if not ready:
                 continue
             paths = await self._queue_watch_items(library, source, ready)

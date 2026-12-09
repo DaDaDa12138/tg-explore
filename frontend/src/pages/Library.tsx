@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ChevronRight,
@@ -1716,8 +1716,17 @@ function CreateLibraryDialog({
     enabled: open,
   });
 
+  const resetOnOpen = useRef(false);
+
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      resetOnOpen.current = false;
+      return;
+    }
+    // The account query refreshes every 15s. Do not reset a half-filled form
+    // just because `accounts` got a new object identity while the dialog is open.
+    if (resetOnOpen.current) return;
+    resetOnOpen.current = true;
     setForm((old) => ({
       ...old,
       name: "",
@@ -1733,6 +1742,15 @@ function CreateLibraryDialog({
       verify_mode: "sample",
     }));
   }, [open, defaultAccountId, accounts]);
+
+  // If the dialog opened before accounts finished loading, fill only the
+  // account id once it becomes available; never touch the typed name.
+  useEffect(() => {
+    if (!open || form.account_id) return;
+    const fallback = defaultAccountId || accounts[0]?.id || 0;
+    if (!fallback) return;
+    setForm((old) => (old.account_id ? old : { ...old, account_id: fallback }));
+  }, [open, defaultAccountId, accounts, form.account_id]);
 
   useEffect(() => {
     const first = roots.data?.roots.find((row) => row.exists);

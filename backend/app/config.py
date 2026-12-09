@@ -217,9 +217,12 @@ class Settings(BaseSettings):
     # One file at a time by default: a library upload competes with the delivery
     # workers for the same account flood budget.
     library_upload_concurrency: int = 1
-    # Simultaneous WebDAV readers per account. They share the account's download
-    # gate and pacer, so this only bounds queue depth.
-    library_stream_concurrency: int = 2
+    # Simultaneous WebDAV readers per account. A slot is held for the whole
+    # response body, so a couple of long-lived readers (Jellyfin scanning a
+    # 4-8 GiB file while a mirror job pulls another) can starve every other
+    # request: headers go out, the body never starts, clients time out. Keep
+    # this comfortably above the expected number of concurrent long streams.
+    library_stream_concurrency: int = 8
     # Minimum seconds between two `send_file` calls on one account. The delivery
     # pipeline has its own pacer; this one keeps a large import from starving it.
     library_send_interval: float = 3.0
@@ -247,6 +250,11 @@ class Settings(BaseSettings):
     library_watch_roots: str = ""
     # Default stability window for a new watch source; each source can override.
     library_watch_settle: float = 30.0
+    # Refuse to upload a video whose container is already broken. A cross-device
+    # copy exposes the final name from the first byte, so a copy stalled on a full
+    # disk passes the settle window and lands a prefix on Telegram (2026-12-06).
+    # "mp4" parses the ISO-BMFF box chain for .mp4/.m4v/.mov; "off" disables it.
+    library_watch_integrity: str = "mp4"
     # Maximum files queued from one source per scan.
     library_watch_batch: int = 50
     # Refuse to queue new files below this much free space on the source disk.
@@ -414,6 +422,12 @@ class Settings(BaseSettings):
             if root not in roots:
                 roots.append(root)
         return roots
+
+    @property
+    def watch_integrity(self) -> str:
+        """Normalized truncation-check mode for watched video files."""
+        value = str(self.library_watch_integrity or "").strip().lower()
+        return value if value in {"mp4", "off"} else "mp4"
 
     @property
     def drain_roots(self) -> list[Path]:

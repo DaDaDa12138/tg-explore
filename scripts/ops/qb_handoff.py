@@ -616,9 +616,18 @@ def run_once(*, dry_run: bool = False) -> dict[str, Any]:
     state = read_json(STATE_PATH, {})
     now = time.time()
     for torrent in torrents:
-        if float(torrent.get("progress", 0) or 0) < 0.999999:
+        progress = float(torrent.get("progress", 0) or 0)
+        left = int(torrent.get("amount_left", 0) or 0)
+        # A torrent that has all its bytes is done, however qB labels its
+        # state: the capacity guard pauses everything as "stoppedDL", which
+        # used to leave finished downloads stranded in the download dir.
+        if int(torrent.get("size", 0) or 0) <= 0:
             continue
-        if str(torrent.get("state", "")) not in {"stoppedUP", "pausedUP"}:
+        if not (left == 0 or progress >= 0.999999):
+            continue
+        if str(torrent.get("state", "")) not in {
+            "stoppedUP", "pausedUP", "stoppedDL", "stalledDL", "pausedDL",
+        }:
             continue
         hash_ = str(torrent.get("hash", ""))
         if not hash_:

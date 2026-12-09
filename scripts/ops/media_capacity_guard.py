@@ -63,13 +63,43 @@ CACHE_ROOT = env_path("TGCOPY_CACHE_ROOT", "/opt/tg-copy/data/cache/library")
 STATE_PATH = env_path("CAPACITY_STATE_PATH", "/opt/media-capacity/state.json")
 STATUS_PATH = env_path("CAPACITY_STATUS_PATH", "/run/media-capacity/status.json")
 ALERT_LOG = env_path("CAPACITY_ALERT_LOG", "/opt/media-capacity/alerts.log")
+# Alert timestamps live in their own file: run_once writes state.json from a
+# snapshot taken at the start of the run, which used to clobber the timestamps
+# alert() had just stored and made every alert fire four times in a row.
+ALERTS_PATH = env_path("CAPACITY_ALERTS_PATH", "/opt/media-capacity/alerts.json")
 
 PAUSE_BYTES = env_int("CAPACITY_PAUSE_BYTES", 12 * GiB)
 RESUME_BYTES = env_int("CAPACITY_RESUME_BYTES", 20 * GiB)
 CRITICAL_BYTES = env_int("CAPACITY_CRITICAL_BYTES", 8 * GiB)
 RESERVE_BYTES = env_int("CAPACITY_RESERVE_BYTES", 15 * GiB)
 MAX_STAGED_BYTES = env_int("CAPACITY_MAX_STAGED_BYTES", 28 * GiB)
-MAX_SINGLE_BYTES = env_int("CAPACITY_MAX_SINGLE_BYTES", 12 * GiB)
+MAX_SINGLE_BYTES = env_int("CAPACITY_MAX_SINGLE_BYTES", 20 * GiB)
+# Torrents above this size are never handed to qB's queue blindly: the guard
+# starts one only when the disk still holds every byte it owes plus the reserve
+# and the resume headroom, and stops it again when it cannot.  The hard ceiling
+# above is separate: raising it must not let one torrent eat the whole disk.
+GATE_ABOVE_BYTES = env_int("CAPACITY_GATE_ABOVE_BYTES", 10 * GiB)
+# An oversize torrent was blocked forever in the old list form: even after the
+# user freed space it stayed in blocked_hashes with no release date.  Blocks now
+# carry a timestamp and expire, so a bigger disk or a changed limit can retry.
+BLOCK_TTL_SECONDS = float(env_int("CAPACITY_BLOCK_TTL_SECONDS", 7 * 86400))
+# A gated torrent that never fits is dead weight: it sits in qB's list, keeps
+# its partial data and can never start while the disk stays this full.  After
+# this long blocked it is deleted, files included, which is what the operator
+# does by hand.  0 disables the sweep.
+OVERSIZE_TTL_SECONDS = float(env_int("CAPACITY_OVERSIZE_TTL_SECONDS", 6 * 3600))
+PAUSED_STATES = {"stoppedDL", "pausedDL"}
+EMERGENCY_BYTES = env_int("CAPACITY_EMERGENCY_BYTES", 5 * GiB)
+EMERGENCY_RESUME_BYTES = env_int("CAPACITY_EMERGENCY_RESUME_BYTES", 18 * GiB)
+# Space that must stay free on top of the bytes still owed to active torrents
+# before downloads are allowed to resume.
+RESUME_HEADROOM_BYTES = env_int("CAPACITY_RESUME_HEADROOM_BYTES", 4 * GiB)
+PIPELINE_SERVICES = (
+    "amane-unraid-stage-mover.service",
+    "amane-fail-mover.service",
+    "qbittorrent-handoff.service",
+)
+EMERGENCY_CONTAINERS = ("qbittorrent",)
 POLL_SECONDS = max(2, env_int("CAPACITY_POLL_SECONDS", 15))
 DU_SECONDS = max(POLL_SECONDS, env_int("CAPACITY_DU_SECONDS", 30))
 ALERT_INTERVAL = max(60, env_int("CAPACITY_ALERT_INTERVAL", 1800))
@@ -87,6 +117,11 @@ ACTIVE_STATES = {
 # A low-water stop must also cover the queue.  Stopping only the single active
 # torrent lets qB immediately promote the next queued torrent and keeps writing
 # to the full disk in 15-second bursts.
+# qB downloads at most max_active_downloads torrents at once.  Reserving space
+# for every "active" entry over-reserves massively and makes admission
+# oscillate (stop all -> need 0 -> resume -> stop all).
+ACTIVE_SLOTS = max(1, int(os.environ.get("CAPACITY_ACTIVE_SLOTS", "1")))
+
 STOPPABLE_STATES = ACTIVE_STATES | {
     "queuedDL",
     "metaDL",
@@ -142,6 +177,75 @@ def docker_action(action: str, name: str) -> bool:
     if code != 0:
         log(f"docker {action} {name} failed: {out}")
         return False
+    return True
+
+
+def service_active(unit: str) -> bool:
+    code, out = run_command(["systemctl", "is-active", unit])
+    return code == 0 and out.strip() == "active"
+
+
+def systemd_action(action: str, unit: str) -> bool:
+    code, out = run_command(["systemctl", action, unit])
+    if code != 0:
+        log(f"systemctl {action} {unit} failed: {out}")
+        return False
+    return True
+
+
+def stop_pipeline(state: dict[str, Any]) -> list[str]:
+    """Stop writers that can create new staged copies under disk pressure."""
+    stopped: list[str] = list(state.get("stopped_services", []))
+    for unit in PIPELINE_SERVICES:
+        if service_active(unit):
+            if systemd_action("stop", unit):
+                if unit not in stopped:
+                    stopped.append(unit)
+                log(f"emergency stopped {unit}")
+    state["stopped_services"] = stopped
+    return stopped
+
+
+def start_pipeline(state: dict[str, Any]) -> list[str]:
+    started: list[str] = []
+    for unit in list(state.get("stopped_services", [])):
+        if not service_active(unit):
+            if systemd_action("start", unit):
+                started.append(unit)
+                log(f"recovered {unit}")
+    # Drop markers for units that are running again, even when this pass did
+    # not start them (e.g. the operator restarted them manually).  Otherwise
+    # the partial-recovery branch keeps firing on a healthy pipeline.
+    state["stopped_services"] = [
+        u
+        for u in state.get("stopped_services", [])
+        if u not in started and not service_active(u)
+    ]
+    return started
+
+
+def stop_container(name: str, state: dict[str, Any]) -> bool:
+    if docker_status(name) != "running":
+        return False
+    if not docker_action("stop", name):
+        return False
+    stopped = list(state.get("stopped_containers", []))
+    if name not in stopped:
+        stopped.append(name)
+    state["stopped_containers"] = stopped
+    log(f"emergency stopped container {name}")
+    return True
+
+
+def start_container(name: str, state: dict[str, Any]) -> bool:
+    if docker_status(name) == "running":
+        return False
+    if not docker_action("start", name):
+        return False
+    state["stopped_containers"] = [
+        c for c in state.get("stopped_containers", []) if c != name
+    ]
+    log(f"recovered container {name}")
     return True
 
 
@@ -281,16 +385,32 @@ class QBClient:
         )
         return status == 200
 
+    def delete(self, hashes: list[str], delete_files: bool = True) -> bool:
+        if not hashes:
+            return True
+        status, body = self._request(
+            "/api/v2/torrents/delete",
+            data={
+                "hashes": "|".join(hashes),
+                "deleteFiles": "true" if delete_files else "false",
+            },
+        )
+        return status == 200
+
 
 def alert(key: str, message: str) -> None:
-    state = read_json(STATE_PATH, {})
-    alerts = state.setdefault("alerts", {})
+    alerts = read_json(ALERTS_PATH, {})
+    if not alerts:
+        # One-time migration from the version that kept timestamps in state.json.
+        legacy = read_json(STATE_PATH, {}).get("alerts")
+        if isinstance(legacy, dict):
+            alerts = {str(k): int(v or 0) for k, v in legacy.items()}
     now = int(time.time())
     last = int(alerts.get(key, 0) or 0)
     if now - last < ALERT_INTERVAL:
         return
     alerts[key] = now
-    write_json(STATE_PATH, state)
+    write_json(ALERTS_PATH, alerts)
     line = f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} {message}"
     log("ALERT " + message)
     try:
@@ -318,6 +438,62 @@ def is_active(torrent: dict[str, Any]) -> bool:
     return str(torrent.get("state", "")) in ACTIVE_STATES
 
 
+def amount_left(torrent: dict[str, Any]) -> int:
+    """Bytes this torrent still owes, however old the qB version is."""
+    try:
+        left = int(torrent.get("amount_left") or 0)
+    except (TypeError, ValueError):
+        left = 0
+    if left > 0:
+        return left
+    size = torrent_size(torrent)
+    try:
+        progress = float(torrent.get("progress") or 0.0)
+    except (TypeError, ValueError):
+        progress = 0.0
+    return max(0, int(size * (1.0 - min(1.0, max(0.0, progress)))))
+
+
+def download_need(
+    torrents: list[dict[str, Any]],
+    held: frozenset[str] | set[str] = frozenset(),
+) -> int:
+    """Space the torrents that can actually write at once will consume.
+
+    Only the largest outstanding totals up to ACTIVE_SLOTS count: the rest are
+    queued behind qB's download limit and are not writing to disk yet.
+    'held' carries the hashes the guard itself stopped; they are counted as
+    well, because otherwise pausing would make the requirement collapse to
+    zero and the very next cycle would resume everything again (2026-12-09:
+    39 torrents stopped and started every 16-32 s for 17 minutes).
+    """
+    lefts = sorted(
+        (
+            amount_left(t)
+            for t in torrents
+            if is_active(t) or str(t.get("hash", "")) in held
+        ),
+        reverse=True,
+    )
+    return sum(lefts[:ACTIVE_SLOTS])
+
+
+def admission_paused(free: int, staged_over: bool, need: int) -> bool:
+    """Stop downloads on the absolute floor, the staged cap, or owed bytes."""
+    return free < PAUSE_BYTES or staged_over or (free - RESERVE_BYTES) < need
+
+
+def admission_resumed(free: int, need: int) -> bool:
+    """Resume once the reserve survives every byte still owed.
+
+    No extra headroom here: stopped torrents keep owing the same bytes, so a
+    headroom test can sit above anything the rest of the pipeline is able to
+    free and starve qB for hours. RESERVE_BYTES is the safety line; the
+    headroom stays on the per-torrent oversize admission below.
+    """
+    return (free - RESERVE_BYTES) >= need
+
+
 def torrent_size(torrent: dict[str, Any]) -> int:
     try:
         return max(0, int(torrent.get("size") or torrent.get("total_size") or 0))
@@ -341,6 +517,53 @@ def pause_qb(client: QBClient, state: dict[str, Any]) -> None:
         log(f"stopped {len(candidates)} qB download torrents")
 
 
+def clear_stale_amane_flag(state: dict[str, Any], amane_status: str) -> bool:
+    """Drop amane_paused when the container is not actually paused.
+
+    The 2026-12-06 emergency left amane_paused=true after the container was
+    restarted by hand; the unpause branch only fires when the container is
+    paused, so the stale flag survived for days.
+    """
+    if state.get("amane_paused") and amane_status != "paused":
+        state["amane_paused"] = False
+        return True
+    return False
+
+
+def blocked_hashes(
+    state: dict[str, Any],
+    now: float | None = None,
+) -> dict[str, float]:
+    """Return hash -> blocked-at epoch seconds, pruning expired entries.
+
+    Accepts the legacy list form (bare hashes, no timestamp) and stamps those
+    entries with the current time so they get a full TTL instead of living
+    forever.
+    """
+    now = time.time() if now is None else now
+    raw = state.get("blocked_hashes", {})
+    items: list[tuple[Any, Any]]
+    if isinstance(raw, dict):
+        items = list(raw.items())
+    else:
+        items = [(hash_, now) for hash_ in raw]
+    blocked: dict[str, float] = {}
+    for hash_, stamp in items:
+        hash_ = str(hash_)
+        if not hash_:
+            continue
+        try:
+            at = float(stamp)
+        except (TypeError, ValueError):
+            at = now
+        if at <= 0:
+            at = now
+        if now - at < BLOCK_TTL_SECONDS:
+            blocked[hash_] = at
+    state["blocked_hashes"] = blocked
+    return blocked
+
+
 def resume_qb(client: QBClient, state: dict[str, Any]) -> None:
     """Start every tracked torrent and let qB's queue order them.
 
@@ -350,7 +573,7 @@ def resume_qb(client: QBClient, state: dict[str, Any]) -> None:
     ``MaxActiveDownloads`` is the only concurrency control; this guard never
     stops an active torrent just to promote another.
     """
-    blocked = {str(h) for h in state.get("blocked_hashes", []) if str(h)}
+    blocked = set(blocked_hashes(state))
     hashes = [
         str(h)
         for h in state.get("paused_hashes", [])
@@ -386,28 +609,120 @@ def resume_qb(client: QBClient, state: dict[str, Any]) -> None:
         log(f"resumed {resumed} qB torrent(s); {len(remaining)} still stopped")
 
 
+def oversize_slack(free: int, torrent: dict[str, Any]) -> int:
+    """Bytes left between the reserve and what the torrent still owes.
+
+    Stopping a torrent frees nothing and downloading shrinks ``free`` and the
+    remaining bytes by the same amount, so this value stays constant for the
+    whole download and is a stable admission test.
+    """
+    return free - RESERVE_BYTES - amount_left(torrent)
+
+
 def enforce_limits(
     client: QBClient,
     torrents: list[dict[str, Any]],
     state: dict[str, Any],
+    free: int,
 ) -> None:
-    """Stop an oversized torrent; qB itself owns the active-slot limit."""
+    """Admit or stop oversized torrents by available room, not by a fixed ban.
+
+    Two jobs in one pass:
+
+    * a block is not persistent state inside qB -- any other script can start
+      the hash again while it stays in ``blocked_hashes``, which silently
+      bypassed the size cap (2026-12-08: 55 oversized torrents re-queued);
+      the real qB state is therefore re-checked every cycle;
+    * a torrent bigger than ``MAX_SINGLE_BYTES`` is no longer banned forever.
+      It is admitted when the disk can hold everything it still owes plus the
+      resume headroom, and stopped again when it cannot.  Headroom is only
+      required to *lift* a block, so a torrent hovering on the boundary is not
+      started and stopped every cycle.
+    """
+    blocked = blocked_hashes(state)
+    changed = False
+    # A hash whose torrent is gone from qB can never be judged again; keeping it
+    # would block a later re-add of the same torrent for the rest of the TTL.
+    live = {str(t.get("hash", "")) for t in torrents}
+    for stale in [h for h in blocked if h not in live]:
+        blocked.pop(stale, None)
+        changed = True
+    if OVERSIZE_TTL_SECONDS > 0 and blocked:
+        now = time.time()
+        by_hash = {str(t.get("hash", "")): t for t in torrents}
+        expired = []
+        for hash_, at in blocked.items():
+            if now - at < OVERSIZE_TTL_SECONDS:
+                continue
+            torrent = by_hash.get(hash_)
+            # Space may have appeared while it was blocked; admitting beats
+            # deleting, so only the ones that still do not fit are swept.
+            if torrent is not None and oversize_slack(free, torrent) >= RESUME_HEADROOM_BYTES:
+                continue
+            expired.append(hash_)
+        if expired and client.delete(expired):
+            for hash_ in expired:
+                blocked.pop(hash_, None)
+            changed = True
+            torrents = [t for t in torrents if str(t.get("hash", "")) not in set(expired)]
+            log(
+                f"deleted {len(expired)} oversize torrent(s) blocked for more "
+                f"than {int(OVERSIZE_TTL_SECONDS)}s: "
+                + ", ".join(h[:8] for h in expired)
+            )
+            alert(
+                "oversize-ttl",
+                f"deleted {len(expired)} oversized qB torrent(s) that could not "
+                f"be admitted within {int(OVERSIZE_TTL_SECONDS)} s",
+            )
     for torrent in torrents:
         size = torrent_size(torrent)
-        if size <= MAX_SINGLE_BYTES:
+        if size <= GATE_ABOVE_BYTES:
             continue
         hash_ = str(torrent.get("hash", ""))
+        if not hash_:
+            continue
         name = str(torrent.get("name", "unknown"))
-        blocked = set(state.get("blocked_hashes", []))
-        if not hash_ or hash_ in blocked:
+        torrent_state = str(torrent.get("state", ""))
+        known = hash_ in blocked
+        if size > MAX_SINGLE_BYTES:
+            # Above the hard ceiling no amount of free space admits it.
+            if torrent_state not in PAUSED_STATES and client.stop([hash_]):
+                changed = True
+            if not known:
+                blocked[hash_] = time.time()
+                changed = True
+                alert(
+                    "oversize-hard:" + hash_[:16],
+                    f"qB torrent {name} is {size} bytes, above the "
+                    f"{MAX_SINGLE_BYTES} byte ceiling; it will not be started",
+                )
+            continue
+        slack = oversize_slack(free, torrent)
+        if slack >= (RESUME_HEADROOM_BYTES if known else 0):
+            if known:
+                blocked.pop(hash_, None)
+                changed = True
+                log(
+                    f"admitted oversize torrent {hash_[:8]} "
+                    f"({amount_left(torrent)} bytes left, {slack} bytes slack)"
+                )
+                if torrent_state in PAUSED_STATES:
+                    client.start([hash_])
+            continue
+        if known and torrent_state in PAUSED_STATES:
             continue
         if client.stop([hash_]):
-            blocked.add(hash_)
-            state["blocked_hashes"] = sorted(blocked)
-            alert(
-                "oversize:" + hash_[:16],
-                f"qB torrent {name} is {size} bytes, larger than max single size",
-            )
+            changed = True
+            if not known:
+                blocked[hash_] = time.time()
+                alert(
+                    "oversize:" + hash_[:16],
+                    f"qB torrent {name} needs {amount_left(torrent)} bytes but "
+                    f"only {max(0, slack)} bytes of room are available",
+                )
+    if changed:
+        state["blocked_hashes"] = blocked
 
 
 def run_once(*, dry_run: bool = False) -> dict[str, Any]:
@@ -419,6 +734,9 @@ def run_once(*, dry_run: bool = False) -> dict[str, Any]:
     cache = tree_bytes(CACHE_ROOT)
     qb_status = docker_status(QB_CONTAINER)
     amane_status = docker_status(AMANE_CONTAINER)
+    if clear_stale_amane_flag(state, amane_status) and not dry_run:
+        log(f"cleared stale amane_paused flag (container={amane_status})")
+    staged_over = staged > MAX_STAGED_BYTES
     status: dict[str, Any] = {
         "ts": int(time.time()),
         "free": free,
@@ -430,11 +748,19 @@ def run_once(*, dry_run: bool = False) -> dict[str, Any]:
         "critical_bytes": CRITICAL_BYTES,
         "reserve_bytes": RESERVE_BYTES,
         "max_staged_bytes": MAX_STAGED_BYTES,
+        "emergency_bytes": EMERGENCY_BYTES,
+        "emergency_resume_bytes": EMERGENCY_RESUME_BYTES,
+        "emergency": free < CRITICAL_BYTES,
+        "stopped_services": list(state.get("stopped_services", [])),
+        "stopped_containers": list(state.get("stopped_containers", [])),
         "qb": {"container": qb_status},
         "amane": {"container": amane_status},
+        "staged_over": staged_over,
         "actions": [],
     }
-    low = free < PAUSE_BYTES or staged > MAX_STAGED_BYTES
+    # staged only stops new downloads; it no longer gates the resume path, so a
+    # full disk cannot deadlock the pipeline behind a staged total that only
+    # uploads (which the pause itself blocks) could bring down.
     critical = free < CRITICAL_BYTES
     if critical:
         status["actions"].append("critical")
@@ -442,11 +768,59 @@ def run_once(*, dry_run: bool = False) -> dict[str, Any]:
             removed = clear_cache()
             if removed:
                 log(f"cleared {removed} bytes of disposable read cache")
+            stopped = stop_pipeline(state)
+            if stopped:
+                status["actions"].append("stop-pipeline")
+            if free < EMERGENCY_BYTES:
+                for name in EMERGENCY_CONTAINERS:
+                    if stop_container(name, state):
+                        status["actions"].append(f"stop-{name}")
+            alert(
+                "capacity-critical",
+                f"capacity critical: free={free} staged={staged}; "
+                "pipeline services stopped and qB container stopped below emergency threshold",
+            )
         if amane_status == "running" and not dry_run:
             if docker_action("pause", AMANE_CONTAINER):
                 state["amane_paused"] = True
                 status["actions"].append("pause-amane")
-    elif free >= RESUME_BYTES and staged <= MAX_STAGED_BYTES:
+    elif free >= CRITICAL_BYTES and (
+        state.get("stopped_services") or state.get("stopped_containers")
+    ):
+        # Partial recovery: once back above the critical line, restart the
+        # drain-only writers even if the full resume threshold is not met yet.
+        # A fully stopped pipeline can never free the space it needs by itself.
+        if not dry_run:
+            started = start_pipeline(state)
+            if started:
+                status["actions"].append("start-pipeline")
+            for name in list(state.get("stopped_containers", [])):
+                if name == QB_CONTAINER:
+                    continue
+                if start_container(name, state):
+                    status["actions"].append(f"start-{name}")
+            if started:
+                alert(
+                    "capacity-partial-recovery",
+                    f"partial recovery: free={free} staged={staged}",
+                )
+        if state.get("amane_paused") and amane_status == "paused" and not dry_run:
+            if docker_action("unpause", AMANE_CONTAINER):
+                state["amane_paused"] = False
+                status["actions"].append("resume-amane")
+    elif free >= EMERGENCY_RESUME_BYTES:
+        if not dry_run:
+            started = start_pipeline(state)
+            if started:
+                status["actions"].append("start-pipeline")
+            for name in list(state.get("stopped_containers", [])):
+                if start_container(name, state):
+                    status["actions"].append(f"start-{name}")
+            if state.get("stopped_services") or state.get("stopped_containers"):
+                alert(
+                    "capacity-recovered",
+                    f"capacity recovered: free={free} staged={staged}",
+                )
         if state.get("amane_paused") and amane_status == "paused" and not dry_run:
             if docker_action("unpause", AMANE_CONTAINER):
                 state["amane_paused"] = False
@@ -455,21 +829,29 @@ def run_once(*, dry_run: bool = False) -> dict[str, Any]:
     if qb_status == "running" and not dry_run:
         client = QBClient()
         if client.login():
+            torrents = client.torrents()
+            # Admission control: what matters is whether the disk can hold what
+            # the running torrents still owe, not a fixed free-space number.
+            need = download_need(
+                torrents, {str(h) for h in state.get("paused_hashes", [])}
+            )
+            room = free - RESERVE_BYTES
+            low = admission_paused(free, staged_over, need)
+            status["qb"]["need"] = need
+            status["qb"]["room"] = room
+            status["qb"]["headroom"] = RESUME_HEADROOM_BYTES
             if low:
                 pause_qb(client, state)
                 status["actions"].append("pause-qb")
-            elif free >= RESUME_BYTES and staged <= MAX_STAGED_BYTES:
+            elif admission_resumed(free, need):
                 resume_qb(client, state)
-            torrents = client.torrents()
-            enforce_limits(client, torrents, state)
+            enforce_limits(client, torrents, state, free)
             status["qb"]["torrents"] = len(torrents)
             status["qb"]["active"] = sum(1 for t in torrents if is_active(t))
             status["qb"]["paused_hashes"] = len(
                 state.get("paused_hashes", [])
             )
-            status["qb"]["blocked_hashes"] = len(
-                state.get("blocked_hashes", [])
-            )
+            status["qb"]["blocked_hashes"] = len(blocked_hashes(state))
 
     if not dry_run:
         state["last_run"] = int(time.time())

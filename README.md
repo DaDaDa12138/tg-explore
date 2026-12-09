@@ -33,6 +33,49 @@ tg-copy 自动上传
 
 ---
 
+## 更新日志
+
+### 2026-12-09
+
+- **WebDAV 读流槽位默认值 2 → 8**（`LIBRARY_STREAM_CONCURRENCY`）。槽位在整段响应体期间占用，
+  Jellyfin 扫描一个大文件、镜像任务再拉一个就会占满，其余请求全部「响应头已发、body 不来」。
+  `backend/app/config.py`、`.env.example`、`deploy/`、`docs/deploy.md` 已同步；部署时按预期并发
+  长读流数继续上调，不要贴着业务量设。
+- **容量 guard 重做准入与恢复**：单种子准入闸口（`CAPACITY_GATE_ABOVE_BYTES`，10 GiB）与硬上限
+  （`CAPACITY_MAX_SINGLE_BYTES`，20 GiB）分离；封禁带时间戳与 7 天 TTL；连续 6 小时都放不下的
+  大种直接删除（`CAPACITY_OVERSIZE_TTL_SECONDS`）；告警时间戳移入独立 `alerts.json`；紧急线可停
+  整条管线服务与 qB 容器；欠量计算纳入 guard 自己暂停的种子，消除 stop/resume 抖动。
+- **死种回收改为按实际下载时间判定**：排队、等元数据、被 guard 暂停都不计入停滞时钟；新增整群无种
+  （`swarm-seedless`）、慢速轮转（`rotate-slow-*`）、前线停滞（`frontier-stalled`）、元数据黑洞与
+  30 天 queue TTL；未下完的种子先 cold 停放（保留文件，12 小时后重试，3 次 / 7 天才删）。
+- **新增 `qb_meta_warmup.py`**：临时抬高 `max_active_downloads` 并全局限速 1 MiB/s，轮转给排队
+  磁力链抓元数据，结束后恢复原偏好，且不复活 reaper 的 cold 队列。
+
+### 2026-12-08
+
+- **入库完整性门禁**：`backend/app/library/integrity.py` 在 watch source 排队前解析 ISO-BMFF box 链，
+  拦截「跨设备复制被挂起」产生的半截 mp4（`.mp4/.m4v/.mov`）；命中后移到源目录的 `.quarantine/`，
+  并把原因写进 source 的 `last_error`。配置 `LIBRARY_WATCH_INTEGRITY=mp4|off`（默认 `mp4`）。
+  校验只认已知顶层 box，并容忍 ≤1 MiB 的尾部填充，避免把聚合站的填充字节误判成截断。
+- **`qb_handoff` 完成判定修正**：以 `amount_left == 0`（或 progress ≥ 0.999999）为准，并接受
+  `stoppedDL`/`stalledDL`/`pausedDL`；容量 guard 暂停后，已完成的种子不会再卡在下载目录。
+- **Jellyfin 收藏镜像**：新增 `scripts/ops/jellyfin_favorites_sync.py` 与 systemd unit，把收藏逐个
+  下载到 watch source 暂存目录，由 tg-copy 上传、校验、删除；`verify_jellyfin_mirror.py` 对账视频
+  与刮削文件。脚本支持断点续传、单文件锁、磁盘余量检查和失败隔离。
+- **前端**：新建媒体库对话框不再因为账号列表每 15 秒刷新而重置已填写的表单。
+
+### 测试与文档
+
+- 新增 `test_library_integrity.py`、`test_ops_jellyfin_favorites_sync.py`、`test_ops_qb_meta_warmup.py`、
+  `test_ops_verify_jellyfin_mirror.py`，并扩充 reaper / capacity guard 的回归测试。
+- `scripts/ops/README.md` 补充容量 guard 准入公式、死种回收策略、完整性门禁、读流槽位事故记录与
+  收藏镜像的安装 / 对账步骤。
+
+> 升级提示：`git pull` 后重建镜像；确认 `.env` 的 `LIBRARY_STREAM_CONCURRENCY` 不低于 8，
+> `LIBRARY_WATCH_INTEGRITY` 保持默认 `mp4`（除非宿主机没有可解析的容器）。
+
+---
+
 ## 1. 组件与端口
 
 | 组件 | 作用 | 默认监听 | 是否公网 |
@@ -47,7 +90,7 @@ tg-copy 自动上传
 | `qb_handoff` | qB 完成项 → `ready` | 宿主机 systemd | 否 |
 | `media_capacity_guard` | 磁盘低水位保护 | 宿主机 systemd | 否 |
 | `amane_fail_mover` | 刮削失败 / 孤儿文件 → `fail` | 宿主机 systemd | 否 |
-| `qb_dead_reaper` | 清理长时间无进度的死种 | 宿主机 systemd timer | 否 |
+| `qb_dead_reaper` | 清理长时间无进度或持续低速的种子 | 宿主机 systemd timer | 否 |
 
 > 所有 `<...>` 都是占位符。不要把真实的 `api_id`、`api_hash`、WebDAV token、
 > qB 密码、Telegram session 或 `secret.key` 提交到 Git。
@@ -463,12 +506,22 @@ sudo systemctl start qbittorrent-dead-reaper.service
 sudo tail -n 30 /opt/qbittorrent/reaper.log
 ```
 
-确认日志中的 `would-delete` 候选确实是 0 进度死种后，把
-`/opt/media-stack/ops.env` 的 `QB_REAPER_DRY_RUN` 改成 `0`，再：
+确认日志中的 `would-delete` 候选合理后，把 `/opt/media-stack/ops.env` 的
+`QB_REAPER_DRY_RUN` 改成 `0`，再：
 
 ```bash
 sudo systemctl restart qbittorrent-dead-reaper.timer
 ```
+
+默认慢速规则：进度低于 50% 的活动任务，如果连续 30 分钟平均速度低于
+50 KiB/s，在 15 分钟宽限期后删除。进度 ≥ `QB_REAPER_KEEP_PROGRESS`（0.995）的
+任务不因“没有 seeds”被删，但整群无种且 6 小时没有进展时仍会回收
+（`near-complete-no-seeds`），否则差最后 350 MiB 的种子会永久占住队列。
+磁力链拿不到元数据时 `size=0`、永远停在 `queuedDL`，超过
+`QB_REAPER_NO_METADATA_SECONDS`（7200）后按 `no-metadata` 删除；被 guard 或
+用户暂停的种子豁免。可用 `QB_REAPER_SLOW_SPEED_BYTES`、`QB_REAPER_SLOW_SECONDS`、
+`QB_REAPER_SLOW_GRACE_SECONDS`、`QB_REAPER_SLOW_MAX_PROGRESS`、
+`QB_REAPER_KEEP_PROGRESS` 调整。
 
 可选的 Docker 日志流保护：
 
