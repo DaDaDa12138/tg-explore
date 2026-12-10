@@ -88,6 +88,7 @@ class WatchSourceCreate(BaseModel):
     include_mode: Literal["media", "all"] = "media"
     recursive: bool = True
     delete_after_upload: bool = True
+    completion_mode: Literal["settle", "marker", "atomic"] = "settle"
     settle_seconds: int = Field(default=30, ge=0, le=3600)
     enabled: bool = True
 
@@ -100,6 +101,7 @@ class WatchSourceUpdate(BaseModel):
     include_mode: Literal["media", "all"] | None = None
     recursive: bool | None = None
     delete_after_upload: bool | None = None
+    completion_mode: Literal["settle", "marker", "atomic"] | None = None
     settle_seconds: int | None = Field(default=None, ge=0, le=3600)
     enabled: bool | None = None
 
@@ -440,6 +442,7 @@ def _watch_source_out(row: LibraryWatchSource, settings: Settings) -> dict:
         "include_mode": row.include_mode,
         "recursive": bool(row.recursive),
         "delete_after_upload": bool(row.delete_after_upload),
+        "completion_mode": str(row.completion_mode or "settle"),
         "settle_seconds": int(row.settle_seconds),
         "enabled": bool(row.enabled),
         "last_scan_at": utc_iso(row.last_scan_at),
@@ -520,6 +523,7 @@ async def create_watch_source(
                 include_mode=payload.include_mode,
                 recursive=bool(payload.recursive),
                 delete_after_upload=bool(payload.delete_after_upload),
+                completion_mode=payload.completion_mode,
                 settle_seconds=int(payload.settle_seconds),
                 enabled=bool(payload.enabled),
                 last_error="",
@@ -573,6 +577,8 @@ async def update_watch_source(
                 current.recursive = payload.recursive
             if payload.delete_after_upload is not None:
                 current.delete_after_upload = payload.delete_after_upload
+            if payload.completion_mode is not None:
+                current.completion_mode = payload.completion_mode
             if payload.settle_seconds is not None:
                 current.settle_seconds = int(payload.settle_seconds)
             if payload.enabled is not None:

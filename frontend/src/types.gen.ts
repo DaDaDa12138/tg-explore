@@ -4614,6 +4614,12 @@ export interface components {
              */
             delete_after_upload: boolean;
             /**
+             * Completion Mode
+             * @default settle
+             * @enum {string}
+             */
+            completion_mode: "settle" | "marker" | "atomic";
+            /**
              * Settle Seconds
              * @default 30
              */
@@ -4640,6 +4646,8 @@ export interface components {
             recursive?: boolean | null;
             /** Delete After Upload */
             delete_after_upload?: boolean | null;
+            /** Completion Mode */
+            completion_mode?: ("settle" | "marker" | "atomic") | null;
             /** Settle Seconds */
             settle_seconds?: number | null;
             /** Enabled */

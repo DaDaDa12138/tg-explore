@@ -12355,6 +12355,16 @@
             "title": "Delete After Upload",
             "default": true
           },
+          "completion_mode": {
+            "type": "string",
+            "enum": [
+              "settle",
+              "marker",
+              "atomic"
+            ],
+            "title": "Completion Mode",
+            "default": "settle"
+          },
           "settle_seconds": {
             "type": "integer",
             "maximum": 3600.0,
@@ -12458,6 +12468,22 @@
               }
             ],
             "title": "Delete After Upload"
+          },
+          "completion_mode": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "settle",
+                  "marker",
+                  "atomic"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Completion Mode"
           },
           "settle_seconds": {
             "anyOf": [

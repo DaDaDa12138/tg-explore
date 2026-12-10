@@ -77,7 +77,15 @@ def _mp4_without_moov(path: Path, size: int = 200 * 1024) -> None:
     path.write_bytes(bytes(payload))
 
 
-async def _add_file(client, library_id: int, source_root: Path, name: str, *, delete_after_upload=True):
+async def _add_file(
+    client,
+    library_id: int,
+    source_root: Path,
+    name: str,
+    *,
+    delete_after_upload=True,
+    completion_mode="settle",
+):
     async def add():
         async with client.app.state.db.write() as session:
             source = LibraryWatchSource(
@@ -88,6 +96,7 @@ async def _add_file(client, library_id: int, source_root: Path, name: str, *, de
                 include_mode="all",
                 recursive=True,
                 delete_after_upload=delete_after_upload,
+                completion_mode=completion_mode,
                 settle_seconds=0,
                 enabled=True,
                 last_error="",
@@ -215,6 +224,69 @@ async def test_cleanup_keeps_an_unproven_source(client, tmp_path):
     assert target.exists()
     row = await _load(client, row_id)
     assert "completion not proven" in (row.cleanup_error or "")
+
+
+async def test_atomic_source_is_deleted_without_a_claim(client, tmp_path):
+    library_id = _seed_library(client)
+    source_root = tmp_path / "watch"
+    source_root.mkdir()
+    target = source_root / "movie.mkv"
+    target.write_bytes(b"payload")
+    row_id, _ = await _add_file(
+        client, library_id, source_root, "movie.mkv", completion_mode="atomic"
+    )
+    worker = _worker(client)
+    async with client.app.state.db.read() as session:
+        row = await session.get(LibraryFile, row_id)
+        source = await session.get(LibraryWatchSource, row.watch_source_id)
+    assert await worker._delete_watch_source(row, source) == "deleted"
+    assert not target.exists()
+    row = await _load(client, row_id)
+    assert row.source_deleted_at is not None
+
+
+async def test_marker_source_needs_a_claim_even_when_the_global_gate_is_off(
+    client, tmp_path, monkeypatch
+):
+    library_id = _seed_library(client)
+    source_root = tmp_path / "watch"
+    source_root.mkdir()
+    target = source_root / "movie.mkv"
+    target.write_bytes(b"payload")
+    row_id, _ = await _add_file(
+        client, library_id, source_root, "movie.mkv", completion_mode="marker"
+    )
+    monkeypatch.setattr(
+        client.app.state.settings, "library_source_delete_requires_completion", False
+    )
+    worker = _worker(client)
+    async with client.app.state.db.read() as session:
+        row = await session.get(LibraryFile, row_id)
+        source = await session.get(LibraryWatchSource, row.watch_source_id)
+    assert await worker._delete_watch_source(row, source) == "unproven"
+    assert target.exists()
+
+
+async def test_settle_source_can_delete_when_the_global_gate_is_off(
+    client, tmp_path, monkeypatch
+):
+    library_id = _seed_library(client)
+    source_root = tmp_path / "watch"
+    source_root.mkdir()
+    target = source_root / "movie.mkv"
+    target.write_bytes(b"payload")
+    row_id, _ = await _add_file(
+        client, library_id, source_root, "movie.mkv", completion_mode="settle"
+    )
+    monkeypatch.setattr(
+        client.app.state.settings, "library_source_delete_requires_completion", False
+    )
+    worker = _worker(client)
+    async with client.app.state.db.read() as session:
+        row = await session.get(LibraryFile, row_id)
+        source = await session.get(LibraryWatchSource, row.watch_source_id)
+    assert await worker._delete_watch_source(row, source) == "deleted"
+    assert not target.exists()
 
 
 async def test_cleanup_reports_skipped_when_deletion_is_disabled(client, tmp_path):

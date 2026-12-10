@@ -650,6 +650,9 @@ class LibraryWatchSource(Base, TimestampMixin):
     include_mode: Mapped[str] = mapped_column(String(16), default="media", nullable=False, server_default=text("'media'"))
     recursive: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False, server_default=text("1"))
     delete_after_upload: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False, server_default=text("1"))
+    completion_mode: Mapped[str] = mapped_column(
+        String(16), default="settle", nullable=False, server_default=text("'settle'")
+    )
     settle_seconds: Mapped[int] = mapped_column(Integer, default=30, nullable=False, server_default=text("30"))
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False, server_default=text("1"))
     last_scan_at: Mapped[datetime | None] = mapped_column(DateTime)

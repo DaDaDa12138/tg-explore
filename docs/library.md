@@ -169,7 +169,11 @@ rclone 挂载留给 Jellyfin 时保持 `--read-only` 即可，两者互不影响
   文件范围（媒体与字幕 / 全部文件）和稳定等待时间。
 - worker 每 `LIBRARY_WATCH_INTERVAL` 秒扫描；文件 size/mtime 连续稳定达到该源的
   `settle_seconds` 才入队，避免读取下载中的文件。
-- `LIBRARY_WATCH_COMPLETION=marker` 时还要求生产者完成声明：文件旁 `<name>.tgcopy-done`（或目录内 `.tgcopy-done`）存在，且 JSON 里的 `size` / `mtime_ns` 与扫描结果一致；默认 `settle` 保持旧行为。qb_handoff 在 `os.replace` 成功后写入该声明，崩溃在移动途中不会留下声明。
+- 每个源有 `completion_mode`，决定「什么时候算生产者已经写完」：
+  - `atomic`：生产者用同一文件系统上的原子 rename 落盘，文件一出现就是完整的。Amane 的两个库都是 `move_mode=MOVE`，源与目标同在 `/mnt` 的 ext4 上，`Path.move` 走 `os.rename`；Jellyfin 收藏同步用 `os.replace`。这类源不要求 `.tgcopy-done`。
+  - `marker`：要求文件旁 `<name>.tgcopy-done`（或目录内 `.tgcopy-done`）存在，且 JSON 里的 `size` / `mtime_ns` 与扫描结果一致。qB 交接在 `os.replace` 成功后写该声明；手工投递目录也应使用它。
+  - `settle`：只按 `settle_seconds` 稳定等待，保留旧行为。`LIBRARY_SOURCE_DELETE_REQUIRES_COMPLETION=true` 时，`settle` 源仍会要求完成声明；只有显式设为 `false` 才允许仅凭稳定等待删除。
+  `atomic` 依赖生产者的落盘语义，不是运行期证明；新增生产者前必须确认它确实原子 rename，而不是 `copyfile` 直写。
 - 跳过隐藏文件/目录、`_tgcopy`、`.qBittorrent`、符号链接、0 字节文件，以及
   `.part`、`.!qB`、`.tmp`、`.crdownload`、`.aria2`、`.downloading`、`.partial`、`.!ut` 等临时文件。
 - 目标逻辑路径是 `target_prefix / 相对源路径`；`target_prefix` 的目录链会写入 `library_dirs`，
@@ -180,7 +184,7 @@ rclone 挂载留给 Jellyfin 时保持 `--read-only` 即可，两者互不影响
   error 里明确写 `local sources were kept`。已有 `manifest_message_id` 的任务重跑不会重复发 manifest。
   删源前会再查一次 size/mtime 和容器完整性（MP4/MOV 的 `ftyp`+`moov`），任何一个不符都保留源文件并写 `cleanup_error`。
 - 清理结果会记成 `deleted` / `already_missing` / `changed` / `integrity` / `busy` / `unproven` / `failed` / `skipped`，只有前两种表示源文件真的没了；日志不再把「没删」写成「已删除」。
-- 删除前还会扫描 `/proc/*/fd`：任何进程仍以写方式打开该路径（跨设备续传、刮削器重写元数据、慢速网络写入）都返回 `busy` 并保留源文件。`LIBRARY_SOURCE_DELETE_REQUIRES_COMPLETION=false` 只关闭完成声明要求，不会绕过这个 open-writer 闸门、size/mtime 复核或容器完整性检查。
+- 删除前还会扫描 tg-copy 容器内可见的 `/proc/*/fd`：同容器进程仍以写方式打开该路径时返回 `busy` 并保留源文件。**它看不到宿主机或其他容器（Amane、qBittorrent、Unraid mover）的 PID 命名空间**，所以外部生产者不能靠这个闸门证明写完；外部源必须用 `marker` 或 `atomic`。`LIBRARY_SOURCE_DELETE_REQUIRES_COMPLETION=false` 只关闭 `settle` 源的完成声明要求，不会绕过 open-writer、size/mtime 复核或容器完整性检查。
 - 每个库每轮最多入队 `LIBRARY_WATCH_BATCH` 个文件；剩余文件下一轮继续。
 - 磁盘剩余低于 `LIBRARY_WATCH_MIN_FREE_BYTES`（默认 12 GiB）时暂停入口源新入队；`finish`/`fail` 这类 drain 源使用 `LIBRARY_WATCH_DRAIN_MIN_FREE_BYTES`（默认 1 GiB），优先把已刮削内容送出去。
 - `download + ready + finish + fail` 的暂存总量超过 `LIBRARY_WATCH_MAX_STAGED_BYTES`（默认 28 GiB）时停止新增入队，并在源上显示错误。
