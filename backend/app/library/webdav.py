@@ -60,6 +60,15 @@ from app.utils import now
 log = logging.getLogger(__name__)
 
 
+async def _client_disconnected(receive: Receive) -> bool:
+    """Whether the ASGI receive channel already reports a gone client."""
+    try:
+        message = await asyncio.wait_for(receive(), timeout=0.05)
+    except (TimeoutError, asyncio.TimeoutError):
+        return False
+    return message.get("type") == "http.disconnect"
+
+
 class WriteError(RuntimeError):
     """A write that cannot be completed without corrupting the index."""
 
@@ -1256,6 +1265,17 @@ class WebDAVApp:
                 headers=headers,
                 media_type=headers.pop("content-type", None),
             )({"type": "http"}, receive, send)
+        except RuntimeError as exc:
+            # A client that aborts a range request after the headers can make
+            # uvicorn reject the final empty body. That is a disconnect, not a
+            # truncated server read; only suppress it when receive() confirms
+            # the client is gone.
+            if "shorter than Content-Length" in str(exc) and await _client_disconnected(receive):
+                log.info("library stream %s: client disconnected mid-response", file_row.rel_path)
+                release()
+                return
+            release()
+            raise
         except BaseException:
             # The body generator never ran (client gone before the first send),
             # so its finally block cannot release the slot.
