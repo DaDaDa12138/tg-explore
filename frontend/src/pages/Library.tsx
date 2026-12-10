@@ -1031,6 +1031,7 @@ type WatchForm = {
   include_mode: "media" | "all";
   recursive: boolean;
   delete_after_upload: boolean;
+  completion_mode: "settle" | "marker" | "atomic";
   settle_seconds: string;
   enabled: boolean;
 };
@@ -1063,6 +1064,7 @@ function WatchSourcesCard({
     include_mode: "media",
     recursive: true,
     delete_after_upload: true,
+    completion_mode: "settle",
     settle_seconds: "30",
     enabled: true,
   });
@@ -1085,6 +1087,7 @@ function WatchSourcesCard({
       include_mode: "media",
       recursive: true,
       delete_after_upload: true,
+      completion_mode: "settle",
       settle_seconds: "30",
       enabled: true,
     });
@@ -1101,6 +1104,7 @@ function WatchSourcesCard({
       include_mode: row.include_mode,
       recursive: row.recursive,
       delete_after_upload: row.delete_after_upload,
+      completion_mode: row.completion_mode ?? "settle",
       settle_seconds: String(row.settle_seconds),
       enabled: row.enabled,
     });
@@ -1118,6 +1122,7 @@ function WatchSourcesCard({
         include_mode: form.include_mode,
         recursive: form.recursive,
         delete_after_upload: form.delete_after_upload,
+        completion_mode: form.completion_mode,
         settle_seconds: Number(form.settle_seconds || 30),
         enabled: form.enabled,
       };
@@ -1264,6 +1269,24 @@ function WatchSourcesCard({
             >
               <option value="media">媒体与字幕</option>
               <option value="all">全部文件（含 .nfo、封面等）</option>
+            </Select>
+          </Field>
+          <Field
+            label="完成判定"
+            hint="atomic 依赖生产者原子落盘；marker 要求 .tgcopy-done；settle 仅看稳定等待。"
+          >
+            <Select
+              value={form.completion_mode}
+              onChange={(event) =>
+                setForm((old) => ({
+                  ...old,
+                  completion_mode: event.target.value as WatchForm["completion_mode"],
+                }))
+              }
+            >
+              <option value="settle">稳定等待（兼容旧行为）</option>
+              <option value="marker">生产者标记 .tgcopy-done</option>
+              <option value="atomic">生产者原子落盘</option>
             </Select>
           </Field>
           <Field label="稳定等待（秒）" hint="文件大小和修改时间连续稳定这么久才上传，避免读取未完成文件。">

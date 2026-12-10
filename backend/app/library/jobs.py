@@ -467,7 +467,20 @@ class LibraryWorker:
                 cleanup_error="source still has an open writer; source kept",
             )
             return "busy"
-        if bool(getattr(self.settings, "library_source_delete_requires_completion", True)):
+        mode = str(getattr(source, "completion_mode", "") or "settle")
+        if mode not in {"settle", "marker", "atomic"}:
+            await self._set_file(
+                file_row.id,
+                cleanup_error=f"unknown completion mode {mode!r}; source kept",
+            )
+            return "unproven"
+        require_claim = mode == "marker" or (
+            mode == "settle"
+            and bool(
+                getattr(self.settings, "library_source_delete_requires_completion", True)
+            )
+        )
+        if require_claim:
             proven = await asyncio.to_thread(
                 self._completion_claim, source_root, path, expected_size, expected_mtime
             )
@@ -781,11 +794,14 @@ class LibraryWorker:
                     continue
                 if mono - previous[2] < settle:
                     continue
-                if (
-                    str(getattr(self.settings, "watch_completion", "settle")) == "marker"
-                    and not await asyncio.to_thread(
-                        self._completion_ready, source_root, item
-                    )
+                mode = str(getattr(source, "completion_mode", "") or "settle")
+                wait_for_claim = mode == "marker" or (
+                    mode == "settle"
+                    and str(getattr(self.settings, "watch_completion", "settle"))
+                    == "marker"
+                )
+                if wait_for_claim and not await asyncio.to_thread(
+                    self._completion_ready, source_root, item
                 ):
                     continue
                 try:

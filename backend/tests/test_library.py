@@ -337,6 +337,7 @@ def test_library_watch_tick_queues_settled_files(client, admin, tmp_path):
                     include_mode="all",
                     recursive=True,
                     delete_after_upload=True,
+                    completion_mode="settle",
                     settle_seconds=0,
                     enabled=True,
                     last_error="",
@@ -514,7 +515,7 @@ def test_library_watch_tick_queues_pending_rows_after_active_job_finishes(
     assert files[0].job_id == job_rows[1].id
 
 
-def _watch_worker(client, tmp_path, *, source_path, **overrides):
+def _watch_worker(client, tmp_path, *, source_path, completion_mode="settle", **overrides):
     library_id = _seed(client)
     _set_library_root(client, library_id, tmp_path)
 
@@ -529,6 +530,7 @@ def _watch_worker(client, tmp_path, *, source_path, **overrides):
                     include_mode="all",
                     recursive=True,
                     delete_after_upload=True,
+                    completion_mode=completion_mode,
                     settle_seconds=0,
                     enabled=True,
                     last_error="",
@@ -1494,6 +1496,38 @@ def test_completion_marker_with_matching_claim_queues_once(client, tmp_path):
             return [(row.kind, row.paths_json) for row in rows]
 
     assert client.portal.call(state) == [("upload", ["Movies/movie.mkv"])]
+
+
+def test_per_source_marker_blocks_even_when_the_global_mode_is_settle(client, tmp_path):
+    import json
+    import os
+
+    inbox = tmp_path / "Inbox"
+    inbox.mkdir()
+    item = inbox / "movie.mkv"
+    item.write_bytes(b"bytes")
+    worker = _watch_worker(
+        client,
+        tmp_path,
+        source_path=inbox,
+        completion_mode="marker",
+        watch_completion="settle",
+    )
+    client.portal.call(worker._watch_tick)
+    client.portal.call(worker._watch_tick)
+
+    async def jobs_count():
+        async with client.app.state.db.read() as session:
+            return len(list((await session.execute(select(LibraryJob))).scalars().all()))
+
+    assert client.portal.call(jobs_count) == 0
+    stat = item.stat()
+    (inbox / "movie.mkv.tgcopy-done").write_text(
+        json.dumps({"size": stat.st_size, "mtime_ns": os.stat(item).st_mtime_ns})
+    )
+    client.portal.call(worker._watch_tick)
+    client.portal.call(worker._watch_tick)
+    assert client.portal.call(jobs_count) == 1
 
 
 def test_completion_marker_rejects_a_stale_claim(client, tmp_path):

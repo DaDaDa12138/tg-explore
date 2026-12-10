@@ -329,6 +329,7 @@ export interface LibraryWatchSource {
   include_mode: "media" | "all";
   recursive: boolean;
   delete_after_upload: boolean;
+  completion_mode: "settle" | "marker" | "atomic";
   settle_seconds: number;
   enabled: boolean;
   last_scan_at: string | null;
