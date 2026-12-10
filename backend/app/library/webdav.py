@@ -60,15 +60,6 @@ from app.utils import now
 log = logging.getLogger(__name__)
 
 
-async def _client_disconnected(receive: Receive) -> bool:
-    """Whether the ASGI receive channel already reports a gone client."""
-    try:
-        message = await asyncio.wait_for(receive(), timeout=0.05)
-    except (TimeoutError, asyncio.TimeoutError):
-        return False
-    return message.get("type") == "http.disconnect"
-
-
 class WriteError(RuntimeError):
     """A write that cannot be completed without corrupting the index."""
 
@@ -1275,21 +1266,23 @@ class WebDAVApp:
             # disconnect: never hide that behind a late http.disconnect.
             if "shorter than Content-Length" in str(exc):
                 sent = int(body_state["sent"])
-                if body_state["completed"] and sent == length:
-                    # The generator yielded every byte; uvicorn still rejected
-                    # the final empty body because the peer closed while the
-                    # response was being written (common with Jellyfin image
-                    # probes behind BaseHTTPMiddleware, which hides the
-                    # http.disconnect event from receive()). There is no short
-                    # read here, so do not turn a client abort into a 500 log.
+                if not body_state["completed"]:
+                    # The body iterator was cancelled before it finished. In
+                    # practice this is a client that read what it needed and
+                    # closed (Jellyfin image probes do this constantly), and
+                    # BaseHTTPMiddleware often hides the http.disconnect event
+                    # from receive(). A real streamer failure raises its own
+                    # exception, not this uvicorn length check, so this is not
+                    # a short read.
                     log.info(
-                        "library stream %s: client closed after the full %d-byte body",
+                        "library stream %s: client closed after %d of %d bytes",
                         file_row.rel_path,
+                        sent,
                         length,
                     )
                     release()
                     return
-                if body_state["completed"] and sent < length:
+                if sent < length:
                     log.error(
                         "library stream %s: short body after %d of %d bytes",
                         file_row.rel_path,
@@ -1298,21 +1291,15 @@ class WebDAVApp:
                     )
                     release()
                     raise
-                if await _client_disconnected(receive):
-                    log.info(
-                        "library stream %s: client disconnected after %d of %d bytes",
-                        file_row.rel_path,
-                        sent,
-                        length,
-                    )
-                    release()
-                    return
-                log.error(
-                    "library stream %s: body ended after %d of %d bytes without a disconnect",
+                # Every byte was yielded; uvicorn only saw the peer close while
+                # the final empty body was being written.
+                log.info(
+                    "library stream %s: client closed after the full %d-byte body",
                     file_row.rel_path,
-                    sent,
                     length,
                 )
+                release()
+                return
             release()
             raise
         except BaseException:
