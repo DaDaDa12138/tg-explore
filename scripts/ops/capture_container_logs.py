@@ -16,6 +16,7 @@ import argparse
 import codecs
 import json
 import re
+import selectors
 import subprocess
 import sys
 import time
@@ -93,6 +94,13 @@ def _capture(
         lines += 1
         return True
 
+    selector = selectors.DefaultSelector()
+    use_selector = True
+    try:
+        selector.register(proc.stdout, selectors.EVENT_READ)
+    except (AttributeError, OSError, ValueError):
+        # Test doubles and unusual pipes may not expose a selectable fd.
+        use_selector = False
     try:
         with raw.open("w", encoding="utf-8") as handle:
             while True:
@@ -105,6 +113,17 @@ def _capture(
                     truncated = True
                     reason = "input_limit"
                     break
+                # A child that produces nothing must not block the capture.
+                # docker logs normally exits, but a wedged daemon/container can
+                # leave the pipe open forever; the wall limit has to win.
+                if use_selector:
+                    wait_for = max(0.0, timeout - (time.monotonic() - started)) if timeout > 0 else 0.2
+                    if not selector.select(wait_for):
+                        if timeout > 0:
+                            truncated = True
+                            reason = "timeout"
+                            break
+                        continue
                 chunk = proc.stdout.read(min(READ_CHUNK, remaining))
                 if not chunk:
                     break
@@ -128,6 +147,7 @@ def _capture(
                 if pending:
                     emit(pending)
     finally:
+        selector.close()
         if proc.poll() is None:
             proc.terminate()
             try:

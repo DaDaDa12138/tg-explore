@@ -20,7 +20,7 @@ from pathlib import Path
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--db", default="/opt/tg-copy/data/tgcopy.db")
-    p.add_argument("--objects", default="/opt/tg-copy/data/rss-objects")
+    p.add_argument("--objects", default="/opt/tg-copy/data/rss/objects")
     p.add_argument("--out", default="rss-refetch-plan.json")
     p.add_argument("--limit", type=int, default=0, help="max missing rows to plan (0 = all)")
     p.add_argument("--start-id", type=int, default=0, help="resume after this rss_media id")
@@ -55,31 +55,42 @@ def main(argv: list[str] | None = None) -> int:
     rows = conn.execute(sql, (int(args.start_id),)).fetchall()
     missing = []
     for row in rows:
-        name = f"{row['sha1']}.{row['ext'] or 'jpg'}"
-        if not (objects / name).is_file():
+        sha1 = str(row["sha1"])
+        name = f"{sha1}.{row['ext'] or 'jpg'}"
+        path = objects / sha1[:2] / name
+        if not path.is_file():
             missing.append(dict(row))
             if args.limit and len(missing) >= args.limit:
                 break
 
-    groups: dict[tuple[int, int], list[dict]] = {}
+    # One Telegram message can expose several indexed thumbs; one object can
+    # also be referenced by more than one row. Download each object once, but
+    # keep every row slot so the apply worker can repoint all of them.
+    groups: dict[tuple[int, int], dict[str, dict]] = {}
     for row in missing:
-        groups.setdefault((int(row["src_channel_id"]), int(row["src_msg_id"])), []).append(row)
+        key = (int(row["src_channel_id"]), int(row["src_msg_id"]))
+        objects_for_message = groups.setdefault(key, {})
+        digest = str(row["sha1"])
+        slot = objects_for_message.setdefault(
+            digest,
+            {"sha1": digest, "ext": row["ext"] or "jpg", "size": int(row["size"] or 0), "slots": []},
+        )
+        slot["slots"].append(
+            {
+                "rss_media_id": int(row["id"]),
+                "feed_id": int(row["feed_id"]),
+                "item_id": int(row["item_id"]),
+                "idx": int(row["idx"]),
+                "sha1": digest,
+                "ext": row["ext"] or "jpg",
+                "size": int(row["size"] or 0),
+            }
+        )
     messages = [
         {
             "channel_id": channel,
             "message_id": message,
-            "slots": [
-                {
-                    "rss_media_id": int(item["id"]),
-                    "feed_id": int(item["feed_id"]),
-                    "item_id": int(item["item_id"]),
-                    "idx": int(item["idx"]),
-                    "sha1": item["sha1"],
-                    "ext": item["ext"] or "jpg",
-                    "size": int(item["size"] or 0),
-                }
-                for item in items
-            ],
+            "objects": list(items.values()),
         }
         for (channel, message), items in sorted(groups.items())
     ]
@@ -96,6 +107,7 @@ def main(argv: list[str] | None = None) -> int:
         "objects": str(objects),
         "missing_rows": len(missing),
         "distinct_messages": len(messages),
+        "distinct_objects": len({row["sha1"] for row in missing}),
         "batches": len(batches),
         "rate_per_minute": args.rate,
         "estimated_seconds": round(len(messages) * interval, 1),
@@ -110,7 +122,8 @@ def main(argv: list[str] | None = None) -> int:
         )
     print(
         f"planned {len(missing)} missing thumb(s) in {len(messages)} message(s), "
-        f"{len(batches)} batch(es), ~{plan['estimated_seconds']}s at {args.rate}/min -> {args.out}"
+        f"{plan['distinct_objects']} object(s), {len(batches)} batch(es), "
+        f"~{plan['estimated_seconds']}s at {args.rate}/min -> {args.out}"
     )
     conn.close()
     return 0

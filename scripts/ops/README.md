@@ -540,12 +540,12 @@ sudo rm -rf /srv/media/jellyfin-loved-inbox /srv/media/jellyfin-loved-failed
 ```bash
 scripts/ops/rss_media_refetch_plan.py \
   --db /opt/tg-copy/data/tgcopy.db \
-  --objects /opt/tg-copy/data/rss-objects \
+  --objects /opt/tg-copy/data/rss/objects \
   --out /tmp/rss-refetch-plan.json \
   --rate 20 --batch 50 --checkpoint /tmp/rss-refetch-checkpoint.json
 ```
 
-只读 SQLite，不联网；按 `src_channel_id/src_msg_id` 分组，输出消息级计划、批次、预计耗时和断点。`--apply` 在本轮返回 3：真实回抓需要单独授权和限速 worker。
+只读 SQLite，不联网；按 `src_channel_id/src_msg_id` 分组，按 `sha1` 去重对象并保留每个索引槽位，输出消息级计划、对象数、批次、预计耗时和断点。对象路径按 `sha1[:2]` 分片。`--apply` 在本轮返回 3：真实回抓需要单独授权和限速 worker。
 
 ## Amane bundle 完成声明（第八轮）
 
@@ -557,11 +557,14 @@ sudo /usr/bin/python3 /opt/tg-copy/scripts/amane_bundle_marker.py            # d
 sudo /usr/bin/python3 /opt/tg-copy/scripts/amane_bundle_marker.py --apply    # 写声明
 ```
 
-工具只接受 `organized=1`、`failed/conflicted/skipped=0` 的任务；时间窗内候选不是恰好一个时跳过，
-不生成声明。`--prune` 只清理配置输出根之下的空 bundle，拒绝符号链接和仍含文件的目录。
+工具只接受 `organized=1`、`failed/conflicted/skipped=0` 的任务，并通过 `task_links` 找到 DONE 的
+SCRAPE 父任务，取其 `number`；只有目录名等于该 number 或以 `number-`/`number ` 开头、且在任务时间窗内
+被触碰的候选才有效。候选不是恰好一个时进入 `deferred`，不生成声明。`--prune` 只清理配置输出根之下的
+空 bundle，拒绝符号链接和仍含文件的目录。
 
-声明格式 `tgcopy-bundle/1`，`files[]` 逐项记录 `path`/`size`/`mtime_ns`；已有声明默认不覆盖，需要重写才加
-`--force`。状态文件默认 `/opt/tg-copy/data/amane-marker.state.json`，只前进不后退。
+声明格式 `tgcopy-bundle/1`，记录 `source_task_id`、`number`、`bundle_identity`（device/inode），
+`files[]` 逐项记录 `path`/`size`/`mtime_ns`；已有声明默认不覆盖，需要重写才加 `--force`。状态文件默认
+`/opt/tg-copy/data/amane-marker.state.json`，只前进不后退。
 
 上传删除完成后，bundle 目录只剩声明文件。工具会把写过的声明记入状态，后续每次运行在目录已无其他文件时
 删除声明并逐级删除空目录；也可手动清理一个已知目录：
@@ -598,8 +601,8 @@ sudo /usr/bin/python3 /opt/tg-copy/scripts/capture_container_logs.py \
 
 ## Amane bundle marker 并发与重试
 
-`amane_bundle_marker.py` 对 checkpoint 旁的 `.lock` 文件加非阻塞 `flock`：上一轮全量扫描未结束时，本轮直接输出 `{"skipped": "another marker scan is running"}` 并以 0 退出。任务窗口出现 0 个或多个候选时，该任务进入状态文件里的 `deferred` 映射，按 60s 起、上限 1h 的退避重试，最多 10 次；`last_task_id` 仍会推进到已检查的最新任务，因此一个长期歧义任务不会反复扫描后续任务、也不会阻塞新任务。重试耗尽后记录 skipped，不再无限重扫。已存在的 marker 不会重复覆盖。
+`amane_bundle_marker.py` 对 checkpoint 旁的 `.lock` 文件加非阻塞 `flock`：上一轮全量扫描未结束时，本轮直接输出 `{"skipped": "another marker scan is running"}` 并以 0 退出。任务窗口出现 0 个或多个候选时，该任务进入状态文件里的 `deferred` 映射，按 60s 起、上限 1h 的退避重试，最多 10 次；`last_task_id` 仍会推进到已检查的最新任务，因此一个长期歧义任务不会反复扫描后续任务、也不会阻塞新任务。重试耗尽或任务永久不干净时写入持久 `needs_review`，不再静默丢弃；`--list-review`、`--retry-review ID`、`--resolve-review ID --note` 用于人工复查和留痕。
 
-`--prune` 在 marker 已被改名、`rmdir` 尚未完成的崩溃场景下，会从 bundle 内或父目录恢复唯一的临时 marker；若还有别的文件或存在多个临时 marker，则拒绝清理。
+`--prune` 在 marker 已被改名、`rmdir` 尚未完成的崩溃场景下，会从 bundle 内或父目录恢复唯一的临时 marker；恢复前校验 marker 的 `bundle_identity` 与当前目录 device/inode 一致，若还有别的文件、存在多个临时 marker、或目录已重建，则拒绝清理。
 
 `capture_container_logs.py` 已把 `docker logs` 的 stderr 合并进同一份切片，并在 JSON 中记录 `stderr_merged`、`level_counts`、`truncated`、`truncated_reason`、`input_bytes`、`seconds`。输入上限默认 64 MiB、运行上限 60s、单行上限 1 MiB；达到任一上限会终止 `docker logs`，不会把整段历史读进内存。捕获摘要里的 0 error 只代表切片内计数，原始日志审计仍以 `docker logs` 为准。

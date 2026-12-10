@@ -1643,6 +1643,9 @@ function JobsTab({
                     <Td>
                       <p className="text-sm text-fg">{JOB_LABEL[job.kind] ?? job.kind} #{job.id}</p>
                       <p className="truncate text-[11px] text-fg-subtle">{job.paths.length ? job.paths.join("、") : "整个根目录"}</p>
+                      {job.manifest_state_effective === "legacy_recorded" ? (
+                        <p className="text-[11px] text-fg-subtle">manifest 已记录（历史）</p>
+                      ) : null}
                     </Td>
                     <Td>
                       <Badge tone={toneFor(job.status)} dot>{labelFor(job.status)}</Badge>

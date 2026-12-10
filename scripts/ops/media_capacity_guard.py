@@ -475,6 +475,8 @@ def plan_admission(
     *,
     staged_over: bool = False,
     slots: int | None = None,
+    owned: frozenset[str] | set[str] | None = None,
+    queue_since: dict[str, float] | None = None,
 ) -> Admission:
     """Choose which torrents may run, by fit instead of by total debt.
 
@@ -519,18 +521,27 @@ def plan_admission(
         else:
             stop.append(hash_)
 
-    pool = sorted(
-        (
-            torrent
-            for torrent in torrents
-            if hash_of(torrent)
-            and hash_of(torrent) not in cold
-            and hash_of(torrent) not in blocked
-            and not is_active(torrent)
-            and amount_left(torrent) > 0
-        ),
-        key=amount_left,
-    )
+    def eligible_stopped(torrent: dict[str, Any]) -> bool:
+        hash_ = hash_of(torrent)
+        if not hash_ or hash_ in cold or hash_ in blocked or is_active(torrent):
+            return False
+        if amount_left(torrent) <= 0:
+            return False
+        if owned is None:
+            return True
+        # A stoppedDL torrent is only ours if the guard parked it. A user pause
+        # must never be undone by admission. qB's own queued/meta states are
+        # safe to promote because qB, not the user, is holding them.
+        return hash_ in owned or str(torrent.get("state", "")) in {"queuedDL", "metaDL"}
+
+    pool = [torrent for torrent in torrents if eligible_stopped(torrent)]
+    if queue_since is None:
+        pool.sort(key=amount_left)
+    else:
+        # Oldest wait first, then cheapest. A single huge torrent can no longer
+        # be starved forever by a stream of small ones, while small files still
+        # finish first when they have waited as long.
+        pool.sort(key=lambda torrent: (queue_since.get(hash_of(torrent), 0.0), amount_left(torrent)))
     for torrent in pool:
         if len(start) >= slots:
             break
@@ -939,12 +950,28 @@ def run_once(*, dry_run: bool = False) -> dict[str, Any]:
             # in the room that exists.  A fixed free-space test or a debt test
             # over every paused torrent both deadlock once the partials on disk
             # exceed what the disk can reserve.
+            now = time.time()
+            queue_since = {
+                str(key): float(value)
+                for key, value in (state.get("queue_since") or {}).items()
+                if str(key) and isinstance(value, (int, float))
+            }
+            for torrent in torrents:
+                hash_ = str(torrent.get("hash", ""))
+                if not hash_:
+                    continue
+                if is_active(torrent) or hash_ not in present:
+                    queue_since.pop(hash_, None)
+                elif hash_ not in queue_since:
+                    queue_since[hash_] = now
             plan = plan_admission(
                 torrents,
                 free,
                 cold_hashes(),
                 blocked_hashes(state),
                 staged_over=staged_over,
+                owned=set(state.get("paused_hashes", [])),
+                queue_since=queue_since,
             )
             room = free - RESERVE_BYTES
             status["qb"]["need"] = plan.need
@@ -973,6 +1000,9 @@ def run_once(*, dry_run: bool = False) -> dict[str, Any]:
                     state,
                     [h for h in plan.start if h not in running],
                 )
+                for hash_ in plan.start:
+                    queue_since.pop(hash_, None)
+            state["queue_since"] = queue_since
             enforce_limits(client, torrents, state, free)
             status["qb"]["torrents"] = len(torrents)
             status["qb"]["active"] = sum(1 for t in torrents if is_active(t))

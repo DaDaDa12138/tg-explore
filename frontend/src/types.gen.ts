@@ -3116,6 +3116,56 @@ export interface components {
              */
             verify_mode: string;
         };
+        /** LibraryJobOut */
+        LibraryJobOut: {
+            /** Id */
+            id: number;
+            /** Library Id */
+            library_id: number;
+            /** Kind */
+            kind: string;
+            /** Root */
+            root: string;
+            /** Paths */
+            paths: string[];
+            /** Status */
+            status: string;
+            /** Total */
+            total: number;
+            /** Done */
+            done: number;
+            /** Skipped */
+            skipped: number;
+            /** Failed */
+            failed: number;
+            /** Bytes Total */
+            bytes_total: number;
+            /** Bytes Done */
+            bytes_done: number;
+            /** Error */
+            error: string | null;
+            /** Started At */
+            started_at: string | null;
+            /** Finished At */
+            finished_at: string | null;
+            /** Next Run At */
+            next_run_at: string | null;
+            /** Manifest Message Id */
+            manifest_message_id: number | null;
+            /** Manifest State */
+            manifest_state: string;
+            /** Manifest State Effective */
+            manifest_state_effective: string;
+            /** Manifest Attempts */
+            manifest_attempts: number;
+            /** Created At */
+            created_at: string | null;
+        };
+        /** LibraryJobsOut */
+        LibraryJobsOut: {
+            /** Items */
+            items: components["schemas"]["LibraryJobOut"][];
+        };
         /** LibraryUpdate */
         LibraryUpdate: {
             /** Name */
@@ -7672,7 +7722,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["LibraryJobsOut"];
                 };
             };
             /** @description Validation Error */
@@ -7736,7 +7786,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["LibraryJobOut"];
                 };
             };
             /** @description Validation Error */

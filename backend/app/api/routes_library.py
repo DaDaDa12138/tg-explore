@@ -58,6 +58,34 @@ JOB_KINDS = {"upload", "reindex", "verify", "cleanup", "import"}
 ACTIVE_JOB_STATUSES = {LIB_JOB_QUEUED, LIB_JOB_SCANNING, LIB_JOB_RUNNING, LIB_JOB_PAUSED}
 
 
+class LibraryJobOut(BaseModel):
+    id: int
+    library_id: int
+    kind: str
+    root: str
+    paths: list[str]
+    status: str
+    total: int
+    done: int
+    skipped: int
+    failed: int
+    bytes_total: int
+    bytes_done: int
+    error: str | None
+    started_at: str | None
+    finished_at: str | None
+    next_run_at: str | None
+    manifest_message_id: int | None
+    manifest_state: str
+    manifest_state_effective: str
+    manifest_attempts: int
+    created_at: str | None
+
+
+class LibraryJobsOut(BaseModel):
+    items: list[LibraryJobOut]
+
+
 class LibraryCreate(BaseModel):
     name: str = Field(min_length=1, max_length=128)
     account_id: int
@@ -927,7 +955,7 @@ async def create_job(
     return out
 
 
-@router.get("/jobs")
+@router.get("/jobs", response_model=LibraryJobsOut)
 async def list_jobs(
     library_id: int,
     limit: int = 50,
@@ -948,7 +976,7 @@ async def list_jobs(
     return {"items": [_job_out(row) for row in rows]}
 
 
-@router.get("/jobs/{job_id}")
+@router.get("/jobs/{job_id}", response_model=LibraryJobOut)
 async def get_job(job_id: int, db: Database = Depends(get_db), _user=Depends(current_user)):
     async with db.read() as session:
         row = await session.get(LibraryJob, job_id)

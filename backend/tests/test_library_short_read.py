@@ -3,6 +3,7 @@ silently. This covers the cache, the index preflight and the real uvicorn
 socket behaviour (a short body aborts the connection)."""
 from __future__ import annotations
 
+import asyncio
 import socket
 import threading
 import time
@@ -10,6 +11,7 @@ import time
 import httpx
 import pytest
 from app.library.cache import ChunkCache
+from starlette.requests import ClientDisconnect
 
 
 def test_cache_reloads_a_truncated_chunk(tmp_path):
@@ -31,7 +33,6 @@ def test_cache_reloads_a_truncated_chunk(tmp_path):
     async def _full():
         return b"12345678"
 
-    import asyncio
 
     assert asyncio.run(run()) == b"12345678"
     assert path.read_bytes() == b"12345678"
@@ -417,3 +418,124 @@ async def test_a_streamer_failure_is_not_relabelled_as_a_client_close(monkeypatc
             )
     assert "body failed after 5 of 10 bytes: ValueError: upstream read failed" in caplog.text
     assert "client closed after 5 of 10 bytes" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_an_upstream_timeout_is_logged_as_a_failed_body(monkeypatch, caplog):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from app.library import webdav as webdav_module
+
+    class _TimeoutStreamer:
+        async def iter_range(self, *_args, **_kwargs):
+            yield b"12345"
+            raise TimeoutError("upstream read timed out")
+
+    class _Send:
+        async def __call__(self, _message):
+            return None
+
+    row = SimpleNamespace(
+        id=3,
+        rel_path="timeout.mp4",
+        name="timeout.mp4",
+        size=10,
+        sha256="d" * 64,
+        mime="video/mp4",
+        uploaded_at=datetime.now(timezone.utc),
+        updated_at=datetime.now(timezone.utc),
+        created_at=datetime.now(timezone.utc),
+    )
+    app = webdav_module.WebDAVApp(
+        settings=SimpleNamespace(library_stream_concurrency=1, library_stream_slot_timeout=1),
+        db=None,
+        streamer=_TimeoutStreamer(),
+        cache=None,
+    )
+
+    async def files(library, rel):
+        return [row]
+
+    async def parts(db, file_row):
+        return []
+
+    app._files = files
+    monkeypatch.setattr(webdav_module, "load_parts", parts)
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    with caplog.at_level("ERROR"):
+        with pytest.raises((TimeoutError, ClientDisconnect)):
+            await app._get(
+                {"type": "http", "method": "GET", "headers": [], "asgi": {"spec_version": "2.4"}},
+                receive,
+                _Send(),
+                SimpleNamespace(id=1),
+                "timeout.mp4",
+                head=False,
+            )
+    assert "body failed after 5 of 10 bytes" in caplog.text
+    assert "TimeoutError" in caplog.text
+    assert app._stream_slots._value == 1
+
+
+@pytest.mark.asyncio
+async def test_a_shutdown_cancellation_is_not_logged_as_an_upstream_failure(monkeypatch, caplog):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from app.library import webdav as webdav_module
+
+    class _CancelledStreamer:
+        async def iter_range(self, *_args, **_kwargs):
+            yield b"12345"
+            raise asyncio.CancelledError()
+
+    class _Send:
+        async def __call__(self, _message):
+            return None
+
+    row = SimpleNamespace(
+        id=4,
+        rel_path="shutdown.mp4",
+        name="shutdown.mp4",
+        size=10,
+        sha256="e" * 64,
+        mime="video/mp4",
+        uploaded_at=datetime.now(timezone.utc),
+        updated_at=datetime.now(timezone.utc),
+        created_at=datetime.now(timezone.utc),
+    )
+    app = webdav_module.WebDAVApp(
+        settings=SimpleNamespace(library_stream_concurrency=1, library_stream_slot_timeout=1),
+        db=None,
+        streamer=_CancelledStreamer(),
+        cache=None,
+    )
+
+    async def files(library, rel):
+        return [row]
+
+    async def parts(db, file_row):
+        return []
+
+    app._files = files
+    monkeypatch.setattr(webdav_module, "load_parts", parts)
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    with caplog.at_level("ERROR"):
+        with pytest.raises((asyncio.CancelledError, RuntimeError)):
+            await app._get(
+                {"type": "http", "method": "GET", "headers": [], "asgi": {"spec_version": "2.4"}},
+                receive,
+                _Send(),
+                SimpleNamespace(id=1),
+                "shutdown.mp4",
+                head=False,
+            )
+    assert "body failed" not in caplog.text
+    assert app._stream_slots._value == 1

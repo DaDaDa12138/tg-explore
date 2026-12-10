@@ -1325,9 +1325,19 @@ class WebDAVApp:
                 return
             release()
             raise
-        except BaseException:
+        except BaseException as exc:
             # The body generator never ran (client gone before the first send),
-            # so its finally block cannot release the slot.
+            # so its finally block cannot release the slot. A real upstream
+            # timeout/failure is logged here; GeneratorExit/CancelledError do
+            # not set failed and stay a quiet shutdown/client cancel.
+            if body_state["failed"]:
+                log.error(
+                    "library stream %s: body failed after %d of %d bytes: %s",
+                    file_row.rel_path,
+                    int(body_state["sent"]),
+                    length,
+                    body_state["error"] or f"{type(exc).__name__}: {exc}",
+                )
             release()
             raise
 
