@@ -12339,6 +12339,7 @@
           "include_mode": {
             "type": "string",
             "enum": [
+              "video",
               "media",
               "all"
             ],
@@ -12363,7 +12364,7 @@
               "atomic"
             ],
             "title": "Completion Mode",
-            "default": "settle"
+            "default": "marker"
           },
           "settle_seconds": {
             "type": "integer",
@@ -12437,6 +12438,7 @@
               {
                 "type": "string",
                 "enum": [
+                  "video",
                   "media",
                   "all"
                 ]

@@ -85,10 +85,10 @@ class WatchSourceCreate(BaseModel):
     subpath: str = ""
     label: str = Field(default="", max_length=128)
     target_prefix: str = Field(default="", max_length=1024)
-    include_mode: Literal["media", "all"] = "media"
+    include_mode: Literal["video", "media", "all"] = "media"
     recursive: bool = True
     delete_after_upload: bool = True
-    completion_mode: Literal["settle", "marker", "atomic"] = "settle"
+    completion_mode: Literal["settle", "marker", "atomic"] = "marker"
     settle_seconds: int = Field(default=30, ge=0, le=3600)
     enabled: bool = True
 
@@ -98,7 +98,7 @@ class WatchSourceUpdate(BaseModel):
     subpath: str | None = None
     label: str | None = Field(default=None, max_length=128)
     target_prefix: str | None = Field(default=None, max_length=1024)
-    include_mode: Literal["media", "all"] | None = None
+    include_mode: Literal["video", "media", "all"] | None = None
     recursive: bool | None = None
     delete_after_upload: bool | None = None
     completion_mode: Literal["settle", "marker", "atomic"] | None = None
@@ -442,7 +442,7 @@ def _watch_source_out(row: LibraryWatchSource, settings: Settings) -> dict:
         "include_mode": row.include_mode,
         "recursive": bool(row.recursive),
         "delete_after_upload": bool(row.delete_after_upload),
-        "completion_mode": str(row.completion_mode or "settle"),
+        "completion_mode": str(row.completion_mode or "marker"),
         "settle_seconds": int(row.settle_seconds),
         "enabled": bool(row.enabled),
         "last_scan_at": utc_iso(row.last_scan_at),

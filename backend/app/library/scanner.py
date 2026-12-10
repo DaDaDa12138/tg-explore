@@ -270,7 +270,10 @@ def scan_source(
 
     `source_root` itself may be the watched directory. Unlike `scan_inbox` this
     can deliberately include non-media files (scraper sidecars), and it filters
-    downloader temporary files before the worker ever sees them.
+    downloader temporary files before the worker ever sees them. `video` is the
+    fail-closed mode for producers that publish sidecars by direct copy: only
+    completed video containers enter the index, so a half-written .nfo/.jpg can
+    never be uploaded and then deleted.
     """
     try:
         source_root = source_root.resolve()
@@ -278,7 +281,7 @@ def scan_source(
         return []
     if not source_root.is_dir():
         return []
-    mode = include_mode if include_mode in {"media", "all"} else "media"
+    mode = include_mode if include_mode in {"video", "media", "all"} else "media"
     items: list[ScanItem] = []
     limit = max(1, int(max_files))
     for dirpath, dirnames, filenames in os.walk(source_root, followlinks=False):
@@ -300,6 +303,8 @@ def scan_source(
             if name.startswith(HIDDEN_PREFIX) or name in RESERVED_DIRS:
                 continue
             if is_temporary_name(name):
+                continue
+            if mode == "video" and kind_of(name) != "video":
                 continue
             if mode == "media" and not is_media(name):
                 continue
