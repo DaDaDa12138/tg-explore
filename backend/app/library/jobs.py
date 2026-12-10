@@ -322,17 +322,13 @@ class LibraryWorker:
         log.warning("watch file %s quarantined as %s: %s", item.rel_path, target, reason)
         return reason
 
-    def _completion_ready(self, source_root: Path, item: scanner.ScanItem) -> bool:
-        """Return whether the producer's completion claim matches these bytes.
-
-        A file without a claim is not ready even when its size and mtime have
-        been stable for the whole settle window: stability is a guess, a claim
-        is a contract. An empty claim file counts as "finished"; a JSON claim
-        must carry the same size/mtime_ns the scanner saw.
-        """
-        marker = item.abs_path.with_name(Path(item.rel_path).name + ".tgcopy-done")
+    def _completion_claim(
+        self, source_root: Path, path: Path, size: int, mtime_ns: int
+    ) -> bool:
+        """Whether a producer claim next to *path* describes exactly these bytes."""
+        marker = path.with_name(path.name + ".tgcopy-done")
         if not marker.is_file():
-            for parent in item.abs_path.parents:
+            for parent in path.parents:
                 candidate = parent / ".tgcopy-done"
                 if candidate.is_file():
                     marker = candidate
@@ -347,11 +343,21 @@ class LibraryWorker:
             return True
         if not isinstance(claim, dict):
             return True
-        if "size" in claim and int(claim["size"]) != item.size:
+        if "size" in claim and int(claim["size"]) != size:
             return False
-        if "mtime_ns" in claim and int(claim["mtime_ns"]) != item.mtime_ns:
+        if "mtime_ns" in claim and int(claim["mtime_ns"]) != mtime_ns:
             return False
         return True
+
+    def _completion_ready(self, source_root: Path, item: scanner.ScanItem) -> bool:
+        """Return whether the producer's completion claim matches these bytes.
+
+        A file without a claim is not ready even when its size and mtime have
+        been stable for the whole settle window: stability is a guess, a claim
+        is a contract. An empty claim file counts as "finished"; a JSON claim
+        must carry the same size/mtime_ns the scanner saw.
+        """
+        return self._completion_claim(source_root, item.abs_path, item.size, item.mtime_ns)
 
     async def _set_source(self, source_id: int, **fields) -> None:
         async with self.db.write() as session:
@@ -405,6 +411,20 @@ class LibraryWorker:
                 cleanup_error="source changed after upload; refusing to delete",
             )
             return "changed"
+        if not await asyncio.to_thread(path.exists):
+            return "already_missing"
+        if bool(getattr(self.settings, "library_source_delete_requires_completion", True)):
+            proven = await asyncio.to_thread(
+                self._completion_claim, source_root, path, expected_size, expected_mtime
+            )
+            if not proven:
+                await self._set_file(
+                    file_row.id,
+                    cleanup_error=(
+                        "completion not proven: no matching .tgcopy-done claim; source kept"
+                    ),
+                )
+                return "unproven"
         # Last gate before unlinking: a file that passed the scan gate can still
         # be truncated in place afterwards (a stalled cross-device copy resumes
         # with O_TRUNC or the writer rewrites the tail). Re-check the container

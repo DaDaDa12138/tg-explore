@@ -378,6 +378,19 @@ class WebDAVApp:
                     select(LibraryFile).where(
                         LibraryFile.library_id == library.id,
                         LibraryFile.rel_path == rel,
+                        LibraryFile.deleted_at.is_(None),
+                    )
+                )
+            ).scalars().first()
+
+    async def _tombstone(self, library: Library, rel: str) -> LibraryFile | None:
+        async with self.db.read() as session:
+            return (
+                await session.execute(
+                    select(LibraryFile).where(
+                        LibraryFile.library_id == library.id,
+                        LibraryFile.rel_path == rel,
+                        LibraryFile.deleted_at.is_not(None),
                     )
                 )
             ).scalars().first()
@@ -399,7 +412,7 @@ class WebDAVApp:
             return types.InputPeerChannel(channel_id, access_hash)
         return types.PeerChannel(channel_id)
 
-    async def _purge_file(self, library: Library, row: LibraryFile) -> None:
+    async def _purge_file(self, library: Library, row: LibraryFile) -> str:
         async with self.db.read() as session:
             parts = list(
                 (
@@ -438,15 +451,25 @@ class WebDAVApp:
                 state="pending",
             )
             session.add(cleanup)
+            # Logical delete happens in the same transaction as the intent: from
+            # this commit on, GET/PROPFIND hide the path even if the first remote
+            # batch later succeeds and the second one fails.
+            current = await session.get(LibraryFile, row.id)
+            if current is not None:
+                current.deleted_at = now()
             await session.flush()
             cleanup_id = cleanup.id
         if deletable:
             runtime = library_runtime(self.streamer.runtimes, library.account_id)
             if runtime is None or runtime.client is None:
                 await self._fail_cleanup(
-                    cleanup_id, "the account is offline; refusing to orphan Telegram parts"
+                    cleanup_id, "the account is offline; cleanup stays pending"
                 )
-                raise WriteError(503, "the account is offline; refusing to orphan Telegram parts")
+                log.warning(
+                    "library webdav: DELETE %s hidden; Telegram cleanup waits for the account",
+                    row.rel_path,
+                )
+                return "pending"
             failed: list[int] = []
             for start in range(0, len(deletable), 100):
                 batch = deletable[start : start + 100]
@@ -463,11 +486,14 @@ class WebDAVApp:
                 await self._fail_cleanup(
                     cleanup_id, f"could not delete {len(failed)} Telegram part(s)"
                 )
-                raise WriteError(
-                    502,
-                    f"could not delete {len(failed)} Telegram part(s); they stay indexed for retry",
+                log.warning(
+                    "library webdav: DELETE %s hidden; %s Telegram part(s) stay for retry",
+                    row.rel_path,
+                    len(failed),
                 )
+                return "pending"
         await self._close_cleanup(cleanup_id, row.id)
+        return "deleted"
 
     async def _fail_cleanup(self, cleanup_id: int, message: str) -> None:
         async with self.db.write() as session:
@@ -538,6 +564,7 @@ class WebDAVApp:
                     await session.execute(
                         select(LibraryFile).where(
                             LibraryFile.library_id == library.id,
+                            LibraryFile.deleted_at.is_(None),
                             or_(
                                 LibraryFile.rel_path == rel,
                                 LibraryFile.rel_path.startswith(f"{rel}/", autoescape=True),
@@ -590,6 +617,8 @@ class WebDAVApp:
         if runtime is None or runtime.client is None:
             raise WriteError(503, "the account is offline; upload cannot be queued")
         existing = await self._file_row(library, safe)
+        if existing is None and await self._tombstone(library, safe) is not None:
+            raise WriteError(409, "this path is still being cleaned up; retry after the cleanup finishes")
         if existing is not None and await self._indexed_parts(library, existing):
             # AUD-018: enqueueing a replacement is not the same as the new bytes
             # being safe. Until there is a versioned swap, refuse the overwrite so
@@ -757,6 +786,8 @@ class WebDAVApp:
                 raise WriteError(404, "source not found")
         overwrite = self._header(scope, "overwrite").strip().upper() or "T"
         dest_row = await self._file_row(library, new_safe)
+        if dest_row is None and await self._tombstone(library, new_safe) is not None:
+            raise WriteError(409, "the destination is still being cleaned up; retry after it finishes")
         if dest_row is not None and await self._indexed_parts(library, dest_row):
             # Same invariant as PUT: never delete an indexed destination before a
             # verified replacement exists.
@@ -939,6 +970,7 @@ class WebDAVApp:
             statement = select(LibraryFile).where(
                 LibraryFile.library_id == library.id,
                 LibraryFile.status.in_(READY_STATUSES),
+                LibraryFile.deleted_at.is_(None),
             )
             if rel:
                 statement = statement.where(

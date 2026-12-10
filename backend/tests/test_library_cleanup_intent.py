@@ -175,12 +175,46 @@ def test_failed_telegram_delete_keeps_the_index_and_the_intent(env):
 
     deleted = client.delete(f"/dav/{library_id}/keep.bin", auth=auth)
 
-    assert deleted.status_code == 502, deleted.text
+    # Logical delete succeeded: the path is hidden, while the failed Telegram
+    # batch stays in the durable intent for the worker.
+    assert deleted.status_code == 204, deleted.text
     assert _rows(client, library_id, "keep.bin") == [file_id]
     assert _part_ids(client, file_id) == [802]
     cleanup = _cleanups(client)[0]
     assert cleanup[1] == "failed" and cleanup[2] == 1
     assert cleanup[3] == [802], "the pending intent must keep the ids for retry"
+
+
+def test_failed_cleanup_hides_the_path_from_reads(env):
+    client, root, library_id, auth, fake = env
+    fake.fail = True
+    (root / "hidden.bin").write_bytes(b"bytes")
+    _add_file(client, library_id, "hidden.bin", b"bytes", 806)
+
+    assert client.delete(f"/dav/{library_id}/hidden.bin", auth=auth).status_code == 204
+    assert client.get(f"/dav/{library_id}/hidden.bin", auth=auth).status_code == 404
+    listing = client.request(
+        "PROPFIND",
+        f"/dav/{library_id}/",
+        headers={"Depth": "1"},
+        auth=auth,
+    )
+    assert "hidden.bin" not in listing.text
+
+
+def test_a_path_with_pending_cleanup_cannot_be_reused(env):
+    client, root, library_id, auth, fake = env
+    fake.fail = True
+    (root / "busy.bin").write_bytes(b"old")
+    _add_file(client, library_id, "busy.bin", b"old", 807)
+    assert client.delete(f"/dav/{library_id}/busy.bin", auth=auth).status_code == 204
+
+    response = client.put(f"/dav/{library_id}/busy.bin", content=b"new", auth=auth)
+
+    assert response.status_code == 409, response.text
+    # The local cache may already be gone; what matters is that the tombstoned
+    # row still owns the path until its Telegram cleanup finishes.
+    assert _rows(client, library_id, "busy.bin") == [1]
 
 
 def test_shared_message_is_not_deleted_for_one_row(env):

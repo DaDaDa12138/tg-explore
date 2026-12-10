@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import struct
 from pathlib import Path
 
@@ -57,6 +58,13 @@ def _worker(client) -> jobs.LibraryWorker:
         runtimes=None,
         streamer=None,
         cache=None,
+    )
+
+
+def _claim(path: Path) -> None:
+    stat = path.stat()
+    path.with_name(path.name + ".tgcopy-done").write_text(
+        json.dumps({"size": stat.st_size, "mtime_ns": stat.st_mtime_ns})
     )
 
 
@@ -141,6 +149,7 @@ async def test_cleanup_reports_truncated_video_and_keeps_it(client, tmp_path):
     target = source_root / "movie.mp4"
     _mp4_without_moov(target)
     row_id, _ = await _add_file(client, library_id, source_root, "movie.mp4")
+    _claim(target)
     worker = _worker(client)
     async with client.app.state.db.read() as session:
         row = await session.get(LibraryFile, row_id)
@@ -158,6 +167,7 @@ async def test_cleanup_reports_deleted_then_already_missing(client, tmp_path):
     target = source_root / "movie.mkv"
     target.write_bytes(b"payload")
     row_id, _ = await _add_file(client, library_id, source_root, "movie.mkv")
+    _claim(target)
     worker = _worker(client)
     async with client.app.state.db.read() as session:
         row = await session.get(LibraryFile, row_id)
@@ -169,6 +179,23 @@ async def test_cleanup_reports_deleted_then_already_missing(client, tmp_path):
     assert row.cleanup_error == ""
     # A second pass over the same row must not claim another deletion.
     assert await worker._delete_watch_source(row, source) == "already_missing"
+
+
+async def test_cleanup_keeps_an_unproven_source(client, tmp_path):
+    library_id = _seed_library(client)
+    source_root = tmp_path / "watch"
+    source_root.mkdir()
+    target = source_root / "movie.mkv"
+    target.write_bytes(b"payload")
+    row_id, _ = await _add_file(client, library_id, source_root, "movie.mkv")
+    worker = _worker(client)
+    async with client.app.state.db.read() as session:
+        row = await session.get(LibraryFile, row_id)
+        source = await session.get(LibraryWatchSource, row.watch_source_id)
+    assert await worker._delete_watch_source(row, source) == "unproven"
+    assert target.exists()
+    row = await _load(client, row_id)
+    assert "completion not proven" in (row.cleanup_error or "")
 
 
 async def test_cleanup_reports_skipped_when_deletion_is_disabled(client, tmp_path):

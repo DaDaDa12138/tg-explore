@@ -736,6 +736,10 @@ class LibraryFile(Base, TimestampMixin):
     source_path: Mapped[str] = mapped_column(String(2048), default="", nullable=False, server_default=text("''"))
     source_deleted_at: Mapped[datetime | None] = mapped_column(DateTime)
     cleanup_error: Mapped[str] = mapped_column(Text, default="", nullable=False, server_default=text("''"))
+    # Set before the first remote delete. A row with deleted_at is logically
+    # gone: reads and PROPFIND ignore it while the cleanup worker finishes the
+    # Telegram side, so a partial remote delete can never expose a broken file.
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime, index=True)
 
     __table_args__ = (
         UniqueConstraint("library_id", "rel_path", name="uq_library_files_path"),

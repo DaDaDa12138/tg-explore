@@ -264,6 +264,9 @@ class Settings(BaseSettings):
     # producer to write <file>.tgcopy-done (or .tgcopy-done at a parent) after
     # it finished; a mismatch between claim and bytes keeps the file queued.
     library_watch_completion: str = "settle"
+    # Fail closed for auto-delete: a settle-only source is uploaded but its
+    # bytes are kept until the producer writes a matching completion claim.
+    library_source_delete_requires_completion: bool = True
     # Maximum files queued from one source per scan.
     library_watch_batch: int = 50
     # Refuse to queue new files below this much free space on the source disk.
