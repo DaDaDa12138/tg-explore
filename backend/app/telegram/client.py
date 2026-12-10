@@ -66,7 +66,10 @@ class PacedClient(TelegramClient):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.request_deadline = REQUEST_DEADLINE
-        self._rebuilt_at = 0.0
+        # None, not 0.0: on a freshly booted host time.monotonic() can be
+        # smaller than the cooldown, which would suppress the very first
+        # rebuild and leave the wedged session in place.
+        self._rebuilt_at: float | None = None
 
     async def _call(self, sender, request, ordered: bool = False, flood_sleep_threshold=None):
         read = isinstance(request, READ_REQUESTS)
@@ -103,7 +106,7 @@ class PacedClient(TelegramClient):
     def _rebuild(self, sender, request: Any) -> None:
         """Ask for a new session, once, however many requests timed out together."""
         now = time.monotonic()
-        if now - self._rebuilt_at < REBUILD_COOLDOWN:
+        if self._rebuilt_at is not None and now - self._rebuilt_at < REBUILD_COOLDOWN:
             return
         self._rebuilt_at = now
         name = "a batch of requests" if isinstance(request, list) else type(request).__name__
