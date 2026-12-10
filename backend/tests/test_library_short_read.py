@@ -210,7 +210,7 @@ async def test_a_completed_short_body_is_not_hidden_by_a_late_disconnect(monkeyp
     with caplog.at_level("ERROR"):
         with pytest.raises(RuntimeError, match="shorter than Content-Length"):
             await app._get(
-                {"type": "http", "method": "GET", "headers": []},
+                {"type": "http", "method": "GET", "headers": [], "asgi": {"spec_version": "2.4"}},
                 receive,
                 _DisconnectSend(),
                 SimpleNamespace(id=1),
@@ -259,7 +259,7 @@ async def test_a_full_body_closed_by_the_peer_is_not_a_short_read(monkeypatch, c
 
     with caplog.at_level("INFO"):
         await app._get(
-            {"type": "http", "method": "GET", "headers": []},
+            {"type": "http", "method": "GET", "headers": [], "asgi": {"spec_version": "2.4"}},
             receive,
             _DisconnectSend(),
             SimpleNamespace(id=1),

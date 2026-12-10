@@ -1267,7 +1267,7 @@ class WebDAVApp:
                 status_code=status,
                 headers=headers,
                 media_type=headers.pop("content-type", None),
-            )({"type": "http"}, receive, send)
+            )(scope, receive, send)
         except RuntimeError as exc:
             # A client that aborts a range request after the headers can make
             # uvicorn reject the final empty body. A body generator that
