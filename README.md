@@ -37,6 +37,10 @@ tg-copy 自动上传
 
 ### 2026-12-10
 
+- **v0.1.7 客户端断开收尾**：纯 ASGI 边界消除了短 body 异常，但 206 客户端提前关闭时
+  Starlette 可能先看到 `http.disconnect`、uvicorn 的 `connection_lost` 尚未置位，导致
+  `ASGI callable returned without completing response`。在返回前让出 50ms，让 uvicorn
+  观察断开；真实 206 socket 测试同时断言不再出现该错误。
 - **v0.1.6 安全边界与备份门禁**：为纯 ASGI `BoundaryMiddleware` 补齐 CSRF 先于路由副作用、
   Cookie 属性、WebDAV Basic/Bearer、401/404/405 安全头和真实 206 图片断连测试；生产应用更新
   必须走 `deploy_app.py`，先做 SQLite online backup 并校验 `integrity`/revision，备份失败即阻止
