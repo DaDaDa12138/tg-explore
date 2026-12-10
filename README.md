@@ -37,6 +37,11 @@ tg-copy 自动上传
 
 ### 2026-12-10
 
+- **v0.1.4 主动审计修复**：Amane marker 不再只凭时间窗选目录，必须通过 ORGANIZE 的
+  `task_links` 找到 DONE SCRAPE 父任务并匹配 `number`；重试耗尽进入持久 `needs_review`，
+  不再静默丢失；`--prune` 校验目录 device/inode，拒绝恢复旧声明到重建目录。容量 guard
+  只恢复自己暂停的种子，并按排队时间避免大文件被小文件长期饿死；日志捕获增加无输出超时；
+  WebDAV 上游超时不再伪装成客户端取消；历史 manifest 状态进入 OpenAPI/前端。
 - **v0.1.3 主动审计修复**：容量 guard 不再在 oversize 放行时直接 `start`，避免绕过单活跃槽位
   后一分钟又被 park；Amane marker 的歧义任务改为 `deferred` 有界退避，高水位继续前进，不再
   让一个长期歧义任务反复扫描后续任务；`--prune` 可从 bundle 内或父目录恢复崩溃遗留的临时声明。
