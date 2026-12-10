@@ -37,6 +37,15 @@ tg-copy 自动上传
 
 ### 2026-12-10
 
+- **Telegram 消息身份（rc.5，迁移 0010）**：`library_parts` 新增 `channel_id`，分片身份统一为
+  `(channel_id, message_id)`。不同频道相同 message_id 不再被当成共享引用；旧行按所属库频道回填，
+  仍为 0 的行视为未知 peer，删除返回 409 并保留索引。manifest、parts_json、导入和清理恢复都携带该身份。
+- **Amane 完整侧车（rc.5）**：`amane_bundle_marker.py` 从 ORGANIZE DONE 任务写目录级
+  `.tgcopy-done`，逐文件绑定 size/mtime_ns。Amane finish 与 Unraid 输出恢复为 `marker/all`，
+  fail 保持 `marker/video` 隔离；不再用 `atomic/video` 长期牺牲海报、NFO、字幕和外部音轨。
+- **首次重建会话**：`PacedClient` 用 `None` 表示“从未重建”，避免主机刚启动时
+  `time.monotonic()` 小于冷却窗口而跳过第一次重建。
+- **日志留存**：新增 `capture_container_logs.py`，容器替换前保存脱敏、限 20 MiB 的版本化日志和摘要。
 - **侧车安全（rc.4）**：新增 `include_mode=video`。Amane 的图片、NFO、字幕是 `unlink` 后
   `copyfile` 直写最终名，不能按 `atomic` 索引；Amane finish、Unraid、fail 已改为只索引视频。
   fail 目录改为 `marker` 隔离，不再自动上传半成品。Jellyfin 收藏仍为 `atomic/all`，因为
