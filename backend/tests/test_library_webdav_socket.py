@@ -295,6 +295,10 @@ def test_image_range_disconnect_does_not_produce_a_short_body_error(live_app, ca
                 "Response content shorter than Content-Length" in record.getMessage()
                 for record in records
             ), [record.getMessage() for record in records]
+            assert not any(
+                "ASGI callable returned without completing response" in record.getMessage()
+                for record in records
+            ), [record.getMessage() for record in records]
     finally:
         uvicorn_log.removeHandler(capture)
         _stop(server, thread)

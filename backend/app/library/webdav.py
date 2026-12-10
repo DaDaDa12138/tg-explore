@@ -1303,6 +1303,13 @@ class WebDAVApp:
                         sent,
                         length,
                     )
+                    # Starlette may observe http.disconnect before uvicorn's
+                    # connection_lost callback flips its own disconnected flag.
+                    # Returning immediately then logs "ASGI callable returned
+                    # without completing response" even though the client is
+                    # gone. Yield briefly so uvicorn sees the disconnect and
+                    # suppresses that false error.
+                    await asyncio.sleep(0.05)
                     release()
                     return
                 if sent < length:
@@ -1321,6 +1328,7 @@ class WebDAVApp:
                     file_row.rel_path,
                     length,
                 )
+                await asyncio.sleep(0.05)
                 release()
                 return
             release()
