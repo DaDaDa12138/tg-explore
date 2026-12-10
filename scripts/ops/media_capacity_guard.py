@@ -8,11 +8,11 @@ It has two independent jobs:
    critical.
 2. Reject an oversized single torrent.
 
-The qBittorrent container is never paused or started by this service.  qB's
-own ``MaxActiveDownloads`` limit is the only concurrency control; the guard
-does not stop one active torrent merely to make room for another.  Mixing a
-host-side active-slot limit with qB's queue caused a stop/resume loop where
-the same paused torrents were started and stopped every poll.
+The qBittorrent container is never paused or started by this service.  Which
+torrents may run is decided by *fit*: a torrent is admitted only when the bytes
+it still owes fit inside ``free - RESERVE_BYTES``, so the guard can never reserve
+more room than the disk has.  Torrents that do not fit are parked, which keeps
+qB's own queue from promoting them the moment a slot frees.
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 GiB = 1024**3
 
@@ -67,6 +67,7 @@ ALERT_LOG = env_path("CAPACITY_ALERT_LOG", "/opt/media-capacity/alerts.log")
 # snapshot taken at the start of the run, which used to clobber the timestamps
 # alert() had just stored and made every alert fire four times in a row.
 ALERTS_PATH = env_path("CAPACITY_ALERTS_PATH", "/opt/media-capacity/alerts.json")
+COLD_PATH = env_path("CAPACITY_COLD_PATH", "/opt/qbittorrent/cold.json")
 
 PAUSE_BYTES = env_int("CAPACITY_PAUSE_BYTES", 12 * GiB)
 RESUME_BYTES = env_int("CAPACITY_RESUME_BYTES", 20 * GiB)
@@ -121,6 +122,10 @@ ACTIVE_STATES = {
 # for every "active" entry over-reserves massively and makes admission
 # oscillate (stop all -> need 0 -> resume -> stop all).
 ACTIVE_SLOTS = max(1, int(os.environ.get("CAPACITY_ACTIVE_SLOTS", "1")))
+
+# When the staging area is already above MAX_STAGED_BYTES only torrents that are
+# nearly done may start: they shrink the staged total instead of growing it.
+FINISH_BYTES = env_int("CAPACITY_FINISH_BYTES", 1 * GiB)
 
 STOPPABLE_STATES = ACTIVE_STATES | {
     "queuedDL",
@@ -454,44 +459,102 @@ def amount_left(torrent: dict[str, Any]) -> int:
     return max(0, int(size * (1.0 - min(1.0, max(0.0, progress)))))
 
 
-def download_need(
+class Admission(NamedTuple):
+    """What the guard lets run this cycle: start these, park those."""
+
+    start: list[str]
+    stop: list[str]
+    need: int
+
+
+def plan_admission(
     torrents: list[dict[str, Any]],
-    held: frozenset[str] | set[str] = frozenset(),
-) -> int:
-    """Space the torrents that can actually write at once will consume.
+    free: int,
+    cold: frozenset[str] | set[str] = frozenset(),
+    blocked: frozenset[str] | set[str] = frozenset(),
+    *,
+    staged_over: bool = False,
+    slots: int | None = None,
+) -> Admission:
+    """Choose which torrents may run, by fit instead of by total debt.
 
-    Only the largest outstanding totals up to ACTIVE_SLOTS count: the rest are
-    queued behind qB's download limit and are not writing to disk yet.
-    'held' carries the hashes the guard itself stopped; they are counted as
-    well, because otherwise pausing would make the requirement collapse to
-    zero and the very next cycle would resume everything again (2026-12-09:
-    39 torrents stopped and started every 16-32 s for 17 minutes).
+    The old rule reserved space for the largest outstanding torrent, so one
+    19 GiB torrent that could never fit pinned the requirement above any room
+    the disk could offer and froze every download (2026-12-09: 30 torrents
+    stopped, 27 GiB of partials, eight hours without a single byte moved).
+    Comparing each torrent's *remaining* bytes against ``free - RESERVE_BYTES``
+    makes the requirement satisfiable by construction, and picking the cheapest
+    remaining files first finishes and uploads them soonest, which is what
+    actually takes data off the disk.
+
+    Running torrents keep their slot while they still fit; the rest are parked
+    so qB's queue cannot promote them the moment a slot frees.
+
+    Every stopped torrent is a candidate, not just the ones this guard parked:
+    qB's own queue demotes torrents to stoppedDL when it promotes another, and
+    those used to fall out of both the guard's list and the reaper's, leaving
+    the pipeline idle with nothing running.  The cold set (the reaper's parking
+    lot) is the one exclusion, so rotation still decides when a parked torrent
+    gets another turn.
     """
-    lefts = sorted(
+    slots = ACTIVE_SLOTS if slots is None else max(1, int(slots))
+    room = max(0, free - RESERVE_BYTES)
+    start: list[str] = []
+    stop: list[str] = []
+    total = 0
+
+    def hash_of(torrent: dict[str, Any]) -> str:
+        return str(torrent.get("hash", ""))
+
+    for torrent in torrents:
+        hash_ = hash_of(torrent)
+        if not hash_ or hash_ in blocked or not is_active(torrent):
+            continue
+        left = amount_left(torrent)
+        if left <= 0:
+            continue
+        if len(start) < slots and total + left <= room:
+            start.append(hash_)
+            total += left
+        else:
+            stop.append(hash_)
+
+    pool = sorted(
         (
-            amount_left(t)
-            for t in torrents
-            if is_active(t) or str(t.get("hash", "")) in held
+            torrent
+            for torrent in torrents
+            if hash_of(torrent)
+            and hash_of(torrent) not in cold
+            and hash_of(torrent) not in blocked
+            and not is_active(torrent)
+            and amount_left(torrent) > 0
         ),
-        reverse=True,
+        key=amount_left,
     )
-    return sum(lefts[:ACTIVE_SLOTS])
+    for torrent in pool:
+        if len(start) >= slots:
+            break
+        left = amount_left(torrent)
+        if staged_over and left > FINISH_BYTES:
+            continue
+        if total + left > room:
+            continue
+        start.append(hash_of(torrent))
+        total += left
 
+    # Anything qB could start on its own but cannot finish inside the room is
+    # parked before it begins writing.
+    for torrent in torrents:
+        hash_ = hash_of(torrent)
+        if not hash_ or hash_ in blocked or hash_ in start:
+            continue
+        if str(torrent.get("state", "")) in PAUSED_STATES:
+            continue
+        left = amount_left(torrent)
+        if left > room and hash_ not in stop:
+            stop.append(hash_)
 
-def admission_paused(free: int, staged_over: bool, need: int) -> bool:
-    """Stop downloads on the absolute floor, the staged cap, or owed bytes."""
-    return free < PAUSE_BYTES or staged_over or (free - RESERVE_BYTES) < need
-
-
-def admission_resumed(free: int, need: int) -> bool:
-    """Resume once the reserve survives every byte still owed.
-
-    No extra headroom here: stopped torrents keep owing the same bytes, so a
-    headroom test can sit above anything the rest of the pipeline is able to
-    free and starve qB for hours. RESERVE_BYTES is the safety line; the
-    headroom stays on the per-torrent oversize admission below.
-    """
-    return (free - RESERVE_BYTES) >= need
+    return Admission(start, stop, total)
 
 
 def torrent_size(torrent: dict[str, Any]) -> int:
@@ -530,6 +593,18 @@ def clear_stale_amane_flag(state: dict[str, Any], amane_status: str) -> bool:
     return False
 
 
+def cold_hashes(path: Path | None = None) -> set[str]:
+    """Hashes the reaper has parked, so admission does not undo rotation."""
+    target = COLD_PATH if path is None else path
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    if not isinstance(raw, dict):
+        return set()
+    return {str(key) for key, value in raw.items() if isinstance(value, dict)}
+
+
 def blocked_hashes(
     state: dict[str, Any],
     now: float | None = None,
@@ -564,23 +639,22 @@ def blocked_hashes(
     return blocked
 
 
-def resume_qb(client: QBClient, state: dict[str, Any]) -> None:
-    """Start every tracked torrent and let qB's queue order them.
+def resume_hashes(
+    client: QBClient,
+    state: dict[str, Any],
+    hashes: list[str],
+) -> None:
+    """Start exactly the hashes the planner chose and keep the rest parked.
 
-    Starting only one hash caused starvation: ordinary queued torrents kept
-    winning qB's single download slot, while the guard-stopped hashes stayed
-    paused.  Starting all of them is safe because qB's own
-    ``MaxActiveDownloads`` is the only concurrency control; this guard never
-    stops an active torrent just to promote another.
+    Starting every tracked hash let qB's own queue pick the next torrent, which
+    is how a 19 GiB file kept taking the only slot on a disk with 4 GiB of room.
     """
     blocked = set(blocked_hashes(state))
-    hashes = [
-        str(h)
-        for h in state.get("paused_hashes", [])
-        if str(h) and str(h) not in blocked
-    ]
+    hashes = [h for h in (str(h) for h in hashes) if h and h not in blocked]
+    tracked = {str(h) for h in state.get("paused_hashes", [])}
+    tracked.difference_update(blocked)
     if not hashes:
-        state["paused_hashes"] = []
+        state["paused_hashes"] = sorted(tracked)
         return
     if not client.start(hashes):
         log(f"resume failed: qB start rejected {len(hashes)} torrent(s)")
@@ -595,18 +669,31 @@ def resume_qb(client: QBClient, state: dict[str, Any]) -> None:
         torrent = current.get(hash_)
         if torrent is None:
             log(f"resume dropped missing qB torrent {hash_[:8]}")
+            tracked.discard(hash_)
             continue
         current_state = str(torrent.get("state", ""))
-        if current_state in {"stoppedDL", "pausedDL"}:
+        if current_state in PAUSED_STATES:
             remaining.append(hash_)
+            tracked.add(hash_)
             log(
                 f"resume did not take for {hash_[:8]} "
                 f"(state={current_state}); will retry"
             )
-    state["paused_hashes"] = remaining
+        else:
+            tracked.discard(hash_)
+    state["paused_hashes"] = sorted(tracked)
     resumed = len(hashes) - len(remaining)
     if resumed:
         log(f"resumed {resumed} qB torrent(s); {len(remaining)} still stopped")
+
+
+def resume_qb(client: QBClient, state: dict[str, Any]) -> None:
+    """Resume every tracked torrent; kept for the manual/full-release path."""
+    resume_hashes(
+        client,
+        state,
+        [str(h) for h in state.get("paused_hashes", [])],
+    )
 
 
 def oversize_slack(free: int, torrent: dict[str, Any]) -> int:
@@ -830,21 +917,48 @@ def run_once(*, dry_run: bool = False) -> dict[str, Any]:
         client = QBClient()
         if client.login():
             torrents = client.torrents()
-            # Admission control: what matters is whether the disk can hold what
-            # the running torrents still owe, not a fixed free-space number.
-            need = download_need(
-                torrents, {str(h) for h in state.get("paused_hashes", [])}
+            present = {str(t.get("hash", "")) for t in torrents}
+            state["paused_hashes"] = [
+                h for h in state.get("paused_hashes", []) if str(h) in present
+            ]
+            # Admission control: admit only torrents whose remaining bytes fit
+            # in the room that exists.  A fixed free-space test or a debt test
+            # over every paused torrent both deadlock once the partials on disk
+            # exceed what the disk can reserve.
+            plan = plan_admission(
+                torrents,
+                free,
+                cold_hashes(),
+                blocked_hashes(state),
+                staged_over=staged_over,
             )
             room = free - RESERVE_BYTES
-            low = admission_paused(free, staged_over, need)
-            status["qb"]["need"] = need
+            status["qb"]["need"] = plan.need
             status["qb"]["room"] = room
             status["qb"]["headroom"] = RESUME_HEADROOM_BYTES
-            if low:
+            status["qb"]["admit"] = len(plan.start)
+            status["qb"]["park"] = len(plan.stop)
+            if free < PAUSE_BYTES:
                 pause_qb(client, state)
                 status["actions"].append("pause-qb")
-            elif admission_resumed(free, need):
-                resume_qb(client, state)
+            else:
+                if plan.stop:
+                    client.stop(plan.stop)
+                    tracked = {str(h) for h in state.get("paused_hashes", [])}
+                    tracked.update(plan.stop)
+                    state["paused_hashes"] = sorted(tracked)
+                    log(
+                        f"parked {len(plan.stop)} qB torrent(s) that cannot "
+                        f"finish inside {room} bytes"
+                    )
+                running = {
+                    str(t.get("hash", "")) for t in torrents if is_active(t)
+                }
+                resume_hashes(
+                    client,
+                    state,
+                    [h for h in plan.start if h not in running],
+                )
             enforce_limits(client, torrents, state, free)
             status["qb"]["torrents"] = len(torrents)
             status["qb"]["active"] = sum(1 for t in torrents if is_active(t))

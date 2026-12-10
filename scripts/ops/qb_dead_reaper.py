@@ -92,6 +92,24 @@ COLD_MAX_AGE_SECONDS = float(
     os.environ.get("QB_REAPER_COLD_MAX_AGE_SECONDS", "604800")
 )
 COLD_PATH = Path(os.environ.get("QB_REAPER_COLD", "/opt/qbittorrent/cold.json"))
+# A torrent that is missing only its last megabytes is worth retrying long
+# before the 12 h cold timer: finishing it is the cheapest way to take bytes
+# off the disk (2026-12-09: two parked torrents held 13 GiB hostage while the
+# disk sat at 14 GiB free).  Near-complete retries do not burn the attempt
+# budget; after NEAR_MAX_RETRIES the entry falls back to the normal cold path.
+NEAR_COMPLETE_LEFT = int(
+    os.environ.get("QB_REAPER_COLD_NEAR_LEFT", str(1 * 1024**3))
+)
+NEAR_RETRY_SECONDS = float(
+    os.environ.get("QB_REAPER_COLD_NEAR_RETRY_SECONDS", "600")
+)
+NEAR_MAX_RETRIES = int(os.environ.get("QB_REAPER_COLD_NEAR_MAX_RETRIES", "6"))
+# A magnet that never got metadata and was then parked by the guard has no
+# bytes to preserve, and qB only fetches metadata for started torrents, so a
+# paused blind magnet can never recover on its own.
+NO_METADATA_PAUSED_SECONDS = float(
+    os.environ.get("QB_REAPER_NO_METADATA_PAUSED_SECONDS", "43200")
+)
 DRY_RUN = os.environ.get("QB_REAPER_DRY_RUN", "0").strip().lower() in {
     "1",
     "true",
@@ -213,12 +231,10 @@ def guard_paused() -> bool:
     qb = raw.get("qb") or {}
     if not isinstance(qb, dict):
         return False
-    if qb.get("container") in {"paused", "exited", "dead"}:
-        return True
-    try:
-        return int(qb.get("paused_hashes") or 0) > 0
-    except (TypeError, ValueError):
-        return False
+    # paused_hashes is the guard's normal parking list, not a pause signal:
+    # treating it as one froze the reaper for good once admission control kept
+    # a handful of torrents parked by design (2026-12-09).
+    return qb.get("container") in {"paused", "exited", "dead"}
 
 
 def _as_int(value: Any, default: int = 0) -> int:
@@ -429,6 +445,19 @@ def reset_stall_clock(
         record["since"] = at
 
 
+def born_at(torrent: dict[str, Any], record: dict[str, Any], at: float) -> float:
+    """When this torrent first showed up, preferring qB's own timestamp.
+
+    The reaper's own first_seen field is recreated whenever the state file is
+    reset, which made an ancient metadata-less magnet look brand new and kept
+    it alive forever.  qB's added_on never resets.
+    """
+    added = _as_float(torrent.get("added_on"), 0)
+    if added > 0:
+        return added
+    return _as_float(record.get("first_seen"), at)
+
+
 def should_delete(
     torrent: dict[str, Any],
     record: dict[str, Any],
@@ -450,14 +479,17 @@ def should_delete(
         # has not been given a slot, and qB only fetches metadata for started
         # torrents, so queue time is not evidence of death: those entries get
         # the queue TTL instead.  Only metaDL is actually trying.
+        born = born_at(torrent, record, at)
         if state in PAUSED_STATES:
+            if at - born >= NO_METADATA_PAUSED_SECONDS:
+                return True, "no-metadata-paused"
             return False, "paused"
         if state in {"metaDL", "forcedMetaDL"}:
             if age >= NO_METADATA_SECONDS:
                 return True, "no-metadata"
             return False, "metadata-pending"
         if state == "queuedDL":
-            if at - _as_float(record.get("first_seen"), at) >= QUEUE_TTL_SECONDS:
+            if at - born >= QUEUE_TTL_SECONDS:
                 return True, "queue-ttl"
             return False, "queued"
         return False, "metadata-pending"
@@ -582,14 +614,26 @@ def cold_park(
     entry = cold.get(torrent_hash)
     if not isinstance(entry, dict):
         entry = {"attempts": 0, "first_cold_at": at}
+    previous_done = _as_int(entry.get("bytes_done"))
     entry["name"] = torrent.get("name") or entry.get("name") or ""
     entry["reason"] = reason
     entry["bytes_done"] = done
     entry["size"] = size
     entry["parked_at"] = at
-    entry["attempts"] = _as_int(entry.get("attempts")) + 1
-    entry["retry_at"] = at + COLD_RETRY_SECONDS
     entry["state"] = "cold"
+    if done > previous_done:
+        # Real progress since the last park: the near-complete budget restarts.
+        entry["near_retries"] = 0
+    near = (
+        0 < left <= NEAR_COMPLETE_LEFT
+        and _as_int(entry.get("near_retries")) < NEAR_MAX_RETRIES
+    )
+    if near:
+        entry["near_retries"] = _as_int(entry.get("near_retries")) + 1
+        entry["retry_at"] = at + NEAR_RETRY_SECONDS
+    else:
+        entry["attempts"] = _as_int(entry.get("attempts")) + 1
+        entry["retry_at"] = at + COLD_RETRY_SECONDS
     expired = entry["attempts"] >= COLD_ATTEMPTS or (
         at - _as_float(entry.get("first_cold_at"), at) >= COLD_MAX_AGE_SECONDS
     )

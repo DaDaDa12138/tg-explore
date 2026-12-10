@@ -318,76 +318,112 @@ def test_amount_left_falls_back_to_size_and_progress() -> None:
     assert guard.amount_left({"size": 1000, "progress": 1.0}) == 0
 
 
-def test_download_need_counts_only_writing_torrents() -> None:
+def test_plan_admission_keeps_a_running_torrent_that_fits() -> None:
+    torrents = [{"hash": "a", "state": "downloading", "amount_left": 100}]
+    plan = guard.plan_admission(torrents, guard.RESERVE_BYTES + 200)
+    assert plan.start == ["a"]
+    assert plan.stop == []
+    assert plan.need == 100
+
+
+def test_plan_admission_finishes_the_cheapest_stopped_torrent_first() -> None:
     torrents = [
-        {"hash": "a", "state": "downloading", "amount_left": 100},
-        {"hash": "b", "state": "queuedDL", "amount_left": 900},
-        {"hash": "c", "state": "pausedDL", "amount_left": 500},
-        {"hash": "d", "state": "stalledDL", "amount_left": 50},
+        {"hash": "big", "state": "stoppedDL", "amount_left": 9 * guard.GiB},
+        {"hash": "small", "state": "stoppedDL", "amount_left": guard.GiB},
+        {"hash": "mid", "state": "stoppedDL", "amount_left": 3 * guard.GiB},
     ]
-    # Only one torrent downloads at a time: reserve for the largest one, not
-    # for every entry qB happens to have started.
-    assert guard.download_need(torrents) == 100
+    plan = guard.plan_admission(
+        torrents,
+        guard.RESERVE_BYTES + 2 * guard.GiB,
+    )
+    # Only the file that can be finished and uploaded soonest gets the slot.
+    assert plan.start == ["small"]
+    assert plan.need == guard.GiB
 
 
-def test_download_need_scales_with_the_download_slot_count(monkeypatch) -> None:
-    monkeypatch.setattr(guard, "ACTIVE_SLOTS", 2)
+def test_plan_admission_never_reserves_more_than_the_room() -> None:
+    # 2026-12-09: one 19 GiB torrent pinned need above any reachable room, so a
+    # 27 GiB pile of partials froze every download for eight hours.
+    torrents = [{"hash": "huge", "state": "stoppedDL", "amount_left": 19 * guard.GiB}]
+    plan = guard.plan_admission(
+        torrents,
+        guard.RESERVE_BYTES + 4 * guard.GiB,
+    )
+    assert plan.start == []
+    assert plan.need == 0
+
+
+def test_plan_admission_parks_a_running_torrent_that_no_longer_fits() -> None:
+    torrents = [{"hash": "a", "state": "downloading", "amount_left": 9 * guard.GiB}]
+    plan = guard.plan_admission(torrents, guard.RESERVE_BYTES + 2 * guard.GiB)
+    assert plan.start == []
+    assert plan.stop == ["a"]
+
+
+def test_plan_admission_parks_queued_torrents_that_cannot_finish() -> None:
     torrents = [
-        {"hash": "a", "state": "downloading", "amount_left": 100},
-        {"hash": "b", "state": "stalledDL", "amount_left": 90},
-        {"hash": "c", "state": "stalledDL", "amount_left": 50},
+        {"hash": "a", "state": "queuedDL", "amount_left": 9 * guard.GiB},
+        {"hash": "b", "state": "queuedDL", "amount_left": guard.GiB},
     ]
-    assert guard.download_need(torrents) == 190
+    plan = guard.plan_admission(torrents, guard.RESERVE_BYTES + 2 * guard.GiB)
+    # qB would promote 'a' the moment the slot frees; 'b' still fits.
+    assert plan.stop == ["a"]
 
 
-def test_admission_pauses_when_running_torrents_outgrow_the_disk() -> None:
-    # Room above the reserve is smaller than the bytes the running torrents owe.
-    free = guard.RESERVE_BYTES + 30 * guard.GiB
-    need = 40 * guard.GiB
-    assert guard.admission_paused(free, False, need)
-    assert not guard.admission_resumed(free, need)
-    # Enough for everything still owed plus the headroom: resume.
-    assert not guard.admission_paused(free + 20 * guard.GiB, False, need)
-    assert guard.admission_resumed(free + 20 * guard.GiB, need)
-
-
-def test_admission_ignores_staged_on_resume() -> None:
-    # A staged total above the cap pauses new downloads but never blocks the
-    # resume path, otherwise the pause can deadlock itself.
-    free = guard.RESERVE_BYTES + guard.RESUME_HEADROOM_BYTES + 1
-    assert guard.admission_paused(free, True, 0)
-    assert guard.admission_resumed(free, 0)
-
-
-def test_admission_floor_still_wins() -> None:
-    free = guard.PAUSE_BYTES - 1
-    assert guard.admission_paused(free, False, 0)
-    assert not guard.admission_resumed(free, 0)
-
-def test_download_need_counts_torrents_the_guard_paused() -> None:
+def test_plan_admission_honours_the_slot_count() -> None:
     torrents = [
-        {"hash": "a", "state": "stoppedDL", "amount_left": 700},
-        {"hash": "b", "state": "queuedDL", "amount_left": 900},
-        {"hash": "c", "state": "stoppedDL", "amount_left": 120},
+        {"hash": "a", "state": "stoppedDL", "amount_left": 100},
+        {"hash": "b", "state": "stoppedDL", "amount_left": 100},
+        {"hash": "c", "state": "stoppedDL", "amount_left": 100},
     ]
-    # A guard pause stops every torrent; the requirement must not drop to zero.
-    assert guard.download_need(torrents, {"a", "c"}) == 700
-    assert guard.download_need(torrents) == 0
+    plan = guard.plan_admission(
+        torrents,
+        guard.RESERVE_BYTES + 1000,
+        slots=2,
+    )
+    assert plan.start == ["a", "b"]
+    assert plan.need == 200
 
 
-def test_guard_pause_does_not_flip_back_to_resume() -> None:
-    free = guard.RESERVE_BYTES + 5 * guard.GiB
-    torrents = [{"hash": "a", "state": "stoppedDL", "amount_left": 9 * guard.GiB}]
-    need = guard.download_need(torrents, {"a"})
-    assert need == 9 * guard.GiB
-    # Room is short: the guard keeps them stopped instead of resuming them and
-    # pausing again on the next cycle.
-    assert guard.admission_paused(free, False, need)
-    assert not guard.admission_resumed(free, need)
-    # The moment the pipeline frees the difference it resumes, once.
-    room = guard.RESERVE_BYTES + need
-    assert not guard.admission_paused(room, False, need)
-    assert guard.admission_resumed(room, need)
+def test_plan_admission_only_admits_finishable_torrents_when_staged_is_over() -> None:
+    torrents = [
+        {"hash": "big", "state": "stoppedDL", "amount_left": 3 * guard.GiB},
+        {"hash": "done", "state": "stoppedDL", "amount_left": 100},
+    ]
+    plan = guard.plan_admission(
+        torrents,
+        guard.RESERVE_BYTES + 5 * guard.GiB,
+        staged_over=True,
+    )
+    assert plan.start == ["done"]
+
+
+def test_plan_admission_skips_blocked_hashes() -> None:
+    torrents = [{"hash": "a", "state": "stoppedDL", "amount_left": 100}]
+    plan = guard.plan_admission(torrents, guard.RESERVE_BYTES + 1000, frozenset(), {"a"})
+    assert plan.start == []
+    assert plan.need == 0
+
+
+def test_plan_admission_never_starts_a_cold_torrent() -> None:
+    # The reaper's parking lot owns the retry schedule; admission must not
+    # undo a rotation by starting the same hash again on the next tick.
+    torrents = [
+        {"hash": "cold", "state": "stoppedDL", "amount_left": 100},
+        {"hash": "warm", "state": "stoppedDL", "amount_left": 900},
+    ]
+    plan = guard.plan_admission(
+        torrents, guard.RESERVE_BYTES + 2 * guard.GiB, {"cold"}
+    )
+    assert plan.start == ["warm"]
+
+
+def test_plan_admission_picks_up_a_torrent_qb_stopped_on_its_own() -> None:
+    # qB demotes a torrent to stoppedDL when it promotes another; those are
+    # candidates too, or the pipeline sits idle with nothing downloading.
+    torrents = [{"hash": "demoted", "state": "stoppedDL", "amount_left": 100}]
+    plan = guard.plan_admission(torrents, guard.RESERVE_BYTES + 1000)
+    assert plan.start == ["demoted"]
 
 
 def test_alert_timestamps_live_outside_state(tmp_path, monkeypatch: Any) -> None:
