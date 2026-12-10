@@ -24,3 +24,7 @@ frontend/dist/
 # misc
 .DS_Store
 *.tsbuildinfo
+
+# Private audit reports and snapshots stay local
+reports/
+snapshots/

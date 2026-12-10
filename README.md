@@ -37,6 +37,16 @@ tg-copy 自动上传
 
 ### 2026-12-10
 
+- **侧车安全（rc.4）**：新增 `include_mode=video`。Amane 的图片、NFO、字幕是 `unlink` 后
+  `copyfile` 直写最终名，不能按 `atomic` 索引；Amane finish、Unraid、fail 已改为只索引视频。
+  fail 目录改为 `marker` 隔离，不再自动上传半成品。Jellyfin 收藏仍为 `atomic/all`，因为
+  它对本机和侧车都使用 `.part` + `fsync` + `os.replace`。
+- **settle 不再放行**：`settle` 和 `marker` 都必须有匹配的 `.tgcopy-done`；旧的全局开关
+  只保留兼容，不再能关闭删除闸门。新建监听源默认 `marker`。
+- **共享引用复查**：清理重试前重新检查同一消息是否已被其他索引行引用；MOVE 命中已索引目标
+  仍在任何删除前返回 `409`。
+- **回滚规则**：禁止在 rc.3 已写入新数据后恢复 0008 备份；代码回滚优先，数据库保持当前
+  revision，禁止恢复 `completion=false`。详见 `docs/release-policy.md`。
 - **文件墓碑（迁移 0008）**：删除先写 `deleted_at`，读取视图立即隐藏；远端清理失败由
   `library_cleanups` 重试，路径不会被新上传悄悄复用。
 - **删除前写者检查**：源文件仍有 `O_WRONLY/O_RDWR` 句柄时返回 `busy` 并保留，避免边写边删。
