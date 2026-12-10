@@ -373,7 +373,11 @@ def test_library_watch_tick_queues_settled_files(client, admin, tmp_path):
         cache=None,
     )
     client.portal.call(worker._watch_tick)  # first sighting records size/mtime
-    client.portal.call(worker._watch_tick)  # settled -> queue
+    stat = (inbox / "note.md").stat()
+    (inbox / "note.md.tgcopy-done").write_text(
+        json.dumps({"size": stat.st_size, "mtime_ns": stat.st_mtime_ns})
+    )
+    client.portal.call(worker._watch_tick)  # settled + claim -> queue
 
     async def queued():
         async with client.app.state.db.read() as session:
@@ -1473,7 +1477,9 @@ def test_completion_marker_blocks_without_a_claim(client, tmp_path):
     inbox = tmp_path / "Inbox"
     inbox.mkdir()
     (inbox / "movie.mkv").write_bytes(b"bytes")
-    worker = _watch_worker(client, tmp_path, source_path=inbox, watch_completion="marker")
+    worker = _watch_worker(
+        client, tmp_path, source_path=inbox, completion_mode="marker", watch_completion="marker"
+    )
 
     client.portal.call(worker._watch_tick)
     client.portal.call(worker._watch_tick)
@@ -1493,7 +1499,9 @@ def test_completion_marker_with_matching_claim_queues_once(client, tmp_path):
     inbox.mkdir()
     item = inbox / "movie.mkv"
     item.write_bytes(b"bytes")
-    worker = _watch_worker(client, tmp_path, source_path=inbox, watch_completion="marker")
+    worker = _watch_worker(
+        client, tmp_path, source_path=inbox, completion_mode="marker", watch_completion="marker"
+    )
     client.portal.call(worker._watch_tick)
     stat = item.stat()
     (inbox / "movie.mkv.tgcopy-done").write_text(
@@ -1549,7 +1557,9 @@ def test_completion_marker_rejects_a_stale_claim(client, tmp_path):
     inbox.mkdir()
     item = inbox / "movie.mkv"
     item.write_bytes(b"bytes")
-    worker = _watch_worker(client, tmp_path, source_path=inbox, watch_completion="marker")
+    worker = _watch_worker(
+        client, tmp_path, source_path=inbox, completion_mode="marker", watch_completion="marker"
+    )
     client.portal.call(worker._watch_tick)
     (inbox / "movie.mkv.tgcopy-done").write_text(json.dumps({"size": 1, "mtime_ns": 1}))
     client.portal.call(worker._watch_tick)
