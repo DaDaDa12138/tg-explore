@@ -157,3 +157,187 @@ def test_webdav_refuses_a_gapped_index_before_headers(client, admin, tmp_path):
     got = client.get(f"/dav/{library_id}/movie.bin", auth=("dav", token))
     assert got.status_code == 500
     assert "index is incomplete" in got.text
+
+
+class _ShortStreamer:
+    async def iter_range(self, *args, **kwargs):
+        yield b"12345"
+
+
+class _DisconnectSend:
+    async def __call__(self, message):
+        if message["type"] == "http.response.body" and not message.get("more_body", False):
+            raise RuntimeError("Response content shorter than Content-Length")
+
+
+@pytest.mark.asyncio
+async def test_a_completed_short_body_is_not_hidden_by_a_late_disconnect(monkeypatch, caplog):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from app.library import webdav as webdav_module
+
+    row = SimpleNamespace(
+        id=1,
+        rel_path="a.mp4",
+        name="a.mp4",
+        size=10,
+        sha256="a" * 64,
+        mime="video/mp4",
+        uploaded_at=datetime.now(timezone.utc),
+        updated_at=datetime.now(timezone.utc),
+        created_at=datetime.now(timezone.utc),
+    )
+    app = webdav_module.WebDAVApp(
+        settings=SimpleNamespace(library_stream_concurrency=1, library_stream_slot_timeout=1),
+        db=None,
+        streamer=_ShortStreamer(),
+        cache=None,
+    )
+
+    async def files(library, rel):
+        return [row]
+
+    async def parts(db, file_row):
+        return []
+
+    app._files = files
+    monkeypatch.setattr(webdav_module, "load_parts", parts)
+
+    async def receive():
+        return {"type": "http.disconnect"}
+
+    with caplog.at_level("ERROR"):
+        with pytest.raises(RuntimeError, match="shorter than Content-Length"):
+            await app._get(
+                {"type": "http", "method": "GET", "headers": [], "asgi": {"spec_version": "2.4"}},
+                receive,
+                _DisconnectSend(),
+                SimpleNamespace(id=1),
+                "a.mp4",
+                head=False,
+            )
+    assert "short body after 5 of 10 bytes" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_full_body_closed_by_the_peer_is_not_a_short_read(monkeypatch, caplog):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from app.library import webdav as webdav_module
+
+    row = SimpleNamespace(
+        id=2,
+        rel_path="b.jpg",
+        name="b.jpg",
+        size=5,
+        sha256="b" * 64,
+        mime="image/jpeg",
+        uploaded_at=datetime.now(timezone.utc),
+        updated_at=datetime.now(timezone.utc),
+        created_at=datetime.now(timezone.utc),
+    )
+    app = webdav_module.WebDAVApp(
+        settings=SimpleNamespace(library_stream_concurrency=1, library_stream_slot_timeout=1),
+        db=None,
+        streamer=_ShortStreamer(),
+        cache=None,
+    )
+
+    async def files(library, rel):
+        return [row]
+
+    async def parts(db, file_row):
+        return []
+
+    app._files = files
+    monkeypatch.setattr(webdav_module, "load_parts", parts)
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    with caplog.at_level("INFO"):
+        await app._get(
+            {"type": "http", "method": "GET", "headers": [], "asgi": {"spec_version": "2.4"}},
+            receive,
+            _DisconnectSend(),
+            SimpleNamespace(id=1),
+            "b.jpg",
+            head=False,
+        )
+    assert "client closed after the full 5-byte body" in caplog.text
+
+
+
+@pytest.mark.asyncio
+async def test_an_incomplete_body_cancelled_by_the_client_is_not_an_error(monkeypatch, caplog):
+    """BaseHTTPMiddleware hides http.disconnect; a cancelled iterator is not a short read."""
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from app.library import webdav as webdav_module
+
+    class _CancelAfterOneChunk:
+        def __init__(self, body, **_kwargs):
+            self.body = body
+
+        async def __call__(self, scope, receive, send):
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            chunk = await anext(self.body)
+            await send({"type": "http.response.body", "body": chunk, "more_body": True})
+            await self.body.aclose()
+            raise RuntimeError("Response content shorter than Content-Length")
+
+    class _Streamer:
+        async def iter_range(self, *_args, **_kwargs):
+            yield b"12345"
+            yield b"67890"
+
+    class _Send:
+        async def __call__(self, _message):
+            return None
+
+    row = SimpleNamespace(
+        id=1,
+        rel_path="c.jpg",
+        name="c.jpg",
+        size=10,
+        sha256="c" * 64,
+        mime="image/jpeg",
+        uploaded_at=datetime.now(timezone.utc),
+        updated_at=datetime.now(timezone.utc),
+        created_at=datetime.now(timezone.utc),
+    )
+    app = webdav_module.WebDAVApp(
+        settings=SimpleNamespace(library_stream_concurrency=1, library_stream_slot_timeout=1),
+        db=None,
+        streamer=_Streamer(),
+        cache=None,
+    )
+
+    async def files(library, rel):
+        return [row]
+
+    async def parts(db, file_row):
+        return []
+
+    app._files = files
+    monkeypatch.setattr(webdav_module, "StreamingResponse", _CancelAfterOneChunk)
+    monkeypatch.setattr(webdav_module, "load_parts", parts)
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    with caplog.at_level("INFO"):
+        await app._get(
+            {"type": "http", "method": "GET", "headers": [], "asgi": {"spec_version": "2.4"}},
+            receive,
+            _Send(),
+            SimpleNamespace(id=1),
+            "c.jpg",
+            head=False,
+        )
+
+    assert "client closed after 5 of 10 bytes" in caplog.text
+    assert app._stream_slots._value == 1

@@ -183,6 +183,8 @@ def test_an_ambiguous_task_writes_no_claim(tmp_path):
     report = json.loads(result.stdout)
     assert report["marked"] == []
     assert "ambiguous" in report["skipped"][0]["reason"]
+    assert report["retry_from"] == 7
+    assert json.loads((tmp_path / "state.json").read_text()).get("last_task_id", 0) == 0
     assert not list(root.rglob(".tgcopy-done"))
 
 
@@ -235,3 +237,28 @@ def test_prune_refuses_a_symlinked_bundle(tmp_path):
     link.symlink_to(outside)
     _run(tmp_path, root, "--prune", str(link))
     assert (outside / ".tgcopy-done").exists()
+
+
+def test_a_second_scanner_does_not_enter_the_same_run(tmp_path):
+    import fcntl
+
+    root = tmp_path / "finish"
+    bundle = root / "2026" / "ADN-805"
+    bundle.mkdir(parents=True)
+    (bundle / "ADN-805.mp4").write_bytes(b"video")
+    when = datetime.now(timezone.utc)
+    db = tmp_path / "amane.db"
+    _make_db(db, root, when)
+    checkpoint = tmp_path / "state.json"
+    lock = checkpoint.with_name(checkpoint.name + ".lock")
+    lock.write_text("")
+    with lock.open("a+") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "--db", str(db), "--checkpoint", str(checkpoint), "--apply"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    assert json.loads(result.stdout)["skipped"] == "another marker scan is running"
+    assert not (bundle / ".tgcopy-done").exists()

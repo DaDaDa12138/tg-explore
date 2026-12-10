@@ -35,3 +35,11 @@
 - Amane 侧车不能用 `atomic` 推断完成；finish/Unraid 输出必须由 ORGANIZE DONE 事件写 bundle 声明后，才允许 `marker/all` 摄入。
 - 部署后必须用真实日志和真实读写验证；无业务样本时标记 `DEPLOYED_SMOKE_PASS`，不宣称业务已验证。
 - 私有报告、快照、生产日志、数据库和环境文件不进入公开仓库或 Release 资产。
+
+## 每轮主动生产审计
+
+- 每轮开发必须先连生产，检查本项目及依赖服务：tg-copy、Telegram 会话/队列、WebDAV/rclone、qBittorrent、Amane、Unraid mover、Jellyfin、OpenList、RSS、SQLite、systemd 和主机资源。
+- 不只搜 ERROR/Traceback：同时看任务状态、队列年龄、索引/分片一致性、manifest、实际交付、磁盘/内存变化和静默失败。
+- 所有发现统一登记在当轮报告的“生产主动审计发现清单”，按已确认/疑似、严重度、证据、根因、状态、后续建议记录；不在当轮修复的也必须保留。
+- 生产操作保持只读审计；确需修复时先备份/记录旧版本，禁止破坏性测试、无差别清理和未经授权的新测试频道。
+- 报告 Top 5 只是摘要，不能替代完整清单。
