@@ -32,6 +32,7 @@
 - 重任务串行；本地 CPU/内存/磁盘预算见 `AGENTS.md`。
 - 临时容器、镜像、scratch 目录在结束前清理并核查；不清理其他项目或回滚产物。
 - 生产变更前备份 DB/配置/旧镜像 ID，迁移先在副本完成升级与降级演练。
+- 数据库备份必须使用 `scripts/ops/backup_sqlite.py`（SQLite online backup API）；直接 `cp tgcopy.db` 可能漏掉 `-wal`，副本会退到旧 revision。备份后核对 `integrity_check`、`alembic_version` 和文件数。
 
 ## 回滚与旧备份
 
