@@ -196,3 +196,66 @@ async def test_a_timed_out_manifest_is_unknown_not_failed(client):
     assert job.manifest_state == "unknown"
     assert "timed out" in job.error
     assert job.manifest_message_id is None
+
+
+def test_legacy_manifest_id_is_exposed_as_recorded_not_none():
+    from types import SimpleNamespace
+
+    from app.api.routes_library import _job_out
+
+    row = SimpleNamespace(
+        id=1,
+        library_id=1,
+        kind="upload",
+        root="/tmp",
+        paths_json=[],
+        status="done",
+        total=1,
+        done=1,
+        skipped=0,
+        failed=0,
+        bytes_total=1,
+        bytes_done=1,
+        error="",
+        started_at=None,
+        finished_at=None,
+        next_run_at=None,
+        manifest_message_id=12345,
+        manifest_state="none",
+        manifest_attempts=1,
+        created_at=None,
+    )
+    out = _job_out(row)
+    assert out["manifest_state"] == "none"
+    assert out["manifest_state_effective"] == "legacy_recorded"
+
+
+def test_a_job_without_a_manifest_still_reports_none():
+    from types import SimpleNamespace
+
+    from app.api.routes_library import _job_out
+
+    row = SimpleNamespace(
+        id=2,
+        library_id=1,
+        kind="upload",
+        root="/tmp",
+        paths_json=[],
+        status="failed",
+        total=1,
+        done=0,
+        skipped=0,
+        failed=1,
+        bytes_total=0,
+        bytes_done=0,
+        error="manifest failed",
+        started_at=None,
+        finished_at=None,
+        next_run_at=None,
+        manifest_message_id=None,
+        manifest_state="none",
+        manifest_attempts=1,
+        created_at=None,
+    )
+    out = _job_out(row)
+    assert out["manifest_state_effective"] == "none"

@@ -28,6 +28,9 @@ MARKER = ".tgcopy-done"
 VIDEO_EXT = {".mp4", ".mkv", ".avi", ".mov", ".m4v", ".webm", ".ts", ".m2ts", ".wmv", ".flv"}
 SIDECAR_NAMES = {"poster.jpg", "thumb.jpg", "fanart.jpg", "folder.jpg", "banner.jpg"}
 TEMP_SUFFIXES = (".part", ".tmp", ".crdownload", ".aria2", ".downloading", ".!qb")
+RETRY_MAX = 10
+RETRY_BASE = 60.0
+RETRY_CAP = 3600.0
 
 
 def parse_ts(value: str | None) -> float | None:
@@ -165,6 +168,21 @@ def prune_bundle(bundle: Path, roots: list[Path]) -> bool:
     if bundle.is_symlink() or not bundle.is_dir() or not _under_roots(bundle, roots):
         return False
     marker = bundle / MARKER
+    if not marker.exists():
+        # A crash between the marker rename and rmdir leaves one hidden temp
+        # marker. Restore it only when it is the sole entry; otherwise leave
+        # the directory for a human instead of guessing which claim is real.
+        stale = sorted(bundle.glob(f"{MARKER}.*.prune")) + sorted(
+            bundle.parent.glob(f"{MARKER}.{bundle.name}.*.prune")
+        )
+        if len(stale) != 1 or stale[0].is_symlink() or not stale[0].is_file():
+            return False
+        if any(path != stale[0] for path in bundle.iterdir()):
+            return False
+        try:
+            os.replace(stale[0], marker)
+        except OSError:
+            return False
     if marker.is_symlink() or not marker.is_file():
         return False
     for base, dirs, files in os.walk(bundle, followlinks=False):
@@ -177,7 +195,7 @@ def prune_bundle(bundle: Path, roots: list[Path]) -> bool:
             item = Path(base) / name
             if item != marker:
                 return False
-    temp = bundle.parent / f".{MARKER}.{os.getpid()}.prune"
+    temp = bundle.parent / f"{MARKER}.{bundle.name}.{os.getpid()}.prune"
     if temp.exists():
         return False
     try:
@@ -223,7 +241,13 @@ def run(args: argparse.Namespace) -> dict:
     checkpoint = Path(args.checkpoint)
     state = read_state(checkpoint)
     last = int(state.get("last_task_id") or 0)
-    since = time.time() - max(1, args.lookback_hours) * 3600
+    now = time.time()
+    deferred = {
+        int(key): value
+        for key, value in (state.get("deferred") or {}).items()
+        if str(key).isdigit() and isinstance(value, dict)
+    }
+    since = now - max(1, args.lookback_hours) * 3600
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     try:
@@ -260,23 +284,45 @@ def run(args: argparse.Namespace) -> dict:
                 )
             )
             rows.reverse()
+        due = [task_id for task_id, info in deferred.items() if float(info.get("next_at") or 0) <= now][:20]
+        if due:
+            marks = ",".join("?" for _ in due)
+            rows += list(
+                conn.execute(
+                    f"""
+                    SELECT t.id, t.status, t.started_at, t.finished_at, t.payload, t.result,
+                           json_extract(t.payload, '$.library_id') AS library_id,
+                           l.video_template AS video_template
+                    FROM tasks t JOIN libraries l ON l.id = json_extract(t.payload, '$.library_id')
+                    WHERE t.type = 'ORGANIZE' AND t.status = 'DONE' AND t.id IN ({marks})
+                    ORDER BY t.id
+                    """,
+                    due,
+                )
+            )
         roots = [root for root in (template_root(row["video_template"]) for row in conn.execute("SELECT video_template FROM libraries")) if root is not None]
         roots = [root.resolve() for root in roots if root.is_dir()]
     finally:
         conn.close()
-    report = {"scanned": 0, "marked": [], "skipped": [], "errors": [], "pruned": []}
-    retry_from: int | None = None
+    report = {"scanned": 0, "marked": [], "skipped": [], "errors": [], "pruned": [], "deferred": []}
     newest_seen = last
     tracked = [Path(item) for item in state.get("markers", []) if isinstance(item, str)]
     if args.prune:
         tracked.append(Path(args.prune) / MARKER)
     tracked = [marker for marker in tracked if _under_roots(marker.parent, roots)]
+    seen_ids: set[int] = set()
     for task in rows:
+        task_id = int(task["id"])
+        if task_id in seen_ids:
+            continue
+        seen_ids.add(task_id)
         report["scanned"] += 1
-        newest_seen = max(newest_seen, int(task["id"]))
+        newest_seen = max(newest_seen, task_id)
+        was_deferred = task_id in deferred
         finished = parse_ts(task["finished_at"])
         started = parse_ts(task["started_at"]) or finished
         if finished is None or started is None or finished < since:
+            deferred.pop(task_id, None)
             continue
         try:
             result = json.loads(task["result"] or "{}")
@@ -284,46 +330,84 @@ def run(args: argparse.Namespace) -> dict:
             result = {}
         organized = int(result.get("organized") or 0)
         if organized != 1 or int(result.get("failed") or 0) or int(result.get("conflicted") or 0) or int(result.get("skipped") or 0):
-            report["skipped"].append({"task": task["id"], "reason": "task result is not one clean organized bundle"})
+            deferred.pop(task_id, None)
+            report["skipped"].append({"task": task_id, "reason": "task result is not one clean organized bundle"})
             continue
         root = template_root(task["video_template"])
         if root is None or not root.is_dir():
-            report["skipped"].append({"task": task["id"], "reason": "library path missing"})
+            deferred.pop(task_id, None)
+            report["skipped"].append({"task": task_id, "reason": "library path missing"})
             continue
         found = candidates(root, started - 2.0, finished + 5.0)
         if len(found) != 1:
             # A concurrent task, a late filesystem sync or a task whose output
-            # is still settling can make the window ambiguous. Keep the
-            # high-water mark before this task so the next timer run retries
-            # it; marking later tasks is still safe because each claim is
-            # checked for an existing marker.
-            retry_from = min(retry_from, int(task["id"])) if retry_from is not None else int(task["id"])
-            report["skipped"].append({"task": task["id"], "reason": f"ambiguous bundle candidates: {len(found)}", "paths": [str(path) for path in found[:5]]})
+            # is still settling can make the window ambiguous. Defer this one
+            # task with a bounded backoff instead of holding the global
+            # high-water mark: otherwise one permanently ambiguous task makes
+            # every later run rescan the whole tail and blocks new tasks.
+            if was_deferred:
+                attempts = int(deferred[task_id].get("attempts") or 1) + 1
+            else:
+                attempts = 1
+            if attempts > RETRY_MAX:
+                deferred.pop(task_id, None)
+                report["skipped"].append({"task": task_id, "reason": "ambiguous bundle candidates: retry budget exhausted"})
+            else:
+                deferred[task_id] = {
+                    "attempts": attempts,
+                    "next_at": now + min(RETRY_CAP, RETRY_BASE * (2 ** (attempts - 1))),
+                }
+                report["deferred"].append(
+                    {
+                        "task": task_id,
+                        "reason": f"ambiguous bundle candidates: {len(found)}",
+                        "attempts": attempts,
+                        "paths": [str(path) for path in found[:5]],
+                    }
+                )
             continue
         for bundle in found:
             marker = bundle / MARKER
             if marker.exists() and not args.force:
-                report["skipped"].append({"task": task["id"], "path": str(bundle), "reason": "marker exists"})
+                deferred.pop(task_id, None)
+                report["skipped"].append({"task": task_id, "path": str(bundle), "reason": "marker exists"})
                 continue
             payload = marker_payload(task, bundle)
             if not payload["files"]:
-                retry_from = min(retry_from, int(task["id"])) if retry_from is not None else int(task["id"])
-                report["skipped"].append({"task": task["id"], "path": str(bundle), "reason": "bundle has no regular files"})
+                if was_deferred:
+                    attempts = int(deferred[task_id].get("attempts") or 1) + 1
+                else:
+                    attempts = 1
+                if attempts > RETRY_MAX:
+                    deferred.pop(task_id, None)
+                    report["skipped"].append({"task": task_id, "path": str(bundle), "reason": "bundle has no regular files: retry budget exhausted"})
+                else:
+                    deferred[task_id] = {
+                        "attempts": attempts,
+                        "next_at": now + min(RETRY_CAP, RETRY_BASE * (2 ** (attempts - 1))),
+                    }
+                    report["deferred"].append(
+                        {
+                            "task": task_id,
+                            "path": str(bundle),
+                            "reason": "bundle has no regular files",
+                            "attempts": attempts,
+                        }
+                    )
                 continue
             if args.apply:
                 tmp = marker.with_name(f".{MARKER}.{os.getpid()}.tmp")
                 tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
                 os.replace(tmp, marker)
                 tracked.append(marker)
-            report["marked"].append({"task": task["id"], "path": str(bundle), "files": len(payload["files"])})
+            deferred.pop(task_id, None)
+            report["marked"].append({"task": task_id, "path": str(bundle), "files": len(payload["files"])})
         state["updated_at"] = int(time.time())
-    if retry_from is not None:
-        # Do not skip a task that may become unambiguous on the next pass.
-        # Tasks after it were still examined, and their existing markers make
-        # the re-scan idempotent.
-        report["retry_from"] = retry_from
-    else:
-        state["last_task_id"] = max(last, newest_seen)
+    # Always advance past tasks that were examined. An ambiguous task stays in
+    # the bounded deferred map and is retried by id; it no longer pins the
+    # high-water mark and forces every later task to be scanned again.
+    state["last_task_id"] = max(last, newest_seen)
+    state["deferred"] = {str(key): value for key, value in sorted(deferred.items())}
     if args.apply:
         write_json(checkpoint, state)
     if args.apply:

@@ -598,6 +598,8 @@ sudo /usr/bin/python3 /opt/tg-copy/scripts/capture_container_logs.py \
 
 ## Amane bundle marker 并发与重试
 
-`amane_bundle_marker.py` 现在对 checkpoint 旁的 `.lock` 文件加非阻塞 `flock`：上一轮全量扫描未结束时，本轮直接输出 `{"skipped": "another marker scan is running"}` 并以 0 退出。任务窗口出现 0 个或多个候选时，不再推进 `last_task_id`，下一分钟会重试；已存在的 marker 不会重复覆盖。
+`amane_bundle_marker.py` 对 checkpoint 旁的 `.lock` 文件加非阻塞 `flock`：上一轮全量扫描未结束时，本轮直接输出 `{"skipped": "another marker scan is running"}` 并以 0 退出。任务窗口出现 0 个或多个候选时，该任务进入状态文件里的 `deferred` 映射，按 60s 起、上限 1h 的退避重试，最多 10 次；`last_task_id` 仍会推进到已检查的最新任务，因此一个长期歧义任务不会反复扫描后续任务、也不会阻塞新任务。重试耗尽后记录 skipped，不再无限重扫。已存在的 marker 不会重复覆盖。
 
-`capture_container_logs.py` 已把 `docker logs` 的 stderr 合并进同一份切片，并在 JSON 中记录 `stderr_merged`、`level_counts`、`truncated`。捕获摘要里的 0 error 只代表切片内计数，原始日志审计仍以 `docker logs` 为准。
+`--prune` 在 marker 已被改名、`rmdir` 尚未完成的崩溃场景下，会从 bundle 内或父目录恢复唯一的临时 marker；若还有别的文件或存在多个临时 marker，则拒绝清理。
+
+`capture_container_logs.py` 已把 `docker logs` 的 stderr 合并进同一份切片，并在 JSON 中记录 `stderr_merged`、`level_counts`、`truncated`、`truncated_reason`、`input_bytes`、`seconds`。输入上限默认 64 MiB、运行上限 60s、单行上限 1 MiB；达到任一上限会终止 `docker logs`，不会把整段历史读进内存。捕获摘要里的 0 error 只代表切片内计数，原始日志审计仍以 `docker logs` 为准。

@@ -182,9 +182,10 @@ def test_an_ambiguous_task_writes_no_claim(tmp_path):
     )
     report = json.loads(result.stdout)
     assert report["marked"] == []
-    assert "ambiguous" in report["skipped"][0]["reason"]
-    assert report["retry_from"] == 7
-    assert json.loads((tmp_path / "state.json").read_text()).get("last_task_id", 0) == 0
+    assert "ambiguous" in report["deferred"][0]["reason"]
+    state = json.loads((tmp_path / "state.json").read_text())
+    assert state["last_task_id"] == 7
+    assert state["deferred"]["7"]["attempts"] == 1
     assert not list(root.rglob(".tgcopy-done"))
 
 
@@ -213,6 +214,68 @@ def test_a_partial_task_result_writes_no_claim(tmp_path):
     assert report["marked"] == []
     assert "not one clean" in report["skipped"][0]["reason"]
     assert not (bundle / ".tgcopy-done").exists()
+
+
+def test_an_ambiguous_task_does_not_block_a_later_clean_task(tmp_path):
+    root = tmp_path / "finish"
+    first = datetime.now(timezone.utc)
+    second = first + timedelta(minutes=5)
+    for name, when in (("A", first), ("B", first), ("C", second)):
+        bundle = root / "2026" / name
+        bundle.mkdir(parents=True)
+        video = bundle / f"{name}.mp4"
+        video.write_bytes(b"video")
+        import os
+        os.utime(video, (when.timestamp(), when.timestamp()))
+        os.utime(bundle, (when.timestamp(), when.timestamp()))
+    db = tmp_path / "amane.db"
+    _make_db(db, root, first)
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "INSERT INTO tasks VALUES (8, 'ORGANIZE', 'DONE', ?, ?, ?, ?)",
+        (
+            _iso(second - timedelta(seconds=1)),
+            _iso(second),
+            json.dumps({"library_id": 1}),
+            json.dumps({"organized": 1, "failed": 0}),
+        ),
+    )
+    conn.commit()
+    conn.close()
+    checkpoint = tmp_path / "state.json"
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "--db", str(db), "--checkpoint", str(checkpoint), "--apply"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    report = json.loads(result.stdout)
+    assert [item["task"] for item in report["marked"]] == [8]
+    assert [item["task"] for item in report["deferred"]] == [7]
+    state = json.loads(checkpoint.read_text())
+    assert state["last_task_id"] == 8
+    assert "7" in state["deferred"]
+
+
+def test_prune_recovers_a_stale_temp_marker_after_a_crash(tmp_path):
+    root = tmp_path / "finish"
+    bundle = root / "2026" / "ADN-805"
+    bundle.mkdir(parents=True)
+    stale = bundle / ".tgcopy-done.123.prune"
+    stale.write_text("{}")
+    _run(tmp_path, root, "--prune", str(bundle))
+    assert not bundle.exists()
+
+
+def test_prune_recovers_a_temp_marker_left_in_the_parent_after_a_crash(tmp_path):
+    root = tmp_path / "finish"
+    bundle = root / "2026" / "ADN-805"
+    bundle.mkdir(parents=True)
+    stale = bundle.parent / ".tgcopy-done.ADN-805.123.prune"
+    stale.write_text("{}")
+    _run(tmp_path, root, "--prune", str(bundle))
+    assert not bundle.exists()
+    assert not stale.exists()
 
 
 def test_prune_refuses_a_path_outside_the_configured_roots(tmp_path):

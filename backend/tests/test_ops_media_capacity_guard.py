@@ -182,13 +182,34 @@ def test_enforce_limits_admits_oversize_when_room_allows() -> None:
         [{"hash": "b", "state": "stoppedDL", "size": left, "amount_left": left}]
     )
     stamp = guard.time.time() - 60
+    state: dict[str, Any] = {
+        "blocked_hashes": {"b": stamp},
+        "paused_hashes": ["b"],
+    }
+    free = guard.RESERVE_BYTES + left + guard.RESUME_HEADROOM_BYTES
+
+    guard.enforce_limits(client, client.torrents(), state, free)
+
+    # Admission only lifts the block. plan_admission owns the active slot and
+    # starts it on the next pass; starting here made it active for one cycle
+    # and then parked it again.
+    assert client.started == []
+    assert client.stopped == []
+    assert state["blocked_hashes"] == {}
+
+
+def test_enforce_limits_does_not_resume_a_user_paused_oversize() -> None:
+    left = guard.MAX_SINGLE_BYTES - 1
+    client = FakeQB(
+        [{"hash": "b", "state": "stoppedDL", "size": left, "amount_left": left}]
+    )
+    stamp = guard.time.time() - 60
     state: dict[str, Any] = {"blocked_hashes": {"b": stamp}}
     free = guard.RESERVE_BYTES + left + guard.RESUME_HEADROOM_BYTES
 
     guard.enforce_limits(client, client.torrents(), state, free)
 
-    assert client.started == ["b"]
-    assert client.stopped == []
+    assert client.started == []
     assert state["blocked_hashes"] == {}
 
 
@@ -552,6 +573,6 @@ def test_oversize_torrent_that_fits_again_is_admitted_not_deleted() -> None:
     guard.enforce_limits(client, client.torrents(), state, free)
 
     assert client.deleted == []
-    assert client.started == ["b"]
+    assert client.started == []
     assert state["blocked_hashes"] == {}
 

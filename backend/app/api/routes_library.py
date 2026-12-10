@@ -167,6 +167,19 @@ def _library_out(row: Library, counts: dict[str, int], total_bytes: int) -> dict
     }
 
 
+def _manifest_state_effective(row: LibraryJob) -> str:
+    """Keep legacy rows readable without pretending they were backfilled.
+
+    ``manifest_state`` was added after the first uploads. Older done jobs have
+    a real ``manifest_message_id`` but the new column still says ``none``.
+    Exposing that raw value makes the API look as if no manifest was sent.
+    """
+    state = str(row.manifest_state or "none")
+    if state == "none" and row.manifest_message_id:
+        return "legacy_recorded"
+    return state
+
+
 def _job_out(row: LibraryJob) -> dict:
     return {
         "id": row.id,
@@ -187,6 +200,7 @@ def _job_out(row: LibraryJob) -> dict:
         "next_run_at": utc_iso(row.next_run_at),
         "manifest_message_id": row.manifest_message_id,
         "manifest_state": row.manifest_state,
+        "manifest_state_effective": _manifest_state_effective(row),
         "manifest_attempts": int(row.manifest_attempts),
         "created_at": utc_iso(row.created_at),
     }
