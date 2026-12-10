@@ -4644,7 +4644,9 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/LibraryJobsOut"
+                }
               }
             }
           },
@@ -4684,7 +4686,9 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/LibraryJobOut"
+                }
               }
             }
           },
@@ -8332,6 +8336,180 @@
           "account_id"
         ],
         "title": "LibraryCreate"
+      },
+      "LibraryJobOut": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "library_id": {
+            "type": "integer",
+            "title": "Library Id"
+          },
+          "kind": {
+            "type": "string",
+            "title": "Kind"
+          },
+          "root": {
+            "type": "string",
+            "title": "Root"
+          },
+          "paths": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Paths"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "total": {
+            "type": "integer",
+            "title": "Total"
+          },
+          "done": {
+            "type": "integer",
+            "title": "Done"
+          },
+          "skipped": {
+            "type": "integer",
+            "title": "Skipped"
+          },
+          "failed": {
+            "type": "integer",
+            "title": "Failed"
+          },
+          "bytes_total": {
+            "type": "integer",
+            "title": "Bytes Total"
+          },
+          "bytes_done": {
+            "type": "integer",
+            "title": "Bytes Done"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Started At"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          },
+          "next_run_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Run At"
+          },
+          "manifest_message_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Manifest Message Id"
+          },
+          "manifest_state": {
+            "type": "string",
+            "title": "Manifest State"
+          },
+          "manifest_state_effective": {
+            "type": "string",
+            "title": "Manifest State Effective"
+          },
+          "manifest_attempts": {
+            "type": "integer",
+            "title": "Manifest Attempts"
+          },
+          "created_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "library_id",
+          "kind",
+          "root",
+          "paths",
+          "status",
+          "total",
+          "done",
+          "skipped",
+          "failed",
+          "bytes_total",
+          "bytes_done",
+          "error",
+          "started_at",
+          "finished_at",
+          "next_run_at",
+          "manifest_message_id",
+          "manifest_state",
+          "manifest_state_effective",
+          "manifest_attempts",
+          "created_at"
+        ],
+        "title": "LibraryJobOut"
+      },
+      "LibraryJobsOut": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/LibraryJobOut"
+            },
+            "type": "array",
+            "title": "Items"
+          }
+        },
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "title": "LibraryJobsOut"
       },
       "LibraryUpdate": {
         "properties": {

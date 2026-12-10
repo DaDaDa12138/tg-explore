@@ -31,7 +31,8 @@ def test_plan_is_dry_run_and_resumable(tmp_path):
     db = tmp_path / "x.db"
     objects = tmp_path / "objects"
     objects.mkdir()
-    (objects / ("b" * 40 + ".jpg")).write_bytes(b"x")
+    (objects / ("bb")).mkdir()
+    (objects / "bb" / ("b" * 40 + ".jpg")).write_bytes(b"x")
     _db(
         db,
         [
@@ -52,6 +53,8 @@ def test_plan_is_dry_run_and_resumable(tmp_path):
     plan = json.loads(out.read_text())
     assert plan["dry_run"] is True and plan["requires_authorization"] is True
     assert plan["missing_rows"] == 2 and plan["distinct_messages"] == 2
+    assert plan["distinct_objects"] == 2
     assert plan["batches"] == 2
+    assert sum(len(item["objects"]) for item in plan["messages"]) == 2
     assert json.loads(check.read_text())["last_rss_media_id"] == 3
     assert planner.main(["--db", str(db), "--out", str(out), "--apply"]) == 3

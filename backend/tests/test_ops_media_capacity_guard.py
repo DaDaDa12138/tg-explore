@@ -576,3 +576,75 @@ def test_oversize_torrent_that_fits_again_is_admitted_not_deleted() -> None:
     assert client.started == []
     assert state["blocked_hashes"] == {}
 
+
+
+def test_plan_admission_starts_the_oldest_waiting_torrent_when_room_fits() -> None:
+    # A stream of small files must not starve a large torrent forever. The
+    # oldest queue timestamp wins once the single slot is free.
+    torrents = [
+        {"hash": "large", "state": "stoppedDL", "amount_left": 19 * guard.GiB},
+        {"hash": "small", "state": "stoppedDL", "amount_left": guard.GiB},
+    ]
+    plan = guard.plan_admission(
+        torrents,
+        guard.RESERVE_BYTES + 25 * guard.GiB,
+        owned={"large", "small"},
+        queue_since={"large": 100.0, "small": 200.0},
+    )
+    assert plan.start == ["large"]
+    assert plan.need == 19 * guard.GiB
+
+
+def test_plan_admission_does_not_resume_a_user_paused_torrent() -> None:
+    torrents = [
+        {"hash": "user", "state": "stoppedDL", "amount_left": 100},
+        {"hash": "queued", "state": "queuedDL", "amount_left": 100},
+    ]
+    plan = guard.plan_admission(
+        torrents,
+        guard.RESERVE_BYTES + 1000,
+        owned=set(),
+        queue_since={"user": 1.0, "queued": 2.0},
+    )
+    assert plan.start == ["queued"]
+
+
+def test_plan_admission_keeps_an_active_slot_and_waits_for_the_next() -> None:
+    torrents = [
+        {"hash": "active", "state": "downloading", "amount_left": guard.GiB},
+        {"hash": "large", "state": "stoppedDL", "amount_left": 19 * guard.GiB},
+    ]
+    plan = guard.plan_admission(
+        torrents,
+        guard.RESERVE_BYTES + 25 * guard.GiB,
+        owned={"large"},
+        queue_since={"large": 1.0},
+        slots=1,
+    )
+    assert plan.start == ["active"]
+    assert "large" not in plan.start
+    plan = guard.plan_admission(
+        torrents,
+        guard.RESERVE_BYTES + 25 * guard.GiB,
+        owned={"large"},
+        queue_since={"large": 1.0},
+        slots=2,
+    )
+    assert plan.start == ["active", "large"]
+
+
+def test_an_old_state_without_queue_metadata_is_accepted() -> None:
+    state = {"paused_hashes": ["large"], "blocked_hashes": []}
+    torrents = [
+        {"hash": "large", "state": "stoppedDL", "amount_left": 20 * 1024**3},
+        {"hash": "small", "state": "stoppedDL", "amount_left": 1 * 1024**3},
+    ]
+    plan = guard.plan_admission(
+        torrents,
+        free=40 * 1024**3,
+        owned=set(state["paused_hashes"]),
+        queue_since={"large": 1.0, "small": 2.0},
+        slots=1,
+    )
+    assert plan.start == ["large"]
+    assert guard.blocked_hashes(state) == {}

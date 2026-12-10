@@ -138,3 +138,51 @@ def test_capture_stops_at_the_input_byte_budget(tmp_path, monkeypatch):
     assert summary["truncated_reason"] == "input_limit"
     assert summary["input_bytes"] == 120
     assert summary["bytes"] <= capture.MAX_BYTES
+
+
+def test_capture_times_out_a_child_that_never_writes(tmp_path):
+    raw = tmp_path / "no-output.log"
+    started = __import__("time").monotonic()
+    result = capture._capture(
+        [sys.executable, "-c", "import time; time.sleep(5)"],
+        raw,
+        max_bytes=capture.MAX_BYTES,
+        max_input_bytes=capture.MAX_INPUT_BYTES,
+        timeout=0.4,
+    )
+    elapsed = __import__("time").monotonic() - started
+    assert elapsed < 3.0
+    assert result["truncated"] is True
+    assert result["truncated_reason"] == "timeout"
+    assert result["source_returncode"] != 0
+    assert raw.read_text() == ""
+
+
+def test_capture_bounds_one_huge_line(tmp_path):
+    raw = tmp_path / "huge-line.log"
+    result = capture._capture(
+        [sys.executable, "-c", "import sys; sys.stdout.write('x' * (2 * 1024 * 1024))"],
+        raw,
+        max_bytes=capture.MAX_BYTES,
+        max_input_bytes=capture.MAX_INPUT_BYTES,
+        timeout=10,
+    )
+    assert result["line_truncated"] is True
+    assert result["lines"] >= 1
+    assert result["bytes"] <= capture.MAX_BYTES
+    assert raw.stat().st_size <= capture.MAX_BYTES + 1
+
+
+def test_capture_returns_cleanly_when_the_child_exits_without_output(tmp_path):
+    raw = tmp_path / "empty.log"
+    result = capture._capture(
+        [sys.executable, "-c", "pass"],
+        raw,
+        max_bytes=capture.MAX_BYTES,
+        max_input_bytes=capture.MAX_INPUT_BYTES,
+        timeout=2,
+    )
+    assert result["truncated"] is False
+    assert result["truncated_reason"] == ""
+    assert result["lines"] == 0
+    assert result["source_returncode"] == 0

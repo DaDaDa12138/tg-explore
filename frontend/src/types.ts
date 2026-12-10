@@ -356,6 +356,9 @@ export interface LibraryJob {
   finished_at: string | null;
   next_run_at: string | null;
   manifest_message_id: number | null;
+  manifest_state: string;
+  manifest_state_effective: string;
+  manifest_attempts: number;
   created_at: string | null;
 }
 

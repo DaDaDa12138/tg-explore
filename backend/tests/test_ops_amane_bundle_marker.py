@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -15,18 +16,37 @@ def _iso(value: datetime) -> str:
     return value.astimezone(timezone.utc).replace(tzinfo=None).isoformat(sep=" ")
 
 
-def _make_db(path: Path, root: Path, when: datetime) -> None:
+def _make_db(path: Path, root: Path, when: datetime, number: str = "ADN-805") -> None:
     conn = sqlite3.connect(path)
     conn.executescript(
         """
+        DROP TABLE IF EXISTS task_links;
+        DROP TABLE IF EXISTS tasks;
+        DROP TABLE IF EXISTS libraries;
         CREATE TABLE libraries (id INTEGER PRIMARY KEY, path TEXT, video_template TEXT);
         CREATE TABLE tasks (
             id INTEGER PRIMARY KEY, type TEXT, status TEXT, started_at TEXT,
             finished_at TEXT, payload TEXT, result TEXT
         );
+        CREATE TABLE task_links (
+            parent_task_id INTEGER, child_task_id INTEGER, key TEXT,
+            created_at TEXT
+        );
         """
     )
-    conn.execute("INSERT INTO libraries VALUES (1, ?, ?)", (str(root), str(root / "{year}" / "{number}" / "{number}.{ext}")))
+    conn.execute(
+        "INSERT INTO libraries VALUES (1, ?, ?)",
+        (str(root), str(root / "{year}" / "{number}" / "{number}.{ext}")),
+    )
+    conn.execute(
+        "INSERT INTO tasks VALUES (100, 'SCRAPE', 'DONE', ?, ?, ?, ?)",
+        (
+            _iso(when - timedelta(seconds=5)),
+            _iso(when - timedelta(seconds=2)),
+            json.dumps({"number": number}),
+            json.dumps({"type": "scrape"}),
+        ),
+    )
     conn.execute(
         "INSERT INTO tasks VALUES (7, 'ORGANIZE', 'DONE', ?, ?, ?, ?)",
         (
@@ -36,8 +56,62 @@ def _make_db(path: Path, root: Path, when: datetime) -> None:
             json.dumps({"organized": 1, "failed": 0}),
         ),
     )
+    conn.execute("INSERT INTO task_links VALUES (100, 7, 'organize:1', ?)", (_iso(when),))
     conn.commit()
     conn.close()
+
+
+def _add_task(db: Path, task_id: int, parent_id: int, when: datetime, number: str) -> None:
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "INSERT INTO tasks VALUES (?, 'SCRAPE', 'DONE', ?, ?, ?, ?)",
+        (
+            parent_id,
+            _iso(when - timedelta(seconds=5)),
+            _iso(when - timedelta(seconds=2)),
+            json.dumps({"number": number}),
+            json.dumps({"type": "scrape"}),
+        ),
+    )
+    conn.execute(
+        "INSERT INTO tasks VALUES (?, 'ORGANIZE', 'DONE', ?, ?, ?, ?)",
+        (
+            task_id,
+            _iso(when - timedelta(seconds=1)),
+            _iso(when),
+            json.dumps({"library_id": 1}),
+            json.dumps({"organized": 1, "failed": 0}),
+        ),
+    )
+    conn.execute("INSERT INTO task_links VALUES (?, ?, 'organize:1', ?)", (parent_id, task_id, _iso(when)))
+    conn.commit()
+    conn.close()
+
+
+def _identity(bundle: Path) -> dict:
+    stat = bundle.stat()
+    return {"device": int(stat.st_dev), "inode": int(stat.st_ino)}
+
+
+def _marker(bundle: Path, *, identity: bool = True) -> Path:
+    marker = bundle / ".tgcopy-done"
+    payload: dict = {"producer": "amane", "files": []}
+    if identity:
+        payload["bundle_identity"] = _identity(bundle)
+    marker.write_text(json.dumps(payload))
+    return marker
+
+
+def _run(tmp_path, root, *extra, number: str = "ADN-805"):
+    db = tmp_path / "amane.db"
+    _make_db(db, root, datetime.now(timezone.utc), number=number)
+    checkpoint = tmp_path / "state.json"
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), "--db", str(db), "--checkpoint", str(checkpoint), "--apply", *extra],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
 
 
 def test_a_done_task_writes_one_bundle_claim(tmp_path):
@@ -52,8 +126,6 @@ def test_a_done_task_writes_one_bundle_claim(tmp_path):
     when = datetime.now(timezone.utc)
     for path in [bundle, bundle / "extrafanart", video, bundle / "poster.jpg", bundle / "ADN-805.nfo", bundle / "extrafanart" / "1.jpg"]:
         stamp = when.timestamp()
-        import os
-
         os.utime(path, (stamp, stamp))
     db = tmp_path / "amane.db"
     _make_db(db, root, when)
@@ -72,6 +144,9 @@ def test_a_done_task_writes_one_bundle_claim(tmp_path):
     claim = json.loads(marker.read_text())
     assert claim["producer"] == "amane"
     assert claim["task_id"] == 7
+    assert claim["source_task_id"] == 100
+    assert claim["number"] == "ADN-805"
+    assert claim["bundle_identity"] == _identity(bundle)
     paths = {item["path"] for item in claim["files"]}
     assert {"ADN-805.mp4", "poster.jpg", "ADN-805.nfo", "extrafanart/1.jpg"} <= paths
     assert json.loads(checkpoint.read_text())["last_task_id"] == 7
@@ -91,86 +166,61 @@ def test_a_task_without_a_bundle_writes_nothing(tmp_path):
         capture_output=True,
         text=True,
     )
-    assert json.loads(result.stdout)["marked"] == []
+    report = json.loads(result.stdout)
+    assert report["marked"] == []
     assert not list(root.rglob(".tgcopy-done"))
+    assert report["deferred"][0]["reason"].startswith("ambiguous bundle candidates: 0")
+
+
+def test_an_unrelated_unique_bundle_is_not_owned(tmp_path):
+    root = tmp_path / "finish"
+    bundle = root / "2026" / "OTHER-1"
+    bundle.mkdir(parents=True)
+    (bundle / "OTHER-1.mp4").write_bytes(b"video")
+    when = datetime.now(timezone.utc).timestamp()
+    os.utime(bundle, (when, when))
+    os.utime(bundle / "OTHER-1.mp4", (when, when))
+    db = tmp_path / "amane.db"
+    _make_db(db, root, datetime.now(timezone.utc), number="ADN-805")
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "--db", str(db), "--checkpoint", str(tmp_path / "state.json"), "--apply"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    report = json.loads(result.stdout)
+    assert report["marked"] == []
+    assert "ambiguous bundle candidates: 0" in report["deferred"][0]["reason"]
+    assert not (bundle / ".tgcopy-done").exists()
 
 
 def test_prune_removes_only_an_empty_bundle(tmp_path):
     root = tmp_path / "finish"
     bundle = root / "2026" / "ADN-805"
     bundle.mkdir(parents=True)
-    marker = bundle / ".tgcopy-done"
-    marker.write_text(json.dumps({"producer": "amane", "files": []}))
-    db = tmp_path / "amane.db"
-    _make_db(db, root, datetime.now(timezone.utc))
-    checkpoint = tmp_path / "state.json"
-
-    result = subprocess.run(
-        [
-            sys.executable,
-            str(SCRIPT),
-            "--db",
-            str(db),
-            "--checkpoint",
-            str(checkpoint),
-            "--apply",
-            "--prune",
-            str(bundle),
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    assert str(bundle) in json.loads(result.stdout)["pruned"]
+    _marker(bundle)
+    _run(tmp_path, root, "--prune", str(bundle))
     assert not bundle.exists()
 
     kept = root / "2026" / "KEEP-1"
     kept.mkdir()
-    (kept / ".tgcopy-done").write_text("{}")
+    _marker(kept)
     (kept / "poster.jpg").write_bytes(b"x")
-    result = subprocess.run(
-        [
-            sys.executable,
-            str(SCRIPT),
-            "--db",
-            str(db),
-            "--checkpoint",
-            str(checkpoint),
-            "--apply",
-            "--prune",
-            str(kept),
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
+    result = _run(tmp_path, root, "--prune", str(kept))
     assert json.loads(result.stdout)["pruned"] == []
     assert (kept / ".tgcopy-done").exists()
 
 
-def _run(tmp_path, root, *extra):
-    db = tmp_path / "amane.db"
-    _make_db(db, root, datetime.now(timezone.utc))
-    checkpoint = tmp_path / "state.json"
-    return subprocess.run(
-        [sys.executable, str(SCRIPT), "--db", str(db), "--checkpoint", str(checkpoint), "--apply", *extra],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-
-
 def test_an_ambiguous_task_writes_no_claim(tmp_path):
     root = tmp_path / "finish"
-    for name in ("A", "B"):
-        bundle = root / "2026" / name
+    for year in ("2026", "2027"):
+        bundle = root / year / "ADN-805"
         bundle.mkdir(parents=True)
-        (bundle / f"{name}.mp4").write_bytes(b"video")
+        (bundle / "ADN-805.mp4").write_bytes(b"video")
         (bundle / "poster.jpg").write_bytes(b"poster")
     when = datetime.now(timezone.utc).timestamp()
     for path in root.rglob("*"):
         if path.is_file():
-            import os
             os.utime(path, (when, when))
     db = tmp_path / "amane.db"
     _make_db(db, root, datetime.now(timezone.utc))
@@ -195,11 +245,10 @@ def test_a_partial_task_result_writes_no_claim(tmp_path):
     bundle.mkdir(parents=True)
     (bundle / "ADN-1.mp4").write_bytes(b"video")
     when = datetime.now(timezone.utc).timestamp()
-    import os
     os.utime(bundle, (when, when))
     os.utime(bundle / "ADN-1.mp4", (when, when))
     db = tmp_path / "amane.db"
-    _make_db(db, root, datetime.now(timezone.utc))
+    _make_db(db, root, datetime.now(timezone.utc), number="ADN-1")
     conn = sqlite3.connect(db)
     conn.execute("UPDATE tasks SET result = ? WHERE id = 7", (json.dumps({"organized": 1, "failed": 1}),))
     conn.commit()
@@ -212,7 +261,7 @@ def test_a_partial_task_result_writes_no_claim(tmp_path):
     )
     report = json.loads(result.stdout)
     assert report["marked"] == []
-    assert "not one clean" in report["skipped"][0]["reason"]
+    assert "not one clean" in report["needs_review"][0]["reason"]
     assert not (bundle / ".tgcopy-done").exists()
 
 
@@ -220,28 +269,16 @@ def test_an_ambiguous_task_does_not_block_a_later_clean_task(tmp_path):
     root = tmp_path / "finish"
     first = datetime.now(timezone.utc)
     second = first + timedelta(minutes=5)
-    for name, when in (("A", first), ("B", first), ("C", second)):
-        bundle = root / "2026" / name
+    for year, name, when in (("2026", "ADN-805", first), ("2027", "ADN-805", first), ("2026", "C", second)):
+        bundle = root / year / name
         bundle.mkdir(parents=True)
         video = bundle / f"{name}.mp4"
         video.write_bytes(b"video")
-        import os
         os.utime(video, (when.timestamp(), when.timestamp()))
         os.utime(bundle, (when.timestamp(), when.timestamp()))
     db = tmp_path / "amane.db"
     _make_db(db, root, first)
-    conn = sqlite3.connect(db)
-    conn.execute(
-        "INSERT INTO tasks VALUES (8, 'ORGANIZE', 'DONE', ?, ?, ?, ?)",
-        (
-            _iso(second - timedelta(seconds=1)),
-            _iso(second),
-            json.dumps({"library_id": 1}),
-            json.dumps({"organized": 1, "failed": 0}),
-        ),
-    )
-    conn.commit()
-    conn.close()
+    _add_task(db, 8, 101, second, "C")
     checkpoint = tmp_path / "state.json"
     result = subprocess.run(
         [sys.executable, str(SCRIPT), "--db", str(db), "--checkpoint", str(checkpoint), "--apply"],
@@ -257,12 +294,42 @@ def test_an_ambiguous_task_does_not_block_a_later_clean_task(tmp_path):
     assert "7" in state["deferred"]
 
 
+def test_retry_exhaustion_is_a_persistent_review_not_a_silent_drop(tmp_path):
+    root = tmp_path / "finish"
+    for year in ("2026", "2027"):
+        bundle = root / year / "ADN-805"
+        bundle.mkdir(parents=True)
+        (bundle / "ADN-805.mp4").write_bytes(b"video")
+    when = datetime.now(timezone.utc).timestamp()
+    for path in root.rglob("*"):
+        if path.is_file():
+            os.utime(path, (when, when))
+    db = tmp_path / "amane.db"
+    _make_db(db, root, datetime.now(timezone.utc))
+    checkpoint = tmp_path / "state.json"
+    checkpoint.write_text(
+        json.dumps({"last_task_id": 0, "deferred": {"7": {"attempts": 10, "next_at": 0}}})
+    )
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "--db", str(db), "--checkpoint", str(checkpoint), "--apply"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    report = json.loads(result.stdout)
+    assert report["marked"] == []
+    state = json.loads(checkpoint.read_text())
+    assert "7" not in state["deferred"]
+    assert state["needs_review"]["7"]["reason"].startswith("ambiguous bundle candidates")
+    assert state["needs_review"]["7"]["attempts"] == 11
+
+
 def test_prune_recovers_a_stale_temp_marker_after_a_crash(tmp_path):
     root = tmp_path / "finish"
     bundle = root / "2026" / "ADN-805"
     bundle.mkdir(parents=True)
     stale = bundle / ".tgcopy-done.123.prune"
-    stale.write_text("{}")
+    stale.write_text(json.dumps({"bundle_identity": _identity(bundle)}))
     _run(tmp_path, root, "--prune", str(bundle))
     assert not bundle.exists()
 
@@ -272,10 +339,21 @@ def test_prune_recovers_a_temp_marker_left_in_the_parent_after_a_crash(tmp_path)
     bundle = root / "2026" / "ADN-805"
     bundle.mkdir(parents=True)
     stale = bundle.parent / ".tgcopy-done.ADN-805.123.prune"
-    stale.write_text("{}")
+    stale.write_text(json.dumps({"bundle_identity": _identity(bundle)}))
     _run(tmp_path, root, "--prune", str(bundle))
     assert not bundle.exists()
     assert not stale.exists()
+
+
+def test_prune_refuses_a_stale_marker_for_a_recreated_directory(tmp_path):
+    root = tmp_path / "finish"
+    bundle = root / "2026" / "ADN-805"
+    bundle.mkdir(parents=True)
+    stale = bundle / ".tgcopy-done.123.prune"
+    stale.write_text(json.dumps({"bundle_identity": {"device": 1, "inode": 1}}))
+    _run(tmp_path, root, "--prune", str(bundle))
+    assert bundle.exists()
+    assert stale.exists()
 
 
 def test_prune_refuses_a_path_outside_the_configured_roots(tmp_path):
@@ -302,6 +380,54 @@ def test_prune_refuses_a_symlinked_bundle(tmp_path):
     assert (outside / ".tgcopy-done").exists()
 
 
+def test_review_can_be_listed_retried_and_resolved(tmp_path):
+    root = tmp_path / "finish"
+    bundle = root / "2026" / "ADN-805"
+    bundle.mkdir(parents=True)
+    (bundle / "ADN-805.mp4").write_bytes(b"video")
+    db = tmp_path / "amane.db"
+    _make_db(db, root, datetime.now(timezone.utc))
+    checkpoint = tmp_path / "state.json"
+    checkpoint.write_text(
+        json.dumps(
+            {
+                "last_task_id": 7,
+                "needs_review": {"7": {"task": 7, "reason": "manual"}},
+                "deferred": {},
+            }
+        )
+    )
+    listed = subprocess.run(
+        [sys.executable, str(SCRIPT), "--checkpoint", str(checkpoint), "--list-review"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert "manual" in listed.stdout
+    retried = subprocess.run(
+        [sys.executable, str(SCRIPT), "--checkpoint", str(checkpoint), "--retry-review", "7"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert json.loads(retried.stdout) == {"retried": 7}
+    state = json.loads(checkpoint.read_text())
+    assert "7" in state["deferred"]
+    state["needs_review"] = {"7": {"task": 7, "reason": "manual"}}
+    state["deferred"] = {}
+    checkpoint.write_text(json.dumps(state))
+    resolved = subprocess.run(
+        [sys.executable, str(SCRIPT), "--checkpoint", str(checkpoint), "--resolve-review", "7", "--note", "checked"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert json.loads(resolved.stdout) == {"resolved": 7}
+    state = json.loads(checkpoint.read_text())
+    assert "7" not in state["needs_review"]
+    assert state["resolved_review"]["7"]["resolution"] == "checked"
+
+
 def test_a_second_scanner_does_not_enter_the_same_run(tmp_path):
     import fcntl
 
@@ -325,3 +451,16 @@ def test_a_second_scanner_does_not_enter_the_same_run(tmp_path):
         )
     assert json.loads(result.stdout)["skipped"] == "another marker scan is running"
     assert not (bundle / ".tgcopy-done").exists()
+
+
+def test_an_old_checkpoint_without_review_is_readable(tmp_path):
+    checkpoint = tmp_path / "state.json"
+    checkpoint.write_text(json.dumps({"last_task_id": 42154, "markers": [], "deferred": {}}))
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "--checkpoint", str(checkpoint), "--list-review"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    payload = json.loads(result.stdout)
+    assert payload == {"needs_review": {}, "deferred": {}}
