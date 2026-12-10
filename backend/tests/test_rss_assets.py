@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from app.db.models import RssMedia
 from app.rss import assets
 from PIL import Image
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 
 def _jpeg(width: int = 1200, height: int = 800) -> bytes:
@@ -61,6 +61,10 @@ async def test_prune_drops_expired_originals_and_keeps_the_thumb(db, settings):
     )
     path = assets.path_of(settings, original)
     assert path.exists()
+    # Real originals are captured well before they expire; the sweep only touches
+    # objects older than ORPHAN_GRACE so a concurrent capture is never unlinked.
+    old = time.time() - assets.ORPHAN_GRACE - 60
+    os.utime(path, (old, old))
 
     async with db.write() as session:
         stats = await assets.prune(session, settings, at=datetime(2026, 1, 2))
@@ -150,3 +154,41 @@ async def test_a_thumbnail_that_is_the_original_counts_as_one_file(db, settings)
         'originals': 1,
         'original_bytes': len(data),
     }
+
+
+async def test_prune_never_unlinks_an_object_a_capture_has_not_committed(db, settings):
+    """AUD-015: the row count cannot see an uncommitted capture; the mtime can."""
+    data = b"just-captured"
+    digest, path = assets.write_object(settings, data, "jpg")
+    assert path.exists()
+
+    async with db.write() as pending:
+        pending.add(
+            RssMedia(
+                feed_id=1,
+                item_id=1,
+                idx=0,
+                variant=assets.THUMB,
+                sha1=digest,
+                ext="jpg",
+                mime="image/jpeg",
+                size=len(data),
+            )
+        )
+        await pending.flush()
+        async with db.read() as reader:
+            removed, freed = await assets._sweep(reader, settings, [digest])
+        assert (removed, freed) == (0, 0)
+        assert path.exists()
+
+    # Once the row is gone and the file is older than the grace window, the same
+    # sweep must still collect it: the guard delays deletion, it does not disable it.
+    async with db.write() as session:
+        await session.execute(delete(RssMedia))
+    old = time.time() - assets.ORPHAN_GRACE - 60
+    os.utime(path, (old, old))
+    async with db.write() as session:
+        removed, freed = await assets._sweep(session, settings, [digest])
+    assert removed == 1
+    assert freed == len(data)
+    assert not path.exists()
