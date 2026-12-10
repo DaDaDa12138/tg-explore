@@ -37,14 +37,23 @@ tg-copy 自动上传
 
 ### 2026-12-10
 
+- **v0.1.3 主动审计修复**：容量 guard 不再在 oversize 放行时直接 `start`，避免绕过单活跃槽位
+  后一分钟又被 park；Amane marker 的歧义任务改为 `deferred` 有界退避，高水位继续前进，不再
+  让一个长期歧义任务反复扫描后续任务；`--prune` 可从 bundle 内或父目录恢复崩溃遗留的临时声明。
+- **日志捕获边界**：`capture_container_logs.py` 现在按字节限制输入（默认 64 MiB）、限制运行
+  60s 和单行 1 MiB，达到上限会终止 `docker logs`；stderr 继续合并，JSON 记录截断原因。
+- **上游失败不伪装成客户端取消**：WebDAV body 生成器抛错后，uvicorn 的短 body 异常保留为
+  ERROR 并带上游错误；只有生成器未完成且确实是客户端关闭时才按取消处理。
+- **旧 manifest 可读**：API 增加 `manifest_state_effective`，有 `manifest_message_id` 但列为
+  `none` 的历史任务显示 `legacy_recorded`，不误报未发送，也不伪造回填。
 - **v0.1.2 客户端取消与审计修复**：WebDAV 流式响应现在保留原始 ASGI scope；只有
   body 生成器完整结束但字节数不足才记为短读，客户端在图片探测后主动关闭连接不再
   产生 `Response content shorter than Content-Length` 错误。v0.1.1 日志中 96 次
   Jellyfin 图片探测错误由此消除。
 - **日志捕获**：`capture_container_logs.py` 合并 stderr，保留 WARNING/Traceback，
   并输出 `level_counts`；旧的仅 stdout 捕获会把错误日志静默丢弃。
-- **Amane marker**：非阻塞 `flock` 防止 timer 与手工扫描并发；歧义 bundle 不推进
-  `last_task_id`，下一轮会重试而不是永久跳过。
+- **Amane marker**：非阻塞 `flock` 防止 timer 与手工扫描并发；歧义 bundle 进入有界
+  `deferred` 重试，高水位继续前进，不再阻塞后续任务。
 
 - **v0.1.1**：客户端在 Range 响应头之后主动断开时，uvicorn 会把最后空 body 报成
   `Response content shorter than Content-Length`。服务端先用 `receive()` 确认连接已断开，
