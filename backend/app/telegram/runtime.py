@@ -986,10 +986,17 @@ class AccountRuntime:
         idle = float(getattr(self.settings, "catchup_idle_interval", 3600.0) or 0.0)
         due: list[tuple[int, float, SourceRef]] = []
         for source in sources:
-            waited = clock - source.polled_at
+            # 0.0 is the "never polled in this process" sentinel. A negative
+            # stamp is a real one: on a freshly booted CI host the monotonic
+            # clock can be smaller than a test's `clock - 5000`.
             if source.used and source.hot_until > clock:
                 due.append((0, source.polled_at, source))
-            elif source.used:
+                continue
+            if source.polled_at == 0.0:
+                due.append((1 if source.used else 2, 0.0, source))
+                continue
+            waited = clock - source.polled_at
+            if source.used:
                 if cold <= 0 or waited >= _spread(source.id, cold):
                     due.append((1, source.polled_at, source))
             elif idle <= 0 or waited >= _spread(source.id, idle):

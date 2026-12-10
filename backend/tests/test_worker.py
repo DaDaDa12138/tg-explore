@@ -769,6 +769,17 @@ async def test_reset_stuck_returns_rows_to_queue(db, settings):
         assert delivery.status == D_PENDING
 
 
+async def _wait_until(predicate, timeout: float = 5.0) -> bool:
+    """Poll a condition instead of assuming a fixed slice is enough on a loaded runner."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while loop.time() < deadline:
+        if predicate():
+            return True
+        await asyncio.sleep(0.01)
+    return predicate()
+
+
 class SlowThreadSender(FakeSender):
     """Counts how many comment threads are being sent at the same time."""
 
@@ -944,8 +955,9 @@ async def test_a_premium_account_runs_more_threads_than_the_global_default(db, s
     first.start()
     second.start()
     try:
-        await asyncio.sleep(0.4)
-        assert sender.peak == 2, "the account's own slot count wins over the global default"
+        assert await _wait_until(lambda: sender.peak == 2), (
+            "the account's own slot count wins over the global default"
+        )
         hold.set()
         await asyncio.sleep(0.4)
     finally:

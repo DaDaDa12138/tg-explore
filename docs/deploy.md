@@ -295,6 +295,11 @@ services:
       - /mnt/gx/complete:/mnt/gx/complete:rw
 ```
 
+`deploy/docker-compose.yml` 里所有 `LIBRARY_*` 可调项都写成 `${LIBRARY_X:-默认值}`，由 compose 从
+`deploy/.env` 插值；只有 `LIBRARY_WRITE_ENABLED` 固定为 `false`（不允许写监听目录，属于安全策略，
+改它需要同时改卷挂载和库的 writable 开关）。注意 docker 的 `environment` 优先级高于 `env_file`：
+以前这里是字面量，`.env` 里改了也不生效；现在两者取值一致，改 `.env` 后 `docker compose up -d` 即生效。
+
 然后在「媒体库」页面新建库、上传，在「接入」页生成**总挂载 token**。OpenList 直接加一个
 **WebDAV 存储**：地址 `http://tg-copy:8000/dav/`（同 compose 网络）或
 `https://tgfile.example.com/dav/`，用户名 `dav`，密码填总挂载 token，根 `/`，挂载路径 `/Telegram`。
@@ -304,6 +309,26 @@ Jellyfin 用 rclone 把 `/dav/` 挂到 `/mnt/tg-media`，媒体库路径选
 一个缓存周期才出现。需要 OpenList 写入时，把 `/srv/media` 挂成 `:rw` 并开启
 `LIBRARY_WRITE_ENABLED` 与目标库的 `writable`；rclone 给 Jellyfin 时保持 `--read-only`。
 **本地开发与远端生产必须使用不同的 Telegram 账号**，否则同一账号两处登录会互相使会话失效。
+
+#### rclone 挂载（Jellyfin 侧）
+
+`deploy/systemd/tgcopy-media.service` 使用 `Type=notify`：rclone 的 `mountlib` 在 `MountFn` 成功返回后调用
+`sd_notify(READY=1)`，v1.59.2 与生产在用的 v1.60.1 都有这段代码（`cmd/mountlib/mount.go`），不需要为了
+notify 升级到 1.66。它证明的是 FUSE 挂载已建立，不证明远端读得通，所以启动后仍先跑读探测再重启 Jellyfin：
+
+```bash
+sudo install -m 0755 scripts/ops/tgcopy-mount-probe.sh /usr/local/bin/tgcopy-mount-probe
+sudo install -m 0644 deploy/systemd/tgcopy-media.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now tgcopy-media
+```
+
+探测脚本要求挂载点是真的 mountpoint，并且能读出真实文件的第一个字节（首次启动空库允许没有文件）。
+探测失败时 systemd 会跳过后面的 `docker restart jellyfin`，避免让 Jellyfin 去扫一个坏挂载；
+`StartLimitBurst=5` / `StartLimitIntervalSec=300` 保证挂载持续失败时不会每 10 秒重启一次 Jellyfin。
+`--vfs-cache-max-size 8G --vfs-cache-max-age 72h` 给 VFS 缓存封顶（rclone 默认不限制）。
+只有比 v1.59.2 更老的 rclone 才没有这段 sd_notify；那时才需要把 `Type=notify` 换成 `Type=simple`。
+生产实测 `rclone v1.60.1-DEV`，保持 `Type=notify` 即可。
 
 ### 订阅地址（RSS）
 
@@ -355,6 +380,32 @@ docker exec tg-copy alembic -c backend/alembic.ini upgrade head
 
 镜像里已设 `DATA_DIR=/data`，CLI 与应用读同一个库。**不要在生产库上执行 `downgrade base`**：
 初始 revision 的 downgrade 会删掉全部表；回滚镜像即可，旧代码会忽略新增的列/表。
+
+### 6.1 版本映射与回滚
+
+一次部署至少记录四样东西，出问题时才能判断「回滚代码」够不够：
+
+```bash
+git rev-parse HEAD                                   # 源码 commit
+docker inspect -f '{{.Config.Image}} {{.Image}}' tg-copy   # 镜像 tag + digest
+docker exec tg-copy alembic -c backend/alembic.ini current  # 数据库 revision
+docker exec tg-copy env | grep -E '^LIBRARY_|^TELEGRAM_' | sort  # 实际生效配置
+```
+
+把 commit、镜像 digest、DB revision 和上面那组环境变量一起写进变更记录（`docker compose config`
+输出的是插值后的结果，也可以直接存档）。
+
+回滚顺序：
+
+1. `docker compose stop tg-copy`，保留 `/data` 卷不删；
+2. 用上一个 commit 重新 `build` 并以**原镜像 tag** `up -d`（不要复用被覆盖的 latest）；
+3. 数据库只做向前兼容：旧代码会忽略新列/新表，所以**回滚代码时不要 `alembic downgrade`**；
+4. 只有当迁移本身写坏了数据（例如回填逻辑错误）时，才从升级前的备份恢复 `tgcopy.db` +
+   `secret.key`，再启动旧镜像；`secret.key` 丢失会让所有 Telegram 会话失效。
+
+`alembic downgrade` 不等于安全回滚：初始 revision 的 downgrade 会删全表，中间 revision 的
+downgrade 也可能丢列数据。仓库里没有 GitHub Release 时，版本号以 commit + 镜像 digest 为准，
+不要用浮动 tag 当作「已知版本」。
 
 ## 7. 日常运维
 
@@ -538,3 +589,16 @@ printf '%s\n' '*/5 * * * * root /usr/local/bin/tgcopy-traffic.sh' > /etc/cron.d/
 - [ ] 已备份 `tgcopy.db` + `secret.key`
 - [ ] 配了 `METRICS_TOKEN` 的话，token 只给 Prometheus，不要把带 token 的 URL 发到群里
 - [ ] 只给目标频道必要的发帖权限（不要给管理员）
+
+
+## 候选镜像（不提交、不发布）
+
+```bash
+SHA=$(git rev-parse HEAD)
+DIRTY=$(sha256sum <(git diff) | cut -c1-16)
+docker build -t tg-copy:candidate-$(date +%Y%m%d)-${SHA:0:12}-${DIRTY} \
+  --build-arg GIT_SHA="$SHA" --build-arg SOURCE_DIRTY="$DIRTY" \
+  --build-arg BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)" .
+```
+
+镜像带 `org.opencontainers.image.revision` 与 `io.tgcopy.source-dirty`；`SOURCE_DIRTY` 必须覆盖未提交改动（含未跟踪文件摘要），只写 commit 不足以追溯。启动 smoke 需要 `TELEGRAM_API_ID` / `TELEGRAM_API_HASH` 占位值，健康检查通过后再查 `alembic_version` 是否为 `0007`。

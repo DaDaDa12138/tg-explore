@@ -1,19 +1,33 @@
 [Unit]
-Description=rclone WebDAV mount for the tg-copy media library
-Wants=network-online.target
+Description=tg-copy rclone mount for the Jellyfin media tree
+Documentation=https://rclone.org/commands/rclone_mount/
 After=network-online.target docker.service
+Wants=network-online.target
+# A broken mount is retried, but never in an endless 10s loop that restarts
+# Jellyfin (and triggers a library scan) on every attempt. 5 tries / 5 min.
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
-Type=simple
-User=root
-# Wait until tg-copy is healthy; rclone can start before the WebDAV backend.
+# rclone's mount code calls sd_notify READY only after MountFn returned (present
+# in v1.59.2 and v1.60.1, the version running in production), so Type=notify
+# does not need a 1.66 upgrade. It proves the FUSE mount exists, not that the
+# backend answers: the read probe below covers that half.
+Type=notify
+NotifyAccess=all
 ExecStartPre=/usr/bin/curl --retry 60 --retry-delay 2 --retry-connrefused -fsS http://127.0.0.1:8000/healthz
-ExecStart=/usr/bin/rclone mount tgcopy: /mnt/tg-media --read-only --allow-other --vfs-cache-mode writes --dir-cache-time 1m --vfs-read-chunk-size 8M --vfs-read-ahead 64M
-# A restarted FUSE mount invalidates Docker bind mounts; recreate Jellyfin's view.
+ExecStart=/usr/bin/rclone mount tgcopy: /mnt/tg-media --read-only --allow-other --vfs-cache-mode writes --vfs-cache-max-size 8G --vfs-cache-max-age 72h --dir-cache-time 1m --vfs-read-chunk-size 8M --vfs-read-ahead 64M
+# Read probe: stat alone succeeds on a half-dead FUSE mount, so read one byte
+# of a real file before anything else touches the tree. Runs before the
+# Jellyfin restart below; a failed probe skips that restart (systemd stops the
+# remaining ExecStartPost lines) and lets Restart= bring the mount back.
+ExecStartPost=/usr/local/bin/tgcopy-mount-probe
 ExecStartPost=-/usr/bin/docker restart jellyfin
 ExecStop=/bin/fusermount -u /mnt/tg-media
 Restart=always
 RestartSec=10
+TimeoutStartSec=120
+TimeoutStopSec=30
 
 [Install]
 WantedBy=multi-user.target

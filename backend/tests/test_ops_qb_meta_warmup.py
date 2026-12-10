@@ -149,6 +149,14 @@ def test_preferences_are_restored_when_the_wait_fails(monkeypatch, tmp_path) -> 
     monkeypatch.setattr(warmup, "api", fake_api)
     monkeypatch.setattr(warmup, "REPORT", tmp_path / "report.json")
     monkeypatch.setattr(warmup, "POLL", 0)
+    original_write_state = warmup._write_state
+
+    def record_state(data: dict) -> None:
+        events.append("state")
+        original_write_state(data)
+
+    monkeypatch.setattr(warmup, "_write_state", record_state)
+    monkeypatch.setattr(warmup, "guard_active", lambda: True)
     monkeypatch.setattr(warmup, "suspend_guard", fake_suspend)
     monkeypatch.setattr(warmup, "resume_guard", fake_resume)
     monkeypatch.setattr(warmup, "stop_hashes", lambda hashes: events.append("stop"))
@@ -166,7 +174,9 @@ def test_preferences_are_restored_when_the_wait_fails(monkeypatch, tmp_path) -> 
     # The guard goes down before the slots open and comes back after the single
     # slot is restored, never while twelve downloads are running.  Known
     # torrents are stopped first so the widened slots go to the blind magnets.
-    assert events == ["suspend", "stop", "start", "resume"]
+    # AUD-001: the recovery record must exist before the first side effect, so a
+    # SIGKILL between `systemctl stop` and the write cannot leave the guard down.
+    assert events == ["state", "suspend", "stop", "start", "resume"]
 
 
 def test_stuck_magnet_is_rotated_out_and_every_target_gets_a_turn(
@@ -308,3 +318,140 @@ def test_warmup_does_not_restart_cold_parked_torrents(monkeypatch, tmp_path) -> 
     assert all(cold_hash not in batch for batch in stopped + started)
     assert cold_hash not in {h for batch in started for h in batch}
 
+
+
+# --- AUD-001: a killed warm-up must not leave the guard down -----------------
+
+
+def test_interrupted_warmup_restores_prefs_torrents_and_guard(monkeypatch, tmp_path):
+    monkeypatch.setattr(warmup, "REPORT", tmp_path / "report.json")
+    monkeypatch.setattr(warmup, "COLD_PATH", tmp_path / "cold.json")
+    monkeypatch.setattr(warmup, "_pid_alive", lambda pid: False)
+    torrent_hash = "a" * 40
+    warmup._write_state(
+        {
+            "pid": 424242,
+            "prefs": {"max_active_downloads": 1, "max_active_torrents": 3, "dl_limit": 0},
+            "guard_suspended": True,
+            "restart": [torrent_hash],
+        }
+    )
+    written: list[dict[str, int]] = []
+    started: list[str] = []
+    resumed: list[bool] = []
+
+    def fake_api(path: str, data: dict[str, str] | None = None) -> bytes:
+        assert path == "/api/v2/torrents/info"
+        return json.dumps(
+            [{"hash": torrent_hash, "size": 0, "state": "queuedDL"}]
+        ).encode()
+
+    monkeypatch.setattr(warmup, "api", fake_api)
+    monkeypatch.setattr(warmup, "set_prefs", lambda values: written.append(values))
+    monkeypatch.setattr(warmup, "start_hashes", lambda hashes: started.extend(hashes))
+    monkeypatch.setattr(
+        warmup, "resume_guard", lambda suspended: resumed.append(suspended) or True
+    )
+    assert warmup.recover_interrupted() is True
+    assert written == [{"max_active_downloads": 1, "max_active_torrents": 3, "dl_limit": 0}]
+    assert started == [torrent_hash]
+    assert resumed == [True]
+    assert not warmup.state_path().exists(), "state must be cleared after a full restore"
+
+
+def test_recovery_leaves_a_live_warmup_alone(monkeypatch, tmp_path):
+    monkeypatch.setattr(warmup, "REPORT", tmp_path / "report.json")
+    monkeypatch.setattr(warmup, "_pid_alive", lambda pid: True)
+    warmup._write_state(
+        {"pid": 424242, "prefs": {"max_active_downloads": 1}, "guard_suspended": True}
+    )
+    monkeypatch.setattr(
+        warmup, "set_prefs", lambda values: (_ for _ in ()).throw(AssertionError(values))
+    )
+    assert warmup.recover_interrupted() is False
+    assert warmup.state_path().exists(), "a running warm-up still owns its state"
+
+
+def test_recovery_keeps_state_when_preferences_cannot_be_restored(monkeypatch, tmp_path):
+    monkeypatch.setattr(warmup, "REPORT", tmp_path / "report.json")
+    monkeypatch.setattr(warmup, "_pid_alive", lambda pid: False)
+    warmup._write_state(
+        {
+            "pid": 424242,
+            "prefs": {"max_active_downloads": 1, "max_active_torrents": 3, "dl_limit": 0},
+            "guard_suspended": True,
+        }
+    )
+
+    def fail(values: dict[str, int]) -> None:
+        raise RuntimeError("qBittorrent is not answering")
+
+    monkeypatch.setattr(warmup, "set_prefs", fail)
+    assert warmup.recover_interrupted() is False
+    assert warmup.state_path().exists(), "an unfinished restore must be retried"
+
+
+def test_second_warmup_does_not_touch_the_running_one(monkeypatch, tmp_path):
+    import fcntl
+
+    monkeypatch.setattr(warmup, "REPORT", tmp_path / "report.json")
+    lock = warmup.lock_path()
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    handle = lock.open("w")
+    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    calls: list[str] = []
+    monkeypatch.setattr(warmup, "login", lambda: calls.append("login"))
+    try:
+        assert warmup.run(12, 1048576, 1, 1) == 0
+    finally:
+        fcntl.flock(handle, fcntl.LOCK_UN)
+        handle.close()
+    assert calls == [], "the second instance must not log in or change anything"
+
+
+def test_recovery_does_not_restart_a_user_paused_or_cold_torrent(monkeypatch, tmp_path):
+    """AUD-001/007: recovery restores only what the warm-up itself stopped."""
+    monkeypatch.setattr(warmup, "REPORT", tmp_path / "report.json")
+    cold = tmp_path / "cold.json"
+    cold.write_text(json.dumps({"c" * 40: {"reason": "rotate-slow"}}))
+    monkeypatch.setattr(warmup, "COLD_PATH", cold)
+    monkeypatch.setattr(warmup, "_pid_alive", lambda pid: False)
+    warmup._write_state(
+        {
+            "pid": 424242,
+            "prefs": {"max_active_downloads": 1, "max_active_torrents": 3, "dl_limit": 0},
+            "guard_suspended": True,
+            "restart": ["a" * 40, "b" * 40, "c" * 40],
+        }
+    )
+    started: list[str] = []
+
+    def fake_api(path: str, data: dict[str, str] | None = None) -> bytes:
+        return json.dumps(
+            [
+                {"hash": "a" * 40, "size": 1024, "state": "stoppedDL"},
+                {"hash": "b" * 40, "size": 1024, "state": "queuedDL"},
+                {"hash": "c" * 40, "size": 1024, "state": "queuedDL"},
+            ]
+        ).encode()
+
+    monkeypatch.setattr(warmup, "api", fake_api)
+    monkeypatch.setattr(warmup, "set_prefs", lambda values: None)
+    monkeypatch.setattr(warmup, "start_hashes", lambda hashes: started.extend(hashes))
+    monkeypatch.setattr(warmup, "resume_guard", lambda suspended: True)
+
+    assert warmup.recover_interrupted() is True
+    assert started == ["b" * 40], "user-paused and cold-parked torrents must stay stopped"
+    assert not warmup.state_path().exists()
+
+
+def test_recovery_keeps_state_when_the_guard_cannot_be_started(monkeypatch, tmp_path):
+    monkeypatch.setattr(warmup, "REPORT", tmp_path / "report.json")
+    monkeypatch.setattr(warmup, "COLD_PATH", tmp_path / "cold.json")
+    monkeypatch.setattr(warmup, "_pid_alive", lambda pid: False)
+    warmup._write_state(
+        {"pid": 424242, "prefs": {}, "guard_suspended": True, "restart": []}
+    )
+    monkeypatch.setattr(warmup, "resume_guard", lambda suspended: False)
+    assert warmup.recover_interrupted() is False
+    assert warmup.state_path().exists(), "a down guard must be retried next run"

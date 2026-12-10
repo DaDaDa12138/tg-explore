@@ -254,6 +254,7 @@ async def _drop(session, rows: list[RssMedia]) -> list[str]:
 async def _sweep(session, settings: Any, digests: list[str]) -> tuple[int, int]:
     """Unlink objects nothing points at any more."""
     removed = freed = 0
+    cutoff = time.time() - ORPHAN_GRACE
     for digest in set(digests):
         left = await session.scalar(select(func.count()).select_from(RssMedia).where(RssMedia.sha1 == digest))
         if left:
@@ -261,10 +262,20 @@ async def _sweep(session, settings: Any, digests: list[str]) -> tuple[int, int]:
         folder = objects_root(settings) / digest[:2]
         for path in folder.glob(f"{digest}.*"):
             try:
-                freed += path.stat().st_size
+                stat = path.stat()
+            except OSError as exc:  # pragma: no cover - a locked file is retried next round
+                log.debug("rss media: could not stat %s: %s", path, exc)
+                continue
+            if stat.st_mtime > cutoff:
+                # A capture may have written this object and not committed its row
+                # yet. Counting rows cannot see it; the mtime can. sweep_orphans
+                # already had this guard, _sweep did not.
+                continue
+            try:
+                freed += stat.st_size
                 path.unlink()
                 removed += 1
-            except OSError as exc:  # pragma: no cover - a locked file is retried next round
+            except OSError as exc:  # pragma: no cover
                 log.debug("rss media: could not remove %s: %s", path, exc)
     return removed, freed
 

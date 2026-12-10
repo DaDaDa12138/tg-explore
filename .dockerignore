@@ -17,3 +17,8 @@ frontend/.vite
 docs
 frontend/tsconfig.tsbuildinfo
 *.tsbuildinfo
+
+# candidate builds must not ship local audit reports or snapshots
+reports
+snapshots
+.githooks

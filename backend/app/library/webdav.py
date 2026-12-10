@@ -34,7 +34,7 @@ from email.utils import formatdate
 from pathlib import Path
 from urllib.parse import quote, unquote, urlparse
 
-from sqlalchemy import delete, or_, select
+from sqlalchemy import delete, func, or_, select
 from starlette.responses import Response, StreamingResponse
 from starlette.types import Receive, Scope, Send
 from telethon.tl import types
@@ -45,6 +45,7 @@ from app.db.models import (
     LIB_JOB_QUEUED,
     AppSetting,
     Library,
+    LibraryCleanup,
     LibraryDir,
     LibraryFile,
     LibraryJob,
@@ -53,7 +54,7 @@ from app.db.models import (
 from app.library import scanner
 from app.library.cache import ChunkCache, MissingPart
 from app.library.runtime import library_runtime
-from app.library.stream import LibraryStreamer
+from app.library.stream import LibraryStreamer, _segments, load_parts
 from app.utils import now
 
 log = logging.getLogger(__name__)
@@ -149,6 +150,20 @@ class WebDAVApp:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             return
+        request_id = uuid.uuid4().hex[:12]
+        scope["tgcopy.request_id"] = request_id
+        raw_send = send
+
+        async def send(message) -> None:
+            # One id per request ties the access log, the uvicorn short-body
+            # exception and the client's report together without guessing which
+            # of the concurrent range reads failed.
+            if message.get("type") == "http.response.start":
+                headers = list(message.get("headers", []))
+                headers.append((b"x-tgcopy-request-id", request_id.encode()))
+                message = {**message, "headers": headers}
+            await raw_send(message)
+
         method = scope.get("method", "GET").upper()
         path = unquote(scope.get("path", "/"))
         segments = [part for part in path.split("/") if part]
@@ -347,6 +362,15 @@ class WebDAVApp:
             raise WriteError(403, "symbolic links are not writable")
         return root, safe, target
 
+    async def _indexed_parts(self, library: Library, row: LibraryFile) -> bool:
+        async with self.db.read() as session:
+            count = (
+                await session.execute(
+                    select(func.count()).select_from(LibraryPart).where(LibraryPart.file_id == row.id)
+                )
+            ).scalar_one()
+        return bool(count)
+
     async def _file_row(self, library: Library, rel: str) -> LibraryFile | None:
         async with self.db.read() as session:
             return (
@@ -354,6 +378,19 @@ class WebDAVApp:
                     select(LibraryFile).where(
                         LibraryFile.library_id == library.id,
                         LibraryFile.rel_path == rel,
+                        LibraryFile.deleted_at.is_(None),
+                    )
+                )
+            ).scalars().first()
+
+    async def _tombstone(self, library: Library, rel: str) -> LibraryFile | None:
+        async with self.db.read() as session:
+            return (
+                await session.execute(
+                    select(LibraryFile).where(
+                        LibraryFile.library_id == library.id,
+                        LibraryFile.rel_path == rel,
+                        LibraryFile.deleted_at.is_not(None),
                     )
                 )
             ).scalars().first()
@@ -375,7 +412,7 @@ class WebDAVApp:
             return types.InputPeerChannel(channel_id, access_hash)
         return types.PeerChannel(channel_id)
 
-    async def _purge_file(self, library: Library, row: LibraryFile) -> None:
+    async def _purge_file(self, library: Library, row: LibraryFile) -> str:
         async with self.db.read() as session:
             parts = list(
                 (
@@ -384,23 +421,141 @@ class WebDAVApp:
                     )
                 ).scalars().all()
             )
-        messages = sorted({int(part.message_id) for part in parts if part.message_id})
-        if messages:
-            runtime = library_runtime(self.streamer.runtimes, library.account_id)
-            if runtime is None or runtime.client is None:
-                raise WriteError(503, "the account is offline; refusing to orphan Telegram parts")
-            peer = self._peer(library)
-            for start in range(0, len(messages), 100):
-                try:
-                    await runtime.client.delete_messages(peer, messages[start : start + 100])
-                except Exception as exc:
-                    log.warning("library: delete telegram parts for %s failed: %s", row.rel_path, exc)
-                    raise WriteError(502, f"could not delete Telegram parts: {exc}") from exc
+            messages = sorted({int(part.message_id) for part in parts if part.message_id})
+            shared: set[int] = set()
+            if messages:
+                # A message may be reachable from two index rows after a failed
+                # migration or a manual fix. Deleting it for one row would turn
+                # the other row into a dangling pointer, so shared ids stay.
+                shared = set(
+                    (
+                        await session.execute(
+                            select(LibraryPart.message_id)
+                            .where(
+                                LibraryPart.message_id.in_(messages),
+                                LibraryPart.file_id != row.id,
+                            )
+                            .distinct()
+                        )
+                    ).scalars()
+                )
+        deletable = [message for message in messages if message not in shared]
         async with self.db.write() as session:
-            await session.execute(delete(LibraryPart).where(LibraryPart.file_id == row.id))
+            cleanup = LibraryCleanup(
+                library_id=library.id,
+                file_id=row.id,
+                account_id=library.account_id,
+                channel_id=int(library.channel_id or 0),
+                channel_access_hash=int(library.channel_access_hash or 0),
+                message_ids=deletable,
+                state="pending",
+            )
+            session.add(cleanup)
+            # Logical delete happens in the same transaction as the intent: from
+            # this commit on, GET/PROPFIND hide the path even if the first remote
+            # batch later succeeds and the second one fails.
             current = await session.get(LibraryFile, row.id)
             if current is not None:
-                await session.delete(current)
+                current.deleted_at = now()
+            await session.flush()
+            cleanup_id = cleanup.id
+        if deletable:
+            runtime = library_runtime(self.streamer.runtimes, library.account_id)
+            if runtime is None or runtime.client is None:
+                await self._fail_cleanup(
+                    cleanup_id, "the account is offline; cleanup stays pending"
+                )
+                log.warning(
+                    "library webdav: DELETE %s hidden; Telegram cleanup waits for the account",
+                    row.rel_path,
+                )
+                return "pending"
+            failed: list[int] = []
+            for start in range(0, len(deletable), 100):
+                batch = deletable[start : start + 100]
+                try:
+                    await runtime.client.delete_messages(self._peer(library), batch)
+                except Exception as exc:
+                    log.warning(
+                        "library: delete telegram parts for %s failed: %s",
+                        row.rel_path,
+                        exc,
+                    )
+                    failed.extend(batch)
+            if failed:
+                await self._fail_cleanup(
+                    cleanup_id, f"could not delete {len(failed)} Telegram part(s)"
+                )
+                log.warning(
+                    "library webdav: DELETE %s hidden; %s Telegram part(s) stay for retry",
+                    row.rel_path,
+                    len(failed),
+                )
+                return "pending"
+        await self._close_cleanup(cleanup_id, row.id)
+        return "deleted"
+
+    async def _fail_cleanup(self, cleanup_id: int, message: str) -> None:
+        async with self.db.write() as session:
+            row = await session.get(LibraryCleanup, cleanup_id)
+            if row is None:
+                return
+            row.state = "failed"
+            row.attempts = int(row.attempts or 0) + 1
+            row.last_error = message[:500]
+
+    async def _close_cleanup(self, cleanup_id: int, file_id: int | None) -> None:
+        async with self.db.write() as session:
+            if file_id is not None:
+                await session.execute(
+                    delete(LibraryPart).where(LibraryPart.file_id == file_id)
+                )
+                current = await session.get(LibraryFile, file_id)
+                if current is not None:
+                    await session.delete(current)
+            row = await session.get(LibraryCleanup, cleanup_id)
+            if row is not None:
+                row.state = "done"
+                row.last_error = ""
+                row.message_ids = []
+
+    async def _delete_messages(self, library: Library, messages: list[int]) -> None:
+        if not messages:
+            return
+        runtime = library_runtime(self.streamer.runtimes, library.account_id)
+        if runtime is None or runtime.client is None:
+            log.warning(
+                "library: %s orphaned Telegram part(s) kept: the account is offline",
+                len(messages),
+            )
+            return
+        peer = self._peer(library)
+        for start in range(0, len(messages), 100):
+            batch = messages[start : start + 100]
+            try:
+                await runtime.client.delete_messages(peer, batch)
+            except Exception as exc:
+                log.warning(
+                    "library: %s orphaned Telegram part(s) could not be deleted: %s",
+                    len(batch),
+                    exc,
+                )
+
+    async def _dir_rows(self, library: Library, rel: str) -> list[LibraryDir]:
+        async with self.db.read() as session:
+            return list(
+                (
+                    await session.execute(
+                        select(LibraryDir).where(
+                            LibraryDir.library_id == library.id,
+                            or_(
+                                LibraryDir.rel_path == rel,
+                                LibraryDir.rel_path.startswith(f"{rel}/", autoescape=True),
+                            ),
+                        )
+                    )
+                ).scalars().all()
+            )
 
     async def _purge_tree(self, library: Library, rel: str) -> None:
         async with self.db.read() as session:
@@ -409,6 +564,7 @@ class WebDAVApp:
                     await session.execute(
                         select(LibraryFile).where(
                             LibraryFile.library_id == library.id,
+                            LibraryFile.deleted_at.is_(None),
                             or_(
                                 LibraryFile.rel_path == rel,
                                 LibraryFile.rel_path.startswith(f"{rel}/", autoescape=True),
@@ -461,6 +617,16 @@ class WebDAVApp:
         if runtime is None or runtime.client is None:
             raise WriteError(503, "the account is offline; upload cannot be queued")
         existing = await self._file_row(library, safe)
+        if existing is None and await self._tombstone(library, safe) is not None:
+            raise WriteError(409, "this path is still being cleaned up; retry after the cleanup finishes")
+        if existing is not None and await self._indexed_parts(library, existing):
+            # AUD-018: enqueueing a replacement is not the same as the new bytes
+            # being safe. Until there is a versioned swap, refuse the overwrite so
+            # the only Telegram copy of the old version is never deleted.
+            raise WriteError(
+                409,
+                "refusing to overwrite an indexed file; delete it first or upload under a new path",
+            )
         target.parent.mkdir(parents=True, exist_ok=True)
         temp = target.parent / f".{target.name}.{uuid.uuid4().hex}.upload"
         received = 0
@@ -493,10 +659,50 @@ class WebDAVApp:
         if received <= 0:
             await asyncio.to_thread(temp.unlink, True)
             raise WriteError(400, "empty files are not indexed")
+        backup: Path | None = None
+        if target.exists():
+            backup = target.parent / f".{target.name}.{uuid.uuid4().hex}.old"
+            try:
+                await asyncio.to_thread(os.replace, target, backup)
+            except OSError as exc:
+                await asyncio.to_thread(temp.unlink, True)
+                raise WriteError(409, f"could not stage the previous file: {exc}") from exc
+        try:
+            await asyncio.to_thread(os.replace, temp, target)
+        except OSError as exc:
+            if backup is not None:
+                await asyncio.to_thread(os.replace, backup, target)
+            await asyncio.to_thread(temp.unlink, True)
+            raise WriteError(409, f"could not install the uploaded file: {exc}") from exc
+        try:
+            job_id = await self._enqueue_upload(library, root, safe)
+        except Exception:
+            if backup is not None:
+                await asyncio.to_thread(os.replace, backup, target)
+            else:
+                await asyncio.to_thread(target.unlink, True)
+            raise
         if existing is not None:
-            await self._purge_file(library, existing)
-        await asyncio.to_thread(os.replace, temp, target)
-        job_id = await self._enqueue_upload(library, root, safe)
+            try:
+                await self._purge_file(library, existing)
+            except WriteError as exc:
+                log.warning(
+                    "library webdav: PUT %s/%s queued as job %s but the old version was kept: %s",
+                    library.id,
+                    safe,
+                    job_id,
+                    exc,
+                )
+            else:
+                if backup is not None:
+                    await asyncio.to_thread(backup.unlink, True)
+        elif backup is not None:
+            log.warning(
+                "library webdav: PUT %s/%s replaced an unindexed file; previous bytes kept at %s",
+                library.id,
+                safe,
+                backup,
+            )
         log.info("library webdav: PUT %s/%s (%s bytes) -> job %s", library.id, safe, received, job_id)
         headers = {"content-length": "0", "x-tgcopy-job": str(job_id)}
         await Response(b"", status_code=201, headers=headers)(
@@ -567,88 +773,155 @@ class WebDAVApp:
         if safe == new_safe:
             await self._plain(send, 204, "")
             return
-        overwrite = self._header(scope, "overwrite").strip().upper() or "T"
-        if target.exists() or await self._file_row(library, new_safe) is not None:
-            if overwrite == "F":
-                raise WriteError(412, "destination exists and Overwrite is F")
-            existing = await self._file_row(library, new_safe)
-            if existing is not None:
-                await self._purge_file(library, existing)
-            if await self._dirs(library, new_safe):
-                await self._purge_tree(library, new_safe)
-            if target.is_dir():
-                await asyncio.to_thread(shutil.rmtree, target)
+        # Validate the request before touching either side: a rejected MOVE
+        # must never delete the destination or the source.
         if new_safe.startswith(f"{safe}/"):
             raise WriteError(409, "cannot move a collection into itself")
         source_is_dir = source.is_dir() or bool(await self._dirs(library, safe))
-        if source_is_dir and not source.exists() and not await self._dirs(library, safe):
-            raise WriteError(404, "source not found")
-        if not source_is_dir and not source.exists() and await self._file_row(library, safe) is None:
-            raise WriteError(404, "source not found")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if source_is_dir and target.exists():
+        if source_is_dir:
+            if not source.exists() and not await self._dirs(library, safe):
+                raise WriteError(404, "source not found")
+        else:
+            if not source.exists() and await self._file_row(library, safe) is None:
+                raise WriteError(404, "source not found")
+        overwrite = self._header(scope, "overwrite").strip().upper() or "T"
+        dest_row = await self._file_row(library, new_safe)
+        if dest_row is None and await self._tombstone(library, new_safe) is not None:
+            raise WriteError(409, "the destination is still being cleaned up; retry after it finishes")
+        if dest_row is not None and await self._indexed_parts(library, dest_row):
+            # Same invariant as PUT: never delete an indexed destination before a
+            # verified replacement exists.
+            raise WriteError(
+                409,
+                "refusing to overwrite an indexed destination; move it away first",
+            )
+        dest_dirs = await self._dir_rows(library, new_safe)
+        destination_exists = (
+            target.exists() or dest_row is not None or bool(dest_dirs)
+        )
+        if destination_exists and overwrite == "F":
+            raise WriteError(412, "destination exists and Overwrite is F")
+        if source_is_dir and (target.exists() or dest_dirs):
             raise WriteError(409, "destination is an existing collection")
-        async with self.db.write() as session:
-            rows = list(
-                (
-                    await session.execute(
-                        select(LibraryFile).where(
-                            LibraryFile.library_id == library.id,
-                            or_(
-                                LibraryFile.rel_path == safe,
-                                LibraryFile.rel_path.startswith(f"{safe}/", autoescape=True),
-                            ),
-                        )
-                    )
-                ).scalars().all()
-            )
-            for row in rows:
-                row.rel_path = new_safe + row.rel_path[len(safe) :]
-                row.name = row.rel_path.rsplit("/", 1)[-1]
-            dirs = list(
-                (
-                    await session.execute(
-                        select(LibraryDir).where(
-                            LibraryDir.library_id == library.id,
-                            or_(
-                                LibraryDir.rel_path == safe,
-                                LibraryDir.rel_path.startswith(f"{safe}/", autoescape=True),
-                            ),
-                        )
-                    )
-                ).scalars().all()
-            )
-            for row in dirs:
-                row.rel_path = new_safe + row.rel_path[len(safe) :]
-            # The parent-chain lookup below must see the renamed rows, otherwise
-            # a directory move tries to insert its own destination a second time.
-            await session.flush()
-            # Keep the destination's parent chain visible even when it is empty.
-            parts = new_safe.split("/")
-            limit = len(parts) if source_is_dir else len(parts) - 1
-            for index in range(1, limit + 1):
-                path = "/".join(parts[:index])
-                exists = (
-                    await session.execute(
-                        select(LibraryDir.id).where(
-                            LibraryDir.library_id == library.id,
-                            LibraryDir.rel_path == path,
-                        )
-                    )
-                ).scalar_one_or_none()
-                if exists is None:
-                    session.add(LibraryDir(library_id=library.id, rel_path=path))
+        if not source_is_dir and (target.is_dir() or dest_dirs):
+            raise WriteError(409, "destination is an existing collection")
+        backup: Path | None = None
+        if target.exists():
+            backup = target.parent / f".{target.name}.{uuid.uuid4().hex}.old"
             try:
-                await session.flush()
-            except Exception as exc:
-                raise WriteError(409, f"destination path conflicts: {exc}") from exc
-            try:
-                if source_is_dir and source.exists():
-                    await asyncio.to_thread(shutil.move, str(source), str(target))
-                elif not source_is_dir and source.exists():
-                    await asyncio.to_thread(os.replace, source, target)
+                await asyncio.to_thread(os.replace, target, backup)
             except OSError as exc:
-                raise WriteError(409, f"could not move host path: {exc}") from exc
+                raise WriteError(409, f"could not stage the destination: {exc}") from exc
+        target.parent.mkdir(parents=True, exist_ok=True)
+        messages: list[int] = []
+        try:
+            async with self.db.write() as session:
+                # Detach the destination index now (its rel_path would collide
+                # with the moved source), but keep its Telegram messages until
+                # the transaction commits. A rollback restores the rows.
+                if dest_row is not None:
+                    parts = list(
+                        (
+                            await session.execute(
+                                select(LibraryPart).where(LibraryPart.file_id == dest_row.id)
+                            )
+                        ).scalars().all()
+                    )
+                    messages = sorted(
+                        {int(part.message_id) for part in parts if part.message_id}
+                    )
+                    await session.execute(
+                        delete(LibraryPart).where(LibraryPart.file_id == dest_row.id)
+                    )
+                    await session.execute(
+                        delete(LibraryFile).where(LibraryFile.id == dest_row.id)
+                    )
+                if dest_dirs:
+                    await session.execute(
+                        delete(LibraryDir).where(
+                            LibraryDir.id.in_([row.id for row in dest_dirs])
+                        )
+                    )
+                # Flush the deletes before the source rows take their rel_path:
+                # SQLAlchemy otherwise emits the UPDATE first and hits the
+                # (library_id, rel_path) unique constraint.
+                await session.flush()
+                rows = list(
+                    (
+                        await session.execute(
+                            select(LibraryFile).where(
+                                LibraryFile.library_id == library.id,
+                                or_(
+                                    LibraryFile.rel_path == safe,
+                                    LibraryFile.rel_path.startswith(f"{safe}/", autoescape=True),
+                                ),
+                            )
+                        )
+                    ).scalars().all()
+                )
+                for row in rows:
+                    row.rel_path = new_safe + row.rel_path[len(safe) :]
+                    row.name = row.rel_path.rsplit("/", 1)[-1]
+                dirs = list(
+                    (
+                        await session.execute(
+                            select(LibraryDir).where(
+                                LibraryDir.library_id == library.id,
+                                or_(
+                                    LibraryDir.rel_path == safe,
+                                    LibraryDir.rel_path.startswith(f"{safe}/", autoescape=True),
+                                ),
+                            )
+                        )
+                    ).scalars().all()
+                )
+                for row in dirs:
+                    row.rel_path = new_safe + row.rel_path[len(safe) :]
+                # The parent-chain lookup below must see the renamed rows, otherwise
+                # a directory move tries to insert its own destination a second time.
+                await session.flush()
+                # Keep the destination's parent chain visible even when it is empty.
+                parts = new_safe.split("/")
+                limit = len(parts) if source_is_dir else len(parts) - 1
+                for index in range(1, limit + 1):
+                    path = "/".join(parts[:index])
+                    exists = (
+                        await session.execute(
+                            select(LibraryDir.id).where(
+                                LibraryDir.library_id == library.id,
+                                LibraryDir.rel_path == path,
+                            )
+                        )
+                    ).scalar_one_or_none()
+                    if exists is None:
+                        session.add(LibraryDir(library_id=library.id, rel_path=path))
+                try:
+                    await session.flush()
+                except Exception as exc:
+                    raise WriteError(409, f"destination path conflicts: {exc}") from exc
+                try:
+                    if source_is_dir and source.exists():
+                        await asyncio.to_thread(shutil.move, str(source), str(target))
+                    elif not source_is_dir and source.exists():
+                        await asyncio.to_thread(os.replace, source, target)
+                except OSError as exc:
+                    raise WriteError(409, f"could not move host path: {exc}") from exc
+        except BaseException:
+            if backup is not None:
+                if not target.exists():
+                    await asyncio.to_thread(os.replace, backup, target)
+                else:
+                    log.error(
+                        "library webdav: MOVE %s -> %s failed after the host move; "
+                        "previous destination bytes remain at %s",
+                        safe,
+                        new_safe,
+                        backup,
+                    )
+            raise
+        await self._delete_messages(library, messages)
+        if backup is not None:
+            await asyncio.to_thread(backup.unlink, True)
         await self._plain(send, 201, "")
 
     async def _lock(self, send: Send) -> None:
@@ -697,6 +970,7 @@ class WebDAVApp:
             statement = select(LibraryFile).where(
                 LibraryFile.library_id == library.id,
                 LibraryFile.status.in_(READY_STATUSES),
+                LibraryFile.deleted_at.is_(None),
             )
             if rel:
                 statement = statement.where(
@@ -888,6 +1162,19 @@ class WebDAVApp:
             headers["content-range"] = f"bytes {start}-{end}/{size}"
         length = max(0, end - start + 1)
         headers["content-length"] = str(length)
+        if not head and length:
+            # Refuse an incomplete index before any header goes out. A body
+            # that ends before this Content-Length makes uvicorn abort the
+            # connection and clients report a truncated read.
+            try:
+                indexed = await load_parts(self.db, file_row)
+                if indexed:
+                    _segments(indexed, start, end + 1)
+            except MissingPart as exc:
+                log.warning("library stream %s is not readable: %s", file_row.rel_path, exc)
+                headers.pop("content-length", None)
+                await self._plain(send, 500, f"file index is incomplete: {exc}")
+                return
         if head:
             await Response(b"", status_code=status, headers=headers)(
                 {"type": "http"}, self._noop_receive, send
@@ -899,21 +1186,58 @@ class WebDAVApp:
             )
             return
 
+        # Reserve the slot before the response starts. Acquiring it inside the
+        # body generator means a saturated server sends 200 + headers first and
+        # then stalls forever, which clients see as a hung download instead of
+        # a retryable 503.
+        timeout = float(getattr(self.settings, "library_stream_slot_timeout", 10.0) or 0)
+        try:
+            if timeout > 0:
+                await asyncio.wait_for(self._stream_slots.acquire(), timeout=timeout)
+            else:
+                await self._stream_slots.acquire()
+        except TimeoutError:
+            headers["retry-after"] = "5"
+            headers.pop("content-length", None)
+            headers.pop("content-range", None)
+            await self._plain(
+                send,
+                503,
+                "too many concurrent streams, retry shortly",
+                extra=headers,
+            )
+            return
+
+        released = False
+
+        def release() -> None:
+            nonlocal released
+            if not released:
+                released = True
+                self._stream_slots.release()
+
         async def body():
             try:
-                async with self._stream_slots:
-                    async for chunk in self.streamer.iter_range(library, file_row, start, length):
-                        yield chunk
+                async for chunk in self.streamer.iter_range(library, file_row, start, length):
+                    yield chunk
             except MissingPart as exc:
                 log.warning("library stream %s failed: %s", file_row.rel_path, exc)
                 raise
+            finally:
+                release()
 
-        await StreamingResponse(
-            body(),
-            status_code=status,
-            headers=headers,
-            media_type=headers.pop("content-type", None),
-        )({"type": "http"}, receive, send)
+        try:
+            await StreamingResponse(
+                body(),
+                status_code=status,
+                headers=headers,
+                media_type=headers.pop("content-type", None),
+            )({"type": "http"}, receive, send)
+        except BaseException:
+            # The body generator never ran (client gone before the first send),
+            # so its finally block cannot release the slot.
+            release()
+            raise
 
     @staticmethod
     def _header(scope: Scope, name: str) -> str:

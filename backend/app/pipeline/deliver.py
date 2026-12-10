@@ -2343,6 +2343,7 @@ class Sender:
         duration: int = 0,
         width: int = 0,
         height: int = 0,
+        random_id: int | None = None,
     ):
         """Send one library part as a document, or as a playable video.
 
@@ -2370,6 +2371,31 @@ class Sender:
             kwargs["supports_streaming"] = True
         if mime:
             kwargs["mime_type"] = mime
+        if random_id is not None:
+            # send_file() accepts **kwargs but drops random_id, so a retried
+            # manifest could be posted twice. Upload the small document first and
+            # send it through the raw request, which carries the idempotency key.
+            handle = await self.client.upload_file(file)
+            media = types.InputMediaUploadedDocument(
+                file=handle,
+                mime_type=mime or "application/octet-stream",
+                attributes=attributes,
+                force_file=not playable,
+            )
+            result = await self.client(
+                functions.messages.SendMediaRequest(
+                    dst,
+                    media,
+                    message=caption,
+                    silent=silent,
+                    random_id=int(random_id),
+                )
+            )
+            for update in getattr(result, "updates", ()) or ():
+                message = getattr(update, "message", None)
+                if message is not None:
+                    return message
+            raise RuntimeError("manifest send returned no message")
         return await self.client.send_file(
             dst,
             file,

@@ -256,6 +256,30 @@ def test_magnet_without_metadata_is_kept_while_fetching() -> None:
     assert reason == "metadata-pending"
 
 
+def test_paused_blind_magnet_is_reaped_after_the_metadata_window() -> None:
+    """A parked magnet can never fetch metadata, so waiting longer is pointless."""
+    item = torrent(size=0, amount_left=0, progress=0.0, state="stoppedDL")
+    fresh = {"since": AT - 60, "first_seen": AT - 60}
+    assert reaper.should_delete(item, fresh, AT) == (False, "paused")
+    stale = {"since": AT - 86400, "first_seen": AT - 86400}
+    assert reaper.should_delete(item, stale, AT) == (
+        True,
+        "no-metadata-paused",
+    )
+
+
+def test_blind_magnet_age_uses_qb_added_on_not_a_reset_record() -> None:
+    """A rebuilt reaper_state must not make an ancient magnet look new."""
+    item = torrent(
+        size=0, amount_left=0, progress=0.0, state="stoppedDL", added_on=AT - 86400
+    )
+    fresh_record = {"since": AT - 60, "first_seen": AT - 60}
+    assert reaper.should_delete(item, fresh_record, AT) == (
+        True,
+        "no-metadata-paused",
+    )
+
+
 def test_paused_magnet_without_metadata_is_not_reaped(monkeypatch) -> None:
     monkeypatch.setattr(reaper, "INCLUDE_STOPPED", True)
     item = torrent(size=0, progress=0.0, amount_left=0, state="stoppedDL")
@@ -318,15 +342,35 @@ def test_cold_park_keeps_a_partial_download(monkeypatch) -> None:
         lambda h, t, r, **k: calls.append(("delete", h)) or True,
     )
     cold: dict[str, object] = {}
-    item = torrent(size=1000, amount_left=400, progress=0.6)
+    item = torrent(size=8 * 1024**3, amount_left=4 * 1024**3, progress=0.5)
     outcome = reaper.cold_park("a" * 40, item, "slow-average-1Bps", cold, AT)
     assert outcome == "parked"
     assert calls == [("stop", "a" * 40)]
     entry = cold["a" * 40]
     assert entry["attempts"] == 1
-    assert entry["bytes_done"] == 600
+    assert entry["bytes_done"] == 4 * 1024**3
     assert entry["retry_at"] == AT + reaper.COLD_RETRY_SECONDS
     assert entry["state"] == "cold"
+
+
+def test_cold_park_retries_a_near_complete_torrent_soon(monkeypatch) -> None:
+    """Finishing the last megabytes is the cheapest way to free disk."""
+    monkeypatch.setattr(reaper, "stop_torrent", lambda h: None)
+    monkeypatch.setattr(reaper, "delete_torrent", lambda *a, **k: True)
+    cold: dict[str, object] = {}
+    item = torrent(size=8 * 1024**3, amount_left=200 * 1024**2, progress=0.97)
+    assert reaper.cold_park("b" * 40, item, "frontier-stalled", cold, AT) == "parked"
+    entry = cold["b" * 40]
+    assert entry["retry_at"] == AT + reaper.NEAR_RETRY_SECONDS
+    assert entry["attempts"] == 0
+    assert entry["near_retries"] == 1
+    # The near-complete budget is finite: after NEAR_MAX_RETRIES the entry
+    # falls back to the normal cold timer and burns an attempt.
+    for _ in range(reaper.NEAR_MAX_RETRIES):
+        reaper.cold_park("b" * 40, item, "frontier-stalled", cold, AT)
+    entry = cold["b" * 40]
+    assert entry["attempts"] == 1
+    assert entry["retry_at"] == AT + reaper.COLD_RETRY_SECONDS
 
 
 def test_cold_park_deletes_when_nothing_was_downloaded(monkeypatch) -> None:
@@ -357,7 +401,11 @@ def test_cold_park_expires_after_the_attempt_budget(monkeypatch) -> None:
         }
     }
     outcome = reaper.cold_park(
-        "c" * 40, torrent(size=1000, amount_left=900), "swarm-seedless", cold, AT
+        "c" * 40,
+        torrent(size=8 * 1024**3, amount_left=4 * 1024**3),
+        "swarm-seedless",
+        cold,
+        AT,
     )
     assert outcome == "deleted"
     assert deleted == ["c" * 40]

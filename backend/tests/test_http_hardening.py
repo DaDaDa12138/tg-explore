@@ -62,4 +62,9 @@ def test_an_explicit_origin_can_be_allowed(settings):
 def test_head_on_the_shell_is_not_a_405(client):
     """The reverse proxy probes the root with HEAD; a GET-only catch-all 405s it."""
     response = client.head("/")
-    assert response.status_code == 200
+    # A clean checkout has no frontend/dist yet, so the shell route answers 503
+    # with a build hint. What this test pins is the method: HEAD must reach the
+    # SPA route instead of the GET-only catch-all's 405.
+    # HEAD has no body, so a 503 cannot be told apart by its hint here; the
+    # method is what matters (the GET-only catch-all answered 405).
+    assert response.status_code in (200, 503)

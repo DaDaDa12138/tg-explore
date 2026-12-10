@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
 import struct
 from types import SimpleNamespace
@@ -438,6 +439,11 @@ def test_watch_tick_cleans_recreated_source_after_prior_delete(
     source.write_text("hello")
     os.utime(source, ns=(mtime_ns, mtime_ns))
     assert source.stat().st_size == size
+    # Cleanup now requires a producer completion claim, not just matching bytes.
+    claim = source.stat()
+    (inbox / "note.md.tgcopy-done").write_text(
+        json.dumps({"size": claim.st_size, "mtime_ns": claim.st_mtime_ns})
+    )
 
     # First tick re-arms cleanup; the second tick deletes the re-created copy.
     client.portal.call(worker._watch_tick)
@@ -1390,3 +1396,120 @@ def test_watch_tick_keeps_uploading_when_integrity_is_off(client, admin, tmp_pat
     rows = client.portal.call(queued)
     assert len(rows) == 1
     assert rows[0].paths_json == ["Movies/cut.mp4"]
+
+
+def test_webdav_saturated_slots_get_a_bounded_503(client, admin):
+    """AUD-002: a full slot table must answer 503 instead of hanging the body."""
+    library_id = _seed(client)
+    token = client.post(
+        f"/api/library/libraries/{library_id}/token", headers={"x-csrf-token": admin}
+    ).json()["token"]
+
+    async def add_file():
+        async with client.app.state.db.write() as session:
+            session.add(
+                LibraryFile(
+                    library_id=library_id,
+                    rel_path="movie.mp4",
+                    name="movie.mp4",
+                    media_kind="video",
+                    size=5,
+                    sha256="a" * 64,
+                    status=LIB_FILE_DONE,
+                    part_count=1,
+                    mime="video/mp4",
+                    parts_json=[],
+                )
+            )
+
+    client.portal.call(add_file)
+
+    async def fake_range(library, file_row, start, length):
+        yield b"hello"[start : start + length]
+
+    client.app.state.library_streamer.iter_range = fake_range
+    mount = next(
+        route for route in client.app.routes
+        if getattr(route, "name", None) == "library-dav"
+    ).app
+    slots = mount._stream_slots
+    assert slots._value == 8
+    auth = ("dav", token)
+    previous = mount.settings.library_stream_slot_timeout
+    mount.settings.library_stream_slot_timeout = 0.05
+    held = [client.portal.call(slots.acquire) for _ in range(slots._value)]
+    try:
+        response = client.get(f"/dav/{library_id}/movie.mp4", auth=auth)
+        assert response.status_code == 503, response.text
+        assert response.headers["retry-after"] == "5"
+        assert "too many concurrent streams" in response.text
+        assert slots._value == 0, "a rejected request must not hold a slot"
+    finally:
+        for _ in held:
+            client.portal.call(slots.release)
+        mount.settings.library_stream_slot_timeout = previous
+
+    served = client.get(f"/dav/{library_id}/movie.mp4", auth=auth)
+    assert served.status_code == 200, served.text
+    assert served.content == b"hello"
+    assert slots._value == 8, "the slot must come back after the body is sent"
+
+
+def test_completion_marker_blocks_without_a_claim(client, tmp_path):
+    inbox = tmp_path / "Inbox"
+    inbox.mkdir()
+    (inbox / "movie.mkv").write_bytes(b"bytes")
+    worker = _watch_worker(client, tmp_path, source_path=inbox, watch_completion="marker")
+
+    client.portal.call(worker._watch_tick)
+    client.portal.call(worker._watch_tick)
+
+    async def jobs_count():
+        async with client.app.state.db.read() as session:
+            return len(list((await session.execute(select(LibraryJob))).scalars().all()))
+
+    assert client.portal.call(jobs_count) == 0
+
+
+def test_completion_marker_with_matching_claim_queues_once(client, tmp_path):
+    import json
+    import os
+
+    inbox = tmp_path / "Inbox"
+    inbox.mkdir()
+    item = inbox / "movie.mkv"
+    item.write_bytes(b"bytes")
+    worker = _watch_worker(client, tmp_path, source_path=inbox, watch_completion="marker")
+    client.portal.call(worker._watch_tick)
+    stat = item.stat()
+    (inbox / "movie.mkv.tgcopy-done").write_text(
+        json.dumps({"size": stat.st_size, "mtime_ns": os.stat(item).st_mtime_ns})
+    )
+    client.portal.call(worker._watch_tick)
+    client.portal.call(worker._watch_tick)
+
+    async def state():
+        async with client.app.state.db.read() as session:
+            rows = list((await session.execute(select(LibraryJob))).scalars().all())
+            return [(row.kind, row.paths_json) for row in rows]
+
+    assert client.portal.call(state) == [("upload", ["Movies/movie.mkv"])]
+
+
+def test_completion_marker_rejects_a_stale_claim(client, tmp_path):
+    import json
+
+    inbox = tmp_path / "Inbox"
+    inbox.mkdir()
+    item = inbox / "movie.mkv"
+    item.write_bytes(b"bytes")
+    worker = _watch_worker(client, tmp_path, source_path=inbox, watch_completion="marker")
+    client.portal.call(worker._watch_tick)
+    (inbox / "movie.mkv.tgcopy-done").write_text(json.dumps({"size": 1, "mtime_ns": 1}))
+    client.portal.call(worker._watch_tick)
+
+    async def jobs_count():
+        async with client.app.state.db.read() as session:
+            return len(list((await session.execute(select(LibraryJob))).scalars().all()))
+
+    assert client.portal.call(jobs_count) == 0

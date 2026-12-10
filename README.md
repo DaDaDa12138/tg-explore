@@ -35,7 +35,32 @@ tg-copy 自动上传
 
 ## 更新日志
 
+### 2026-12-10
+
+- **可恢复删除（迁移 0007）**：`library_cleanups` 持久化删除意图、peer 与 message_ids；共享分片
+  有引用保护；远端失败保留索引；worker 启动重试 pending/failed，最多 5 次后保持可见。
+- **完成声明**：`LIBRARY_WATCH_COMPLETION=marker` 要求 `.tgcopy-done` 且 size/mtime_ns 匹配；
+  qB handoff 原子移动后写声明。默认仍为 `settle`，生产路径需逐根迁移。
+- **manifest 幂等**：`random_id` 由 library+job 稳定生成并持久化，重试复用；发送失败按
+  30s/60s/… 重排队，8 次后失败并保留源。
+- **FloodWait**：移除 300s 截断，任务按服务端 deadline 重排；900s 回归测试。
+- **磁盘卫生**：新增 `disk_hygiene.py` 与每日 timer，清理有界的历史日志/备份，保留最新 N 份。
+
 ### 2026-12-09
+
+- **WebDAV 覆盖/移动默认拒绝**：PUT/MOVE 命中已索引文件直接 `409`，发生在读 body、改宿主文件、
+  删 Telegram 分片之前；需要替换时先删除或换路径。分批删除失败只保留可重试的 DB 行，不再出现
+  「消息已删、索引还在」。上传任务只有在 manifest 真正发布后才删源。
+- **manifest 状态可观测**：`library_jobs.manifest_state/attempts`（迁移 0006）；发送失败按
+  30s/60s/… 重排队，最多 8 次，任务不再以 `done` 掩盖「没有清单」，API 暴露两个字段。
+- **分片读取严格校验拓扑**：重复 idx、负偏移、零长度、gap/overlap 直接报 `MissingPart`，
+  `read_exact` 不再静默跳过缺口；WebDAV 在发响应头前预检索引，缓存块长度不符即失效重取。
+- **FloodWait 不再占用上传槽**：库任务按服务端 deadline 写 `next_run_at` 重排，去掉 300s 截断。
+- **RSS 缩略图**：`prune()._sweep()` 增加 1 小时 grace；新增默认 dry-run 的
+  `scripts/ops/rss_media_repair.py`（仅在同槽位 orig 仍存在时可重建）。
+- **部署**：两套 compose 的 `LIBRARY_*` 改为 `${VAR:-default}` 可覆盖（`LIBRARY_WRITE_ENABLED`
+  仍强制 `"false"`）；`tgcopy-media.service` 改 `Type=notify` + 读探针 + StartLimit，rclone
+  v1.59.2 起已支持 notify，不再要求 >=1.66。
 
 - **WebDAV 读流槽位默认值 2 → 8**（`LIBRARY_STREAM_CONCURRENCY`）。槽位在整段响应体期间占用，
   Jellyfin 扫描一个大文件、镜像任务再拉一个就会占满，其余请求全部「响应头已发、body 不来」。

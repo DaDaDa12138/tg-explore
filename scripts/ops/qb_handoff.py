@@ -374,6 +374,25 @@ def quarantine_invalid(
     return True, str(dest)
 
 
+def write_completion_marker(path: Path) -> None:
+    """Claim that ``path`` is fully written and ready for tg-copy.
+
+    The watcher only honours this in ``LIBRARY_WATCH_COMPLETION=marker`` mode.
+    The claim is written after the atomic handoff move, never before: a crash
+    during the move leaves no marker, so the bytes stay unqueued instead of
+    being uploaded as a prefix.
+    """
+    marker = path / ".tgcopy-done" if path.is_dir() else path.with_name(path.name + ".tgcopy-done")
+    payload = {"kind": "qb-handoff", "name": path.name, "at": time.time()}
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        tmp = marker.with_name(marker.name + ".tmp")
+        tmp.write_text(json.dumps(payload, sort_keys=True))
+        os.replace(tmp, marker)
+    except OSError as exc:
+        log(f"failed to write completion marker for {path}: {exc}")
+
+
 def remove_orphan_partials(active_hashes: set[str]) -> int:
     """Delete qB ``.<hash>.parts`` files whose torrent is no longer known.
 
@@ -732,6 +751,7 @@ def run_once(*, dry_run: bool = False) -> dict[str, Any]:
             os.utime(dest, None)
         except OSError as exc:
             log(f"failed to refresh handoff mtime for {dest}: {exc}")
+        write_completion_marker(dest)
         removed = remove_unselected(dest, files)
         state.pop(hash_, None)
         write_json(STATE_PATH, state)

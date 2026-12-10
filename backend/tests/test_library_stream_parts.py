@@ -1,0 +1,172 @@
+"""Part topology and exact range reads.
+
+The streamer is the only place that turns Telegram documents back into one
+file. A hole or an overlap in the part table must raise, never be papered over
+by shifting the next part's bytes into the requested offset.
+"""
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+from app.library.cache import MissingPart
+from app.library.stream import LibraryStreamer, parts_of
+
+
+class FakeCache:
+    chunk_bytes = 8
+
+    def __init__(self) -> None:
+        self.blocks: dict[tuple[int, int], bytes] = {}
+
+    async def get(self, *, library_id, sha256, part_idx, chunk_idx, loader, expected=None):
+        key = (int(part_idx), int(chunk_idx))
+        if key not in self.blocks:
+            self.blocks[key] = await loader()
+        return self.blocks[key]
+
+
+class FakeMessages:
+    def __init__(self, payload: dict[int, bytes]) -> None:
+        self.payload = payload
+
+    async def get(self, runtime, library, message_id):
+        return self.payload[int(message_id)]
+
+
+class FakeSender:
+    def __init__(self) -> None:
+        self.calls: list[tuple[int, int, int]] = []
+
+    async def read_range(self, message, offset, length):
+        self.calls.append((len(message), int(offset), int(length)))
+        return message[offset : offset + length]
+
+
+class FakeRuntime:
+    def __init__(self) -> None:
+        self.client = object()
+        self.sender = FakeSender()
+
+
+def make_streamer(parts: list[dict], *, blob: bytes | None = None, size: int | None = None):
+    payload = blob if blob is not None else bytes(range(256)) * 4
+    total = size if size is not None else max((p["offset"] + p["length"] for p in parts), default=0)
+    file_row = SimpleNamespace(id=1, sha256="deadbeef", parts_json=parts, size=total)
+    library = SimpleNamespace(id=7, account_id=1)
+    runtime = FakeRuntime()
+    streamer = LibraryStreamer(
+        db=None,
+        runtimes={1: runtime},
+        cache=FakeCache(),
+        messages=FakeMessages(
+            {
+                p["message_id"]: payload[p["offset"] : p["offset"] + p["length"]]
+                for p in parts
+            }
+        ),
+    )
+    return streamer, library, file_row, runtime
+
+
+def contiguous(parts: int = 2, length: int = 100) -> list[dict]:
+    return [
+        {"idx": i, "offset": i * length, "length": length, "message_id": 10 + i}
+        for i in range(parts)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_iter_range_reads_across_part_boundaries():
+    streamer, library, row, _ = make_streamer(contiguous())
+    out = bytearray()
+    async for chunk in streamer.iter_range(library, row, 0, 200):
+        out.extend(chunk)
+    assert bytes(out) == (bytes(range(256)) * 4)[:200]
+
+
+@pytest.mark.asyncio
+async def test_iter_range_supports_partial_and_suffix_ranges():
+    streamer, library, row, _ = make_streamer(contiguous())
+    out = bytearray()
+    async for chunk in streamer.iter_range(library, row, 125, 75):
+        out.extend(chunk)
+    assert bytes(out) == (bytes(range(256)) * 4)[125:200]
+    tail = bytearray()
+    async for chunk in streamer.iter_range(library, row, 190, 10):
+        tail.extend(chunk)
+    assert bytes(tail) == (bytes(range(256)) * 4)[190:200]
+
+
+@pytest.mark.asyncio
+async def test_iter_range_refuses_a_gap_instead_of_shortening_the_body():
+    parts = [
+        {"idx": 0, "offset": 0, "length": 100, "message_id": 10},
+        {"idx": 1, "offset": 200, "length": 100, "message_id": 11},
+    ]
+    streamer, library, row, _ = make_streamer(parts)
+    with pytest.raises(MissingPart):
+        async for _chunk in streamer.iter_range(library, row, 50, 200):
+            pass
+
+
+@pytest.mark.asyncio
+async def test_iter_range_refuses_overlapping_parts():
+    parts = [
+        {"idx": 0, "offset": 0, "length": 150, "message_id": 10},
+        {"idx": 1, "offset": 100, "length": 200, "message_id": 11},
+    ]
+    streamer, library, row, _ = make_streamer(parts)
+    with pytest.raises(MissingPart):
+        async for _chunk in streamer.iter_range(library, row, 120, 60):
+            pass
+
+
+@pytest.mark.asyncio
+async def test_iter_range_refuses_a_range_before_the_first_part():
+    parts = [{"idx": 0, "offset": 100, "length": 100, "message_id": 10}]
+    streamer, library, row, _ = make_streamer(parts)
+    with pytest.raises(MissingPart):
+        async for _chunk in streamer.iter_range(library, row, 0, 20):
+            pass
+
+
+@pytest.mark.asyncio
+async def test_read_exact_uses_the_same_contiguity_rules():
+    parts = [
+        {"idx": 0, "offset": 0, "length": 100, "message_id": 10},
+        {"idx": 1, "offset": 200, "length": 100, "message_id": 11},
+    ]
+    streamer, library, row, _ = make_streamer(parts)
+    with pytest.raises(MissingPart):
+        await streamer.read_exact(library, row, 50, 200)
+    assert await streamer.read_exact(library, row, 0, 100) == (bytes(range(256)) * 4)[:100]
+
+
+@pytest.mark.asyncio
+async def test_read_exact_never_asks_for_a_negative_local_offset():
+    parts = [
+        {"idx": 0, "offset": 0, "length": 100, "message_id": 10},
+        {"idx": 1, "offset": 100, "length": 100, "message_id": 11},
+    ]
+    streamer, library, row, runtime = make_streamer(parts)
+    out = await streamer.read_exact(library, row, 50, 100)
+    assert out == (bytes(range(256)) * 4)[50:150]
+    assert all(offset >= 0 and length > 0 for _size, offset, length in runtime.sender.calls)
+
+
+def test_parts_of_rejects_duplicate_indexes():
+    row = SimpleNamespace(
+        parts_json=[
+            {"idx": 0, "offset": 0, "length": 10, "message_id": 1},
+            {"idx": 0, "offset": 10, "length": 10, "message_id": 2},
+        ]
+    )
+    with pytest.raises(MissingPart):
+        parts_of(row)
+
+
+def test_parts_of_rejects_zero_length_parts():
+    row = SimpleNamespace(parts_json=[{"idx": 0, "offset": 0, "length": 0, "message_id": 1}])
+    with pytest.raises(MissingPart):
+        parts_of(row)

@@ -1,0 +1,13 @@
+[Unit]
+Description=Prune amane task logs and tg-copy database backups
+Documentation=file:/opt/projects/tg-copy/scripts/ops/README.md
+
+[Service]
+Type=oneshot
+Environment=HYGIENE_TASK_LOG_DAYS=3
+Environment=HYGIENE_BACKUP_DAYS=3
+Environment=HYGIENE_BACKUP_KEEP=3
+Environment=HYGIENE_MIGRATE_DAYS=14
+ExecStart=/usr/bin/python3 /opt/disk-hygiene/disk_hygiene.py
+Nice=15
+IOSchedulingClass=idle
