@@ -146,3 +146,92 @@ def test_prune_removes_only_an_empty_bundle(tmp_path):
     )
     assert json.loads(result.stdout)["pruned"] == []
     assert (kept / ".tgcopy-done").exists()
+
+
+def _run(tmp_path, root, *extra):
+    db = tmp_path / "amane.db"
+    _make_db(db, root, datetime.now(timezone.utc))
+    checkpoint = tmp_path / "state.json"
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), "--db", str(db), "--checkpoint", str(checkpoint), "--apply", *extra],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_an_ambiguous_task_writes_no_claim(tmp_path):
+    root = tmp_path / "finish"
+    for name in ("A", "B"):
+        bundle = root / "2026" / name
+        bundle.mkdir(parents=True)
+        (bundle / f"{name}.mp4").write_bytes(b"video")
+        (bundle / "poster.jpg").write_bytes(b"poster")
+    when = datetime.now(timezone.utc).timestamp()
+    for path in root.rglob("*"):
+        if path.is_file():
+            import os
+            os.utime(path, (when, when))
+    db = tmp_path / "amane.db"
+    _make_db(db, root, datetime.now(timezone.utc))
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "--db", str(db), "--checkpoint", str(tmp_path / "state.json"), "--apply"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    report = json.loads(result.stdout)
+    assert report["marked"] == []
+    assert "ambiguous" in report["skipped"][0]["reason"]
+    assert not list(root.rglob(".tgcopy-done"))
+
+
+def test_a_partial_task_result_writes_no_claim(tmp_path):
+    root = tmp_path / "finish"
+    bundle = root / "2026" / "ADN-1"
+    bundle.mkdir(parents=True)
+    (bundle / "ADN-1.mp4").write_bytes(b"video")
+    when = datetime.now(timezone.utc).timestamp()
+    import os
+    os.utime(bundle, (when, when))
+    os.utime(bundle / "ADN-1.mp4", (when, when))
+    db = tmp_path / "amane.db"
+    _make_db(db, root, datetime.now(timezone.utc))
+    conn = sqlite3.connect(db)
+    conn.execute("UPDATE tasks SET result = ? WHERE id = 7", (json.dumps({"organized": 1, "failed": 1}),))
+    conn.commit()
+    conn.close()
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "--db", str(db), "--checkpoint", str(tmp_path / "state.json"), "--apply"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    report = json.loads(result.stdout)
+    assert report["marked"] == []
+    assert "not one clean" in report["skipped"][0]["reason"]
+    assert not (bundle / ".tgcopy-done").exists()
+
+
+def test_prune_refuses_a_path_outside_the_configured_roots(tmp_path):
+    root = tmp_path / "finish"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    marker = outside / ".tgcopy-done"
+    marker.write_text("{}")
+    _run(tmp_path, root, "--prune", str(outside))
+    assert marker.exists()
+
+
+def test_prune_refuses_a_symlinked_bundle(tmp_path):
+    root = tmp_path / "finish"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / ".tgcopy-done").write_text("{}")
+    link = root / "2026" / "LINK"
+    link.parent.mkdir()
+    link.symlink_to(outside)
+    _run(tmp_path, root, "--prune", str(link))
+    assert (outside / ".tgcopy-done").exists()

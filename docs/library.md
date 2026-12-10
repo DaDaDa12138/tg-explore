@@ -175,7 +175,7 @@ rclone 挂载留给 Jellyfin 时保持 `--read-only` 即可，两者互不影响
   - `marker`：要求文件旁 `<name>.tgcopy-done`（或目录内 `.tgcopy-done`）存在，且 JSON 里的 `size` / `mtime_ns` 与扫描结果一致。qB 交接在 `os.replace` 成功后写单文件声明；Amane 的 `scripts/ops/amane_bundle_marker.py` 在 ORGANIZE 任务 DONE 后写目录级 bundle 声明，成员逐项绑定 size/mtime_ns。
   - `settle`：只按 `settle_seconds` 稳定等待，**仍必须**有匹配的 `.tgcopy-done` 完成声明；`LIBRARY_SOURCE_DELETE_REQUIRES_COMPLETION` 不再能关掉这条闸门，保留该配置只为兼容旧部署。
   `atomic` 依赖生产者的落盘语义，不是运行期证明；新增生产者前必须确认**它索引的每个文件类型**都原子落盘，而不是 `copyfile` 直写。只对视频安全的生产者用 `include_mode=video`，侧车文件留在源目录，不进入远端索引。
-  Amane 的 `atomic/video` 是第七轮的临时隔离，不是长期形态；恢复侧车前必须同时具备任务 DONE 事件、bundle 声明和逐文件 size/mtime 绑定。bundle 声明格式为 `{"format":"tgcopy-bundle/1","producer":"amane","task_id":...,"files":[{"path","size","mtime_ns"}]}`，由 `tgcopy-amane-marker.timer` 每分钟补写，已有声明默认不覆盖。
+  Amane 的 `atomic/video` 是第七轮的临时隔离，不是长期形态；恢复侧车前必须同时具备任务 DONE 事件、bundle 声明和逐文件 size/mtime 绑定。bundle 声明格式为 `{"format":"tgcopy-bundle/1","producer":"amane","task_id":...,"task_started_at":...,"task_finished_at":...,"files":[{"path","size","mtime_ns"}]}`，由 `tgcopy-amane-marker.timer` 每分钟补写，已有声明默认不覆盖。任务关联只接受 `organized=1` 且 `failed/conflicted/skipped=0` 的干净结果；时间窗内候选不是恰好一个时跳过，不猜测归属。`--prune` 只接受配置库输出根之下的真实目录，拒绝符号链接、根目录本身和仍含其他文件的目录；删除前把声明改名为临时名，`rmdir` 失败会恢复声明。
 - 跳过隐藏文件/目录、`_tgcopy`、`.qBittorrent`、符号链接、0 字节文件，以及
   `.part`、`.!qB`、`.tmp`、`.crdownload`、`.aria2`、`.downloading`、`.partial`、`.!ut` 等临时文件。
 - 目标逻辑路径是 `target_prefix / 相对源路径`；`target_prefix` 的目录链会写入 `library_dirs`，

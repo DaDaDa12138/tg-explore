@@ -557,6 +557,9 @@ sudo /usr/bin/python3 /opt/tg-copy/scripts/amane_bundle_marker.py            # d
 sudo /usr/bin/python3 /opt/tg-copy/scripts/amane_bundle_marker.py --apply    # 写声明
 ```
 
+工具只接受 `organized=1`、`failed/conflicted/skipped=0` 的任务；时间窗内候选不是恰好一个时跳过，
+不生成声明。`--prune` 只清理配置输出根之下的空 bundle，拒绝符号链接和仍含文件的目录。
+
 声明格式 `tgcopy-bundle/1`，`files[]` 逐项记录 `path`/`size`/`mtime_ns`；已有声明默认不覆盖，需要重写才加
 `--force`。状态文件默认 `/opt/tg-copy/data/amane-marker.state.json`，只前进不后退。
 
