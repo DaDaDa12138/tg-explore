@@ -1,7 +1,48 @@
 #!/usr/bin/env bash
-# 推送前跑与 CI 相同的门禁。临时跳过：git push --no-verify
+# Push gate for this repository.
+#
+# Heavy local testing is opt-in and resource-gated. The normal path is:
+#   lightweight local checks -> push a development branch -> GitHub CI ->
+#   merge/release only after that CI is green.
+#
+# Direct pushes to main are refused unless TGCOPY_CI_VERIFIED=1 is exported
+# after reviewing the successful CI run for this exact tree.
 set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
-echo "pre-push: make ci（make check + 前端生产构建）"
-make ci
+
+while read -r _local_ref _local_sha remote_ref _remote_sha; do
+  case "$remote_ref" in
+    refs/heads/main|refs/heads/master)
+      if [[ "${TGCOPY_CI_VERIFIED:-0}" != "1" ]]; then
+        echo "pre-push: refusing a direct push to $remote_ref without TGCOPY_CI_VERIFIED=1" >&2
+        echo "pre-push: push a development branch, wait for GitHub CI, then merge" >&2
+        exit 1
+      fi
+      ;;
+  esac
+done
+
+base=origin/main
+if ! git rev-parse --verify --quiet "$base" >/dev/null; then
+  base=HEAD^
+fi
+
+echo "pre-push: secret scan + whitespace check (no pytest)"
+.venv/bin/python scripts/dev/secret_scan.py --diff "$base...HEAD"
+git diff --check
+git diff --check "$base...HEAD"
+
+if [[ "${TGCOPY_LOCAL_HEAVY:-0}" == "1" ]]; then
+  echo "pre-push: TGCOPY_LOCAL_HEAVY=1; checking local admission for make ci"
+  if ! .venv/bin/python scripts/dev/resource_gate.py --mode full --scratch "$PWD/.tmp/pytest"; then
+    echo "pre-push: BLOCKED_RESOURCE; use a development branch and remote CI" >&2
+    exit 1
+  fi
+  echo "pre-push: LOCAL_HEAVY_ALLOWED; running make ci"
+  make ci
+else
+  .venv/bin/python scripts/dev/resource_gate.py --mode pre-push --scratch "$PWD/.tmp/pytest" || true
+  echo "pre-push: REMOTE_CI_REQUIRED"
+  echo "pre-push: lightweight checks passed; GitHub CI is the merge/release gate."
+fi

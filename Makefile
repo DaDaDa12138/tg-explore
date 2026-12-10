@@ -3,8 +3,10 @@ VENV := .venv
 PY := $(VENV)/bin/python
 UV := $(VENV)/bin/uv
 PNPM := pnpm
+SCRATCH := $(CURDIR)/.tmp/pytest
+RESOURCE := $(PY) scripts/dev/resource_gate.py
 
-.PHONY: help install lock dev-api dev-web build test test-api test-web lint check ci gen-api-check hooks audit docker-build docker-up docker-down clean
+.PHONY: help install lock dev-api dev-web build test test-api test-web lint check check-light resource-check ci gen-api-check hooks audit docker-build docker-up docker-down clean
 
 help:
 	@echo "make install      创建虚拟环境并安装后端/前端依赖"
@@ -16,7 +18,8 @@ help:
 	@echo "make gen-api-check 校验 openapi.json 与 types.gen.ts 无漂移（CI 用）"
 	@echo "make lint         运行后端 ruff + 前端 eslint + tsc 类型检查"
 	@echo "make check        lint + test（提交前跑这个）"
-	@echo "make ci           check + 前端生产构建（pre-push 与 CI 用这个）"
+	@echo "make ci           check + 前端生产构建（GitHub CI；本地需 TGCOPY_LOCAL_HEAVY=1）"
+	@echo "make check-light  无 pytest 的 secret/whitespace 检查（低资源 pre-push）"
 	@echo "make hooks        启用仓库内的 Git 钩子（.githooks/pre-push）"
 	@echo "make audit        只读审计：数据库不变量 + 日志（scripts/audit.py）"
 	@echo "make docker-build 构建镜像"
@@ -41,24 +44,38 @@ dev-web:
 	cd frontend && $(PNPM) dev
 
 build:
+	$(RESOURCE) --mode frontend --scratch $(SCRATCH)
 	cd frontend && $(PNPM) build
 
 lint:
+	$(RESOURCE) --mode lint --scratch $(SCRATCH)
 	$(PY) -m ruff check backend/app backend/tests
 	cd frontend && $(PNPM) lint
 	cd frontend && $(PNPM) exec tsc --noEmit
 
 test-api:
-	$(PY) -m pytest -q
+	$(RESOURCE) --mode test --scratch $(SCRATCH)
+	TMPDIR=$(CURDIR)/.tmp $(PY) -m pytest -q --basetemp=$(SCRATCH)
 
 test-web:
+	$(RESOURCE) --mode frontend --scratch $(SCRATCH)
 	cd frontend && $(PNPM) test
 
 test: test-api test-web
 
 check: lint test
 
-# Same gate as .github/workflows/ci.yml and the pre-push hook.
+# Cheap, no-pytest checks allowed below the memory reserve. The remote CI
+# remains the required quality gate for the pushed tree.
+check-light:
+	$(PY) scripts/dev/secret_scan.py --diff origin/main...HEAD
+	git diff --check
+
+resource-check:
+	$(RESOURCE) --mode pre-push --scratch $(SCRATCH)
+
+# Same gate as .github/workflows/ci.yml. The pre-push hook runs this only
+# when TGCOPY_LOCAL_HEAVY=1 and the resource gate admits it.
 ci: check build
 
 # Regenerating must be a no-op; this is the contract drift gate. Keep it in CI
@@ -84,4 +101,4 @@ docker-down:
 	docker compose down
 
 clean:
-	rm -rf frontend/dist .pytest_cache
+	rm -rf frontend/dist .pytest_cache .tmp

@@ -43,3 +43,14 @@
 - 所有发现统一登记在当轮报告的“生产主动审计发现清单”，按已确认/疑似、严重度、证据、根因、状态、后续建议记录；不在当轮修复的也必须保留。
 - 生产操作保持只读审计；确需修复时先备份/记录旧版本，禁止破坏性测试、无差别清理和未经授权的新测试频道。
 - 报告 Top 5 只是摘要，不能替代完整清单。
+
+## 本地资源准入（iteration-013 起）
+
+`scripts/dev/resource_gate.py` 是所有显著本地任务的统一入口。`make lint`、`make test-api`、`make test-web`、`make build` 和 `make ci` 都会先检查：
+
+- `MemAvailable` 必须高于 `max(1024 MiB, 20% 总内存)` 再加该任务的估算峰值；低于保留线只允许 Git、编辑、轻量诊断和远端 CI。
+- 项目 scratch（默认 `.tmp/pytest`）必须是项目内真实目录、非 symlink，且容量/inode 足够；pytest 使用 `--basetemp`，不再使用共享 `/tmp/pytest-of-root`。
+- `/tmp`、项目/根文件系统分别记录；`/tmp` 小于 256 MiB 时只告警，不能把测试放回 `/tmp`。
+- 默认不跑本地全量。pre-push 只做 secret scan、`git diff --check` 和资源判定，然后打印 `REMOTE_CI_REQUIRED`；需要本地全量时显式设 `TGCOPY_LOCAL_HEAVY=1`，且仍要通过资源门。
+- 直接 push `main` 被 `.githooks/pre-push` 拒绝，除非审核了该 tree 的 GitHub CI 并显式设 `TGCOPY_CI_VERIFIED=1`。不得用 `--no-verify` 绕过；资源不足时推开发分支并等远端 CI。
+- 不清理共享 pytest 根或其他项目产物；`.tmp/` 是本项目专属 scratch，结束前清理。

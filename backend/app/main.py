@@ -48,7 +48,8 @@ from app.obs import logbuffer, logfile, logfilter
 from app.obs import metrics as metrics_obs
 from app.obs.events import EventBus
 from app.rss import warm as rss_warm
-from app.security.auth import CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE, AuthService
+from app.security.auth import AuthService
+from app.security.boundary import BoundaryMiddleware
 from app.security.crypto import SecretBox
 from app.system.lock import InstanceLock
 from app.telegram.login import LoginManager
@@ -60,21 +61,6 @@ VERSION = "0.1.0"
 # Everything the shell loads is same-origin: hashed bundles, the manifest, RSS
 # media and thumbnails. 'unsafe-inline' stays in style-src only because React
 # writes style attributes; script-src has no escape hatch.
-CONTENT_SECURITY_POLICY = (
-    "default-src 'self'; "
-    "base-uri 'self'; "
-    "object-src 'none'; "
-    "frame-ancestors 'none'; "
-    "form-action 'self'; "
-    "script-src 'self'; "
-    "style-src 'self' 'unsafe-inline'; "
-    "img-src 'self' data: blob:; "
-    "media-src 'self' blob:; "
-    "font-src 'self' data:; "
-    "connect-src 'self' ws: wss:; "
-    "worker-src 'self'; "
-    "manifest-src 'self'"
-)
 log = logging.getLogger("tgcopy")
 
 
@@ -239,77 +225,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
-
-    @app.middleware("http")
-    async def csrf_guard(request: Request, call_next):
-        if request.method not in {"GET", "HEAD", "OPTIONS"} and request.url.path.startswith("/api/"):
-            if request.cookies.get(SESSION_COOKIE):
-                cookie = request.cookies.get(CSRF_COOKIE)
-                header = request.headers.get(CSRF_HEADER)
-                if not auth.csrf_ok(cookie, header):
-                    return JSONResponse({"detail": "csrf token missing or invalid"}, status_code=403)
-        return await call_next(request)
-
-    @app.middleware("http")
-    async def csrf_bootstrap(request: Request, call_next):
-        """Hand out a fresh CSRF cookie when only the session survived.
-
-        The CSRF token lives in a readable cookie that is written at login. A
-        browser that cleared cookies partially (or an install upgraded from a
-        build that never wrote it) would otherwise fail every write with 403 and
-        have no way to recover, so any response to a signed-in browser re-issues
-        a token when it is missing. The guard above still rejects mismatches.
-        """
-        response = await call_next(request)
-        if request.cookies.get(SESSION_COOKIE) and not request.cookies.get(CSRF_COOKIE):
-            response.set_cookie(
-                CSRF_COOKIE,
-                auth.new_csrf_token(),
-                max_age=auth.max_age,
-                httponly=False,
-                samesite="lax",
-                secure=settings.cookie_secure,
-                path="/",
-            )
-        return response
-
-    @app.middleware("http")
-    async def security_headers(request: Request, call_next):
-        """Headers that cost nothing and stop whole classes of browser bugs.
-
-        The CSP is strict for the app shell: the theme bootstrap is an external
-        file, so no script needs 'unsafe-inline'. style-src keeps it because
-        React writes style attributes (progress bars, QR codes) and CSP2 treats
-        those as inline styles. Swagger UI at /docs pulls its assets from a CDN
-        and injects inline script, so it is exempted instead of weakening the
-        policy for every page.
-        """
-        response = await call_next(request)
-        response.headers.setdefault("x-content-type-options", "nosniff")
-        response.headers.setdefault("x-frame-options", "DENY")
-        response.headers.setdefault("referrer-policy", "same-origin")
-        response.headers.setdefault("permissions-policy", "camera=(), microphone=(), geolocation=()")
-        path = request.url.path
-        if not path.startswith(("/docs", "/redoc", "/openapi.json")):
-            response.headers.setdefault("content-security-policy", CONTENT_SECURITY_POLICY)
-        return response
-
-    @app.middleware("http")
-    async def cache_headers(request: Request, call_next):
-        """Never cache the SPA shell, cache hashed bundles forever.
-
-        Vite emits content-hashed filenames under /assets. If a browser keeps a
-        stale index.html after a redeploy it will request a hash that no longer
-        exists and render a blank page, so the shell must always be revalidated.
-        """
-        response = await call_next(request)
-        path = request.url.path
-        if path.startswith("/assets/"):
-            response.headers["cache-control"] = "public, max-age=31536000, immutable"
-        elif not path.startswith(("/api/", "/ws/", "/healthz", "/rss/", "/dav/")):
-            response.headers["cache-control"] = "no-store, must-revalidate"
-            response.headers["pragma"] = "no-cache"
-        return response
+    app.add_middleware(BoundaryMiddleware, auth=auth, settings=settings)
 
     @app.get("/healthz", tags=["meta"])
     async def healthz():

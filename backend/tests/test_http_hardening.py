@@ -68,3 +68,21 @@ def test_head_on_the_shell_is_not_a_405(client):
     # HEAD has no body, so a 503 cannot be told apart by its hint here; the
     # method is what matters (the GET-only catch-all answered 405).
     assert response.status_code in (200, 503)
+
+
+def test_streaming_paths_are_not_wrapped_by_base_http_middleware(client):
+    """BaseHTTPMiddleware re-emits bodies and breaks WebDAV 206 disconnects."""
+    names = [middleware.cls.__name__ for middleware in client.app.user_middleware]
+    assert "BoundaryMiddleware" in names
+    assert "BaseHTTPMiddleware" not in names
+
+
+def test_csrf_rejection_keeps_security_headers(client):
+    client.post("/api/auth/setup", json={"username": "admin", "password": "supersecret123"})
+    client.cookies.delete("tgc_csrf")
+    response = client.post("/api/deliveries/retry", json={})
+    assert response.status_code == 403
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert response.headers["x-frame-options"] == "DENY"
+    assert "content-security-policy" in response.headers
+    assert "tgc_csrf=" in response.headers["set-cookie"]
