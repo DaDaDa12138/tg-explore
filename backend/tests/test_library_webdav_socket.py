@@ -302,3 +302,44 @@ def test_image_range_disconnect_does_not_produce_a_short_body_error(live_app, ca
     finally:
         uvicorn_log.removeHandler(capture)
         _stop(server, thread)
+
+
+def test_image_full_body_close_does_not_log_asgi_incomplete(live_app):
+    """A small complete image response must not leave uvicorn mid-response."""
+    import logging
+
+    app = live_app
+
+    async def fast_image(library, file_row, start, length):
+        yield b"i" * length
+
+    app.state.library_streamer.iter_range = fast_image
+    records: list[logging.LogRecord] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    capture = _Capture()
+    uvicorn_log = logging.getLogger("uvicorn.error")
+    uvicorn_log.addHandler(capture)
+    server, thread, base = _start(app)
+    try:
+        with httpx.Client(timeout=10) as client:
+            seed = client.post(f"{base}/__seed")
+            assert seed.status_code == 200, seed.text
+            library = seed.json()["library"]
+            url = f"{base}/dav/{library}/poster.jpg"
+            with client.stream(
+                "GET", url, auth=("dav", TOKEN), headers={"Range": "bytes=0-4095"}
+            ) as response:
+                assert response.status_code == 206
+                assert len(response.read()) == 4096
+            time.sleep(0.1)
+            assert not any(
+                "ASGI callable returned without completing response" in record.getMessage()
+                for record in records
+            ), [record.getMessage() for record in records]
+    finally:
+        uvicorn_log.removeHandler(capture)
+        _stop(server, thread)
