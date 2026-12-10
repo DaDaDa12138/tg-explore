@@ -233,6 +233,22 @@ class LibraryWorker:
                 else types.PeerChannel(int(cleanup.channel_id))
             )
             messages = [int(item) for item in (cleanup.message_ids or [])]
+            if messages:
+                # AUD-022: re-check references at retry time. Another row may
+                # have been pointed at the same Telegram message after the
+                # intent was written; deleting it would make that row dangle.
+                async with self.db.read() as session:
+                    shared = set(
+                        (
+                            await session.execute(
+                                select(LibraryPart.message_id).where(
+                                    LibraryPart.message_id.in_(messages),
+                                    LibraryPart.file_id != cleanup.file_id,
+                                )
+                            )
+                        ).scalars()
+                    )
+                messages = [message for message in messages if message not in shared]
             failed: list[int] = []
             for start in range(0, len(messages), 100):
                 batch = messages[start : start + 100]
@@ -474,12 +490,10 @@ class LibraryWorker:
                 cleanup_error=f"unknown completion mode {mode!r}; source kept",
             )
             return "unproven"
-        require_claim = mode == "marker" or (
-            mode == "settle"
-            and bool(
-                getattr(self.settings, "library_source_delete_requires_completion", True)
-            )
-        )
+        # Settle is only a stability heuristic, never proof of completion. It
+        # must keep the same claim requirement as marker; otherwise a global
+        # compatibility flag silently turns the P0 gate back off.
+        require_claim = mode in {"settle", "marker"}
         if require_claim:
             proven = await asyncio.to_thread(
                 self._completion_claim, source_root, path, expected_size, expected_mtime
@@ -795,11 +809,7 @@ class LibraryWorker:
                 if mono - previous[2] < settle:
                     continue
                 mode = str(getattr(source, "completion_mode", "") or "settle")
-                wait_for_claim = mode == "marker" or (
-                    mode == "settle"
-                    and str(getattr(self.settings, "watch_completion", "settle"))
-                    == "marker"
-                )
+                wait_for_claim = mode in {"settle", "marker"}
                 if wait_for_claim and not await asyncio.to_thread(
                     self._completion_ready, source_root, item
                 ):

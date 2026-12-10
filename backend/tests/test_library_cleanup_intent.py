@@ -261,6 +261,36 @@ def test_recovery_finishes_a_crash_between_delete_and_index_close(env):
     assert _cleanups(client) == [(1, "done", 0, [])]
 
 
+def test_recovery_rechecks_shared_messages_before_deleting(env):
+    client, root, library_id, auth, fake = env
+    (root / "crash.bin").write_bytes(b"bytes")
+    (root / "owner.bin").write_bytes(b"bytes")
+    file_id = _add_file(client, library_id, "crash.bin", b"bytes", 806)
+    _add_file(client, library_id, "owner.bin", b"bytes", 806)
+
+    async def crash_intent():
+        async with client.app.state.db.write() as session:
+            session.add(
+                LibraryCleanup(
+                    library_id=library_id,
+                    file_id=file_id,
+                    account_id=1,
+                    channel_id=920001,
+                    channel_access_hash=1,
+                    message_ids=[806],
+                    state="pending",
+                )
+            )
+
+    client.portal.call(crash_intent)
+    client.portal.call(client.app.state.library_worker._recover_cleanups)
+
+    assert fake.deleted == [], "a shared message must survive cleanup retry"
+    assert _rows(client, library_id, "crash.bin") == []
+    assert _part_ids(client, file_id) == []
+    assert _cleanups(client) == [(1, "done", 0, [])]
+
+
 def test_recovery_keeps_the_intent_when_telegram_still_fails(env):
     client, root, library_id, auth, fake = env
     fake.fail = True

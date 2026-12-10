@@ -326,7 +326,7 @@ export interface LibraryWatchSource {
   subpath: string;
   label: string;
   target_prefix: string;
-  include_mode: "media" | "all";
+  include_mode: "video" | "media" | "all";
   recursive: boolean;
   delete_after_upload: boolean;
   completion_mode: "settle" | "marker" | "atomic";

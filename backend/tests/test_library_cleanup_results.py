@@ -267,7 +267,7 @@ async def test_marker_source_needs_a_claim_even_when_the_global_gate_is_off(
     assert target.exists()
 
 
-async def test_settle_source_can_delete_when_the_global_gate_is_off(
+async def test_settle_source_still_needs_a_claim_when_the_global_gate_is_off(
     client, tmp_path, monkeypatch
 ):
     library_id = _seed_library(client)
@@ -285,8 +285,8 @@ async def test_settle_source_can_delete_when_the_global_gate_is_off(
     async with client.app.state.db.read() as session:
         row = await session.get(LibraryFile, row_id)
         source = await session.get(LibraryWatchSource, row.watch_source_id)
-    assert await worker._delete_watch_source(row, source) == "deleted"
-    assert not target.exists()
+    assert await worker._delete_watch_source(row, source) == "unproven"
+    assert target.exists()
 
 
 async def test_cleanup_reports_skipped_when_deletion_is_disabled(client, tmp_path):

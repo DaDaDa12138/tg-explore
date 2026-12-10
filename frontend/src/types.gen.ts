@@ -4602,7 +4602,7 @@ export interface components {
              * @default media
              * @enum {string}
              */
-            include_mode: "media" | "all";
+            include_mode: "video" | "media" | "all";
             /**
              * Recursive
              * @default true
@@ -4615,7 +4615,7 @@ export interface components {
             delete_after_upload: boolean;
             /**
              * Completion Mode
-             * @default settle
+             * @default marker
              * @enum {string}
              */
             completion_mode: "settle" | "marker" | "atomic";
@@ -4641,7 +4641,7 @@ export interface components {
             /** Target Prefix */
             target_prefix?: string | null;
             /** Include Mode */
-            include_mode?: ("media" | "all") | null;
+            include_mode?: ("video" | "media" | "all") | null;
             /** Recursive */
             recursive?: boolean | null;
             /** Delete After Upload */

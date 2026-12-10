@@ -1028,7 +1028,7 @@ type WatchForm = {
   subpath: string;
   label: string;
   target_prefix: string;
-  include_mode: "media" | "all";
+  include_mode: "video" | "media" | "all";
   recursive: boolean;
   delete_after_upload: boolean;
   completion_mode: "settle" | "marker" | "atomic";
@@ -1064,7 +1064,7 @@ function WatchSourcesCard({
     include_mode: "media",
     recursive: true,
     delete_after_upload: true,
-    completion_mode: "settle",
+    completion_mode: "marker",
     settle_seconds: "30",
     enabled: true,
   });
@@ -1087,7 +1087,7 @@ function WatchSourcesCard({
       include_mode: "media",
       recursive: true,
       delete_after_upload: true,
-      completion_mode: "settle",
+      completion_mode: "marker",
       settle_seconds: "30",
       enabled: true,
     });
@@ -1192,7 +1192,7 @@ function WatchSourcesCard({
                     <Badge tone={row.enabled ? "success" : "neutral"} dot>
                       {row.enabled ? "监听中" : "已停用"}
                     </Badge>
-                    <Badge tone="neutral">{row.include_mode === "all" ? "全部文件" : "媒体"}</Badge>
+                    <Badge tone="neutral">{row.include_mode === "all" ? "全部文件" : row.include_mode === "video" ? "仅视频" : "媒体"}</Badge>
                   </div>
                   <p className="mt-1 break-all font-mono text-[11px] text-fg-subtle">{row.path}</p>
                   <p className="mt-1 text-[11px] text-fg-muted">
@@ -1264,9 +1264,13 @@ function WatchSourcesCard({
             <Select
               value={form.include_mode}
               onChange={(event) =>
-                setForm((old) => ({ ...old, include_mode: event.target.value as "media" | "all" }))
+                setForm((old) => ({
+                  ...old,
+                  include_mode: event.target.value as "video" | "media" | "all",
+                }))
               }
             >
+              <option value="video">仅视频（侧车文件不索引）</option>
               <option value="media">媒体与字幕</option>
               <option value="all">全部文件（含 .nfo、封面等）</option>
             </Select>
