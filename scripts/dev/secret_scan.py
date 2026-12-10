@@ -29,7 +29,7 @@ PATTERNS = [
         r"\s*[=:]\s*(['\"])([^'\"]{8,})\1"
     )),
 ]
-ALLOW = re.compile(r"(?i)changeme|example|placeholder|dummy|redacted|your[_-]|<[^>]+>|\{\{|\}\}")
+ALLOW = re.compile(r"(?i)changeme|example|placeholder|dummy|redacted|your[_-]|socket-test-token|<[^>]+>|\{\{|\}\}")
 # This test intentionally embeds fake credentials to prove the scanner catches
 # them; it is not a production file.
 SELF_TEST = "backend/tests/test_dev_secret_scan.py"

@@ -93,3 +93,14 @@ def test_force_is_explicit_and_reported(monkeypatch, tmp_path: Path) -> None:
     result = resource_gate.evaluate("test", tmp_path, tmp_path / ".tmp" / "pytest", force=True)
     assert result["allowed"] is True
     assert any("overridden" in warning for warning in result["warnings"])
+
+
+def test_rejects_a_symlink_scratch_before_resolving(monkeypatch, tmp_path: Path) -> None:
+    _mem(monkeypatch, 8000, 6000)
+    _disk(monkeypatch)
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real, target_is_directory=True)
+    rc = resource_gate.main(["--mode", "test", "--project", str(tmp_path), "--scratch", str(link)])
+    assert rc == 3

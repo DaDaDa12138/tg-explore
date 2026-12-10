@@ -86,3 +86,62 @@ def test_csrf_rejection_keeps_security_headers(client):
     assert response.headers["x-frame-options"] == "DENY"
     assert "content-security-policy" in response.headers
     assert "tgc_csrf=" in response.headers["set-cookie"]
+
+
+def test_csrf_is_checked_before_a_route_side_effect(client, admin):
+    """A rejected request must not reach the handler at all."""
+    from starlette.responses import JSONResponse
+    from starlette.routing import Route
+
+    calls: list[str] = []
+
+    async def probe(_request):
+        calls.append("ran")
+        return JSONResponse({"ok": True})
+
+    client.app.router.routes.append(Route("/api/__csrf_probe", probe, methods=["POST"]))
+    client.cookies.delete("tgc_csrf")
+    rejected = client.post("/api/__csrf_probe")
+    assert rejected.status_code == 403
+    assert calls == []
+
+    client.cookies.set("tgc_csrf", admin)
+    accepted = client.post("/api/__csrf_probe", headers={"x-csrf-token": admin})
+    assert accepted.status_code == 200
+    assert calls == ["ran"]
+
+
+def test_session_cookie_keeps_its_attributes(client):
+    response = client.post(
+        "/api/auth/setup", json={"username": "admin", "password": "supersecret123"}
+    )
+    assert response.status_code == 200
+    cookies = response.headers.get_list("set-cookie")
+    session = next(value for value in cookies if value.startswith("tgc_session="))
+    assert "HttpOnly" in session
+    assert "SameSite=lax" in session
+    assert "Path=/" in session
+
+
+def test_webdav_is_not_subject_to_csrf(client, admin):
+    for authorization in ("Basic ZGF2OnRva2Vu", "Bearer token"):
+        response = client.get("/dav/", headers={"Authorization": authorization})
+        assert response.status_code == 405, response.text
+        assert response.headers["x-content-type-options"] == "nosniff"
+
+
+def test_error_responses_keep_the_security_headers(client):
+    for path, expected in (("/api/does-not-exist", 404), ("/dav/", 405)):
+        response = client.get(path)
+        assert response.status_code == expected
+        assert response.headers["x-content-type-options"] == "nosniff"
+        assert response.headers["x-frame-options"] == "DENY"
+        assert response.headers.get_list("x-frame-options") == ["DENY"]
+
+
+def test_health_reports_the_package_version(client):
+    from app import __version__
+
+    response = client.get("/healthz")
+    assert response.status_code == 200
+    assert response.json()["version"] == __version__

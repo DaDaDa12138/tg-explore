@@ -19,6 +19,7 @@ from app.config import Settings
 
 TOKEN = "socket-test-token"
 SIZE = 1024 * 1024
+IMAGE_SIZE = 4 * 1024 * 1024
 
 
 def _free_port() -> int:
@@ -85,6 +86,25 @@ async def _seed(request):
         session.add(
             LibraryPart(
                 file_id=file_row.id, idx=0, offset=0, length=SIZE, message_id=7001
+            )
+        )
+        image_row = LibraryFile(
+            library_id=library.id,
+            rel_path="poster.jpg",
+            name="poster.jpg",
+            media_kind="image",
+            size=IMAGE_SIZE,
+            sha256="d" * 64,
+            status=LIB_FILE_DONE,
+            part_count=1,
+            mime="image/jpeg",
+            parts_json=[],
+        )
+        session.add(image_row)
+        await session.flush()
+        session.add(
+            LibraryPart(
+                file_id=image_row.id, idx=0, offset=0, length=IMAGE_SIZE, message_id=7002
             )
         )
         return JSONResponse({"library": int(library.id)})
@@ -228,4 +248,53 @@ def test_client_timeout_while_waiting_for_a_slot_does_not_leak(live_app):
             assert len(ok.content) == SIZE
             assert slots._value == 2
     finally:
+        _stop(server, thread)
+
+
+def test_image_range_disconnect_does_not_produce_a_short_body_error(live_app, caplog):
+    """A 206 image probe that closes early must release the slot without a 500-level log."""
+    import logging
+
+    app = live_app
+
+    async def slow_image(library, file_row, start, length):
+        for offset in range(0, length, 64 * 1024):
+            await asyncio.sleep(0.01)
+            yield b"i" * min(64 * 1024, length - offset)
+
+    app.state.library_streamer.iter_range = slow_image
+    records: list[logging.LogRecord] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    capture = _Capture()
+    uvicorn_log = logging.getLogger("uvicorn.error")
+    uvicorn_log.addHandler(capture)
+    server, thread, base = _start(app)
+    try:
+        with httpx.Client(timeout=10) as client:
+            seed = client.post(f"{base}/__seed")
+            assert seed.status_code == 200, seed.text
+            library = seed.json()["library"]
+            url = f"{base}/dav/{library}/poster.jpg"
+            with caplog.at_level(logging.ERROR, logger="uvicorn.error"):
+                with client.stream(
+                    "GET", url, auth=("dav", TOKEN), headers={"Range": "bytes=0-1048575"}
+                ) as response:
+                    assert response.status_code == 206
+                    next(response.iter_bytes(1024))
+            deadline = time.time() + 5
+            while _slots(app)._value != 2 and time.time() < deadline:
+                time.sleep(0.02)
+            assert _slots(app)._value == 2
+            assert "Response content shorter than Content-Length" not in caplog.text
+            assert "Traceback" not in caplog.text
+            assert not any(
+                "Response content shorter than Content-Length" in record.getMessage()
+                for record in records
+            ), [record.getMessage() for record in records]
+    finally:
+        uvicorn_log.removeHandler(capture)
         _stop(server, thread)

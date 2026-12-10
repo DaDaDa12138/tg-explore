@@ -612,3 +612,15 @@ sudo /usr/bin/python3 /opt/tg-copy/scripts/capture_container_logs.py \
 `python3 scripts/ops/backup_sqlite.py --source data/tgcopy.db --destination data/tgcopy-$(date -u +%Y%m%dT%H%M%SZ).db`
 
 必须用该脚本或 `sqlite3 .backup`，不要只 `cp tgcopy.db`：WAL 未合并时副本可能是旧 revision。
+
+部署入口同样强制备份：
+
+```bash
+python3 scripts/ops/deploy_app.py \
+  --compose /opt/tg-copy/docker-compose.yml \
+  --db /opt/tg-copy/data/tgcopy.db \
+  --backup-dir /opt/tg-copy/data \
+  --image tg-copy:<tag> --yes
+```
+
+脚本先校验镜像与 compose，再调用 `backup_sqlite.py`；备份失败或完整性不为 `ok` 时以非零退出，不会执行 `docker compose up`。`--dry-run` 只打印步骤，不写备份、不启动容器。

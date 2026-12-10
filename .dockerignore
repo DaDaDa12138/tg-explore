@@ -22,3 +22,6 @@ frontend/tsconfig.tsbuildinfo
 reports
 snapshots
 .githooks
+
+# project-local pytest scratch
+.tmp

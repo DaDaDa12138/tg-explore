@@ -16,6 +16,8 @@ from telethon.tl.functions.messages import (
 )
 from telethon.tl.functions.updates import GetChannelDifferenceRequest, GetDifferenceRequest
 
+from app import __version__
+
 log = logging.getLogger(__name__)
 
 # How long one request may wait for an answer before it is abandoned. Every GetFile on
@@ -167,7 +169,7 @@ def build_client(
         api_hash,
         device_model=device_model,
         system_version=system_version,
-        app_version="0.1.0",
+        app_version=__version__,
         # Never sleep inside Telethon: FloodWait must surface so the queue can
         # schedule a retry and keep the rest of the pipeline responsive.
         flood_sleep_threshold=0,

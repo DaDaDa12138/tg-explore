@@ -20,6 +20,7 @@ from fastapi.routing import APIRoute
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 
+from app import __version__
 from app.api import (
     routes_accounts,
     routes_auth,
@@ -56,7 +57,7 @@ from app.telegram.login import LoginManager
 from app.telegram.runtime import RuntimeManager
 from app.utils import now
 
-VERSION = "0.1.0"
+VERSION = __version__
 
 # Everything the shell loads is same-origin: hashed bundles, the manifest, RSS
 # media and thumbnails. 'unsafe-inline' stays in style-src only because React
