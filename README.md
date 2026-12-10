@@ -37,6 +37,11 @@ tg-copy 自动上传
 
 ### 2026-12-10
 
+- **文件墓碑（迁移 0008）**：删除先写 `deleted_at`，读取视图立即隐藏；远端清理失败由
+  `library_cleanups` 重试，路径不会被新上传悄悄复用。
+- **删除前写者检查**：源文件仍有 `O_WRONLY/O_RDWR` 句柄时返回 `busy` 并保留，避免边写边删。
+- **真实 socket 验证**：全应用 uvicorn/httptools 测试覆盖响应中途断连与信号量等待超时，
+  槽位不泄漏。
 - **可恢复删除（迁移 0007）**：`library_cleanups` 持久化删除意图、peer 与 message_ids；共享分片
   有引用保护；远端失败保留索引；worker 启动重试 pending/failed，最多 5 次后保持可见。
 - **完成声明**：`LIBRARY_WATCH_COMPLETION=marker` 要求 `.tgcopy-done` 且 size/mtime_ns 匹配；
