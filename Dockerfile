@@ -17,10 +17,11 @@ FROM python:3.13-slim AS runtime
 ARG GIT_SHA=unknown
 ARG SOURCE_DIRTY=unknown
 ARG BUILD_TIME=unknown
+ARG VERSION=dev
 LABEL org.opencontainers.image.title="tg-copy" \
       org.opencontainers.image.description="Telegram-backed media library" \
       org.opencontainers.image.revision="$GIT_SHA" \
-      org.opencontainers.image.version="iteration-003-candidate" \
+      org.opencontainers.image.version="$VERSION" \
       org.opencontainers.image.created="$BUILD_TIME" \
       io.tgcopy.source-dirty="$SOURCE_DIRTY"
 # Build-time mirror override: some networks cannot reach pypi.org directly.
