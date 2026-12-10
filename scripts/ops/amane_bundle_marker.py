@@ -145,6 +145,34 @@ def template_root(template: str | None) -> Path | None:
     return Path(*fixed)
 
 
+def prune_bundle(bundle: Path) -> bool:
+    """Remove a marker and its now-empty bundle directory.
+
+    Only a directory whose sole entry is the marker is touched. A single
+    remaining media/sidecar file keeps the claim, because it still needs the
+    producer proof for its own later deletion.
+    """
+    marker = bundle / MARKER
+    if not marker.is_file():
+        return False
+    for item in bundle.rglob("*"):
+        if item != marker and item.is_file():
+            return False
+    try:
+        marker.unlink()
+        for base, _dirs, _files in os.walk(bundle, topdown=False):
+            if base == str(bundle):
+                continue
+            try:
+                Path(base).rmdir()
+            except OSError:
+                return False
+        bundle.rmdir()
+    except OSError:
+        return False
+    return True
+
+
 def marker_payload(task: sqlite3.Row, root: Path) -> dict:
     members = bundle_members(root)
     return {
@@ -201,7 +229,10 @@ def run(args: argparse.Namespace) -> dict:
             rows.reverse()
     finally:
         conn.close()
-    report = {"scanned": 0, "marked": [], "skipped": [], "errors": []}
+    report = {"scanned": 0, "marked": [], "skipped": [], "errors": [], "pruned": []}
+    tracked = [Path(item) for item in state.get("markers", []) if isinstance(item, str)]
+    if args.prune:
+        tracked.append(Path(args.prune) / MARKER)
     for task in rows:
         report["scanned"] += 1
         finished = parse_ts(task["finished_at"])
@@ -230,11 +261,21 @@ def run(args: argparse.Namespace) -> dict:
                 tmp = marker.with_name(f".{MARKER}.{os.getpid()}.tmp")
                 tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
                 os.replace(tmp, marker)
+                tracked.append(marker)
             report["marked"].append({"task": task["id"], "path": str(bundle), "files": len(payload["files"])})
         state["last_task_id"] = max(int(state.get("last_task_id") or 0), int(task["id"]))
         state["updated_at"] = int(time.time())
         if args.apply:
             write_json(checkpoint, state)
+    if args.apply:
+        kept: list[str] = []
+        for marker in dict.fromkeys(tracked):
+            if prune_bundle(marker.parent):
+                report["pruned"].append(str(marker.parent))
+            elif marker.is_file():
+                kept.append(str(marker))
+        state["markers"] = kept
+        write_json(checkpoint, state)
     return report
 
 
@@ -246,6 +287,7 @@ def main() -> int:
     parser.add_argument("--max-tasks", type=int, default=50)
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--force", action="store_true")
+    parser.add_argument("--prune", default="", help="prune one empty bundle directory after its marker")
     args = parser.parse_args()
     if not args.apply:
         print(json.dumps({"dry_run": True, **run(args)}, ensure_ascii=False, indent=2))

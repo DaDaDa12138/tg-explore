@@ -93,3 +93,56 @@ def test_a_task_without_a_bundle_writes_nothing(tmp_path):
     )
     assert json.loads(result.stdout)["marked"] == []
     assert not list(root.rglob(".tgcopy-done"))
+
+
+def test_prune_removes_only_an_empty_bundle(tmp_path):
+    root = tmp_path / "finish"
+    bundle = root / "2026" / "ADN-805"
+    bundle.mkdir(parents=True)
+    marker = bundle / ".tgcopy-done"
+    marker.write_text(json.dumps({"producer": "amane", "files": []}))
+    db = tmp_path / "amane.db"
+    _make_db(db, root, datetime.now(timezone.utc))
+    checkpoint = tmp_path / "state.json"
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--db",
+            str(db),
+            "--checkpoint",
+            str(checkpoint),
+            "--apply",
+            "--prune",
+            str(bundle),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert str(bundle) in json.loads(result.stdout)["pruned"]
+    assert not bundle.exists()
+
+    kept = root / "2026" / "KEEP-1"
+    kept.mkdir()
+    (kept / ".tgcopy-done").write_text("{}")
+    (kept / "poster.jpg").write_bytes(b"x")
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--db",
+            str(db),
+            "--checkpoint",
+            str(checkpoint),
+            "--apply",
+            "--prune",
+            str(kept),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert json.loads(result.stdout)["pruned"] == []
+    assert (kept / ".tgcopy-done").exists()

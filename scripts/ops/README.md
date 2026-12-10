@@ -560,6 +560,15 @@ sudo /usr/bin/python3 /opt/tg-copy/scripts/amane_bundle_marker.py --apply    # �
 声明格式 `tgcopy-bundle/1`，`files[]` 逐项记录 `path`/`size`/`mtime_ns`；已有声明默认不覆盖，需要重写才加
 `--force`。状态文件默认 `/opt/tg-copy/data/amane-marker.state.json`，只前进不后退。
 
+上传删除完成后，bundle 目录只剩声明文件。工具会把写过的声明记入状态，后续每次运行在目录已无其他文件时
+删除声明并逐级删除空目录；也可手动清理一个已知目录：
+
+```bash
+sudo /usr/bin/python3 /opt/tg-copy/scripts/amane_bundle_marker.py --apply --prune /mnt/gx/complete/finish/2026/ADN-805
+```
+
+只要目录里还有任意媒体或侧车文件，声明就会保留。
+
 常驻方式（oneshot + timer，不是 daemon）：
 
 ```bash
