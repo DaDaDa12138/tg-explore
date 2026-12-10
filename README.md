@@ -37,6 +37,10 @@ tg-copy 自动上传
 
 ### 2026-12-10
 
+- **v0.1.5 流式边界修复**：移除四个 `BaseHTTPMiddleware`，改为纯 ASGI
+  `BoundaryMiddleware`，WebDAV 的 206 响应不再被中间件重新发送；客户端提前断开不会在
+  中间件任务中产生 `Content-Length` 异常。pre-push 改为资源门禁 + secret scan，pytest
+  固定使用项目内 `.tmp/pytest`，不再写满共享 `/tmp`。
 - **v0.1.4 主动审计修复**：Amane marker 不再只凭时间窗选目录，必须通过 ORGANIZE 的
   `task_links` 找到 DONE SCRAPE 父任务并匹配 `number`；重试耗尽进入持久 `needs_review`，
   不再静默丢失；`--prune` 校验目录 device/inode，拒绝恢复旧声明到重建目录。容量 guard
