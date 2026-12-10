@@ -845,6 +845,15 @@ class WebDAVApp:
                     messages = sorted(
                         {int(part.message_id) for part in parts if part.message_id}
                     )
+                    if messages:
+                        # _indexed_parts() should have rejected this already. If
+                        # the row nevertheless has Telegram references, do not
+                        # delete them through the MOVE path: shared-reference
+                        # accounting belongs to _purge_file, not to a rename.
+                        raise WriteError(
+                            409,
+                            "refusing to move over a destination with Telegram references",
+                        )
                     await session.execute(
                         delete(LibraryPart).where(LibraryPart.file_id == dest_row.id)
                     )
@@ -934,7 +943,6 @@ class WebDAVApp:
                         backup,
                     )
             raise
-        await self._delete_messages(library, messages)
         if backup is not None:
             await asyncio.to_thread(backup.unlink, True)
         await self._plain(send, 201, "")

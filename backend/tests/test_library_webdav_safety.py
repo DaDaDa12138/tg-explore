@@ -227,3 +227,36 @@ def test_move_overwrite_of_indexed_destination_is_refused(write_env):
     assert _rows(client, library_id, "b.bin") == [old_dest]
     assert _part_ids(client, old_dest) == [702]
     assert fake.deleted == []
+
+
+def test_move_refuses_a_destination_with_references_even_if_the_count_lies(write_env, monkeypatch):
+    """The in-transaction guard is the last line: no MOVE may delete Telegram ids."""
+    client, _, root, library_id, auth, fake = write_env
+    (root / "a.bin").write_bytes(b"AAA")
+    (root / "b.bin").write_bytes(b"BBB")
+    source = _add_file(client, library_id, "a.bin", b"AAA", 701)
+    old_dest = _add_file(client, library_id, "b.bin", b"BBB", 702)
+    mount = next(
+        route for route in client.app.routes
+        if getattr(route, "name", None) == "library-dav"
+    ).app
+
+    async def lie(*args, **kwargs):
+        return False
+
+    monkeypatch.setattr(mount, "_indexed_parts", lie)
+    moved = client.request(
+        "MOVE",
+        f"/dav/{library_id}/a.bin",
+        headers={"Destination": f"/dav/{library_id}/b.bin"},
+        auth=auth,
+    )
+
+    assert moved.status_code == 409, moved.text
+    assert "Telegram references" in moved.text
+    assert (root / "a.bin").read_bytes() == b"AAA"
+    assert (root / "b.bin").read_bytes() == b"BBB"
+    assert _rows(client, library_id, "a.bin") == [source]
+    assert _rows(client, library_id, "b.bin") == [old_dest]
+    assert _part_ids(client, old_dest) == [702]
+    assert fake.deleted == []

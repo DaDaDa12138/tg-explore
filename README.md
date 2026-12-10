@@ -37,6 +37,9 @@ tg-copy 自动上传
 
 ### 2026-12-10
 
+- **v0.1.0 稳定版**：Amane bundle 声明只接受单次干净整理任务，候选不唯一时不写声明；`--prune`
+  限定在配置输出根内，拒绝符号链接和仍含文件的目录，删除声明失败可恢复。WebDAV MOVE 不再走
+  远端消息删除路径；`0010` 保持当前 revision，回滚优先前向修复，不恢复旧 `0009` 丢失真实上传。
 - **Telegram 消息身份（rc.5，迁移 0010）**：`library_parts` 新增 `channel_id`，分片身份统一为
   `(channel_id, message_id)`。不同频道相同 message_id 不再被当成共享引用；旧行按所属库频道回填，
   仍为 0 的行视为未知 peer，删除返回 409 并保留索引。manifest、parts_json、导入和清理恢复都携带该身份。

@@ -145,31 +145,61 @@ def template_root(template: str | None) -> Path | None:
     return Path(*fixed)
 
 
-def prune_bundle(bundle: Path) -> bool:
+def _under_roots(path: Path, roots: list[Path]) -> bool:
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return False
+    return any(resolved != root and resolved.is_relative_to(root) for root in roots)
+
+
+def prune_bundle(bundle: Path, roots: list[Path]) -> bool:
     """Remove a marker and its now-empty bundle directory.
 
-    Only a directory whose sole entry is the marker is touched. A single
-    remaining media/sidecar file keeps the claim, because it still needs the
-    producer proof for its own later deletion.
+    The bundle must be a real directory below a configured Amane output root.
+    A marker is renamed aside before rmdir, then restored if the directory is no
+    longer empty. A single remaining media/sidecar file keeps the claim, because
+    it still needs the producer proof for its own later deletion.
     """
-    marker = bundle / MARKER
-    if not marker.is_file():
+    if bundle.is_symlink() or not bundle.is_dir() or not _under_roots(bundle, roots):
         return False
-    for item in bundle.rglob("*"):
-        if item != marker and item.is_file():
+    marker = bundle / MARKER
+    if marker.is_symlink() or not marker.is_file():
+        return False
+    for base, dirs, files in os.walk(bundle, followlinks=False):
+        if Path(base).is_symlink():
             return False
+        for name in dirs:
+            if (Path(base) / name).is_symlink():
+                return False
+        for name in files:
+            item = Path(base) / name
+            if item != marker:
+                return False
+    temp = bundle.parent / f".{MARKER}.{os.getpid()}.prune"
+    if temp.exists():
+        return False
     try:
-        marker.unlink()
+        os.replace(marker, temp)
         for base, _dirs, _files in os.walk(bundle, topdown=False):
             if base == str(bundle):
                 continue
             try:
                 Path(base).rmdir()
             except OSError:
-                return False
+                raise
         bundle.rmdir()
     except OSError:
+        if temp.exists() and not marker.exists():
+            try:
+                os.replace(temp, marker)
+            except OSError:
+                pass
         return False
+    try:
+        temp.unlink()
+    except OSError:
+        pass
     return True
 
 
@@ -180,6 +210,8 @@ def marker_payload(task: sqlite3.Row, root: Path) -> dict:
         "producer": "amane",
         "task_id": int(task["id"]),
         "library_id": int(task["library_id"]),
+        "task_started_at": task["started_at"],
+        "task_finished_at": task["finished_at"],
         "created_at": int(time.time()),
         "files": members,
     }
@@ -227,12 +259,15 @@ def run(args: argparse.Namespace) -> dict:
                 )
             )
             rows.reverse()
+        roots = [root for root in (template_root(row["video_template"]) for row in conn.execute("SELECT video_template FROM libraries")) if root is not None]
+        roots = [root.resolve() for root in roots if root.is_dir()]
     finally:
         conn.close()
     report = {"scanned": 0, "marked": [], "skipped": [], "errors": [], "pruned": []}
     tracked = [Path(item) for item in state.get("markers", []) if isinstance(item, str)]
     if args.prune:
         tracked.append(Path(args.prune) / MARKER)
+    tracked = [marker for marker in tracked if _under_roots(marker.parent, roots)]
     for task in rows:
         report["scanned"] += 1
         finished = parse_ts(task["finished_at"])
@@ -243,13 +278,19 @@ def run(args: argparse.Namespace) -> dict:
             result = json.loads(task["result"] or "{}")
         except ValueError:
             result = {}
-        if int(result.get("organized") or 0) <= 0:
+        organized = int(result.get("organized") or 0)
+        if organized != 1 or int(result.get("failed") or 0) or int(result.get("conflicted") or 0) or int(result.get("skipped") or 0):
+            report["skipped"].append({"task": task["id"], "reason": "task result is not one clean organized bundle"})
             continue
         root = template_root(task["video_template"])
         if root is None or not root.is_dir():
             report["skipped"].append({"task": task["id"], "reason": "library path missing"})
             continue
-        for bundle in candidates(root, started - 2.0, finished + 5.0):
+        found = candidates(root, started - 2.0, finished + 5.0)
+        if len(found) != 1:
+            report["skipped"].append({"task": task["id"], "reason": f"ambiguous bundle candidates: {len(found)}", "paths": [str(path) for path in found[:5]]})
+            continue
+        for bundle in found:
             marker = bundle / MARKER
             if marker.exists() and not args.force:
                 report["skipped"].append({"task": task["id"], "path": str(bundle), "reason": "marker exists"})
@@ -270,7 +311,7 @@ def run(args: argparse.Namespace) -> dict:
     if args.apply:
         kept: list[str] = []
         for marker in dict.fromkeys(tracked):
-            if prune_bundle(marker.parent):
+            if prune_bundle(marker.parent, roots):
                 report["pruned"].append(str(marker.parent))
             elif marker.is_file():
                 kept.append(str(marker))
