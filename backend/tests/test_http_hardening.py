@@ -65,6 +65,6 @@ def test_head_on_the_shell_is_not_a_405(client):
     # A clean checkout has no frontend/dist yet, so the shell route answers 503
     # with a build hint. What this test pins is the method: HEAD must reach the
     # SPA route instead of the GET-only catch-all's 405.
-    assert response.status_code in (200, 503), response.text
-    if response.status_code == 503:
-        assert "frontend bundle" in response.text
+    # HEAD has no body, so a 503 cannot be told apart by its hint here; the
+    # method is what matters (the GET-only catch-all answered 405).
+    assert response.status_code in (200, 503)
