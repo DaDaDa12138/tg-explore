@@ -25,7 +25,7 @@ qBittorrent 的种子/Amane，并在高水位恢复；`qbittorrent-handoff` 负�
 `capacity.env` 的阈值均为字节（下列为 2026-12-07 宿主机实际值）：
 
 - `CAPACITY_PAUSE_BYTES=10737418240`（10 GiB）：通过 qB WebAPI 停止下载队列（含 `queuedDL`/`metaDL`）；不暂停 qB 容器。
-- `CAPACITY_RESUME_BYTES=15032385536`（15 GiB）：仅在 `status.json` 与启动日志里报告；准入判定自 2026-12-08 起改为按欠量动态计算（`free - CAPACITY_RESERVE_BYTES >= need`），这条线不再参与停止/恢复决策。
+- `CAPACITY_RESUME_BYTES=15032385536`（15 GiB）：仅在 `status.json` 与启动日志里报告；准入判定自 2026-12-09 起改为**按剩余量逐个种子比较**（`plan_admission`：`amount_left <= free - CAPACITY_RESERVE_BYTES` 才放行，按 `amount_left` 升序补满 `CAPACITY_ACTIVE_SLOTS` 个槽），这条线不再参与停止/恢复决策。
 - `CAPACITY_CRITICAL_BYTES=6442450944`（6 GiB）：清空一次性读缓存，并暂停 Amane；partial-recovery 也从这条线起算。
 - `CAPACITY_RESERVE_BYTES=10737418240`（10 GiB）：为 staging/上传保留的空间。
 - `CAPACITY_MAX_STAGED_BYTES=27917287424`（26 GiB）：download + ready + finish + fail 的**实际占用块**软闸；qB 未完成种子是稀疏文件，不能按 `st_size` 计算。该上限只限制 qB 新增下载，**不参与恢复判定**，否则会形成“qB 暂停 → 完成项无法移出 → staged 永不下降”的死锁。
@@ -74,6 +74,22 @@ sudo systemctl enable --now media-capacity-guard qbittorrent-handoff
 `os.replace()` 做原子 handoff。Amane 的 `AMANE_SAFE_DIRS` 要包含 `/mnt/qb/ready`，媒体库路径改为
 `/mnt/qb/ready`；`amane-fail-mover` 的 `AMANE_QB_ROOT` 也改为 `/mnt/qb/ready`。
 
+## RSS 缩略图对象修复
+
+`rss_media_repair.py` 处理“数据库有行、磁盘没有对象”的缩略图：只从同一 feed/item/slot 仍存在的
+原始对象重新生成小图，按新 sha1 落盘并只改这一行；原始对象也丢了的行只报告，不放大、不伪造。
+默认 dry-run，`--apply` 才写；`--checkpoint` 可断点续跑，重复执行会把已修复行计为 present。
+
+```bash
+# 先看会修多少（不写任何文件）
+python3 scripts/ops/rss_media_repair.py --db /opt/tg-copy/data/tgcopy.db \
+  --objects /opt/tg-copy/data/rss/objects --limit 500
+
+# 确认后执行；磁盘低于 1 GiB 自动停
+python3 scripts/ops/rss_media_repair.py --db /opt/tg-copy/data/tgcopy.db \
+  --objects /opt/tg-copy/data/rss/objects --apply --checkpoint /tmp/rss-repair.json
+```
+
 ## 状态与告警
 
 - `/run/media-capacity/status.json`：最近一次可用空间、实际暂存字节（`staged`）、逻辑大小（`staged_logical`）、`staged_over`、`emergency`、qB/Amane 状态，以及 `qb.need`/`qb.room`/`qb.headroom`（准入判定的三个输入）。
@@ -84,6 +100,32 @@ sudo systemctl enable --now media-capacity-guard qbittorrent-handoff
 - handoff 只检查 `CAPACITY_RESERVE_BYTES` 的可用空间，不按 `staged` 阻塞；`staged` 是入口限流，不是出站限流。
 - ready 中最大单文件小于 `QB_HANDOFF_READY_MIN_BYTES`（默认 50 MiB，与 Amane `min_file_size` 对齐）且超过 `QB_HANDOFF_READY_STALE_SECONDS` 的旧条目，会原子移动到 `QB_READY_STALE_ROOT`，避免 20 MB 假 `.mp4` 这类广告占位永久占用单槽位。`QB_HANDOFF_MIN_MEDIA_BYTES` 仍只用于 qB 完成项的媒体大小下限。
 - handoff 在移动前对选中且大于 `QB_HANDOFF_MIN_MEDIA_BYTES` 的视频文件执行 `ffprobe`；没有视频流、容器损坏或探测超时的条目会移动到 `QB_INVALID_ROOT`（默认 `/mnt/qb/invalid`），再以 `deleteFiles=false` 删除 qB 记录，避免坏文件进入 Amane 和 Telegram。`QB_HANDOFF_FFPROBE_TIMEOUT` 默认 60 秒；主机没有 `ffprobe` 时记录日志并放行，不阻塞正常下载。
+
+## 容量准入（2026-12-09 重写）
+
+`plan_admission(torrents, free, cold, blocked, staged_over=…, slots=…)` 取代了旧的 `download_need()` + `admission_paused()/admission_resumed()`：
+
+- **运行中的种子**：只要 `amount_left <= free - CAPACITY_RESERVE_BYTES` 就保留，否则停掉（park）。
+- **候选池**：**所有**停着的种子，不只是本 guard 停过的。qB 自己会为了提升别的种子把当前种子降成 `stoppedDL`，旧逻辑只从 `paused_hashes` 里挑，结果两边都不管、整条管线空转（2026-12-09 深夜实测）。唯一排除项是 reaper 的 `cold.json`（`CAPACITY_COLD_PATH`），否则 guard 每 16 秒就会把 reaper 刚轮转掉的种子重新启动，轮转永远无效。
+- **排序**：按 `amount_left` 升序，先收尾最便宜的——把文件下完、上传、删源，才是真正把数据从盘上拿走。
+- **`staged_over`**：只是软闸，超过 `CAPACITY_MAX_STAGED_BYTES` 时只准入 `amount_left <= CAPACITY_FINISH_BYTES`（默认 1 GiB）的种子，不再参与暂停/恢复判定。
+- **暂停**：只有 `free < CAPACITY_PAUSE_BYTES` 才整体暂停（`pause_qb`），这是唯一的全局刹车。
+
+`paused_hashes` 现在只是账本：每轮用 qB 实际存在的 hash 过滤一次，被删除的种子不会留在里面。
+
+## 磁盘卫生（disk_hygiene.py，2026-12-10）
+
+三棵会无限增长的目录，没人清就会在某个夜里把下载卡死：
+
+| 目标 | 增长量 | 保留 |
+| --- | --- | --- |
+| `/opt/amane/data/logs/tasks` | 每天约 1400 个任务目录、约 400 MB；三周后 30k 目录 / 1.6 GiB，几乎全是 4 KiB 小文件 | 3 天 |
+| `/opt/tg-copy/data/backups` | 每晚一份 tgcopy.db 快照，约 60 MB | 3 天，且至少留 3 份 |
+| `/opt/amane/data/*.pre-migrate-*.bak` | 迁移前快照，没人再读 | 14 天，且至少留 1 份 |
+
+`disk-hygiene.timer` 每天 04:20（±15 分钟抖动，`Persistent=true`）跑一次 `/opt/disk-hygiene/disk_hygiene.py`，输出一行 JSON 到 journal。第一次执行（2026-12-10）删掉 26,125 个任务目录、4 份旧备份、2 份迁移快照，释放 1.18 GB。
+
+`HYGIENE_DRY_RUN=1 python3 /opt/disk-hygiene/disk_hygiene.py` 可以只看不删。
 
 ## 死种回收
 
@@ -96,6 +138,9 @@ sudo systemctl enable --now media-capacity-guard qbittorrent-handoff
 - 有 seeds 但连续 `QB_REAPER_HARD_STALL_SECONDS=21600` 秒没有进展：删除。
 - 进度达到 `QB_REAPER_KEEP_PROGRESS=0.995` 的任务不自动删除；但整群无种且超 `HARD_STALL` 时仍删，reason `near-complete-no-seeds`。
 - **元数据黑洞**：只有 `metaDL`/`forcedMetaDL`（真正在取元数据）超过 `QB_REAPER_NO_METADATA_SECONDS=21600` 才删。`queuedDL` 的磁力链**不再按 2 小时删**：qB 只给已启动的种子取元数据，排队中拿不到元数据不代表死种（2026-12-08 抽 10 个被删的 queuedDL 磁力重新加种，7 个在 3 分钟内拿到元数据）。**没有元数据**的排队磁力链改用 `QB_REAPER_QUEUE_TTL_SECONDS=2592000`（30 天）兜底，reason `queue-ttl`（单槽 + 50 个积压时，72 小时只能轮到十来个，其余从未尝试就被删）；已经拿到元数据（`size>0`）的排队种子不设 TTL——它只是在等 qB 那一个下载槽位，恢复大批量积压时可能排队数天，reason `queued-for-slot`，等被提升为活动态后再按停滞规则判定。
+- **近完成短重试**：`amount_left <= QB_REAPER_COLD_NEAR_LEFT=1073741824`（1 GiB）的 cold 条目按 `QB_REAPER_COLD_NEAR_RETRY_SECONDS=600`（10 分钟）重试，而不是 12 小时，且不消耗 `COLD_ATTEMPTS` 预算（最多 `QB_REAPER_COLD_NEAR_MAX_RETRIES=6` 次，之后回到常规 cold 计时；期间只要真有进展，预算清零）。2026-12-09 深夜：两个 98.5% / 78.9% 的种子躺在 cold 里各占 9.3 GB / 3.6 GB，磁盘只剩 14 GiB，guard 只从自己的 `paused_hashes` 里挑种子，永远轮不到它们。
+- **无元数据且被暂停的磁力**：`stoppedDL`/`pausedDL` 且 `size<=0` 的种子超过 `QB_REAPER_NO_METADATA_PAUSED_SECONDS=43200`（12 小时）直接删除，reason `no-metadata-paused`。qB 只给**已启动**的种子取元数据，被 guard 停住的盲种永远拿不到元数据，也不可能自愈；年龄取 qB 的 `added_on`（`born_at()`），因为 reaper_state 被重置后 `first_seen` 会归零，12 小时的磁力会被当成刚加的。2026-12-09 实测清掉 10 个（qB 29 → 19 种）。
+- **guard 暂停判定**：`guard_paused()` 只认 `status.json` 的 `actions` 含 `pause-qb` 或 qB 容器 `paused/exited/dead`。曾经把 `qb.paused_hashes > 0` 也当成暂停信号，而准入控制正常工作时这个数永远大于 0，reaper 因此**永久 frozen**（2026-12-09 23:28–00:03，六小时没有死种回收、cold 重试和轮转）。
 - **前线停滞（frontier）**：整群丢了种子之后，剩下的 leecher 会停在同一个百分比上——没有任何 peer 比我们更完整，缺失的分片根本不在 swarm 里，速度归零且永远不会恢复。当没有连接种子、且所有 peer 的进度都不超过我们 `QB_REAPER_FRONTIER_MARGIN=0.01`（1%）时开始计时，超过 `QB_REAPER_FRONTIER_SECONDS=900`（15 分钟）就 cold 停放（文件保留、12 小时后重试），reason `frontier-stalled`。旧逻辑要等 3 小时无进展才释放槽位，2026-12-08 的 STARS-952 就卡在 73.55%（peer 最高 74.06%，0 种子）白占唯一槽位。数据来自 `GET /api/v2/sync/torrentPeers?hash=…`，只对 `downloading` 且未达 `KEEP_PROGRESS` 的种子查询，每轮最多几个请求。
 - **元数据预热**：`qb_meta_warmup.py` 临时把 `max_active_downloads` 抬到 12、全局限速 1 MiB/s，让排队中的磁力链拿到元数据，结束后（含异常）恢复原偏好。预热期间会先 `systemctl stop media-capacity-guard`、结束（先恢复单槽）后再 `start`：guard 按单槽计算需求，12 个槽一起放开时只要其中一个暴露成 20 GiB 大种，它就算出负垫余并把**全部**种子停掉，连刚拿到的元数据也一起中断（2026-12-08 首轮预热 11/48 就是这个原因）。限速 1 MiB/s 下十分钟最多几百 MB，停机窗口没有磁盘风险。qB 只给拿到下载槽的种子取元数据，单槽下 48 个排队磁力链会一直是 `size=0`，既无法判断死活，也永远轮不到。10 分钟最多下载几百 MB。
   预热是**轮转扫描**而不是一次性开槽：拿到元数据的种子立刻被再次 stop（把槽位让给下一个），
@@ -479,3 +524,25 @@ sudo rm -rf /srv/media/jellyfin-loved-inbox /srv/media/jellyfin-loved-failed
 
 已经上传到 library 5 的文件不会因为回滚而删除；需要清理时在 tg-copy 或 OpenList 中按普通条目删除。
 
+
+## 监听入库完成声明（AUD-003）
+
+默认 `LIBRARY_WATCH_COMPLETION=settle`，仍按 size/mtime 稳定窗口入队。设为 `marker` 后，文件必须有完成声明才入队：
+
+- 文件旁 `<name>.tgcopy-done`，或所在目录的 `.tgcopy-done`；
+- 声明是 JSON 时必须带与扫描一致的 `size` / `mtime_ns`，空文件视为已声明；
+- `qb_handoff.py` 在 `os.replace` 成功后写入 `<dest>/.tgcopy-done`（文件）或同名兄弟声明，移动失败不会留下声明。
+
+上传成功并删除源文件时，声明一并删除，避免同名新文件被误判为完成。
+
+## RSS 缺失缩略图回抓计划（AUD-015）
+
+```bash
+scripts/ops/rss_media_refetch_plan.py \
+  --db /opt/tg-copy/data/tgcopy.db \
+  --objects /opt/tg-copy/data/rss-objects \
+  --out /tmp/rss-refetch-plan.json \
+  --rate 20 --batch 50 --checkpoint /tmp/rss-refetch-checkpoint.json
+```
+
+只读 SQLite，不联网；按 `src_channel_id/src_msg_id` 分组，输出消息级计划、批次、预计耗时和断点。`--apply` 在本轮返回 3：真实回抓需要单独授权和限速 worker。

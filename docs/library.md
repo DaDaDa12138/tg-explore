@@ -153,10 +153,12 @@ rclone 挂载留给 Jellyfin 时保持 `--read-only` 即可，两者互不影响
   OpenList/WebDAV 任务在校验通过后删除宿主源文件；上传失败时源文件保留，便于重试。
   读取、Range、下载和校验都从 Telegram 分片进行，不依赖宿主文件。
 - `MKCOL`：创建宿主目录并写 `library_dirs`；空目录也会出现在总挂载里。
-- `DELETE`：先按分片 `message_id` 删除 Telegram 消息，再删 `library_parts` / `library_files` / 宿主文件；
+- `DELETE`：先把删除意图写入 `library_cleanups`（库、账号、频道、消息 id），再按分片 `message_id` 删除 Telegram 消息，成功后才删 `library_parts` / `library_files` / 宿主文件；
   账号离线时返回 503，不会先删本地留下孤儿索引。
 - `MOVE`：只允许同库内改名/移动；更新 `rel_path` 和宿主文件，不重写已发 Telegram 消息的 caption。
 - 删除和移动都是不可逆的；`COPY` 不实现。
+- 覆盖已有索引文件（PUT 到已存在路径、MOVE 到已存在目标）默认返回 409，并**不删除旧 Telegram 版本**。需要替换时先 `DELETE`（或换路径上传）；这是第三轮 AUD-018 的 fail-closed 策略，旧版本在新版本校验、索引切换完成前不会消失。
+- 同一 `message_id` 若被两行索引引用（历史迁移/手工修复），删除一行时不会删除该消息；引用保护在 `_purge_file` 内完成。
 
 ### 5.2 自动上传源
 
@@ -167,11 +169,17 @@ rclone 挂载留给 Jellyfin 时保持 `--read-only` 即可，两者互不影响
   文件范围（媒体与字幕 / 全部文件）和稳定等待时间。
 - worker 每 `LIBRARY_WATCH_INTERVAL` 秒扫描；文件 size/mtime 连续稳定达到该源的
   `settle_seconds` 才入队，避免读取下载中的文件。
+- `LIBRARY_WATCH_COMPLETION=marker` 时还要求生产者完成声明：文件旁 `<name>.tgcopy-done`（或目录内 `.tgcopy-done`）存在，且 JSON 里的 `size` / `mtime_ns` 与扫描结果一致；默认 `settle` 保持旧行为。qb_handoff 在 `os.replace` 成功后写入该声明，崩溃在移动途中不会留下声明。
 - 跳过隐藏文件/目录、`_tgcopy`、`.qBittorrent`、符号链接、0 字节文件，以及
   `.part`、`.!qB`、`.tmp`、`.crdownload`、`.aria2`、`.downloading`、`.partial`、`.!ut` 等临时文件。
 - 目标逻辑路径是 `target_prefix / 相对源路径`；`target_prefix` 的目录链会写入 `library_dirs`，
   即使目录里还没有文件，也会出现在 WebDAV 和 OpenList 中。同一个库同一时间只跑一个上传任务。
-- 校验通过后删除源文件，并向上清理空目录，但保留监听源根目录；失败、暂停或账号离线时保留源文件。
+- 源文件只在**该任务 manifest 已发到频道之后**才删除：中途崩溃、manifest 发送失败或账号离线时源文件全部保留。
+  `library_jobs.manifest_state` 记录 `none/pending/sent/failed`、`manifest_attempts` 记录尝试次数；上传任务的
+  manifest 没发出去时任务不会报 `done`，而是按 30s/60s/…（上限 1800s）重新排队，最多 8 次后转 `failed`，
+  error 里明确写 `local sources were kept`。已有 `manifest_message_id` 的任务重跑不会重复发 manifest。
+  删源前会再查一次 size/mtime 和容器完整性（MP4/MOV 的 `ftyp`+`moov`），任何一个不符都保留源文件并写 `cleanup_error`。
+- 清理结果会记成 `deleted` / `already_missing` / `changed` / `integrity` / `failed` / `skipped`，只有前两种表示源文件真的没了；日志不再把「没删」写成「已删除」。
 - 每个库每轮最多入队 `LIBRARY_WATCH_BATCH` 个文件；剩余文件下一轮继续。
 - 磁盘剩余低于 `LIBRARY_WATCH_MIN_FREE_BYTES`（默认 12 GiB）时暂停入口源新入队；`finish`/`fail` 这类 drain 源使用 `LIBRARY_WATCH_DRAIN_MIN_FREE_BYTES`（默认 1 GiB），优先把已刮削内容送出去。
 - `download + ready + finish + fail` 的暂存总量超过 `LIBRARY_WATCH_MAX_STAGED_BYTES`（默认 28 GiB）时停止新增入队，并在源上显示错误。
@@ -201,7 +209,7 @@ Route 或其他媒体库引用；没有引用时调用 Telegram `DeleteChannelRe
 
 - 账号必须仍在频道内，且频道没有禁止读取历史；否则任务失败并显示 Telegram 错误。
 - caption 里的路径最多保留 900 字符；超长路径只能依赖 manifest。
-- manifest 只覆盖当时写入了 manifest 的任务；早期没有 manifest 的频道走 caption 回退。
+- manifest 只覆盖当时写入了 manifest 的任务；早期没有 manifest 的频道走 caption 回退。`mode=auto` 读到 manifest 后还会扫最近 `LIBRARY_IMPORT_COVERAGE_MESSAGES` 条 caption 做覆盖检查：频道里有分片、manifest 里没有的文件会计为导入错误（不会静默丢文件）；频道很大时可用 `LIBRARY_IMPORT_COVERAGE=false` 关掉这项检查。
 - 分片消息缺失时无法恢复完整 SHA-256；文件会以 `failed` 出现，而不是伪装成可播放。
 - 库的宿主根目录仍需存在（用于后续上传/浏览），但恢复索引本身不要求本地已有媒体文件。
 - 已有 document 消息不会因为导入变成视频消息；消息类型只在发送时决定。

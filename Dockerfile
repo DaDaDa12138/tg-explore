@@ -12,6 +12,17 @@ RUN pnpm build
 
 # ---------- stage 2: python runtime ----------
 FROM python:3.13-slim AS runtime
+# Traceability for a candidate built from an uncommitted tree: the base commit
+# alone is not enough, so the caller also passes a digest of the working diff.
+ARG GIT_SHA=unknown
+ARG SOURCE_DIRTY=unknown
+ARG BUILD_TIME=unknown
+LABEL org.opencontainers.image.title="tg-copy" \
+      org.opencontainers.image.description="Telegram-backed media library" \
+      org.opencontainers.image.revision="$GIT_SHA" \
+      org.opencontainers.image.version="iteration-003-candidate" \
+      org.opencontainers.image.created="$BUILD_TIME" \
+      io.tgcopy.source-dirty="$SOURCE_DIRTY"
 # Build-time mirror override: some networks cannot reach pypi.org directly.
 ARG PIP_INDEX_URL=https://pypi.org/simple
 ENV PYTHONUNBUFFERED=1 \
