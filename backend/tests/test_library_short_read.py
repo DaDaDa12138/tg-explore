@@ -218,3 +218,52 @@ async def test_a_completed_short_body_is_not_hidden_by_a_late_disconnect(monkeyp
                 head=False,
             )
     assert "short body after 5 of 10 bytes" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_full_body_closed_by_the_peer_is_not_a_short_read(monkeypatch, caplog):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from app.library import webdav as webdav_module
+
+    row = SimpleNamespace(
+        id=2,
+        rel_path="b.jpg",
+        name="b.jpg",
+        size=5,
+        sha256="b" * 64,
+        mime="image/jpeg",
+        uploaded_at=datetime.now(timezone.utc),
+        updated_at=datetime.now(timezone.utc),
+        created_at=datetime.now(timezone.utc),
+    )
+    app = webdav_module.WebDAVApp(
+        settings=SimpleNamespace(library_stream_concurrency=1, library_stream_slot_timeout=1),
+        db=None,
+        streamer=_ShortStreamer(),
+        cache=None,
+    )
+
+    async def files(library, rel):
+        return [row]
+
+    async def parts(db, file_row):
+        return []
+
+    app._files = files
+    monkeypatch.setattr(webdav_module, "load_parts", parts)
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    with caplog.at_level("INFO"):
+        await app._get(
+            {"type": "http", "method": "GET", "headers": []},
+            receive,
+            _DisconnectSend(),
+            SimpleNamespace(id=1),
+            "b.jpg",
+            head=False,
+        )
+    assert "client closed after the full 5-byte body" in caplog.text

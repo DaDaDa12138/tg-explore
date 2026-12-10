@@ -1275,6 +1275,20 @@ class WebDAVApp:
             # disconnect: never hide that behind a late http.disconnect.
             if "shorter than Content-Length" in str(exc):
                 sent = int(body_state["sent"])
+                if body_state["completed"] and sent == length:
+                    # The generator yielded every byte; uvicorn still rejected
+                    # the final empty body because the peer closed while the
+                    # response was being written (common with Jellyfin image
+                    # probes behind BaseHTTPMiddleware, which hides the
+                    # http.disconnect event from receive()). There is no short
+                    # read here, so do not turn a client abort into a 500 log.
+                    log.info(
+                        "library stream %s: client closed after the full %d-byte body",
+                        file_row.rel_path,
+                        length,
+                    )
+                    release()
+                    return
                 if body_state["completed"] and sent < length:
                     log.error(
                         "library stream %s: short body after %d of %d bytes",
