@@ -594,3 +594,10 @@ sudo /usr/bin/python3 /opt/tg-copy/scripts/capture_container_logs.py \
 
 只抓一次 `docker logs`，脱敏 token/IP/手机号，单个文件上限 20 MiB，同时写 JSON 摘要（行数、字节数、
 是否截断、UTC 时间）。不是日志守护进程；容器重建前执行，避免历史随 json-file 日志消失。
+
+
+## Amane bundle marker 并发与重试
+
+`amane_bundle_marker.py` 现在对 checkpoint 旁的 `.lock` 文件加非阻塞 `flock`：上一轮全量扫描未结束时，本轮直接输出 `{"skipped": "another marker scan is running"}` 并以 0 退出。任务窗口出现 0 个或多个候选时，不再推进 `last_task_id`，下一分钟会重试；已存在的 marker 不会重复覆盖。
+
+`capture_container_logs.py` 已把 `docker logs` 的 stderr 合并进同一份切片，并在 JSON 中记录 `stderr_merged`、`level_counts`、`truncated`。捕获摘要里的 0 error 只代表切片内计数，原始日志审计仍以 `docker logs` 为准。

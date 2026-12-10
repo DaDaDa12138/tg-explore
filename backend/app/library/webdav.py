@@ -1241,6 +1241,7 @@ class WebDAVApp:
             return
 
         released = False
+        body_state = {"completed": False, "sent": 0}
 
         def release() -> None:
             nonlocal released
@@ -1251,7 +1252,9 @@ class WebDAVApp:
         async def body():
             try:
                 async for chunk in self.streamer.iter_range(library, file_row, start, length):
+                    body_state["sent"] += len(chunk)
                     yield chunk
+                body_state["completed"] = True
             except MissingPart as exc:
                 log.warning("library stream %s failed: %s", file_row.rel_path, exc)
                 raise
@@ -1267,13 +1270,35 @@ class WebDAVApp:
             )({"type": "http"}, receive, send)
         except RuntimeError as exc:
             # A client that aborts a range request after the headers can make
-            # uvicorn reject the final empty body. That is a disconnect, not a
-            # truncated server read; only suppress it when receive() confirms
-            # the client is gone.
-            if "shorter than Content-Length" in str(exc) and await _client_disconnected(receive):
-                log.info("library stream %s: client disconnected mid-response", file_row.rel_path)
-                release()
-                return
+            # uvicorn reject the final empty body. A body generator that
+            # actually finished with fewer bytes is a real short read, not a
+            # disconnect: never hide that behind a late http.disconnect.
+            if "shorter than Content-Length" in str(exc):
+                sent = int(body_state["sent"])
+                if body_state["completed"] and sent < length:
+                    log.error(
+                        "library stream %s: short body after %d of %d bytes",
+                        file_row.rel_path,
+                        sent,
+                        length,
+                    )
+                    release()
+                    raise
+                if await _client_disconnected(receive):
+                    log.info(
+                        "library stream %s: client disconnected after %d of %d bytes",
+                        file_row.rel_path,
+                        sent,
+                        length,
+                    )
+                    release()
+                    return
+                log.error(
+                    "library stream %s: body ended after %d of %d bytes without a disconnect",
+                    file_row.rel_path,
+                    sent,
+                    length,
+                )
             release()
             raise
         except BaseException:

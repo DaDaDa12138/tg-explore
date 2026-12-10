@@ -157,3 +157,64 @@ def test_webdav_refuses_a_gapped_index_before_headers(client, admin, tmp_path):
     got = client.get(f"/dav/{library_id}/movie.bin", auth=("dav", token))
     assert got.status_code == 500
     assert "index is incomplete" in got.text
+
+
+class _ShortStreamer:
+    async def iter_range(self, *args, **kwargs):
+        yield b"12345"
+
+
+class _DisconnectSend:
+    async def __call__(self, message):
+        if message["type"] == "http.response.body" and not message.get("more_body", False):
+            raise RuntimeError("Response content shorter than Content-Length")
+
+
+@pytest.mark.asyncio
+async def test_a_completed_short_body_is_not_hidden_by_a_late_disconnect(monkeypatch, caplog):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from app.library import webdav as webdav_module
+
+    row = SimpleNamespace(
+        id=1,
+        rel_path="a.mp4",
+        name="a.mp4",
+        size=10,
+        sha256="a" * 64,
+        mime="video/mp4",
+        uploaded_at=datetime.now(timezone.utc),
+        updated_at=datetime.now(timezone.utc),
+        created_at=datetime.now(timezone.utc),
+    )
+    app = webdav_module.WebDAVApp(
+        settings=SimpleNamespace(library_stream_concurrency=1, library_stream_slot_timeout=1),
+        db=None,
+        streamer=_ShortStreamer(),
+        cache=None,
+    )
+
+    async def files(library, rel):
+        return [row]
+
+    async def parts(db, file_row):
+        return []
+
+    app._files = files
+    monkeypatch.setattr(webdav_module, "load_parts", parts)
+
+    async def receive():
+        return {"type": "http.disconnect"}
+
+    with caplog.at_level("ERROR"):
+        with pytest.raises(RuntimeError, match="shorter than Content-Length"):
+            await app._get(
+                {"type": "http", "method": "GET", "headers": []},
+                receive,
+                _DisconnectSend(),
+                SimpleNamespace(id=1),
+                "a.mp4",
+                head=False,
+            )
+    assert "short body after 5 of 10 bytes" in caplog.text

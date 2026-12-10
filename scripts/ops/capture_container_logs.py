@@ -50,15 +50,35 @@ def main() -> int:
     if args.until:
         cmd += ["--until", args.until]
     cmd.append(args.container)
-    proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+    # Docker writes container stdout and stderr to two different streams.
+    # Reading only proc.stdout silently dropped every WARNING/Traceback line
+    # and made a broken capture look like a clean log. Merge them at the child
+    # process so the slice keeps both access lines and error evidence.
+    proc = subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors="replace",
+    )
     if proc.returncode != 0:
-        print(proc.stderr.strip(), file=sys.stderr)
+        print((proc.stdout or "").strip(), file=sys.stderr)
         return 1
     lines = 0
     written = 0
     truncated = False
+    counts = {"traceback": 0, "error": 0, "warning": 0, "critical": 0}
     with raw.open("w", encoding="utf-8") as handle:
-        for line in proc.stdout.splitlines():
+        for line in (proc.stdout or "").splitlines():
+            lowered = line.lower()
+            if "traceback" in lowered:
+                counts["traceback"] += 1
+            if " error" in lowered or lowered.startswith("error"):
+                counts["error"] += 1
+            if " warning" in lowered or lowered.startswith("warning"):
+                counts["warning"] += 1
+            if "critical" in lowered:
+                counts["critical"] += 1
             clean = redact(line) + "\n"
             size = len(clean.encode("utf-8"))
             if written + size > max(1, args.max_bytes):
@@ -76,6 +96,8 @@ def main() -> int:
         "lines": lines,
         "bytes": written,
         "truncated": truncated,
+        "stderr_merged": True,
+        "level_counts": counts,
         "source_returncode": proc.returncode,
         "file": raw.name,
     }

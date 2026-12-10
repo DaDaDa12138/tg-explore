@@ -15,6 +15,7 @@ claims are never overwritten unless --force is given.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import sqlite3
@@ -264,12 +265,15 @@ def run(args: argparse.Namespace) -> dict:
     finally:
         conn.close()
     report = {"scanned": 0, "marked": [], "skipped": [], "errors": [], "pruned": []}
+    retry_from: int | None = None
+    newest_seen = last
     tracked = [Path(item) for item in state.get("markers", []) if isinstance(item, str)]
     if args.prune:
         tracked.append(Path(args.prune) / MARKER)
     tracked = [marker for marker in tracked if _under_roots(marker.parent, roots)]
     for task in rows:
         report["scanned"] += 1
+        newest_seen = max(newest_seen, int(task["id"]))
         finished = parse_ts(task["finished_at"])
         started = parse_ts(task["started_at"]) or finished
         if finished is None or started is None or finished < since:
@@ -288,6 +292,12 @@ def run(args: argparse.Namespace) -> dict:
             continue
         found = candidates(root, started - 2.0, finished + 5.0)
         if len(found) != 1:
+            # A concurrent task, a late filesystem sync or a task whose output
+            # is still settling can make the window ambiguous. Keep the
+            # high-water mark before this task so the next timer run retries
+            # it; marking later tasks is still safe because each claim is
+            # checked for an existing marker.
+            retry_from = min(retry_from, int(task["id"])) if retry_from is not None else int(task["id"])
             report["skipped"].append({"task": task["id"], "reason": f"ambiguous bundle candidates: {len(found)}", "paths": [str(path) for path in found[:5]]})
             continue
         for bundle in found:
@@ -297,6 +307,8 @@ def run(args: argparse.Namespace) -> dict:
                 continue
             payload = marker_payload(task, bundle)
             if not payload["files"]:
+                retry_from = min(retry_from, int(task["id"])) if retry_from is not None else int(task["id"])
+                report["skipped"].append({"task": task["id"], "path": str(bundle), "reason": "bundle has no regular files"})
                 continue
             if args.apply:
                 tmp = marker.with_name(f".{MARKER}.{os.getpid()}.tmp")
@@ -304,10 +316,16 @@ def run(args: argparse.Namespace) -> dict:
                 os.replace(tmp, marker)
                 tracked.append(marker)
             report["marked"].append({"task": task["id"], "path": str(bundle), "files": len(payload["files"])})
-        state["last_task_id"] = max(int(state.get("last_task_id") or 0), int(task["id"]))
         state["updated_at"] = int(time.time())
-        if args.apply:
-            write_json(checkpoint, state)
+    if retry_from is not None:
+        # Do not skip a task that may become unambiguous on the next pass.
+        # Tasks after it were still examined, and their existing markers make
+        # the re-scan idempotent.
+        report["retry_from"] = retry_from
+    else:
+        state["last_task_id"] = max(last, newest_seen)
+    if args.apply:
+        write_json(checkpoint, state)
     if args.apply:
         kept: list[str] = []
         for marker in dict.fromkeys(tracked):
@@ -330,11 +348,19 @@ def main() -> int:
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--prune", default="", help="prune one empty bundle directory after its marker")
     args = parser.parse_args()
-    if not args.apply:
-        print(json.dumps({"dry_run": True, **run(args)}, ensure_ascii=False, indent=2))
+    lock_path = Path(args.checkpoint).with_name(Path(args.checkpoint).name + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+") as lock:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(json.dumps({"skipped": "another marker scan is running"}, ensure_ascii=False))
+            return 0
+        if not args.apply:
+            print(json.dumps({"dry_run": True, **run(args)}, ensure_ascii=False, indent=2))
+            return 0
+        print(json.dumps(run(args), ensure_ascii=False, indent=2))
         return 0
-    print(json.dumps(run(args), ensure_ascii=False, indent=2))
-    return 0
 
 
 if __name__ == "__main__":
