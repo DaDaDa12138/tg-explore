@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
 import struct
 from types import SimpleNamespace
@@ -438,6 +439,11 @@ def test_watch_tick_cleans_recreated_source_after_prior_delete(
     source.write_text("hello")
     os.utime(source, ns=(mtime_ns, mtime_ns))
     assert source.stat().st_size == size
+    # Cleanup now requires a producer completion claim, not just matching bytes.
+    claim = source.stat()
+    (inbox / "note.md.tgcopy-done").write_text(
+        json.dumps({"size": claim.st_size, "mtime_ns": claim.st_mtime_ns})
+    )
 
     # First tick re-arms cleanup; the second tick deletes the re-created copy.
     client.portal.call(worker._watch_tick)
