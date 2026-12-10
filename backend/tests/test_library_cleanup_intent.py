@@ -65,7 +65,9 @@ def _seed(client, root: Path) -> int:
     return client.portal.call(run)
 
 
-def _add_file(client, library_id: int, rel: str, payload: bytes, message_id: int) -> int:
+def _add_file(
+    client, library_id: int, rel: str, payload: bytes, message_id: int, channel_id: int = 920001
+) -> int:
     async def run():
         async with client.app.state.db.write() as session:
             row = LibraryFile(
@@ -89,6 +91,7 @@ def _add_file(client, library_id: int, rel: str, payload: bytes, message_id: int
                     offset=0,
                     length=len(payload),
                     message_id=message_id,
+                    channel_id=channel_id,
                     status="verified",
                 )
             )
@@ -317,3 +320,65 @@ def test_recovery_keeps_the_intent_when_telegram_still_fails(env):
     cleanup = _cleanups(client)[0]
     assert cleanup[1] == "failed" and cleanup[2] == 1
     assert cleanup[3] == [805]
+
+
+def _seed_second_library(client, root: Path, channel_id: int = 920002) -> int:
+    async def run():
+        async with client.app.state.db.write() as session:
+            account = Account(phone="+15550921", status="online")
+            session.add(account)
+            await session.flush()
+            destination = Destination(
+                account_id=account.id,
+                channel_id=channel_id,
+                access_hash=2,
+                title="Other channel",
+                can_post=True,
+                dismissed=False,
+            )
+            session.add(destination)
+            await session.flush()
+            library = Library(
+                name="Other library",
+                account_id=account.id,
+                destination_id=destination.id,
+                channel_id=channel_id,
+                channel_access_hash=2,
+                channel_title="Other channel",
+                verify_mode="sample",
+                root=str(root / "other"),
+                writable=True,
+            )
+            session.add(library)
+            await session.flush()
+            return int(library.id)
+
+    return client.portal.call(run)
+
+
+def test_same_message_id_in_another_channel_is_not_a_shared_reference(env):
+    client, root, library_id, auth, fake = env
+    (root / "a.bin").write_bytes(b"AB")
+    _add_file(client, library_id, "a.bin", b"AB", 803, channel_id=920001)
+    other = _seed_second_library(client, root)
+    _add_file(client, other, "b.bin", b"AB", 803, channel_id=920002)
+
+    deleted = client.delete(f"/dav/{library_id}/a.bin", auth=auth)
+
+    assert deleted.status_code == 204, deleted.text
+    assert fake.deleted == [803], "the numeric id belongs to this channel only"
+    assert _rows(client, library_id, "a.bin") == []
+    assert _rows(client, other, "b.bin") == [2]
+
+
+def test_a_part_without_a_peer_is_never_deleted(env):
+    client, root, library_id, auth, fake = env
+    (root / "unknown.bin").write_bytes(b"AB")
+    file_id = _add_file(client, library_id, "unknown.bin", b"AB", 804, channel_id=0)
+
+    response = client.delete(f"/dav/{library_id}/unknown.bin", auth=auth)
+
+    assert response.status_code == 409, response.text
+    assert fake.deleted == []
+    assert _rows(client, library_id, "unknown.bin") == [file_id]
+    assert _part_ids(client, file_id) == [804]

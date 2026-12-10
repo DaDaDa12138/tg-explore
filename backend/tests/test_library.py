@@ -532,6 +532,9 @@ def test_library_watch_tick_queues_pending_rows_after_active_job_finishes(
 
 
 def _watch_worker(client, tmp_path, *, source_path, completion_mode="atomic", **overrides):
+    # Tests that are not about completion use atomic so they do not need a
+    # claim file. The production/API default (marker) is asserted separately in
+    # the watch-source API test.
     library_id = _seed(client)
     _set_library_root(client, library_id, tmp_path)
 

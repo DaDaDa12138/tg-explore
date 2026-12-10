@@ -764,6 +764,10 @@ class LibraryPart(Base, TimestampMixin):
     offset: Mapped[int] = mapped_column(BigInteger, nullable=False)
     length: Mapped[int] = mapped_column(BigInteger, nullable=False)
     message_id: Mapped[int | None] = mapped_column(Integer)
+    # Telegram message ids are only unique inside one peer. Keep the channel
+    # with every part so a later library rename/move can never make cleanup
+    # delete the same numeric id from a different channel.
+    channel_id: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False, server_default=text("0"))
     status: Mapped[str] = mapped_column(String(16), default=LIB_PART_PENDING, nullable=False, server_default=text("'pending'"))
     sha256_local: Mapped[str] = mapped_column(String(64), default="", nullable=False, server_default=text("''"))
     sha256_remote: Mapped[str] = mapped_column(String(64), default="", nullable=False, server_default=text("''"))

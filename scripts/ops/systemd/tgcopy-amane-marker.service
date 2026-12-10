@@ -1,0 +1,11 @@
+[Unit]
+Description=Write tg-copy bundle claims for completed Amane organize tasks
+Documentation=file:/opt/projects/tg-copy/scripts/ops/README.md
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/tg-copy/scripts/amane_bundle_marker.py --apply
+Nice=15
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+PrivateTmp=yes

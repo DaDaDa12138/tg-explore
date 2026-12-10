@@ -158,7 +158,8 @@ rclone 挂载留给 Jellyfin 时保持 `--read-only` 即可，两者互不影响
 - `MOVE`：只允许同库内改名/移动；更新 `rel_path` 和宿主文件，不重写已发 Telegram 消息的 caption。
 - 删除和移动都是不可逆的；`COPY` 不实现。
 - 覆盖已有索引文件（PUT 到已存在路径、MOVE 到已存在目标）默认返回 409，并**不删除旧 Telegram 版本**。需要替换时先 `DELETE`（或换路径上传）；这是第三轮 AUD-018 的 fail-closed 策略，旧版本在新版本校验、索引切换完成前不会消失。
-- 同一 `message_id` 若被两行索引引用（历史迁移/手工修复），删除一行时不会删除该消息；引用保护在 `_purge_file` 内完成。
+- Telegram `message_id` 只在单个 peer 内唯一。`library_parts.channel_id` 与消息 id 一起构成身份；同一数字 id 出现在另一个频道不会被当成共享引用。旧行在迁移 0010 中按所属库频道回填，仍为 0 的行视为未知 peer，删除时返回 409 并保留索引，绝不猜默认频道。
+- 同一 `(channel_id, message_id)` 若被两行索引引用（历史迁移/手工修复），删除一行时不会删除该消息；引用保护在 `_purge_file` 内完成。
 
 ### 5.2 自动上传源
 
@@ -170,10 +171,11 @@ rclone 挂载留给 Jellyfin 时保持 `--read-only` 即可，两者互不影响
 - worker 每 `LIBRARY_WATCH_INTERVAL` 秒扫描；文件 size/mtime 连续稳定达到该源的
   `settle_seconds` 才入队，避免读取下载中的文件。
 - 每个源有 `completion_mode`，决定「什么时候算生产者已经写完」：
-  - `atomic`：生产者对**被索引的那一类文件**用原子 rename 落盘。Amane 的视频是 `move_mode=MOVE`，源与目标同在 `/mnt` 的 ext4 上；Jellyfin 收藏同步的视频和侧车都走 `.part` + `fsync` + `os.replace`。这类源不要求 `.tgcopy-done`。Amane 的图片、NFO、字幕是 `unlink` 后 `copyfile` 直写最终名，**不能**按 `atomic` 索引，必须用 `include_mode=video` 排除侧车。
-  - `marker`：要求文件旁 `<name>.tgcopy-done`（或目录内 `.tgcopy-done`）存在，且 JSON 里的 `size` / `mtime_ns` 与扫描结果一致。qB 交接在 `os.replace` 成功后写该声明；手工投递目录也应使用它。
+  - `atomic`：生产者对**被索引的那一类文件**用原子 rename 落盘。Jellyfin 收藏同步的视频和侧车都走 `.part` + `fsync` + `os.replace`，所以它的 `atomic/all` 是安全的。Amane 的视频是 `move_mode=MOVE`，但图片、NFO、字幕是 `unlink` 后 `copyfile` 直写最终名，**不能**按 `atomic` 索引侧车；Amane 的 finish/Unraid 输出改用 `marker/all`，由任务完成事件写 bundle 声明。
+  - `marker`：要求文件旁 `<name>.tgcopy-done`（或目录内 `.tgcopy-done`）存在，且 JSON 里的 `size` / `mtime_ns` 与扫描结果一致。qB 交接在 `os.replace` 成功后写单文件声明；Amane 的 `scripts/ops/amane_bundle_marker.py` 在 ORGANIZE 任务 DONE 后写目录级 bundle 声明，成员逐项绑定 size/mtime_ns。
   - `settle`：只按 `settle_seconds` 稳定等待，**仍必须**有匹配的 `.tgcopy-done` 完成声明；`LIBRARY_SOURCE_DELETE_REQUIRES_COMPLETION` 不再能关掉这条闸门，保留该配置只为兼容旧部署。
   `atomic` 依赖生产者的落盘语义，不是运行期证明；新增生产者前必须确认**它索引的每个文件类型**都原子落盘，而不是 `copyfile` 直写。只对视频安全的生产者用 `include_mode=video`，侧车文件留在源目录，不进入远端索引。
+  Amane 的 `atomic/video` 是第七轮的临时隔离，不是长期形态；恢复侧车前必须同时具备任务 DONE 事件、bundle 声明和逐文件 size/mtime 绑定。bundle 声明格式为 `{"format":"tgcopy-bundle/1","producer":"amane","task_id":...,"files":[{"path","size","mtime_ns"}]}`，由 `tgcopy-amane-marker.timer` 每分钟补写，已有声明默认不覆盖。
 - 跳过隐藏文件/目录、`_tgcopy`、`.qBittorrent`、符号链接、0 字节文件，以及
   `.part`、`.!qB`、`.tmp`、`.crdownload`、`.aria2`、`.downloading`、`.partial`、`.!ut` 等临时文件。
 - 目标逻辑路径是 `target_prefix / 相对源路径`；`target_prefix` 的目录链会写入 `library_dirs`，

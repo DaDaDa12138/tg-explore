@@ -41,6 +41,7 @@ class ImportPart:
     offset: int
     length: int
     message_id: int
+    channel_id: int = 0
 
 
 @dataclass(frozen=True)
@@ -160,6 +161,7 @@ def parse_manifest(
                         offset=int(part.get("offset") or 0),
                         length=int(part.get("length") or 0),
                         message_id=int(part.get("message_id") or 0),
+                        channel_id=int(part.get("channel_id") or 0),
                     )
                 )
             file = ImportFile(
@@ -312,6 +314,7 @@ async def replace_file_index(
     job_id: int | None,
     file: ImportFile,
     error: str = "",
+    channel_id: int = 0,
 ) -> str:
     """Insert/update one file and its parts. Returns done/skipped/failed."""
     await ensure_dirs(session, library_id, file.rel_path)
@@ -365,6 +368,7 @@ async def replace_file_index(
             "offset": part.offset,
             "length": part.length,
             "message_id": part.message_id,
+            "channel_id": int(part.channel_id or channel_id),
             "status": LIB_PART_SENT,
         }
         for part in file.parts
@@ -381,6 +385,7 @@ async def replace_file_index(
                 offset=part.offset,
                 length=part.length,
                 message_id=part.message_id,
+                channel_id=int(part.channel_id or channel_id),
                 status=LIB_PART_SENT,
             )
         )

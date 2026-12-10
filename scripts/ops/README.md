@@ -546,3 +546,39 @@ scripts/ops/rss_media_refetch_plan.py \
 ```
 
 只读 SQLite，不联网；按 `src_channel_id/src_msg_id` 分组，输出消息级计划、批次、预计耗时和断点。`--apply` 在本轮返回 3：真实回抓需要单独授权和限速 worker。
+
+## Amane bundle 完成声明（第八轮）
+
+Amane 的 ORGANIZE 任务在视频 move、NFO/图片/字幕直写都结束后才变成 DONE。`amane_bundle_marker.py`
+把该任务的时间窗映射到实际变化的 bundle 目录，写一个目录级 `.tgcopy-done`：
+
+```bash
+sudo /usr/bin/python3 /opt/tg-copy/scripts/amane_bundle_marker.py            # dry-run
+sudo /usr/bin/python3 /opt/tg-copy/scripts/amane_bundle_marker.py --apply    # 写声明
+```
+
+声明格式 `tgcopy-bundle/1`，`files[]` 逐项记录 `path`/`size`/`mtime_ns`；已有声明默认不覆盖，需要重写才加
+`--force`。状态文件默认 `/opt/tg-copy/data/amane-marker.state.json`，只前进不后退。
+
+常驻方式（oneshot + timer，不是 daemon）：
+
+```bash
+sudo install -m 0644 scripts/ops/systemd/tgcopy-amane-marker.service /etc/systemd/system/
+sudo install -m 0644 scripts/ops/systemd/tgcopy-amane-marker.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now tgcopy-amane-marker.timer
+```
+
+Amane finish（源 3）和 Unraid 输出（源 5）用 `completion_mode=marker`、`include_mode=all`；fail（源 4）
+保持 `marker/video` 隔离，不自动上传半成品。Jellyfin 收藏仍可 `atomic/all`，因为它对本机和侧车都用
+`.part` + `fsync` + `os.replace`。
+
+## 容器替换前的版本化日志
+
+```bash
+sudo /usr/bin/python3 /opt/tg-copy/scripts/capture_container_logs.py \
+  --container tg-copy --version 0.1.0-rc.5 --out /opt/tg-copy/data/logs
+```
+
+只抓一次 `docker logs`，脱敏 token/IP/手机号，单个文件上限 20 MiB，同时写 JSON 摘要（行数、字节数、
+是否截断、UTC 时间）。不是日志守护进程；容器重建前执行，避免历史随 json-file 日志消失。

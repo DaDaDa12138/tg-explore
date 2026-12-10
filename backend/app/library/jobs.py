@@ -244,6 +244,7 @@ class LibraryWorker:
                                 select(LibraryPart.message_id).where(
                                     LibraryPart.message_id.in_(messages),
                                     LibraryPart.file_id != cleanup.file_id,
+                                    LibraryPart.channel_id == int(cleanup.channel_id or 0),
                                 )
                             )
                         ).scalars()
@@ -407,6 +408,26 @@ class LibraryWorker:
             return True
         if not isinstance(claim, dict):
             return True
+        # A bundle claim describes every member relative to the directory that
+        # holds the marker. This is what lets one Amane task completion cover a
+        # video plus its poster/NFO/subtitles without guessing from mtimes.
+        members = claim.get("files")
+        if isinstance(members, list):
+            try:
+                rel = path.relative_to(marker.parent).as_posix()
+            except ValueError:
+                return False
+            for member in members:
+                if not isinstance(member, dict):
+                    continue
+                if str(member.get("path") or member.get("name") or "") != rel:
+                    continue
+                if int(member.get("size", -1)) != size:
+                    return False
+                if int(member.get("mtime_ns", -1)) != mtime_ns:
+                    return False
+                return True
+            return False
         if "size" in claim and int(claim["size"]) != size:
             return False
         if "mtime_ns" in claim and int(claim["mtime_ns"]) != mtime_ns:
@@ -1241,7 +1262,7 @@ class LibraryWorker:
                 if part.message_id and part.status in {LIB_PART_SENT, LIB_PART_VERIFIED}:
                     continue
                 if part.status == LIB_PART_UPLOADING and not part.message_id:
-                    if await self._claim_part(runtime, peer, part, token, count):
+                    if await self._claim_part(runtime, peer, part, token, count, int(library.channel_id or 0)):
                         continue
                 offset = idx * part_bytes
                 length = min(part_bytes, stat.st_size - offset)
@@ -1299,7 +1320,7 @@ class LibraryWorker:
                         log.info("library part retry (%s)", exc)
                 if message is None:
                     raise RuntimeError(f"part {idx} was not stored")
-                await self._save_part(part.id, int(message.id), LIB_PART_SENT)
+                await self._save_part(part.id, int(message.id), LIB_PART_SENT, int(library.channel_id or 0))
                 await self._sync_parts(file_id)
                 sent_messages[int(message.id)] = message
             await self._traffic(library.id, up=int(stat.st_size))
@@ -1423,11 +1444,14 @@ class LibraryWorker:
                 )
             ).scalars().first()
 
-    async def _save_part(self, part_id: int, message_id: int, status: str) -> None:
+    async def _save_part(
+        self, part_id: int, message_id: int, status: str, channel_id: int = 0
+    ) -> None:
         async with self.db.write() as session:
             part = await session.get(LibraryPart, part_id)
             if part is not None:
                 part.message_id = int(message_id)
+                part.channel_id = int(channel_id or part.channel_id or 0)
                 part.status = status
                 part.error = ""
 
@@ -1450,6 +1474,7 @@ class LibraryWorker:
                     "offset": int(part.offset),
                     "length": int(part.length),
                     "message_id": int(part.message_id),
+                    "channel_id": int(part.channel_id or 0),
                     "status": part.status,
                 }
                 for part in stored
@@ -1457,7 +1482,9 @@ class LibraryWorker:
             file_row.message_ids = [int(part.message_id) for part in stored]
             file_row.part_count = len(parts)
 
-    async def _claim_part(self, runtime, peer, part: LibraryPart, token: str, count: int) -> bool:
+    async def _claim_part(
+        self, runtime, peer, part: LibraryPart, token: str, count: int, channel_id: int
+    ) -> bool:
         """Adopt a part whose send succeeded before the process died."""
         search = f"#tgcopy k={token[:16]} p={part.idx + 1}/{count}"
         try:
@@ -1466,7 +1493,7 @@ class LibraryWorker:
             return False
         for message in messages or []:
             if getattr(message, "document", None) is not None:
-                await self._save_part(part.id, int(message.id), LIB_PART_SENT)
+                await self._save_part(part.id, int(message.id), LIB_PART_SENT, channel_id)
                 await self._sync_parts(part.file_id)
                 log.info("library adopted part %s/%s as message %s", part.idx + 1, count, message.id)
                 return True
@@ -1531,6 +1558,7 @@ class LibraryWorker:
                 "offset": int(part.offset),
                 "length": int(part.length),
                 "message_id": int(part.message_id or 0),
+                "channel_id": int(part.channel_id or 0),
                 "status": part.status,
             }
             for part in parts
@@ -1670,6 +1698,7 @@ class LibraryWorker:
                     job_id=job.id,
                     file=file,
                     error=error,
+                    channel_id=int(library.channel_id or 0),
                 )
             await self._bump(
                 job.id,
@@ -1862,6 +1891,7 @@ class LibraryWorker:
                     "offset": int(part.offset),
                     "length": int(part.length),
                     "message_id": part.message_id,
+                    "channel_id": int(part.channel_id or 0),
                     "status": part.status,
                 }
             )
