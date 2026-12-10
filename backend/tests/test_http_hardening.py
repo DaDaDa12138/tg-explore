@@ -137,3 +137,11 @@ def test_error_responses_keep_the_security_headers(client):
         assert response.headers["x-content-type-options"] == "nosniff"
         assert response.headers["x-frame-options"] == "DENY"
         assert response.headers.get_list("x-frame-options") == ["DENY"]
+
+
+def test_health_reports_the_package_version(client):
+    from app import __version__
+
+    response = client.get("/healthz")
+    assert response.status_code == 200
+    assert response.json()["version"] == __version__
