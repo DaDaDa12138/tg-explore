@@ -229,6 +229,10 @@ class Settings(BaseSettings):
     # Minimum seconds between two `send_file` calls on one account. The delivery
     # pipeline has its own pacer; this one keeps a large import from starving it.
     library_send_interval: float = 3.0
+    # A send that never returns leaves the job "running" with no manifest and no
+    # way to tell whether Telegram accepted it. The random_id makes a retry safe,
+    # so the deadline can be finite.
+    library_manifest_send_timeout: float = 120.0
     # A runaway `os.walk` on a bind-mounted NAS must not create a million rows.
     library_max_scan_files: int = 20000
     # Import an existing channel back into a fresh database. Limits protect the

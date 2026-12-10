@@ -174,3 +174,25 @@ async def test_manifest_retry_reuses_the_same_random_id(client):
     assert int((job.options_json or {})["manifest_random_id"]) == first
     assert seen == [first, first], "a retry must not mint a second Telegram message"
     assert job.manifest_message_id == 556
+
+
+async def test_a_timed_out_manifest_is_unknown_not_failed(client):
+    library_id, job_id, account_id = _seed(client)
+    client.app.state.settings.library_manifest_send_timeout = 0.01
+
+    class Sender:
+        async def send_library_document(self, *args, **kwargs):
+            import asyncio
+
+            await asyncio.sleep(1)
+            return SimpleNamespace(id=557)
+
+    runtime = SimpleNamespace(account_id=account_id, sender=Sender())
+    worker = _worker(client, {account_id: runtime})
+    from pathlib import Path
+
+    assert await worker._write_manifest(job_id, library_id, Path("/tmp")) is False
+    job = await _job(client, job_id)
+    assert job.manifest_state == "unknown"
+    assert "timed out" in job.error
+    assert job.manifest_message_id is None

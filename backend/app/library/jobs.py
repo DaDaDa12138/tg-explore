@@ -1836,7 +1836,8 @@ class LibraryWorker:
             await self._set_job(job_id, options_json=options)
         try:
             peer = await self._peer(runtime, library)
-            message = await runtime.sender.send_library_document(
+            timeout = float(getattr(self.settings, "library_manifest_send_timeout", 120.0) or 0)
+            send = runtime.sender.send_library_document(
                 peer,
                 str(path),
                 name=path.name,
@@ -1844,12 +1845,23 @@ class LibraryWorker:
                 mime="application/json",
                 random_id=random_id,
             )
+            message = await (asyncio.wait_for(send, timeout) if timeout > 0 else send)
             await self._set_job(
                 job_id,
                 manifest_message_id=int(message.id),
                 manifest_state="sent",
                 error="",
             )
+        except TimeoutError:
+            # The request may have reached Telegram. random_id makes the retry
+            # idempotent, so this is "unknown", not "failed".
+            log.error("manifest %s send timed out; retry will reuse random_id", path)
+            await self._set_job(
+                job_id,
+                manifest_state="unknown",
+                error="manifest send timed out; retry will reuse the same random_id",
+            )
+            return False
         except Exception as exc:
             log.error("manifest %s was written but not sent: %s", path, exc)
             await self._set_job(
