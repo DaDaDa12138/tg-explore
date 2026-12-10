@@ -37,6 +37,12 @@ tg-copy 自动上传
 
 ### 2026-12-10
 
+- **v0.1.6 安全边界与备份门禁**：为纯 ASGI `BoundaryMiddleware` 补齐 CSRF 先于路由副作用、
+  Cookie 属性、WebDAV Basic/Bearer、401/404/405 安全头和真实 206 图片断连测试；生产应用更新
+  必须走 `deploy_app.py`，先做 SQLite online backup 并校验 `integrity`/revision，备份失败即阻止
+  `docker compose up`；资源门禁在解析前拒绝 symlink scratch，pytest 使用项目内 `.tmp` 并由
+  `flock` 串行化；RSS 重抓计划接受 `data/rss` 父目录并报告可用空间。健康检查与 Telethon
+  客户端版本号统一为包版本，不再固定上报 `0.1.0`。
 - **v0.1.5 流式边界修复**：移除四个 `BaseHTTPMiddleware`，改为纯 ASGI
   `BoundaryMiddleware`，WebDAV 的 206 响应不再被中间件重新发送；客户端提前断开不会在
   中间件任务中产生 `Content-Length` 异常。pre-push 改为资源门禁 + secret scan，pytest
