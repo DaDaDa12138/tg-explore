@@ -549,3 +549,28 @@ async def test_flood_wait_long_deadline_is_persisted_not_truncated(
     async with client.app.state.db.read() as session:
         job = await session.get(LibraryJob, job_id)
     assert (job.next_run_at - __import__("app.utils", fromlist=["now"]).now()).total_seconds() > 850
+
+
+def test_a_bundle_claim_matches_each_member(client, tmp_path):
+    worker = _worker(client)
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    video = bundle / "movie.mkv"
+    poster = bundle / "poster.jpg"
+    video.write_bytes(b"video")
+    poster.write_bytes(b"poster")
+    files = []
+    for path in (video, poster):
+        stat = path.stat()
+        files.append(
+            {"path": path.name, "size": int(stat.st_size), "mtime_ns": int(stat.st_mtime_ns)}
+        )
+    (bundle / ".tgcopy-done").write_text(json.dumps({"producer": "amane", "files": files}))
+
+    for path in (video, poster):
+        stat = path.stat()
+        assert worker._completion_claim(bundle, path, stat.st_size, stat.st_mtime_ns)
+    # A file that is not in the claim (or changed after it) is not proven.
+    assert not worker._completion_claim(bundle, bundle / "other.nfo", 1, 1)
+    stat = poster.stat()
+    assert not worker._completion_claim(bundle, poster, stat.st_size, stat.st_mtime_ns + 1)

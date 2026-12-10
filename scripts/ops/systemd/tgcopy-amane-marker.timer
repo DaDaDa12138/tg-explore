@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the Amane bundle marker every minute
+
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=60s
+AccuracySec=5s
+Unit=tgcopy-amane-marker.service
+
+[Install]
+WantedBy=timers.target

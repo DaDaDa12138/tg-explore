@@ -422,18 +422,33 @@ class WebDAVApp:
                 ).scalars().all()
             )
             messages = sorted({int(part.message_id) for part in parts if part.message_id})
+            # AUD-022: a Telegram message id is only unique inside one peer.
+            # A part with no peer, or with a peer that differs from the library
+            # channel, has no safe deletion target; refuse instead of guessing.
+            channels = {int(part.channel_id or 0) for part in parts if part.message_id}
+            if channels - {int(library.channel_id or 0)}:
+                raise WriteError(
+                    409,
+                    "file index has an unknown Telegram peer; refusing to delete",
+                )
             shared: set[int] = set()
             if messages:
                 # A message may be reachable from two index rows after a failed
                 # migration or a manual fix. Deleting it for one row would turn
                 # the other row into a dangling pointer, so shared ids stay.
+                # Restrict the check to the same channel: the same numeric id in
+                # another channel is a different message, not a shared reference.
                 shared = set(
                     (
                         await session.execute(
                             select(LibraryPart.message_id)
+                            .join(LibraryFile, LibraryPart.file_id == LibraryFile.id)
+                            .join(Library, LibraryFile.library_id == Library.id)
                             .where(
                                 LibraryPart.message_id.in_(messages),
                                 LibraryPart.file_id != row.id,
+                                LibraryPart.channel_id == int(library.channel_id or 0),
+                                Library.channel_id == int(library.channel_id or 0),
                             )
                             .distinct()
                         )

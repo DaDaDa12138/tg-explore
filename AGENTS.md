@@ -32,5 +32,6 @@
 
 - 不把本地 CI 通过当作生产验证；不以降低验收标准换取 FIXED/RELEASED 状态。
 - 生产变更前备份数据库与配置，记录旧镜像 ID；迁移先在副本演练升级与降级。
+- Amane 侧车不能用 `atomic` 推断完成；finish/Unraid 输出必须由 ORGANIZE DONE 事件写 bundle 声明后，才允许 `marker/all` 摄入。
 - 部署后必须用真实日志和真实读写验证；无业务样本时标记 `DEPLOYED_SMOKE_PASS`，不宣称业务已验证。
 - 私有报告、快照、生产日志、数据库和环境文件不进入公开仓库或 Release 资产。
