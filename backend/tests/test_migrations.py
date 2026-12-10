@@ -48,7 +48,13 @@ def _snapshot(path) -> dict[str, dict]:
                     (name, row[2], row[3], tuple(tuple(r) for r in con.execute(f'PRAGMA index_info("{name}")')))
                 )
             snapshot[table] = {
-                "columns": [tuple(row) for row in con.execute(f'PRAGMA table_info("{table}")')],
+                # Order is not part of the contract: a later ALTER appends columns
+                # while create_all follows declaration order. Names, types, defaults
+                # and nullability are what must agree.
+                "columns": sorted(
+                    (row[1],) + tuple(row[2:])
+                    for row in con.execute(f'PRAGMA table_info("{table}")')
+                ),
                 # Sort on the constraint itself: the leading id reflects declaration
                 # order, which differs between create_all and a migration.
                 "foreign_keys": sorted(
@@ -65,7 +71,7 @@ async def test_a_fresh_database_is_created_by_the_initial_revision(tmp_path):
     database = Database(f"sqlite+aiosqlite:///{tmp_path}/fresh.db")
     try:
         await database.migrate()
-        assert await _revision(database) == "0005"
+        assert await _revision(database) == "0007"
         assert set(Base.metadata.tables) <= await _tables(database)
     finally:
         await database.close()
@@ -85,7 +91,7 @@ async def test_a_pre_alembic_database_keeps_its_rows_and_is_stamped(tmp_path):
 
         await database.migrate()
 
-        assert await _revision(database) == "0005"
+        assert await _revision(database) == "0007"
         async with database.read() as session:
             user = (await session.scalars(select(AdminUser))).one()
         assert user.username == "admin"
@@ -104,7 +110,7 @@ async def test_restarting_does_not_replay_the_initial_revision(tmp_path):
         await database.migrate()
         async with database.read() as session:
             assert len((await session.scalars(select(Account))).all()) == 1
-        assert await _revision(database) == "0005"
+        assert await _revision(database) == "0007"
     finally:
         await database.close()
 
@@ -117,7 +123,7 @@ async def test_the_initial_revision_can_be_rolled_back(tmp_path):
         assert set(Base.metadata.tables).isdisjoint(await _tables(database))
         await database.migrate()
         assert set(Base.metadata.tables) <= await _tables(database)
-        assert await _revision(database) == "0005"
+        assert await _revision(database) == "0007"
     finally:
         await database.close()
 

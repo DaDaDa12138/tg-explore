@@ -686,6 +686,14 @@ class LibraryJob(Base, TimestampMixin):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime)
     next_run_at: Mapped[datetime | None] = mapped_column(DateTime)
     manifest_message_id: Mapped[int | None] = mapped_column(Integer)
+    # none -> pending -> sent / failed. A job is not "done" while an upload job's
+    # manifest has not reached Telegram: the channel parts alone are not an index.
+    manifest_state: Mapped[str] = mapped_column(
+        String(16), default="none", nullable=False, server_default=text("'none'")
+    )
+    manifest_attempts: Mapped[int] = mapped_column(
+        Integer, default=0, nullable=False, server_default=text("0")
+    )
 
 
 class LibraryFile(Base, TimestampMixin):
@@ -755,6 +763,31 @@ class LibraryPart(Base, TimestampMixin):
     error: Mapped[str] = mapped_column(Text, default="", nullable=False, server_default=text("''"))
 
     __table_args__ = (UniqueConstraint("file_id", "idx", name="uq_library_parts_idx"),)
+
+
+class LibraryCleanup(Base, TimestampMixin):
+    """A durable intent to delete Telegram messages.
+
+    The row is committed before the remote delete and closed only after the
+    index rows are gone. A crash in between leaves a pending row that the
+    worker retries, so SQLite never points at messages nobody deleted and
+    Telegram never loses messages the index still needs.
+    """
+
+    __tablename__ = "library_cleanups"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    library_id: Mapped[int] = mapped_column(
+        ForeignKey("libraries.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    file_id: Mapped[int | None] = mapped_column(Integer, index=True)
+    account_id: Mapped[int | None] = mapped_column(Integer, index=True)
+    channel_id: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False, server_default=text("0"))
+    channel_access_hash: Mapped[int | None] = mapped_column(BigInteger)
+    message_ids: Mapped[list | None] = mapped_column(JSON(none_as_null=True))
+    state: Mapped[str] = mapped_column(String(16), default="pending", nullable=False, server_default=text("'pending'"))
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False, server_default=text("0"))
+    last_error: Mapped[str] = mapped_column(Text, default="", nullable=False, server_default=text("''"))
 
 
 class LibraryDir(Base, TimestampMixin):

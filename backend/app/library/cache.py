@@ -70,14 +70,21 @@ class ChunkCache:
         part_idx: int,
         chunk_idx: int,
         loader,
+        expected: int | None = None,
     ) -> bytes:
         path = self.path_for(library_id, sha256, part_idx, chunk_idx)
         if path.exists():
             try:
                 data = await asyncio.to_thread(path.read_bytes)
-                await asyncio.to_thread(os.utime, path, None)
-                self.hits += 1
-                return data
+                # A chunk left by an older version, a crashed write or a
+                # changed chunk size is not a hit: serving it short would end
+                # the HTTP body before its declared Content-Length.
+                if expected is not None and len(data) != expected:
+                    await asyncio.to_thread(path.unlink)
+                else:
+                    await asyncio.to_thread(os.utime, path, None)
+                    self.hits += 1
+                    return data
             except OSError:
                 pass
         if self._disk_is_low():

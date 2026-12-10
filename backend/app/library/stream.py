@@ -25,7 +25,7 @@ READ_SLICE = 512 * 1024
 
 def parts_of(file_row: LibraryFile) -> list[dict]:
     rows = file_row.parts_json or []
-    return sorted(
+    parts = sorted(
         (
             {
                 "idx": int(row.get("idx", 0)),
@@ -38,6 +38,59 @@ def parts_of(file_row: LibraryFile) -> list[dict]:
         ),
         key=lambda row: row["offset"],
     )
+    seen: set[int] = set()
+    for part in parts:
+        if part["idx"] in seen:
+            raise MissingPart(f"duplicate part index {part['idx']}")
+        seen.add(part["idx"])
+        if part["offset"] < 0 or part["length"] <= 0 or part["message_id"] <= 0:
+            raise MissingPart(f"invalid part {part['idx']}: {part}")
+    return parts
+
+
+def _segments(parts: list[dict], start: int, end: int) -> list[tuple[dict, int, int]]:
+    """Map [start, end) onto parts, refusing gaps and overlaps.
+
+    A short read must never be papered over by the next part's beginning: the
+    bytes a caller receives have to sit at the offset it asked for. Every gap,
+    overlap, duplicate index or missing message is an error, not a skip.
+    """
+    if start < 0 or end < start:
+        raise MissingPart(f"invalid range {start}+{end - start}")
+    if not parts:
+        raise MissingPart("file has no uploaded parts")
+    offsets = [part["offset"] for part in parts]
+    index = bisect_right(offsets, start) - 1
+    if index < 0:
+        raise MissingPart(f"range starts at {start}, before the first part at {offsets[0]}")
+    if index > 0:
+        previous = parts[index - 1]
+        if previous["offset"] + previous["length"] > parts[index]["offset"]:
+            raise MissingPart(
+                f"parts {previous['idx']} and {parts[index]['idx']} overlap at "
+                f"{parts[index]['offset']}"
+            )
+    cursor = start
+    out: list[tuple[dict, int, int]] = []
+    while cursor < end:
+        if index >= len(parts):
+            raise MissingPart(f"range {start}+{end - start} is not covered by parts")
+        part = parts[index]
+        part_end = part["offset"] + part["length"]
+        if out and part["offset"] != cursor:
+            raise MissingPart(
+                f"parts are not contiguous at {cursor}: part {part['idx']} starts at {part['offset']}"
+            )
+        if part["offset"] > cursor:
+            raise MissingPart(f"gap at {cursor} before part {part['idx']}")
+        if part_end <= cursor:
+            raise MissingPart(f"part {part['idx']} ends at {part_end}, before {cursor}")
+        local = cursor - part["offset"]
+        take = min(part["length"] - local, end - cursor)
+        out.append((part, local, take))
+        cursor += take
+        index += 1
+    return out
 
 
 async def load_parts(db, file_row: LibraryFile) -> list[dict]:
@@ -92,25 +145,12 @@ class LibraryStreamer:
         if runtime is None or runtime.client is None:
             raise MissingPart("account is not connected")
         parts = await load_parts(self.db, file_row)
-        if not parts:
-            raise MissingPart("file has no uploaded parts")
-        offsets = [part["offset"] for part in parts]
         end = start + length
-        index = max(0, bisect_right(offsets, start) - 1)
-        while index < len(parts) and start < end:
-            part = parts[index]
-            part_end = part["offset"] + part["length"]
-            if part_end <= start:
-                index += 1
-                continue
-            local_start = max(0, start - part["offset"])
-            local_end = min(part["length"], end - part["offset"])
-            async for chunk in self._iter_part(runtime, library, file_row, part, local_start, local_end):
+        for part, local_start, take in _segments(parts, start, end):
+            async for chunk in self._iter_part(
+                runtime, library, file_row, part, local_start, local_start + take
+            ):
                 yield chunk
-            start = part["offset"] + local_end
-            index += 1
-        if start < end:
-            raise MissingPart(f"range {start}+{end - start} is not covered by parts")
 
     async def _iter_part(
         self,
@@ -137,6 +177,7 @@ class LibraryStreamer:
                 loader=lambda chunk_start=chunk_start, block_len=block_len: self._load_block(
                     runtime, library, part["message_id"], chunk_start, block_len
                 ),
+                expected=block_len,
             )
             take_from = max(0, pos - chunk_start)
             take_to = min(len(block), local_end - chunk_start)
@@ -178,19 +219,8 @@ class LibraryStreamer:
         if runtime is None or runtime.client is None:
             raise MissingPart("account is not connected")
         parts = await load_parts(self.db, file_row)
-        offsets = [part["offset"] for part in parts]
-        index = max(0, bisect_right(offsets, offset) - 1)
         out = bytearray()
-        cursor = offset
-        remaining = length
-        while remaining > 0 and index < len(parts):
-            part = parts[index]
-            part_end = part["offset"] + part["length"]
-            if part_end <= cursor:
-                index += 1
-                continue
-            local = cursor - part["offset"]
-            want = min(remaining, part["length"] - local)
+        for part, local, want in _segments(parts, offset, offset + length):
             message = await self.messages.get(runtime, library, part["message_id"])
             sender = runtime.sender
             got = 0
@@ -198,14 +228,9 @@ class LibraryStreamer:
                 slice_len = min(self.read_slice, want - got)
                 data = await sender.read_range(message, local + got, slice_len)
                 if not data:
-                    raise MissingPart(f"short read at {cursor + got}")
+                    raise MissingPart(f"short read at {offset + len(out) + got}")
                 out.extend(data)
                 got += len(data)
-            cursor += want
-            remaining -= want
-            index += 1
-        if remaining:
-            raise MissingPart(f"range {offset}+{length} is not covered by parts")
         return bytes(out)
 
     async def hash_range(

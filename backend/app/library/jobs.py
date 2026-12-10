@@ -42,6 +42,7 @@ from app.db.models import (
     LIB_PART_VERIFIED,
     Account,
     Library,
+    LibraryCleanup,
     LibraryFile,
     LibraryJob,
     LibraryPart,
@@ -92,7 +93,15 @@ def source_matches(path: Path, size: int, mtime_ns: int) -> bool:
 
 
 class RetryLater(RuntimeError):
-    """The account or channel is not usable right now; put the job back."""
+    """The account or channel is not usable right now; put the job back.
+
+    `delay` is how long the queue must leave the job alone. A FloodWait carries the
+    server's own deadline: retrying earlier only extends it.
+    """
+
+    def __init__(self, message: str, *, delay: float = 60.0) -> None:
+        super().__init__(message)
+        self.delay = max(1.0, float(delay))
 
 
 class LibraryWorker:
@@ -143,11 +152,81 @@ class LibraryWorker:
         if result.rowcount:
             log.info("library: requeued %s interrupted job(s)", result.rowcount)
 
+    async def _recover_cleanups(self) -> None:
+        """Finish deletes that were committed but interrupted before the index closed.
+
+        The intent row is written before Telegram is touched; the index rows are
+        removed only after every message delete succeeded. A crash in between
+        therefore leaves a pending intent, never an index that points at deleted
+        messages or a file that vanished without a trace.
+        """
+        async with self.db.read() as session:
+            rows = list(
+                (
+                    await session.execute(
+                        select(LibraryCleanup)
+                        .where(
+                            LibraryCleanup.state.in_({"pending", "failed"}),
+                            LibraryCleanup.attempts < 5,
+                        )
+                        .order_by(LibraryCleanup.id)
+                        .limit(20)
+                    )
+                ).scalars().all()
+            )
+        finished = 0
+        for cleanup in rows:
+            runtime = library_runtime(self.runtimes, cleanup.account_id)
+            if runtime is None or runtime.client is None:
+                continue
+            peer = (
+                types.InputPeerChannel(int(cleanup.channel_id), int(cleanup.channel_access_hash))
+                if cleanup.channel_access_hash
+                else types.PeerChannel(int(cleanup.channel_id))
+            )
+            messages = [int(item) for item in (cleanup.message_ids or [])]
+            failed: list[int] = []
+            for start in range(0, len(messages), 100):
+                batch = messages[start : start + 100]
+                try:
+                    await runtime.client.delete_messages(peer, batch)
+                except Exception as exc:
+                    log.warning("library: cleanup %s retry failed: %s", cleanup.id, exc)
+                    failed.extend(batch)
+            if failed:
+                async with self.db.write() as session:
+                    row = await session.get(LibraryCleanup, cleanup.id)
+                    if row is not None:
+                        row.state = "failed"
+                        row.attempts = int(row.attempts or 0) + 1
+                        row.last_error = f"could not delete {len(failed)} Telegram part(s)"[:500]
+                continue
+            async with self.db.write() as session:
+                if cleanup.file_id is not None:
+                    await session.execute(
+                        delete(LibraryPart).where(LibraryPart.file_id == cleanup.file_id)
+                    )
+                    file_row = await session.get(LibraryFile, cleanup.file_id)
+                    if file_row is not None:
+                        await session.delete(file_row)
+                row = await session.get(LibraryCleanup, cleanup.id)
+                if row is not None:
+                    row.state = "done"
+                    row.last_error = ""
+                    row.message_ids = []
+            finished += 1
+        if finished:
+            log.info("library: closed %s interrupted delete intent(s)", finished)
+
     async def _run_forever(self) -> None:
         # Account runtimes connect in the lifespan just before this worker starts;
         # a short grace period avoids claiming a job before the first client is up.
         await asyncio.sleep(5)
         await self._recover_stale_jobs()
+        try:
+            await self._recover_cleanups()
+        except Exception:
+            log.exception("library: cleanup recovery failed")
         while self._running:
             try:
                 job_id = await self._claim()
@@ -165,7 +244,7 @@ class LibraryWorker:
             except asyncio.CancelledError:
                 raise
             except RetryLater as exc:
-                await self._retry(job_id, str(exc))
+                await self._retry(job_id, str(exc), delay=exc.delay)
             except Exception as exc:
                 log.exception("library job %s failed", job_id)
                 await self._fail_job(job_id, exc)
@@ -243,6 +322,37 @@ class LibraryWorker:
         log.warning("watch file %s quarantined as %s: %s", item.rel_path, target, reason)
         return reason
 
+    def _completion_ready(self, source_root: Path, item: scanner.ScanItem) -> bool:
+        """Return whether the producer's completion claim matches these bytes.
+
+        A file without a claim is not ready even when its size and mtime have
+        been stable for the whole settle window: stability is a guess, a claim
+        is a contract. An empty claim file counts as "finished"; a JSON claim
+        must carry the same size/mtime_ns the scanner saw.
+        """
+        marker = item.abs_path.with_name(Path(item.rel_path).name + ".tgcopy-done")
+        if not marker.is_file():
+            for parent in item.abs_path.parents:
+                candidate = parent / ".tgcopy-done"
+                if candidate.is_file():
+                    marker = candidate
+                    break
+                if parent == source_root:
+                    break
+        if not marker.is_file():
+            return False
+        try:
+            claim = json.loads(marker.read_text(errors="replace"))
+        except (OSError, ValueError):
+            return True
+        if not isinstance(claim, dict):
+            return True
+        if "size" in claim and int(claim["size"]) != item.size:
+            return False
+        if "mtime_ns" in claim and int(claim["mtime_ns"]) != item.mtime_ns:
+            return False
+        return True
+
     async def _set_source(self, source_id: int, **fields) -> None:
         async with self.db.write() as session:
             row = await session.get(LibraryWatchSource, source_id)
@@ -270,18 +380,23 @@ class LibraryWorker:
         for row in rows:
             await self._delete_watch_source(row, source)
 
-    async def _delete_watch_source(self, file_row: LibraryFile, source: LibraryWatchSource) -> None:
+    async def _delete_watch_source(self, file_row: LibraryFile, source: LibraryWatchSource) -> str:
+        """Delete one watch-source file and report what actually happened.
+
+        Returns "deleted", "already_missing", "changed", "integrity", "failed"
+        or "skipped". Only the first two mean the source is gone.
+        """
         if not source.delete_after_upload or not file_row.source_path:
-            return
+            return "skipped"
         try:
             source_root = Path(source.path).expanduser().resolve()
             path = Path(file_row.source_path).expanduser().resolve()
         except OSError as exc:
             await self._set_file(file_row.id, cleanup_error=str(exc))
-            return
+            return "failed"
         if not uploader.ensure_under_root(source_root, path):
             await self._set_file(file_row.id, cleanup_error="source path escapes watch root")
-            return
+            return "failed"
         expected_size = int(file_row.size or 0)
         expected_mtime = int(file_row.mtime_ns or 0)
         if not await asyncio.to_thread(source_matches, path, expected_size, expected_mtime):
@@ -289,15 +404,54 @@ class LibraryWorker:
                 file_row.id,
                 cleanup_error="source changed after upload; refusing to delete",
             )
-            return
+            return "changed"
+        # Last gate before unlinking: a file that passed the scan gate can still
+        # be truncated in place afterwards (a stalled cross-device copy resumes
+        # with O_TRUNC or the writer rewrites the tail). Re-check the container
+        # now, so the only copy that survives is the one Telegram already holds.
+        try:
+            stat = await asyncio.to_thread(path.stat)
+            reason = await asyncio.to_thread(
+                integrity.problem,
+                path,
+                ext=file_row.ext or "",
+                size=int(stat.st_size),
+                mode=str(getattr(self.settings, "library_watch_integrity", "off") or "off"),
+            )
+        except FileNotFoundError:
+            # source_matches() treats a missing path as a match, so a repeated
+            # cleanup lands here; report it as already gone, not as a failure.
+            return "already_missing"
+        except OSError as exc:
+            await self._set_file(file_row.id, cleanup_error=str(exc))
+            return "failed"
+        if reason:
+            log.warning(
+                "library source %s failed the pre-delete integrity check: %s",
+                path,
+                reason,
+            )
+            await self._set_file(
+                file_row.id,
+                cleanup_error=f"integrity: {reason}; source kept",
+            )
+            return "integrity"
         try:
             await asyncio.to_thread(path.unlink)
+            # The completion claim belongs to the file it describes. Leaving it
+            # behind would make a same-named replacement look producer-complete.
+            try:
+                await asyncio.to_thread(
+                    path.with_name(path.name + ".tgcopy-done").unlink
+                )
+            except OSError:
+                pass
         except FileNotFoundError:
-            pass
+            return "already_missing"
         except OSError as exc:
             log.warning("library source %s could not be removed: %s", path, exc)
             await self._set_file(file_row.id, cleanup_error=str(exc))
-            return
+            return "failed"
         parent = path.parent
         while parent != source_root and parent.is_relative_to(source_root):
             try:
@@ -306,6 +460,7 @@ class LibraryWorker:
                 break
             parent = parent.parent
         await self._set_file(file_row.id, source_deleted_at=now(), cleanup_error="")
+        return "deleted"
 
     def _target_rel(self, source: LibraryWatchSource, rel_path: str) -> str:
         prefix = scanner.clean_rel(source.target_prefix or "")
@@ -552,6 +707,13 @@ class LibraryWorker:
                     continue
                 if mono - previous[2] < settle:
                     continue
+                if (
+                    str(getattr(self.settings, "watch_completion", "settle")) == "marker"
+                    and not await asyncio.to_thread(
+                        self._completion_ready, source_root, item
+                    )
+                ):
+                    continue
                 try:
                     target = self._target_rel(source, item.rel_path)
                 except scanner.PathError as exc:
@@ -625,6 +787,11 @@ class LibraryWorker:
         runtime = library_runtime(self.runtimes, library.account_id)
         if runtime is None or runtime.client is None or runtime.sender is None:
             raise RetryLater("account is not connected")
+        flood_left = float(runtime.throttled_for())
+        if flood_left > 0:
+            # The account's window is shared by every job: do not claim work only to
+            # discover the same FloodWait again. Put the job back behind the deadline.
+            raise RetryLater(f"account is in FloodWait for {int(flood_left)}s", delay=flood_left + 1)
         if account is None or account.paused:
             raise RetryLater("account is paused")
         await self._set_job(job_id, status=LIB_JOB_RUNNING)
@@ -703,7 +870,12 @@ class LibraryWorker:
                 if await self._job_state(job.id) in {LIB_JOB_PAUSED, LIB_JOB_CANCELLED}:
                     return
                 result = await self._process_file(
-                    file_id, job.id, library.id, root, ephemeral=ephemeral
+                    file_id,
+                    job.id,
+                    library.id,
+                    root,
+                    ephemeral=ephemeral,
+                    delete_source=False,
                 )
                 await self._bump(job.id, result)
 
@@ -718,7 +890,75 @@ class LibraryWorker:
             await asyncio.gather(*tasks, return_exceptions=True)
             raise
         if await self._job_state(job.id) not in {LIB_JOB_PAUSED, LIB_JOB_CANCELLED}:
-            await self._write_manifest(job.id, library.id, root)
+            published = await self._write_manifest(job.id, library.id, root)
+            if published:
+                await self._delete_job_sources(job, library, root, ephemeral=ephemeral)
+            elif ephemeral:
+                log.error(
+                    "job %s: manifest was not published, sources are retained",
+                    job.id,
+                )
+                await self._set_job(
+                    job.id,
+                    error="manifest was not published; local sources were kept",
+                )
+
+    async def _delete_job_sources(
+        self,
+        job: LibraryJob,
+        library: Library,
+        root: Path,
+        *,
+        ephemeral: bool,
+    ) -> None:
+        """Remove local sources only after the job manifest is on Telegram.
+
+        Deleting per file right after its own verification loses the recovery
+        path: a crash before the manifest leaves Telegram with parts and no
+        index, and the source that could rebuild it is already gone.
+        """
+        if not ephemeral:
+            return
+        async with self.db.read() as session:
+            rows = list(
+                (
+                    await session.execute(
+                        select(LibraryFile).where(
+                            LibraryFile.job_id == job.id,
+                            LibraryFile.status == LIB_FILE_DONE,
+                        )
+                    )
+                ).scalars().all()
+            )
+            source_ids = {int(row.watch_source_id) for row in rows if row.watch_source_id}
+            sources: dict[int, LibraryWatchSource] = {}
+            if source_ids:
+                for source in (
+                    await session.execute(
+                        select(LibraryWatchSource).where(LibraryWatchSource.id.in_(source_ids))
+                    )
+                ).scalars():
+                    sources[int(source.id)] = source
+        keep = Path(library.watch_dir) if library.watch_dir else None
+        for row in rows:
+            try:
+                if row.watch_source_id:
+                    source = sources.get(int(row.watch_source_id))
+                    if (
+                        source is not None
+                        and source.delete_after_upload
+                        and row.source_deleted_at is None
+                    ):
+                        await self._delete_watch_source(row, source)
+                else:
+                    await self._remove_source(root, row.rel_path, keep=keep)
+            except Exception as exc:
+                log.warning(
+                    "library %s: could not clean up source %s: %s",
+                    library.id,
+                    row.rel_path,
+                    exc,
+                )
 
     async def _upsert_files(self, job_id: int, library_id: int, items: list[scanner.ScanItem]) -> list[int]:
         ids: list[int] = []
@@ -794,7 +1034,14 @@ class LibraryWorker:
         )
 
     async def _process_file(
-        self, file_id: int, job_id: int, library_id: int, root: Path, *, ephemeral: bool = False
+        self,
+        file_id: int,
+        job_id: int,
+        library_id: int,
+        root: Path,
+        *,
+        ephemeral: bool = False,
+        delete_source: bool = True,
     ) -> dict:
         async with self.db.read() as session:
             file_row = await session.get(LibraryFile, file_id)
@@ -931,15 +1178,20 @@ class LibraryWorker:
                         )
                         break
                     except errors.FloodError as exc:
-                        wait = int(getattr(exc, "seconds", 0) or 5)
-                        log.info(
-                            "library %s part %s/%s flood wait %ss",
+                        # Telegram's deadline is authoritative. Sleeping here while
+                        # holding the upload slot would block every other file for up
+                        # to 15 minutes; instead persist the account window and put the
+                        # job back so it resumes after the server says it may.
+                        wait = max(1, int(getattr(exc, "seconds", 0) or 5))
+                        log.warning(
+                            "library %s part %s/%s flood wait %ss; job will resume after the deadline",
                             library.id,
                             idx + 1,
                             count,
                             wait,
                         )
-                        await asyncio.sleep(min(300, wait + 1))
+                        await runtime.note_flood(wait)
+                        raise RetryLater(f"Telegram FloodWait {wait}s", delay=wait + 1) from exc
                     except (errors.RPCError, ConnectionError, TimeoutError, OSError) as exc:
                         if attempt + 1 >= PART_ATTEMPTS:
                             raise
@@ -963,26 +1215,24 @@ class LibraryWorker:
             )
             await self._sync_parts(file_id)
             await self._set_library(library.id, last_upload_at=now())
-            removed = False
-            if ephemeral:
+            cleanup = ""
+            if ephemeral and delete_source:
                 if source is not None:
                     if source.delete_after_upload:
-                        await self._delete_watch_source(file_row, source)
-                        removed = True
+                        cleanup = await self._delete_watch_source(file_row, source)
                 else:
-                    await self._remove_source(
+                    cleanup = await self._remove_source(
                         root,
                         file_row.rel_path,
                         keep=Path(library.watch_dir) if library.watch_dir else None,
                     )
-                    removed = True
             log.info(
                 "library %s stored %s (%s, %d parts%s)",
                 library.id,
                 file_row.rel_path,
                 human_bytes(stat.st_size),
                 count,
-                ", source removed" if removed else "",
+                f", source {cleanup}" if cleanup else "",
             )
             return {"status": "done", "bytes": int(stat.st_size)}
         except RetryLater:
@@ -994,25 +1244,26 @@ class LibraryWorker:
 
     async def _remove_source(
         self, root: Path, rel_path: str, *, keep: Path | None = None
-    ) -> None:
+    ) -> str:
         """Delete a WebDAV-uploaded source after Telegram verification.
 
         Only the WebDAV/OpenList path sets `ephemeral`; importing an existing
-        server folder leaves the operator's files alone.
+        server folder leaves the operator's files alone. Returns "deleted",
+        "already_missing" or "failed".
         """
         try:
             path = (root / rel_path).resolve()
         except OSError:
-            return
+            return "failed"
         if not uploader.ensure_under_root(root, path):
-            return
+            return "failed"
         try:
             await asyncio.to_thread(path.unlink)
         except FileNotFoundError:
-            return
+            return "already_missing"
         except OSError as exc:
             log.warning("library %s could not remove source %s: %s", root, rel_path, exc)
-            return
+            return "failed"
         # Remove empty parent directories, but never the library root itself or
         # the configured watch folder: the inbox must survive to receive more files.
         try:
@@ -1028,6 +1279,7 @@ class LibraryWorker:
             except OSError:
                 break
             parent = parent.parent
+        return "deleted"
 
     async def _ensure_parts(self, file_id: int, size: int, part_bytes: int, count: int) -> None:
         async with self.db.write() as session:
@@ -1290,6 +1542,12 @@ class LibraryWorker:
         errors = list(parsed.errors)
         if not files and not errors:
             raise RuntimeError("未找到可导入的 manifest 或 #tgcopy 分片消息")
+        if mode == "auto" and not used_scan and files:
+            # A manifest is only written after every file in its job finished,
+            # but a crashed job uploads parts without ever writing one.  Treat
+            # caption parts the manifest set does not cover as an import error
+            # instead of silently restoring a library with holes (AUD-004).
+            errors.extend(await self._manifest_coverage(runtime, peer, job, files))
 
         await self._set_job(
             job.id,
@@ -1356,9 +1614,11 @@ class LibraryWorker:
             return importer.ParsedImport(errors=["no manifest messages found"])
         return importer.ParsedImport(files=files, errors=errors)
 
-    async def _scan_captions(self, runtime, peer, job: LibraryJob) -> importer.ParsedImport:
+    async def _scan_captions(
+        self, runtime, peer, job: LibraryJob, limit: int | None = None
+    ) -> importer.ParsedImport:
         """Fallback for channels that predate manifests but have #tgcopy captions."""
-        limit = max(1, int(self.settings.library_import_max_messages or 1))
+        limit = max(1, int(limit or self.settings.library_import_max_messages or 1))
         collector = importer.CaptionCollector(max_files=limit)
         async for message in runtime.client.iter_messages(peer, limit=limit):
             document = getattr(message, "document", None)
@@ -1368,6 +1628,30 @@ class LibraryWorker:
                 int(getattr(document, "size", 0) or 0) if document is not None else None,
             )
         return collector.finish()
+
+    async def _manifest_coverage(
+        self, runtime, peer, job: LibraryJob, files: list[importer.ImportFile]
+    ) -> list[str]:
+        """Report caption parts the manifest set does not cover (AUD-004)."""
+        if not bool(getattr(self.settings, "library_import_coverage", True)):
+            return []
+        known = {file.rel_path for file in files}
+        window = max(1, int(getattr(self.settings, "library_import_coverage_messages", 5000) or 5000))
+        try:
+            scanned = await self._scan_captions(runtime, peer, job, limit=window)
+        except Exception as exc:  # coverage is diagnostic, never fatal by itself
+            log.warning("library import coverage scan failed: %s", exc)
+            return [f"coverage check failed: {exc}"]
+        uncovered = sorted(
+            {file.rel_path for file in importer.merge_files(scanned.files)} - known
+        )
+        if not uncovered:
+            return []
+        sample = ", ".join(uncovered[:5])
+        return [
+            f"{len(uncovered)} file(s) have channel parts but no manifest entry "
+            f"({sample}); they would be missing from the restored index"
+        ]
 
     async def _check_import_parts(self, client, peer, file: importer.ImportFile) -> str:
         """Verify that every referenced document still exists with the right size."""
@@ -1438,11 +1722,15 @@ class LibraryWorker:
         # last-resort recovery path, and an accidental cleanup must be reversible.
         await self._set_job(job.id, done=0, failed=0, skipped=0)
 
-    async def _write_manifest(self, job_id: int, library_id: int, root: Path) -> None:
+    async def _write_manifest(self, job_id: int, library_id: int, root: Path) -> bool:
+        """Write and publish the job manifest. True only when it is on Telegram."""
+        published_id = 0
         async with self.db.read() as session:
+            job = await session.get(LibraryJob, job_id)
             library = await session.get(Library, library_id)
-            if library is None:
-                return
+            if library is None or job is None:
+                return False
+            published_id = int(job.manifest_message_id or 0)
             rows = list(
                 (
                     await session.execute(
@@ -1461,6 +1749,11 @@ class LibraryWorker:
                     )
                 ).scalars().all()
             ) if rows else []
+        if published_id:
+            # The message id is the proof of publication. A retry after a crash must
+            # not post a second manifest for the same job.
+            await self._set_job(job_id, manifest_state="sent", error="")
+            return True
         by_file: dict[int, list[dict]] = {}
         for part in parts:
             by_file.setdefault(int(part.file_id), []).append(
@@ -1495,9 +1788,32 @@ class LibraryWorker:
         path.parent.mkdir(parents=True, exist_ok=True)
         text = json.dumps(payload, ensure_ascii=False, indent=2)
         await asyncio.to_thread(path.write_text, text, encoding="utf-8")
+        await self._set_job(
+            job_id,
+            manifest_state="pending",
+            manifest_attempts=LibraryJob.manifest_attempts + 1,
+            error="",
+        )
         runtime = library_runtime(self.runtimes, int(getattr(library, "account_id", 0)))
         if runtime is None or runtime.sender is None:
-            return
+            message = "manifest was written but no account is online to send it"
+            log.warning("manifest %s: %s", path, message)
+            await self._set_job(job_id, manifest_state="failed", error=message)
+            return False
+        # random_id is Telegram's own deduplication key. Persisting it in the job
+        # options makes every retry of this manifest use the same key, so a retry
+        # after losing the response cannot post a second manifest.
+        options = dict(job.options_json or {})
+        random_id = int(options.get("manifest_random_id") or 0)
+        if not random_id:
+            digest = hashlib.sha256(
+                f"tgcopy-manifest:{library_id}:{job_id}".encode()
+            ).digest()
+            random_id = int.from_bytes(digest[:8], "big", signed=True)
+            if random_id == 0:
+                random_id = 1
+            options["manifest_random_id"] = random_id
+            await self._set_job(job_id, options_json=options)
         try:
             peer = await self._peer(runtime, library)
             message = await runtime.sender.send_library_document(
@@ -1506,10 +1822,23 @@ class LibraryWorker:
                 name=path.name,
                 caption=f"tgcopy manifest {library.name} job {job_id}",
                 mime="application/json",
+                random_id=random_id,
             )
-            await self._set_job(job_id, manifest_message_id=int(message.id))
+            await self._set_job(
+                job_id,
+                manifest_message_id=int(message.id),
+                manifest_state="sent",
+                error="",
+            )
         except Exception as exc:
-            log.warning("manifest %s was written but not sent: %s", path, exc)
+            log.error("manifest %s was written but not sent: %s", path, exc)
+            await self._set_job(
+                job_id,
+                manifest_state="failed",
+                error=f"manifest was not sent: {exc}"[:2000],
+            )
+            return False
+        return True
 
     async def _peer(self, runtime, library: Library) -> types.InputPeerChannel:
         if not library.channel_access_hash:
@@ -1598,6 +1927,32 @@ class LibraryWorker:
                 skipped=int(counts.get(LIB_FILE_SKIPPED, 0)),
                 failed=int(counts.get(LIB_FILE_FAILED, 0)),
             )
+        if job.kind == "upload" and job.manifest_message_id is None:
+            # Uploaded parts without a manifest are not a finished job: the channel
+            # is readable, but there is no index to restore from. Keep the sources
+            # and retry behind a deadline instead of reporting a clean DONE.
+            attempts = int(job.manifest_attempts or 0)
+            if attempts < 8:
+                delay = min(1800, 30 * (2 ** max(0, attempts - 1)))
+                values.update(
+                    status=LIB_JOB_QUEUED,
+                    finished_at=None,
+                    next_run_at=now() + timedelta(seconds=delay),
+                    error=(
+                        f"manifest was not published after {attempts} attempt(s); "
+                        f"retrying in {delay}s with local sources kept"
+                    ),
+                )
+            else:
+                values.update(
+                    status=LIB_JOB_FAILED,
+                    finished_at=now(),
+                    next_run_at=None,
+                    error=(
+                        f"manifest could not be published after {attempts} attempts; "
+                        "local sources were kept for a manual retry"
+                    ),
+                )
         async with self.db.write() as session:
             await session.execute(
                 update(LibraryJob).where(LibraryJob.id == job_id).values(**values)
@@ -1612,11 +1967,11 @@ class LibraryWorker:
             job.error = str(exc)[:2000]
             job.finished_at = now()
 
-    async def _retry(self, job_id: int, message: str) -> None:
+    async def _retry(self, job_id: int, message: str, *, delay: float = 60.0) -> None:
         async with self.db.write() as session:
             job = await session.get(LibraryJob, job_id)
             if job is None:
                 return
             job.status = LIB_JOB_QUEUED
             job.error = str(message)[:2000]
-            job.next_run_at = now() + timedelta(seconds=60)
+            job.next_run_at = now() + timedelta(seconds=max(1.0, float(delay)))

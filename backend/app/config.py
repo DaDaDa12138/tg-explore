@@ -223,6 +223,9 @@ class Settings(BaseSettings):
     # request: headers go out, the body never starts, clients time out. Keep
     # this comfortably above the expected number of concurrent long streams.
     library_stream_concurrency: int = 8
+    # How long a GET may wait for a free stream slot before the server answers
+    # 503 + Retry-After instead of sending headers and stalling the body.
+    library_stream_slot_timeout: float = 10.0
     # Minimum seconds between two `send_file` calls on one account. The delivery
     # pipeline has its own pacer; this one keeps a large import from starving it.
     library_send_interval: float = 3.0
@@ -231,6 +234,8 @@ class Settings(BaseSettings):
     # Import an existing channel back into a fresh database. Limits protect the
     # worker from a hostile/corrupt manifest and from walking a huge channel.
     library_import_max_messages: int = 200_000
+    library_import_coverage: bool = True
+    library_import_coverage_messages: int = 5_000
     library_import_max_manifests: int = 5_000
     library_import_manifest_max_bytes: int = 8 * 1024 * 1024
     # 0 hashes every file before upload. A positive value skips the pre-hash for
@@ -255,6 +260,10 @@ class Settings(BaseSettings):
     # disk passes the settle window and lands a prefix on Telegram (2026-12-06).
     # "mp4" parses the ISO-BMFF box chain for .mp4/.m4v/.mov; "off" disables it.
     library_watch_integrity: str = "mp4"
+    # "settle" keeps the size/mtime window. "marker" additionally requires the
+    # producer to write <file>.tgcopy-done (or .tgcopy-done at a parent) after
+    # it finished; a mismatch between claim and bytes keeps the file queued.
+    library_watch_completion: str = "settle"
     # Maximum files queued from one source per scan.
     library_watch_batch: int = 50
     # Refuse to queue new files below this much free space on the source disk.
@@ -422,6 +431,12 @@ class Settings(BaseSettings):
             if root not in roots:
                 roots.append(root)
         return roots
+
+    @property
+    def watch_completion(self) -> str:
+        """Normalized producer-completion mode for watched files."""
+        value = str(self.library_watch_completion or "").strip().lower()
+        return value if value in {"settle", "marker"} else "settle"
 
     @property
     def watch_integrity(self) -> str:

@@ -1,0 +1,176 @@
+"""AUD-004/011/013: an upload job is not done until its manifest is on Telegram."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+from app.db.models import (
+    LIB_FILE_DONE,
+    LIB_JOB_FAILED,
+    LIB_JOB_QUEUED,
+    Account,
+    Destination,
+    Library,
+    LibraryFile,
+    LibraryJob,
+)
+from app.library import jobs
+from app.utils import now
+
+
+def _seed(client):
+    async def seed():
+        async with client.app.state.db.write() as session:
+            account = Account(phone="+15550116", status="online")
+            session.add(account)
+            await session.flush()
+            destination = Destination(
+                account_id=account.id,
+                channel_id=777116,
+                access_hash=123456,
+                title="Manifest channel",
+                can_post=True,
+                dismissed=False,
+            )
+            session.add(destination)
+            await session.flush()
+            library = Library(
+                name="Manifest library",
+                account_id=account.id,
+                destination_id=destination.id,
+                channel_id=777116,
+                channel_access_hash=123456,
+                channel_title="Manifest channel",
+                verify_mode="sample",
+            )
+            session.add(library)
+            await session.flush()
+            job = LibraryJob(
+                library_id=library.id,
+                kind="upload",
+                root="/tmp",
+                status="running",
+                total=1,
+            )
+            session.add(job)
+            await session.flush()
+            row = LibraryFile(
+                library_id=library.id,
+                job_id=job.id,
+                rel_path="a.mkv",
+                name="a.mkv",
+                ext="mkv",
+                media_kind="video",
+                size=1,
+                mtime_ns=1,
+                status=LIB_FILE_DONE,
+                part_count=0,
+                parts_json=[],
+            )
+            session.add(row)
+            await session.flush()
+            return library.id, job.id, account.id
+
+    return client.portal.call(seed)
+
+
+def _worker(client, runtimes=None):
+    return jobs.LibraryWorker(
+        settings=client.app.state.settings,
+        db=client.app.state.db,
+        runtimes=runtimes or {},
+        streamer=None,
+        cache=None,
+    )
+
+
+async def _job(client, job_id: int) -> LibraryJob:
+    async with client.app.state.db.read() as session:
+        return await session.get(LibraryJob, job_id)
+
+
+async def test_existing_manifest_message_is_not_sent_twice(client):
+    library_id, job_id, _ = _seed(client)
+    worker = _worker(client)
+
+    async def mark():
+        async with client.app.state.db.write() as session:
+            job = await session.get(LibraryJob, job_id)
+            job.manifest_message_id = 999
+            job.manifest_state = "pending"
+
+    client.portal.call(mark)
+    assert await worker._write_manifest(job_id, library_id, __import__("pathlib").Path("/tmp")) is True
+    job = await _job(client, job_id)
+    assert job.manifest_state == "sent"
+
+
+async def test_failed_manifest_requeues_then_fails(client):
+    library_id, job_id, _ = _seed(client)
+    worker = _worker(client)
+
+    async def set_attempts(value: int):
+        async with client.app.state.db.write() as session:
+            job = await session.get(LibraryJob, job_id)
+            job.manifest_attempts = value
+
+    client.portal.call(set_attempts, 2)
+    assert await worker._write_manifest(job_id, library_id, __import__("pathlib").Path("/tmp")) is False
+    job = await _job(client, job_id)
+    assert job.manifest_state == "failed"
+    assert job.manifest_attempts == 3
+    assert "no account is online" in job.error
+
+    await worker._finish_job(job_id)
+    job = await _job(client, job_id)
+    assert job.status == LIB_JOB_QUEUED
+    assert job.next_run_at is not None
+    assert (job.next_run_at - now()).total_seconds() > 90
+    assert "retrying" in job.error
+
+    client.portal.call(set_attempts, 8)
+    await worker._finish_job(job_id)
+    job = await _job(client, job_id)
+    assert job.status == LIB_JOB_FAILED
+    assert "local sources were kept" in job.error
+
+
+async def test_manifest_send_marks_sent(client):
+    library_id, job_id, account_id = _seed(client)
+
+    class Sender:
+        async def send_library_document(self, *args, **kwargs):
+            return SimpleNamespace(id=555)
+
+    runtime = SimpleNamespace(account_id=account_id, sender=Sender())
+    worker = _worker(client, {account_id: runtime})
+    assert await worker._write_manifest(job_id, library_id, __import__("pathlib").Path("/tmp")) is True
+    job = await _job(client, job_id)
+    assert job.manifest_state == "sent"
+    assert job.manifest_message_id == 555
+    assert job.manifest_attempts == 1
+
+
+async def test_manifest_retry_reuses_the_same_random_id(client):
+    library_id, job_id, account_id = _seed(client)
+    seen: list[int] = []
+
+    class Sender:
+        async def send_library_document(self, *args, **kwargs):
+            seen.append(int(kwargs["random_id"]))
+            if len(seen) == 1:
+                raise RuntimeError("response lost after send")
+            return SimpleNamespace(id=556)
+
+    runtime = SimpleNamespace(account_id=account_id, sender=Sender())
+    worker = _worker(client, {account_id: runtime})
+    from pathlib import Path
+
+    assert await worker._write_manifest(job_id, library_id, Path("/tmp")) is False
+    job = await _job(client, job_id)
+    first = int((job.options_json or {})["manifest_random_id"])
+    assert await worker._write_manifest(job_id, library_id, Path("/tmp")) is True
+    job = await _job(client, job_id)
+    assert int((job.options_json or {})["manifest_random_id"]) == first
+    assert seen == [first, first], "a retry must not mint a second Telegram message"
+    assert job.manifest_message_id == 556

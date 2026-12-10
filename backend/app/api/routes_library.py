@@ -184,6 +184,8 @@ def _job_out(row: LibraryJob) -> dict:
         "finished_at": utc_iso(row.finished_at),
         "next_run_at": utc_iso(row.next_run_at),
         "manifest_message_id": row.manifest_message_id,
+        "manifest_state": row.manifest_state,
+        "manifest_attempts": int(row.manifest_attempts),
         "created_at": utc_iso(row.created_at),
     }
 
