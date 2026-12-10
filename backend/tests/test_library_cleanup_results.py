@@ -142,6 +142,25 @@ async def test_cleanup_reports_changed_source_and_keeps_it(client, tmp_path):
     assert "refusing to delete" in (row.cleanup_error or "")
 
 
+async def test_cleanup_keeps_a_source_with_an_open_writer(client, tmp_path, monkeypatch):
+    library_id = _seed_library(client)
+    source_root = tmp_path / "watch"
+    source_root.mkdir()
+    target = source_root / "movie.mkv"
+    target.write_bytes(b"payload")
+    row_id, _ = await _add_file(client, library_id, source_root, "movie.mkv")
+    _claim(target)
+    worker = _worker(client)
+    monkeypatch.setattr("app.library.jobs.open_for_write", lambda path: True)
+    async with client.app.state.db.read() as session:
+        row = await session.get(LibraryFile, row_id)
+        source = await session.get(LibraryWatchSource, row.watch_source_id)
+    assert await worker._delete_watch_source(row, source) == "busy"
+    assert target.exists(), "a producer that still writes must keep its source"
+    row = await _load(client, row_id)
+    assert "open writer" in (row.cleanup_error or "")
+
+
 async def test_cleanup_reports_truncated_video_and_keeps_it(client, tmp_path):
     library_id = _seed_library(client)
     source_root = tmp_path / "watch"

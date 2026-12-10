@@ -179,7 +179,8 @@ rclone 挂载留给 Jellyfin 时保持 `--read-only` 即可，两者互不影响
   manifest 没发出去时任务不会报 `done`，而是按 30s/60s/…（上限 1800s）重新排队，最多 8 次后转 `failed`，
   error 里明确写 `local sources were kept`。已有 `manifest_message_id` 的任务重跑不会重复发 manifest。
   删源前会再查一次 size/mtime 和容器完整性（MP4/MOV 的 `ftyp`+`moov`），任何一个不符都保留源文件并写 `cleanup_error`。
-- 清理结果会记成 `deleted` / `already_missing` / `changed` / `integrity` / `failed` / `skipped`，只有前两种表示源文件真的没了；日志不再把「没删」写成「已删除」。
+- 清理结果会记成 `deleted` / `already_missing` / `changed` / `integrity` / `busy` / `unproven` / `failed` / `skipped`，只有前两种表示源文件真的没了；日志不再把「没删」写成「已删除」。
+- 删除前还会扫描 `/proc/*/fd`：任何进程仍以写方式打开该路径（跨设备续传、刮削器重写元数据、慢速网络写入）都返回 `busy` 并保留源文件。`LIBRARY_SOURCE_DELETE_REQUIRES_COMPLETION=false` 只关闭完成声明要求，不会绕过这个 open-writer 闸门、size/mtime 复核或容器完整性检查。
 - 每个库每轮最多入队 `LIBRARY_WATCH_BATCH` 个文件；剩余文件下一轮继续。
 - 磁盘剩余低于 `LIBRARY_WATCH_MIN_FREE_BYTES`（默认 12 GiB）时暂停入口源新入队；`finish`/`fail` 这类 drain 源使用 `LIBRARY_WATCH_DRAIN_MIN_FREE_BYTES`（默认 1 GiB），优先把已刮削内容送出去。
 - `download + ready + finish + fail` 的暂存总量超过 `LIBRARY_WATCH_MAX_STAGED_BYTES`（默认 28 GiB）时停止新增入队，并在源上显示错误。
