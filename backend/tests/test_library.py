@@ -527,7 +527,7 @@ def test_library_watch_tick_queues_pending_rows_after_active_job_finishes(
     assert files[0].job_id == job_rows[1].id
 
 
-def _watch_worker(client, tmp_path, *, source_path, completion_mode="settle", **overrides):
+def _watch_worker(client, tmp_path, *, source_path, completion_mode="atomic", **overrides):
     library_id = _seed(client)
     _set_library_root(client, library_id, tmp_path)
 
