@@ -37,6 +37,10 @@ tg-copy 自动上传
 
 ### 2026-12-10
 
+- **v0.1.8 完整图片探测收尾**：v0.1.7 的 50ms 只覆盖抛 `Content-Length` 的未完成 body；
+  自然 Jellyfin 扫描仍出现 11 次 `ASGI callable returned without completing response`，
+  因为小图片 body 已完成、最终空帧被 uvicorn 丢弃。流式返回成功后同样让出 50ms，覆盖
+  该路径；新增真实 socket 完整图片测试。
 - **v0.1.7 客户端断开收尾**：纯 ASGI 边界消除了短 body 异常，但 206 客户端提前关闭时
   Starlette 可能先看到 `http.disconnect`、uvicorn 的 `connection_lost` 尚未置位，导致
   `ASGI callable returned without completing response`。在返回前让出 50ms，让 uvicorn

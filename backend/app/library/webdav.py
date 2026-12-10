@@ -1269,6 +1269,14 @@ class WebDAVApp:
                 headers=headers,
                 media_type=headers.pop("content-type", None),
             )(scope, receive, send)
+            # Starlette can return immediately after the final body send while
+            # uvicorn's connection_lost callback is still queued. If the peer
+            # closed first, uvicorn dropped that final empty frame and its
+            # run_asgi() then reports an incomplete response. Yield once after
+            # a successful streaming return so connection_lost can set
+            # disconnected; this covers the full-body image probe case that
+            # does not raise the Content-Length RuntimeError above.
+            await asyncio.sleep(0.05)
         except RuntimeError as exc:
             # A client that aborts a range request after the headers can make
             # uvicorn reject the final empty body. A body generator that
