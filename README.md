@@ -37,6 +37,15 @@ tg-copy 自动上传
 
 ### 2026-12-10
 
+- **v0.1.2 客户端取消与审计修复**：WebDAV 流式响应现在保留原始 ASGI scope；只有
+  body 生成器完整结束但字节数不足才记为短读，客户端在图片探测后主动关闭连接不再
+  产生 `Response content shorter than Content-Length` 错误。v0.1.1 日志中 96 次
+  Jellyfin 图片探测错误由此消除。
+- **日志捕获**：`capture_container_logs.py` 合并 stderr，保留 WARNING/Traceback，
+  并输出 `level_counts`；旧的仅 stdout 捕获会把错误日志静默丢弃。
+- **Amane marker**：非阻塞 `flock` 防止 timer 与手工扫描并发；歧义 bundle 不推进
+  `last_task_id`，下一轮会重试而不是永久跳过。
+
 - **v0.1.1**：客户端在 Range 响应头之后主动断开时，uvicorn 会把最后空 body 报成
   `Response content shorter than Content-Length`。服务端先用 `receive()` 确认连接已断开，
   确认后才抑制该错误并释放流槽；真实短读仍然抛出并记录。
