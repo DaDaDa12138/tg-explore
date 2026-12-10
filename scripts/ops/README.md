@@ -606,3 +606,9 @@ sudo /usr/bin/python3 /opt/tg-copy/scripts/capture_container_logs.py \
 `--prune` 在 marker 已被改名、`rmdir` 尚未完成的崩溃场景下，会从 bundle 内或父目录恢复唯一的临时 marker；恢复前校验 marker 的 `bundle_identity` 与当前目录 device/inode 一致，若还有别的文件、存在多个临时 marker、或目录已重建，则拒绝清理。
 
 `capture_container_logs.py` 已把 `docker logs` 的 stderr 合并进同一份切片，并在 JSON 中记录 `stderr_merged`、`level_counts`、`truncated`、`truncated_reason`、`input_bytes`、`seconds`。输入上限默认 64 MiB、运行上限 60s、单行上限 1 MiB；达到任一上限会终止 `docker logs`，不会把整段历史读进内存。捕获摘要里的 0 error 只代表切片内计数，原始日志审计仍以 `docker logs` 为准。
+
+## SQLite 备份
+
+`python3 scripts/ops/backup_sqlite.py --source data/tgcopy.db --destination data/tgcopy-$(date -u +%Y%m%dT%H%M%SZ).db`
+
+必须用该脚本或 `sqlite3 .backup`，不要只 `cp tgcopy.db`：WAL 未合并时副本可能是旧 revision。
