@@ -45,7 +45,8 @@
 
 ## 发布检查清单
 
-- `make ci` 退出码 0，后端/前端/构建均通过。
+- `make ci` 退出码 0，后端/前端/构建均通过；本地只在资源门允许且显式 `TGCOPY_LOCAL_HEAVY=1` 时运行，默认由 GitHub CI 执行同一 tree。
+- pre-push 必须执行 secret scan 和 whitespace 检查；直接 push main 需要 `TGCOPY_CI_VERIFIED=1`。
 - `git status` 干净；构建来自已提交 SHA。
 - 敏感信息扫描覆盖 diff、未跟踪源码与 Release 资产。
 - 迁移在代表性旧库上演练，备份恢复后 `integrity_check`/`foreign_key_check` 通过。

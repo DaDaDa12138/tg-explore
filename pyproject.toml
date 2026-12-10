@@ -57,3 +57,7 @@ testpaths = ["backend/tests"]
 # Third-party deprecations stay quiet (Telethon and Starlette are noisy), but our
 # own modules must not start using a deprecated API unnoticed.
 filterwarnings = ["ignore::DeprecationWarning", "error::DeprecationWarning:app"]
+# Tests use an explicit project scratch (Makefile --basetemp); do not retain
+# per-test directories by default on this small host.
+tmp_path_retention_count = 0
+tmp_path_retention_policy = "none"
