@@ -4,6 +4,7 @@ PY := $(VENV)/bin/python
 UV := $(VENV)/bin/uv
 PNPM := pnpm
 SCRATCH := $(CURDIR)/.tmp/pytest
+TEST_LOCK := $(CURDIR)/.tmp/pytest.lock
 RESOURCE := $(PY) scripts/dev/resource_gate.py
 
 .PHONY: help install lock dev-api dev-web build test test-api test-web lint check check-light resource-check ci gen-api-check hooks audit docker-build docker-up docker-down clean
@@ -55,7 +56,8 @@ lint:
 
 test-api:
 	$(RESOURCE) --mode test --scratch $(SCRATCH)
-	TMPDIR=$(CURDIR)/.tmp $(PY) -m pytest -q --basetemp=$(SCRATCH)
+	@mkdir -p $(CURDIR)/.tmp
+	@flock -n -E 75 $(TEST_LOCK) env TMPDIR=$(CURDIR)/.tmp $(PY) -m pytest -q --basetemp=$(SCRATCH)
 
 test-web:
 	$(RESOURCE) --mode frontend --scratch $(SCRATCH)

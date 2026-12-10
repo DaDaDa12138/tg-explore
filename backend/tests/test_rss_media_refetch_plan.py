@@ -58,3 +58,14 @@ def test_plan_is_dry_run_and_resumable(tmp_path):
     assert sum(len(item["objects"]) for item in plan["messages"]) == 2
     assert json.loads(check.read_text())["last_rss_media_id"] == 3
     assert planner.main(["--db", str(db), "--out", str(out), "--apply"]) == 3
+
+
+def test_plan_accepts_the_parent_of_the_object_root(tmp_path):
+    db = tmp_path / "x.db"
+    root = tmp_path / "rss"
+    (root / "objects" / "bb").mkdir(parents=True)
+    (root / "objects" / "bb" / ("b" * 40 + ".jpg")).write_bytes(b"x")
+    _db(db, [(1, 1, 1, 900, 10, 0, "thumb", "a" * 40, "jpg", 10)])
+    out = tmp_path / "plan.json"
+    assert planner.main(["--db", str(db), "--objects", str(root), "--out", str(out)]) == 0
+    assert json.loads(out.read_text())["missing_rows"] == 1

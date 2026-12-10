@@ -41,9 +41,12 @@ def _meminfo() -> tuple[int, int]:
 
 
 def _disk_stats(path: Path) -> dict:
-    path.mkdir(parents=True, exist_ok=True)
-    usage = shutil.disk_usage(path)
-    st = os.statvfs(path)
+    # Never create the scratch directory from a read-only admission check.
+    probe = path
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    usage = shutil.disk_usage(probe)
+    st = os.statvfs(probe)
     inode_total = st.f_files or 0
     inode_free = st.f_ffree or 0
     return {
@@ -139,12 +142,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     project = Path(args.project).resolve()
-    scratch = Path(args.scratch or project / ".tmp" / "pytest").resolve()
+    raw_scratch = Path(args.scratch or project / ".tmp" / "pytest")
+    if raw_scratch.is_symlink():
+        print(f"BLOCKED_RESOURCE: scratch {raw_scratch} is a symlink", file=sys.stderr)
+        return 3
+    scratch = raw_scratch.resolve()
     if project not in scratch.parents:
         print(f"BLOCKED_RESOURCE: scratch {scratch} is outside project {project}", file=sys.stderr)
         return 3
-    if scratch.is_symlink():
-        print(f"BLOCKED_RESOURCE: scratch {scratch} is a symlink", file=sys.stderr)
+    if scratch.exists() and not scratch.is_dir():
+        print(f"BLOCKED_RESOURCE: scratch {scratch} is not a directory", file=sys.stderr)
         return 3
     try:
         result = evaluate(args.mode, project, scratch, force=args.force)

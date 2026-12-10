@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import sqlite3
 import sys
 import time
@@ -46,6 +47,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"database not found: {db_path}", file=sys.stderr)
         return 2
     objects = Path(args.objects)
+    # Accept both the object root and its parent (`data/rss`). The wrong
+    # parent silently makes every indexed object look missing.
+    if objects.name != "objects" and (objects / "objects").is_dir():
+        objects = objects / "objects"
+    if not objects.is_dir():
+        print(f"object directory not found: {objects}", file=sys.stderr)
+        return 2
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     sql = (
@@ -112,6 +120,7 @@ def main(argv: list[str] | None = None) -> int:
         "rate_per_minute": args.rate,
         "estimated_seconds": round(len(messages) * interval, 1),
         "min_free_gb": args.min_free_gb,
+        "free_gb": round(shutil.disk_usage(objects).free / 1_000_000_000, 2),
         "checkpoint": args.checkpoint or None,
         "messages": messages,
     }
