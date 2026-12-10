@@ -1,0 +1,231 @@
+"""AUD-002/014: a real TCP client that disconnects must release its stream slot.
+
+The other WebDAV tests use the in-process ASGI client, where a cancelled body is
+hard to observe. This module runs the complete application under uvicorn with a
+real socket, seeds one indexed file through a test-only route, and then closes
+the connection mid-body (and while waiting for a slot).
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import socket
+import threading
+import time
+
+import httpx
+import pytest
+from app.config import Settings
+
+TOKEN = "socket-test-token"
+SIZE = 1024 * 1024
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+async def _seed(request):
+    import traceback
+
+    from app.db.models import (
+        LIB_FILE_DONE,
+        Account,
+        Destination,
+        Library,
+        LibraryFile,
+        LibraryPart,
+    )
+    from starlette.responses import JSONResponse, PlainTextResponse
+
+    try:
+      async with request.app.state.db.write() as session:
+        account = Account(phone="+15550000001", status="online")
+        session.add(account)
+        await session.flush()
+        destination = Destination(
+            account_id=account.id,
+            channel_id=990001,
+            access_hash=1,
+            title="Socket channel",
+            can_post=True,
+            dismissed=False,
+        )
+        session.add(destination)
+        await session.flush()
+        library = Library(
+            name="Socket library",
+            account_id=account.id,
+            destination_id=destination.id,
+            channel_id=990001,
+            channel_access_hash=1,
+            channel_title="Socket channel",
+            root=str(request.app.state.settings.data_dir),
+            writable=False,
+            dav_token_hash=hashlib.sha256(TOKEN.encode()).hexdigest(),
+        )
+        session.add(library)
+        await session.flush()
+        file_row = LibraryFile(
+            library_id=library.id,
+            rel_path="movie.bin",
+            name="movie.bin",
+            media_kind="video",
+            size=SIZE,
+            sha256="c" * 64,
+            status=LIB_FILE_DONE,
+            part_count=1,
+            mime="application/octet-stream",
+            parts_json=[],
+        )
+        session.add(file_row)
+        await session.flush()
+        session.add(
+            LibraryPart(
+                file_id=file_row.id, idx=0, offset=0, length=SIZE, message_id=7001
+            )
+        )
+        return JSONResponse({"library": int(library.id)})
+    except Exception:
+        return PlainTextResponse(traceback.format_exc(), status_code=500)
+
+
+@pytest.fixture
+def live_app(tmp_path):
+    from app.main import create_app
+    from starlette.responses import JSONResponse
+    from starlette.routing import Route
+
+    settings = Settings(
+        data_dir=tmp_path,
+        secret_key="socket-secret",
+        library_stream_concurrency=2,
+        library_stream_slot_timeout=5.0,
+        telegram_api_id=1000001,
+        telegram_api_hash="0123456789abcdef0123456789abcdef",
+    )
+    app = create_app(settings)
+
+    async def hold(request):
+        mount = next(r for r in app.routes if getattr(r, "name", None) == "library-dav").app
+        for _ in range(2):
+            await mount._stream_slots.acquire()
+        return JSONResponse({"held": 2})
+
+    async def release(request):
+        mount = next(r for r in app.routes if getattr(r, "name", None) == "library-dav").app
+        for _ in range(2):
+            mount._stream_slots.release()
+        return JSONResponse({"released": 2})
+
+    app.router.routes.append(Route("/__seed", _seed, methods=["POST"]))
+    app.router.routes.append(Route("/__hold", hold, methods=["POST"]))
+    app.router.routes.append(Route("/__release", release, methods=["POST"]))
+    yield app
+
+
+def _start(app):
+    import uvicorn
+
+    port = _free_port()
+    server = uvicorn.Server(
+        uvicorn.Config(
+            app,
+            host="127.0.0.1",
+            port=port,
+            log_level="info",
+            lifespan="on",
+            http="httptools",
+        )
+    )
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.time() + 10
+    while not server.started and time.time() < deadline:
+        time.sleep(0.02)
+    assert server.started, "uvicorn did not start"
+    return server, thread, f"http://127.0.0.1:{port}"
+
+
+def _stop(server, thread):
+    server.should_exit = True
+    thread.join(timeout=10)
+
+
+def _slots(app):
+    mount = next(r for r in app.routes if getattr(r, "name", None) == "library-dav").app
+    return mount._stream_slots
+
+
+def test_client_disconnect_mid_body_releases_the_slot(live_app):
+    app = live_app
+    seen = {"bytes": 0}
+
+    async def slow_range(library, file_row, start, length):
+        for offset in range(0, length, 64 * 1024):
+            await asyncio.sleep(0.05)
+            chunk = b"x" * min(64 * 1024, length - offset)
+            seen["bytes"] += len(chunk)
+            yield chunk
+
+    app.state.library_streamer.iter_range = slow_range
+    server, thread, base = _start(app)
+    try:
+        with httpx.Client(timeout=10) as client:
+            seed = client.post(f"{base}/__seed")
+            assert seed.status_code == 200, seed.text
+            library = seed.json()["library"]
+            url = f"{base}/dav/{library}/movie.bin"
+            auth = ("dav", TOKEN)
+            with client.stream("GET", url, auth=auth) as response:
+                assert response.status_code == 200
+                next(response.iter_bytes(1024))
+            slots = _slots(app)
+            deadline = time.time() + 5
+            while slots._value != 2 and time.time() < deadline:
+                time.sleep(0.02)
+            assert slots._value == 2, "a disconnected body leaked its slot"
+            assert seen["bytes"] < SIZE, "the server should have stopped early"
+
+            async def fast_range(library, file_row, start, length):
+                yield b"y" * length
+
+            app.state.library_streamer.iter_range = fast_range
+            again = client.get(url, auth=auth)
+            assert again.status_code == 200
+            assert len(again.content) == SIZE
+            assert slots._value == 2
+    finally:
+        _stop(server, thread)
+
+
+def test_client_timeout_while_waiting_for_a_slot_does_not_leak(live_app):
+    app = live_app
+    server, thread, base = _start(app)
+    try:
+        with httpx.Client(timeout=10) as client:
+            seed = client.post(f"{base}/__seed")
+            assert seed.status_code == 200, seed.text
+            library = seed.json()["library"]
+            assert client.post(f"{base}/__hold").status_code == 200
+            slots = _slots(app)
+            assert slots._value == 0
+            mount = next(r for r in app.routes if getattr(r, "name", None) == "library-dav").app
+            mount.settings.library_stream_slot_timeout = 0.2
+            with pytest.raises(httpx.TimeoutException):
+                client.get(f"{base}/dav/{library}/movie.bin", auth=("dav", TOKEN), timeout=0.1)
+            assert slots._value == 0
+            assert client.post(f"{base}/__release").status_code == 200
+
+            async def fast_range(library, file_row, start, length):
+                yield b"z" * length
+
+            app.state.library_streamer.iter_range = fast_range
+            ok = client.get(f"{base}/dav/{library}/movie.bin", auth=("dav", TOKEN))
+            assert ok.status_code == 200
+            assert len(ok.content) == SIZE
+            assert slots._value == 2
+    finally:
+        _stop(server, thread)

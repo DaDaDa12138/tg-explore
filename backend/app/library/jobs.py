@@ -11,6 +11,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import shutil
 import time
 from datetime import timedelta
@@ -90,6 +91,53 @@ def source_matches(path: Path, size: int, mtime_ns: int) -> bool:
         int(stat_result.st_size) == int(size)
         and int(stat_result.st_mtime_ns) == int(mtime_ns)
     )
+
+
+def open_for_write(path: Path) -> bool:
+    """Return True while any process still holds a writable descriptor.
+
+    Size and mtime can look stable between two scans while a producer keeps the
+    file open (a resumed copy, a scraper rewriting metadata, or a slow network
+    writer).  /proc is host-visible even for container processes, so this is a
+    cheap last gate before the only local copy is unlinked.  Permission errors
+    are treated as "not open": the caller has already checked identity and the
+    completion claim where one is required.
+    """
+    target = str(path)
+    prefix = target + os.sep
+    try:
+        procs = list(Path("/proc").iterdir())
+    except OSError:
+        return False
+    for proc in procs:
+        if not proc.name.isdigit():
+            continue
+        fd_dir = proc / "fd"
+        try:
+            fds = list(fd_dir.iterdir())
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                link = os.readlink(fd)
+            except OSError:
+                continue
+            if link != target and not link.startswith(prefix):
+                continue
+            try:
+                info = (proc / "fdinfo" / fd.name).read_text()
+            except OSError:
+                continue
+            for line in info.splitlines():
+                if line.startswith("flags:"):
+                    try:
+                        flags = int(line.split()[1], 8)
+                    except (IndexError, ValueError):
+                        break
+                    if flags & (os.O_WRONLY | os.O_RDWR):
+                        return True
+                    break
+    return False
 
 
 class RetryLater(RuntimeError):
@@ -413,6 +461,12 @@ class LibraryWorker:
             return "changed"
         if not await asyncio.to_thread(path.exists):
             return "already_missing"
+        if await asyncio.to_thread(open_for_write, path):
+            await self._set_file(
+                file_row.id,
+                cleanup_error="source still has an open writer; source kept",
+            )
+            return "busy"
         if bool(getattr(self.settings, "library_source_delete_requires_completion", True)):
             proven = await asyncio.to_thread(
                 self._completion_claim, source_root, path, expected_size, expected_mtime
