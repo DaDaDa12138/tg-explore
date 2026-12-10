@@ -181,7 +181,9 @@ rclone 挂载留给 Jellyfin 时保持 `--read-only` 即可，两者互不影响
 - 目标逻辑路径是 `target_prefix / 相对源路径`；`target_prefix` 的目录链会写入 `library_dirs`，
   即使目录里还没有文件，也会出现在 WebDAV 和 OpenList 中。同一个库同一时间只跑一个上传任务。
 - 源文件只在**该任务 manifest 已发到频道之后**才删除：中途崩溃、manifest 发送失败或账号离线时源文件全部保留。
-  `library_jobs.manifest_state` 记录 `none/pending/sent/failed`、`manifest_attempts` 记录尝试次数；上传任务的
+  `library_jobs.manifest_state` 记录 `none/pending/sent/failed`、`manifest_attempts` 记录尝试次数；API 额外给出
+  `manifest_state_effective`：历史任务有 `manifest_message_id` 但列仍是 `none` 时显示 `legacy_recorded`，不把旧数据
+  误报成未发送，也不伪造回填。上传任务的
   manifest 没发出去时任务不会报 `done`，而是按 30s/60s/…（上限 1800s）重新排队，最多 8 次后转 `failed`，
   error 里明确写 `local sources were kept`。已有 `manifest_message_id` 的任务重跑不会重复发 manifest。
   删源前会再查一次 size/mtime 和容器完整性（MP4/MOV 的 `ftyp`+`moov`），任何一个不符都保留源文件并写 `cleanup_error`。

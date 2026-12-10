@@ -341,3 +341,79 @@ async def test_an_incomplete_body_cancelled_by_the_client_is_not_an_error(monkey
 
     assert "client closed after 5 of 10 bytes" in caplog.text
     assert app._stream_slots._value == 1
+
+
+@pytest.mark.asyncio
+async def test_a_streamer_failure_is_not_relabelled_as_a_client_close(monkeypatch, caplog):
+    """A generator exception after bytes must keep its upstream diagnosis."""
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from app.library import webdav as webdav_module
+
+    class _FailAfterOneChunk:
+        def __init__(self, body, **_kwargs):
+            self.body = body
+
+        async def __call__(self, scope, receive, send):
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            chunk = await anext(self.body)
+            await send({"type": "http.response.body", "body": chunk, "more_body": True})
+            try:
+                await anext(self.body)
+            except ValueError:
+                pass
+            raise RuntimeError("Response content shorter than Content-Length")
+
+    class _FailingStreamer:
+        async def iter_range(self, *_args, **_kwargs):
+            yield b"12345"
+            raise ValueError("upstream read failed")
+
+    class _Send:
+        async def __call__(self, _message):
+            return None
+
+    row = SimpleNamespace(
+        id=3,
+        rel_path="d.jpg",
+        name="d.jpg",
+        size=10,
+        sha256="d" * 64,
+        mime="image/jpeg",
+        uploaded_at=datetime.now(timezone.utc),
+        updated_at=datetime.now(timezone.utc),
+        created_at=datetime.now(timezone.utc),
+    )
+    app = webdav_module.WebDAVApp(
+        settings=SimpleNamespace(library_stream_concurrency=1, library_stream_slot_timeout=1),
+        db=None,
+        streamer=_FailingStreamer(),
+        cache=None,
+    )
+
+    async def files(library, rel):
+        return [row]
+
+    async def parts(db, file_row):
+        return []
+
+    app._files = files
+    monkeypatch.setattr(webdav_module, "StreamingResponse", _FailAfterOneChunk)
+    monkeypatch.setattr(webdav_module, "load_parts", parts)
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    with caplog.at_level("ERROR"):
+        with pytest.raises(RuntimeError, match="shorter than Content-Length"):
+            await app._get(
+                {"type": "http", "method": "GET", "headers": [], "asgi": {"spec_version": "2.4"}},
+                receive,
+                _Send(),
+                SimpleNamespace(id=1),
+                "d.jpg",
+                head=False,
+            )
+    assert "body failed after 5 of 10 bytes: ValueError: upstream read failed" in caplog.text
+    assert "client closed after 5 of 10 bytes" not in caplog.text

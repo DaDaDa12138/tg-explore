@@ -795,7 +795,21 @@ def enforce_limits(
                     f"({amount_left(torrent)} bytes left, {slack} bytes slack)"
                 )
                 if torrent_state in PAUSED_STATES:
-                    client.start([hash_])
+                    # Do not start it here. plan_admission() owns the single
+                    # active slot; starting an admitted torrent from this
+                    # later pass made it active for one cycle and then parked
+                    # again. Leave a guard-owned pause in place so the next
+                    # planner pass can admit it only when a slot is free.
+                    if hash_ in set(state.get("paused_hashes", [])):
+                        log(
+                            f"oversize torrent {hash_[:8]} admitted; "
+                            "waiting for an active slot"
+                        )
+                    else:
+                        log(
+                            f"oversize torrent {hash_[:8]} admitted; "
+                            "left paused (not owned by guard)"
+                        )
             continue
         if known and torrent_state in PAUSED_STATES:
             continue

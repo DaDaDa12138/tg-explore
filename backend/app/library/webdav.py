@@ -1232,7 +1232,7 @@ class WebDAVApp:
             return
 
         released = False
-        body_state = {"completed": False, "sent": 0}
+        body_state = {"completed": False, "sent": 0, "failed": False, "error": ""}
 
         def release() -> None:
             nonlocal released
@@ -1247,7 +1247,17 @@ class WebDAVApp:
                     yield chunk
                 body_state["completed"] = True
             except MissingPart as exc:
+                body_state["failed"] = True
+                body_state["error"] = f"MissingPart: {exc}"
                 log.warning("library stream %s failed: %s", file_row.rel_path, exc)
+                raise
+            except (GeneratorExit, asyncio.CancelledError):
+                # A client close cancels/ closes the body; that is not an
+                # upstream failure and must keep the cancellation path.
+                raise
+            except BaseException as exc:
+                body_state["failed"] = True
+                body_state["error"] = f"{type(exc).__name__}: {exc}"
                 raise
             finally:
                 release()
@@ -1266,6 +1276,19 @@ class WebDAVApp:
             # disconnect: never hide that behind a late http.disconnect.
             if "shorter than Content-Length" in str(exc):
                 sent = int(body_state["sent"])
+                if body_state["failed"]:
+                    # The generator raised after producing bytes; uvicorn's
+                    # final length check must not relabel an upstream failure
+                    # as a client cancellation.
+                    log.error(
+                        "library stream %s: body failed after %d of %d bytes: %s",
+                        file_row.rel_path,
+                        sent,
+                        length,
+                        body_state["error"] or "unknown error",
+                    )
+                    release()
+                    raise
                 if not body_state["completed"]:
                     # The body iterator was cancelled before it finished. In
                     # practice this is a client that read what it needed and
