@@ -496,6 +496,8 @@ def plan_admission(
     cold: frozenset[str] | set[str] = frozenset(),
     blocked: frozenset[str] | set[str] = frozenset(),
     *,
+    cold_due: frozenset[str] | set[str] = frozenset(),
+    resume: frozenset[str] | set[str] = frozenset(),
     staged_over: bool = False,
     slots: int | None = None,
     owned: frozenset[str] | set[str] | None = None,
@@ -547,7 +549,9 @@ def plan_admission(
 
     def eligible_stopped(torrent: dict[str, Any]) -> bool:
         hash_ = hash_of(torrent)
-        if not hash_ or hash_ in cold or hash_ in blocked or is_active(torrent):
+        if not hash_ or hash_ in blocked or is_active(torrent):
+            return False
+        if hash_ in cold and hash_ not in cold_due:
             return False
         if amount_left(torrent) <= 0:
             return False
@@ -560,6 +564,8 @@ def plan_admission(
 
     pool = [torrent for torrent in torrents if eligible_stopped(torrent)]
     if queue_since is None:
+        queue_since = {}
+    if not queue_since and not cold_due:
         pool.sort(key=amount_left)
     else:
         # Prefer near-complete work, then a new torrent with real swarm
@@ -585,7 +591,7 @@ def plan_admission(
                 rank = 0
             elif new_seed:
                 rank = 1
-            elif waited >= 24 * 3600:
+            elif hash_ in cold_due or waited >= 24 * 3600:
                 rank = 2
             else:
                 rank = 3
@@ -605,8 +611,9 @@ def plan_admission(
     for torrent in pool:
         if len(start) >= slots:
             break
+        hash_ = hash_of(torrent)
         left = amount_left(torrent)
-        if staged_over and left > FINISH_BYTES:
+        if staged_over and left > FINISH_BYTES and hash_ not in resume:
             continue
         if total + left > room:
             continue
@@ -676,6 +683,35 @@ def cold_hashes(path: Path | None = None) -> set[str]:
     return {str(key) for key, value in raw.items() if isinstance(value, dict)}
 
 
+def cold_due_hashes(path: Path | None = None, now: float | None = None) -> set[str]:
+    """Cold entries whose retry time has arrived.
+
+    The guard is the only process allowed to start a download.  The reaper
+    still decides when a rotation becomes cold, but a due entry is only a
+    candidate; it must pass the same capacity, ownership and priority checks
+    as every other admission.
+    """
+    target = COLD_PATH if path is None else path
+    now = time.time() if now is None else now
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    if not isinstance(raw, dict):
+        return set()
+    due: set[str] = set()
+    for key, value in raw.items():
+        if not isinstance(value, dict) or value.get("state") != "cold":
+            continue
+        try:
+            retry_at = float(value.get("retry_at") or 0)
+        except (TypeError, ValueError):
+            continue
+        if retry_at and retry_at <= now:
+            due.add(str(key))
+    return due
+
+
 def blocked_hashes(
     state: dict[str, Any],
     now: float | None = None,
@@ -724,6 +760,10 @@ def resume_hashes(
     hashes = [h for h in (str(h) for h in hashes) if h and h not in blocked]
     tracked = {str(h) for h in state.get("paused_hashes", [])}
     tracked.difference_update(blocked)
+    admitted = state.setdefault("admitted_hashes", {})
+    if not isinstance(admitted, dict):
+        admitted = {}
+        state["admitted_hashes"] = admitted
     if not hashes:
         state["paused_hashes"] = sorted(tracked)
         return
@@ -752,6 +792,10 @@ def resume_hashes(
             )
         else:
             tracked.discard(hash_)
+            admitted[hash_] = {
+                "at": int(time.time()),
+                "left": amount_left(torrent),
+            }
     state["paused_hashes"] = sorted(tracked)
     resumed = len(hashes) - len(remaining)
     if resumed:
@@ -999,6 +1043,21 @@ def run_once(*, dry_run: bool = False) -> dict[str, Any]:
             state["paused_hashes"] = [
                 h for h in state.get("paused_hashes", []) if str(h) in present
             ]
+            admitted = state.setdefault("admitted_hashes", {})
+            if not isinstance(admitted, dict):
+                admitted = {}
+                state["admitted_hashes"] = admitted
+            for hash_, torrent in (
+                (str(t.get("hash", "")), t) for t in torrents
+            ):
+                if hash_ and (
+                    amount_left(torrent) <= 0
+                    or float(torrent.get("progress") or 0.0) >= 0.999999
+                ):
+                    admitted.pop(hash_, None)
+            for hash_ in list(admitted):
+                if str(hash_) not in present:
+                    admitted.pop(hash_, None)
             # Admission control: admit only torrents whose remaining bytes fit
             # in the room that exists.  A fixed free-space test or a debt test
             # over every paused torrent both deadlock once the partials on disk
@@ -1024,11 +1083,24 @@ def run_once(*, dry_run: bool = False) -> dict[str, Any]:
                 str(t.get("hash", "")) for t in torrents if is_active(t)
             }
             admit_seq = int(state.get("admission_round", 0) or 0)
+            cold = cold_hashes()
+            cold_due = cold_due_hashes()
+            resume = {
+                str(hash_)
+                for hash_ in admitted
+                if str(hash_) in present
+                and not any(
+                    str(t.get("hash", "")) == str(hash_) and is_active(t)
+                    for t in torrents
+                )
+            }
             plan = plan_admission(
                 torrents,
                 free,
-                cold_hashes(),
+                cold,
                 blocked_hashes(state),
+                cold_due=cold_due,
+                resume=resume,
                 staged_over=staged_over,
                 owned=set(state.get("paused_hashes", [])),
                 queue_since=queue_since,
@@ -1040,6 +1112,7 @@ def run_once(*, dry_run: bool = False) -> dict[str, Any]:
             status["qb"]["headroom"] = RESUME_HEADROOM_BYTES
             status["qb"]["admit"] = len(plan.start)
             status["qb"]["park"] = len(plan.stop)
+            status["qb"]["cold_due"] = len(cold_due)
             gate = admission_gate(free, state)
             if gate == "pause":
                 pause_qb(client, state)
