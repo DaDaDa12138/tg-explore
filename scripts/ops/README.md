@@ -148,6 +148,8 @@ python3 scripts/ops/rss_media_repair.py --db /opt/tg-copy/data/tgcopy.db \
 | `oversize-permanent` | 6 h | 2 h | `size > 20 GiB` 硬上限、进度 <5%、连续 3 次确认 room 仍不足 |
 | `capacity-blocked-ttl` | 72 h | 48 h | guard `blocked_hashes` 的持久时间戳，且仍低价值 |
 | `near-complete-no-progress` | 24 h 额外机会 | 12 h 额外机会 | ≥`KEEP_PROGRESS` 或剩余 ≤512 MiB，可靠元数据，且确实无进展 |
+
+活跃证据按当前代次累计：`active_total_seconds` 跨 cold 轮转保留，`active_seconds` 只表示本次连续窗口；用户/guard/服务长暂停超过 `QB_REAPER_NO_PROGRESS_RESET_GAP_SECONDS`（默认 6h）才重开无进展窗口。`last_progress` 只由 ≥`QB_REAPER_MIN_PROGRESS_BYTES`（默认 1 MiB）的真实推进更新。
 | `queue-backlog` | 7 d | 3 d | 普通受管队列长期未完成，且无有效进展 |
 
 “接近完成”优先于无种/无进度规则；它只获得一次有限机会，不会永久延长。`num_seeds=0` 只是一次连接状态，不作为唯一证据；种子群事实用 `num_complete`。未知种源、tracker 故障、容量等待和 cold cooldown 都不会被当成“死种”。

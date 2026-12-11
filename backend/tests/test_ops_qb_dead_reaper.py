@@ -1075,3 +1075,58 @@ def test_active_window_counts_current_download_time_only() -> None:
     reaper.observe_active(rec, torrent(state="stoppedDL"), AT + 60)
     assert rec["active_seconds"] == 0
     assert rec["active_window"] is False
+
+
+def test_active_total_survives_a_cold_rotation() -> None:
+    rec = record()
+    reaper.observe_active(rec, torrent(state="downloading"), AT)
+    assert rec["active_total_seconds"] == 0.0
+    reaper.observe_active(rec, torrent(state="downloading"), AT + 1800)
+    assert rec["active_seconds"] == 1800
+    reaper.observe_active(rec, torrent(state="stoppedDL"), AT + 1801)
+    assert rec["active_seconds"] == 0
+    reaper.observe_active(rec, torrent(state="downloading"), AT + 9001)
+    assert rec["active_seconds"] == 0
+    assert rec["active_total_seconds"] == 1800
+    reaper.observe_active(rec, torrent(state="downloading"), AT + 10801)
+    assert rec["active_seconds"] == 1800
+    assert rec["active_total_seconds"] == 3600
+
+
+def test_short_rotation_keeps_last_progress_but_long_pause_resets_window() -> None:
+    rec = record(last_progress=AT - 20_000, no_progress_active_seconds=1800)
+    reaper.reset_stall_clock(rec, torrent(state="stoppedDL"), AT)
+    reaper.reset_stall_clock(rec, torrent(state="stalledDL"), AT + 1800)
+    assert rec["last_progress"] == AT - 20_000
+    assert rec["no_progress_active_seconds"] == 1800
+    assert rec["since"] == AT + 1800
+
+    rec = record(last_progress=AT - 20_000, no_progress_active_seconds=1800)
+    reaper.reset_stall_clock(rec, torrent(state="stoppedDL"), AT)
+    reaper.reset_stall_clock(rec, torrent(state="stalledDL"), AT + 21_601)
+    assert rec["no_progress_active_seconds"] == 0
+
+
+def test_no_progress_matures_across_short_rotations() -> None:
+    item = torrent(state="stalledDL", progress=0.4, amount_left=2 * 1024**3, num_complete=4)
+    rec = record(
+        since=AT - 90_000,
+        last_progress=AT - 90_000,
+        active_total_seconds=7200,
+        no_progress_active_seconds=7200,
+    )
+    reaper.reset_stall_clock(rec, item, AT)
+    assert reaper.eviction_reason(item, rec, guard(), AT) == (
+        True,
+        "no-progress-ttl",
+    )
+
+
+def test_generation_change_resets_active_evidence() -> None:
+    rec = record()
+    reaper.observe_active(rec, torrent(state="downloading", added_on=100), AT)
+    reaper.observe_active(rec, torrent(state="downloading", added_on=100), AT + 3600)
+    assert rec["active_total_seconds"] == 3600
+    reaper.observe_active(rec, torrent(state="downloading", added_on=200), AT + 3601)
+    assert rec["active_total_seconds"] == 0
+    assert rec["active_seconds"] == 0
