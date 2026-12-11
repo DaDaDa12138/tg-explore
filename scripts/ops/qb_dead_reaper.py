@@ -68,7 +68,7 @@ SLOW_SECONDS = float(os.environ.get("QB_REAPER_SLOW_SECONDS", "1800"))
 SLOW_GRACE_SECONDS = float(os.environ.get("QB_REAPER_SLOW_GRACE_SECONDS", "900"))
 # Never throw away a nearly finished file just because the last few peers
 # disappeared.  The remaining bytes are cheap to keep and expensive to redownload.
-KEEP_PROGRESS = float(os.environ.get("QB_REAPER_KEEP_PROGRESS", "0.90"))
+KEEP_PROGRESS = float(os.environ.get("QB_REAPER_KEEP_PROGRESS", "0.95"))
 # A magnet whose metadata never arrives has size 0 and can never download, yet
 # it keeps a queue slot.  Give the metadata fetch a hard window; forty dead
 # magnets once filled the whole queue and blocked every real download.
@@ -88,10 +88,13 @@ FRONTIER_SECONDS = float(os.environ.get("QB_REAPER_FRONTIER_SECONDS", "900"))
 # whole queue hostage for days.  When a torrent stays under ROTATE_SPEED_BYTES
 # for ROTATE_SECONDS while other torrents wait for the slot, it is parked
 # (partial files kept) so the slot moves on; cold retry brings it back later.
-ROTATE_SPEED_BYTES = int(os.environ.get("QB_REAPER_ROTATE_SPEED_BYTES", "262144"))
+ROTATE_SPEED_BYTES = int(os.environ.get("QB_REAPER_ROTATE_SPEED_BYTES", "65536"))
 ROTATE_SECONDS = float(os.environ.get("QB_REAPER_ROTATE_SECONDS", "1800"))
 ROTATE_MAX_PROGRESS = float(
-    os.environ.get("QB_REAPER_ROTATE_MAX_PROGRESS", "0.98")
+    os.environ.get("QB_REAPER_ROTATE_MAX_PROGRESS", "0.95")
+)
+ROTATE_RETRY_SECONDS = float(
+    os.environ.get("QB_REAPER_ROTATE_RETRY_SECONDS", "7200")
 )
 # Deleting a half-downloaded torrent throws away every byte already paid for.
 # Park it stopped (cold) instead, retry later, and only delete the files after
@@ -135,10 +138,10 @@ PROTECTED_TAGS = {
     if item.strip()
 }
 META_BLACKHOLE_SECONDS = float(
-    os.environ.get("QB_REAPER_META_BLACKHOLE_SECONDS", "86400")
+    os.environ.get("QB_REAPER_META_BLACKHOLE_SECONDS", "21600")
 )
 META_PROBES_REQUIRED = int(os.environ.get("QB_REAPER_META_PROBES_REQUIRED", "3"))
-SEEDLESS_SECONDS = float(os.environ.get("QB_REAPER_SEEDLESS_SECONDS", "172800"))
+SEEDLESS_SECONDS = float(os.environ.get("QB_REAPER_SEEDLESS_SECONDS", "43200"))
 SEEDLESS_WINDOWS_REQUIRED = int(
     os.environ.get("QB_REAPER_SEEDLESS_WINDOWS_REQUIRED", "3")
 )
@@ -146,13 +149,16 @@ SEEDLESS_MIN_ACTIVE_SECONDS = float(
     os.environ.get("QB_REAPER_SEEDLESS_MIN_ACTIVE_SECONDS", "3600")
 )
 NO_PROGRESS_SECONDS = float(
-    os.environ.get("QB_REAPER_NO_PROGRESS_SECONDS", "259200")
+    os.environ.get("QB_REAPER_NO_PROGRESS_SECONDS", "86400")
+)
+NO_PROGRESS_ACTIVE_SECONDS = float(
+    os.environ.get("QB_REAPER_NO_PROGRESS_ACTIVE_SECONDS", "7200")
 )
 SLOW_MIN_AGE_SECONDS = float(
-    os.environ.get("QB_REAPER_SLOW_MIN_AGE_SECONDS", "172800")
+    os.environ.get("QB_REAPER_SLOW_MIN_AGE_SECONDS", "86400")
 )
 SLOW_ACTIVE_SECONDS = float(
-    os.environ.get("QB_REAPER_SLOW_ACTIVE_SECONDS", "21600")
+    os.environ.get("QB_REAPER_SLOW_ACTIVE_SECONDS", "10800")
 )
 SLOW_ETA_SECONDS = float(os.environ.get("QB_REAPER_SLOW_ETA_SECONDS", "604800"))
 SLOW_SPEED_BYTES = int(os.environ.get("QB_REAPER_SLOW_SPEED_BYTES", "65536"))
@@ -160,14 +166,17 @@ SLOW_MAX_PROGRESS = float(os.environ.get("QB_REAPER_SLOW_MAX_PROGRESS", "0.95"))
 OVERSIZE_TTL_SECONDS = float(
     os.environ.get("QB_REAPER_OVERSIZE_TTL_SECONDS", "21600")
 )
+OVERSIZE_CONFIRMATIONS = int(
+    os.environ.get("QB_REAPER_OVERSIZE_CONFIRMATIONS", "3")
+)
 OVERSIZE_MAX_PROGRESS = float(
     os.environ.get("QB_REAPER_OVERSIZE_MAX_PROGRESS", "0.05")
 )
 CAPACITY_BLOCKED_TTL_SECONDS = float(
-    os.environ.get("QB_REAPER_CAPACITY_BLOCKED_TTL_SECONDS", "604800")
+    os.environ.get("QB_REAPER_CAPACITY_BLOCKED_TTL_SECONDS", "259200")
 )
 NEAR_COMPLETE_GRACE_SECONDS = float(
-    os.environ.get("QB_REAPER_NEAR_COMPLETE_GRACE_SECONDS", "86400")
+    os.environ.get("QB_REAPER_NEAR_COMPLETE_GRACE_SECONDS", "43200")
 )
 NEAR_COMPLETE_LEFT_BYTES = int(
     os.environ.get("QB_REAPER_NEAR_COMPLETE_LEFT_BYTES", str(512 * 1024**2))
@@ -181,6 +190,45 @@ MAX_BYTES_PER_DAY = int(
 )
 MAX_SINGLE_BYTES = int(
     os.environ.get("QB_REAPER_MAX_SINGLE_BYTES", str(20 * 1024**3))
+)
+META_MIN_ATTEMPT_SECONDS = float(
+    os.environ.get("QB_REAPER_META_MIN_ATTEMPT_SECONDS", "3600")
+)
+PRESSURE_META_BLACKHOLE_SECONDS = float(
+    os.environ.get("QB_REAPER_PRESSURE_META_BLACKHOLE_SECONDS", "10800")
+)
+PRESSURE_SEEDLESS_SECONDS = float(
+    os.environ.get("QB_REAPER_PRESSURE_SEEDLESS_SECONDS", "21600")
+)
+PRESSURE_NO_PROGRESS_SECONDS = float(
+    os.environ.get("QB_REAPER_PRESSURE_NO_PROGRESS_SECONDS", "43200")
+)
+PRESSURE_SLOW_MIN_AGE_SECONDS = float(
+    os.environ.get("QB_REAPER_PRESSURE_SLOW_MIN_AGE_SECONDS", "43200")
+)
+PRESSURE_SLOW_ACTIVE_SECONDS = float(
+    os.environ.get("QB_REAPER_PRESSURE_SLOW_ACTIVE_SECONDS", "10800")
+)
+PRESSURE_SLOW_ETA_SECONDS = float(
+    os.environ.get("QB_REAPER_PRESSURE_SLOW_ETA_SECONDS", "259200")
+)
+PRESSURE_OVERSIZE_TTL_SECONDS = float(
+    os.environ.get("QB_REAPER_PRESSURE_OVERSIZE_TTL_SECONDS", "7200")
+)
+PRESSURE_CAPACITY_BLOCKED_TTL_SECONDS = float(
+    os.environ.get("QB_REAPER_PRESSURE_CAPACITY_BLOCKED_TTL_SECONDS", "172800")
+)
+PRESSURE_NEAR_COMPLETE_GRACE_SECONDS = float(
+    os.environ.get("QB_REAPER_PRESSURE_NEAR_COMPLETE_GRACE_SECONDS", "43200")
+)
+PRESSURE_QUEUE_TTL_SECONDS = float(
+    os.environ.get("QB_REAPER_PRESSURE_QUEUE_TTL_SECONDS", "259200")
+)
+PRESSURE_MAX_DELETIONS_PER_RUN = int(
+    os.environ.get("QB_REAPER_PRESSURE_MAX_DELETIONS_PER_RUN", "5")
+)
+PRESSURE_MAX_DELETIONS_PER_DAY = int(
+    os.environ.get("QB_REAPER_PRESSURE_MAX_DELETIONS_PER_DAY", "20")
 )
 EVICTION_COOLDOWN_SECONDS = float(
     os.environ.get("QB_REAPER_COOLDOWN_SECONDS", str(7 * 86400))
@@ -358,6 +406,61 @@ def progressed(record: dict[str, Any], torrent: dict[str, Any]) -> bool:
     ) + 1e-9
 
 
+def is_active(torrent: dict[str, Any]) -> bool:
+    """States that already own or are trying to own a download slot."""
+    return str(torrent.get("state") or "") in {
+        "downloading",
+        "forcedDL",
+        "stalledDL",
+        "metaDL",
+        "forcedMetaDL",
+        "checkingDL",
+        "checkingResumeData",
+        "allocating",
+        "moving",
+    }
+
+
+DOWNLOAD_ACTIVE_STATES = {"downloading", "forcedDL", "stalledDL"}
+
+
+def observe_active(record: dict[str, Any], torrent: dict[str, Any], at: float) -> None:
+    """Track active download opportunity in this reaper session, not qB totals.
+
+    qB's ``time_active`` is cumulative across days and survives guard pauses;
+    using it made an old paused task look like it had already been given hours
+    of current opportunity.  Count only intervals where the task was actually
+    in a download state, reset on pause/queue.
+    """
+    if str(torrent.get("state") or "") in DOWNLOAD_ACTIVE_STATES:
+        previous = record.get("active_seen")
+        if record.get("active_window") is not True or previous is None:
+            record["active_seconds"] = 0
+            previous = at
+        record["active_seconds"] = min(
+            86400.0,
+            _as_float(record.get("active_seconds"), 0.0)
+            + max(0.0, at - _as_float(previous, at)),
+        )
+        record["active_window"] = True
+        record["active_seen"] = at
+    else:
+        record["active_seconds"] = 0.0
+        record["active_window"] = False
+        record["active_seen"] = at
+
+
+def moved(record: dict[str, Any], torrent: dict[str, Any]) -> bool:
+    """Return true for any real byte/piece movement, however small."""
+    old_left = _as_int(record.get("amount_left"), -1)
+    new_left = _as_int(torrent.get("amount_left"), -1)
+    if old_left >= 0 and new_left >= 0:
+        return new_left < old_left
+    return _as_float(torrent.get("progress")) > _as_float(
+        record.get("progress")
+    ) + 1e-9
+
+
 def swarm_seedless(torrent: dict[str, Any]) -> bool:
     """True when the swarm has no seeds at all, not merely no connections."""
     swarm = _as_int(torrent.get("num_complete"), -1)
@@ -496,14 +599,27 @@ def rotate_stalled(
     }:
         record.pop("rotate_since", None)
         return False, "rotate-not-active"
-    speed = _as_int(torrent.get("dlspeed"), 0)
-    if speed >= ROTATE_SPEED_BYTES:
+    left = _as_int(torrent.get("amount_left"), -1)
+    if left <= 0:
         record.pop("rotate_since", None)
-        return False, "rotate-fast-enough"
+        return False, "rotate-complete"
+    # Use bytes actually gained over the window, not one noisy dlspeed sample.
     since = _as_float(record.setdefault("rotate_since", at), at)
-    if at - since < ROTATE_SECONDS:
+    start_left = _as_int(record.setdefault("rotate_left", left), left)
+    elapsed = at - since
+    if elapsed < ROTATE_SECONDS:
         return False, "rotate-window"
-    return True, f"rotate-slow-{speed}Bps"
+    gained = start_left - left
+    if gained < 0:
+        record["rotate_since"] = at
+        record["rotate_left"] = left
+        return False, "rotate-reset"
+    average = gained / elapsed if elapsed > 0 else 0.0
+    if average >= ROTATE_SPEED_BYTES:
+        record["rotate_since"] = at
+        record["rotate_left"] = left
+        return False, "rotate-fast-enough"
+    return True, f"rotate-slow-{int(average)}Bps"
 
 
 def refresh_speed_window(
@@ -539,6 +655,7 @@ def reset_stall_clock(
     if "inactive_since" in record:
         record.pop("inactive_since", None)
         record["since"] = at
+        record["last_progress"] = at
 
 
 def born_at(torrent: dict[str, Any], record: dict[str, Any], at: float) -> float:
@@ -650,6 +767,7 @@ def load_guard() -> dict[str, Any]:
         "room": _as_int(qb.get("room"), -1),
         "free": _as_int(status.get("free"), -1),
         "reserve": _as_int(status.get("reserve_bytes"), -1),
+        "pressure": bool(status.get("pressure")),
     }
 
 
@@ -692,6 +810,7 @@ def eviction_reason(
     guard: dict[str, Any],
     at: float,
     state: dict[str, Any] | None = None,
+    pressure: bool = False,
 ) -> tuple[bool, str]:
     """Return the single evidence-based reason to evict, or (False, reason).
 
@@ -716,10 +835,30 @@ def eviction_reason(
     size = _as_int(torrent.get("size"), 0)
     since = _as_float(record.get("since"), at)
     age = max(0.0, at - since)
-    active = max(
-        _as_float(torrent.get("time_active"), 0.0),
-        _as_float(record.get("active_seconds"), 0.0),
+    task_age = max(
+        0.0,
+        at - _as_float(record.get("first_seen", record.get("since", at)), at),
     )
+    last_progress = _as_float(record.get("last_progress"), since)
+    active = _as_float(record.get("active_seconds"), 0.0)
+    meta_ttl = PRESSURE_META_BLACKHOLE_SECONDS if pressure else META_BLACKHOLE_SECONDS
+    seedless_ttl = PRESSURE_SEEDLESS_SECONDS if pressure else SEEDLESS_SECONDS
+    no_progress_ttl = PRESSURE_NO_PROGRESS_SECONDS if pressure else NO_PROGRESS_SECONDS
+    slow_age_ttl = PRESSURE_SLOW_MIN_AGE_SECONDS if pressure else SLOW_MIN_AGE_SECONDS
+    slow_active = PRESSURE_SLOW_ACTIVE_SECONDS if pressure else SLOW_ACTIVE_SECONDS
+    slow_eta_ttl = PRESSURE_SLOW_ETA_SECONDS if pressure else SLOW_ETA_SECONDS
+    oversize_ttl = PRESSURE_OVERSIZE_TTL_SECONDS if pressure else OVERSIZE_TTL_SECONDS
+    blocked_ttl = (
+        PRESSURE_CAPACITY_BLOCKED_TTL_SECONDS
+        if pressure
+        else CAPACITY_BLOCKED_TTL_SECONDS
+    )
+    near_grace = (
+        PRESSURE_NEAR_COMPLETE_GRACE_SECONDS
+        if pressure
+        else NEAR_COMPLETE_GRACE_SECONDS
+    )
+    queue_ttl = PRESSURE_QUEUE_TTL_SECONDS if pressure else QUEUE_TTL_SECONDS
 
     # A magnet with no metadata cannot make progress.  Do not kill on the
     # first zero; require a day and at least three independent observations.
@@ -727,21 +866,27 @@ def eviction_reason(
         probes = _as_int(record.get("meta_probes"), 0)
         born = born_at(torrent, record, at)
         if torrent_state in {"metaDL", "forcedMetaDL"}:
-            if at - born >= META_BLACKHOLE_SECONDS and probes >= META_PROBES_REQUIRED:
+            if (
+                at - born >= max(meta_ttl, META_MIN_ATTEMPT_SECONDS)
+                and probes >= META_PROBES_REQUIRED
+            ):
                 return True, "metadata-blackhole"
             return False, "metadata-pending"
         if torrent_state in PAUSED_STATES:
-            if at - born >= META_BLACKHOLE_SECONDS and probes >= META_PROBES_REQUIRED:
+            if (
+                at - born >= max(meta_ttl, META_MIN_ATTEMPT_SECONDS)
+                and probes >= META_PROBES_REQUIRED
+            ):
                 return True, "metadata-paused-blackhole"
             return False, "metadata-paused-pending"
         if torrent_state == "queuedDL":
-            if at - born >= QUEUE_TTL_SECONDS:
+            if at - born >= queue_ttl:
                 return True, "queue-backlog"
             return False, "queued"
         return False, "metadata-pending"
 
     if torrent_state == "queuedDL":
-        if age >= QUEUE_TTL_SECONDS:
+        if age >= queue_ttl:
             return True, "queue-backlog"
         return False, "queued-for-slot"
 
@@ -751,7 +896,7 @@ def eviction_reason(
         left > 0 and left <= NEAR_COMPLETE_LEFT_BYTES
     )
     if near:
-        if age >= NO_PROGRESS_SECONDS + NEAR_COMPLETE_GRACE_SECONDS:
+        if at - last_progress >= no_progress_ttl + near_grace:
             return True, "near-complete-no-progress"
         return False, "near-complete-kept"
 
@@ -759,12 +904,22 @@ def eviction_reason(
     # complete while the disk is full.  Require six hours and near-zero
     # progress, so a large but healthy download is not cut off.
     room = guard.get("room", -1)
-    if (
+    oversize = (
         room >= 0
         and left > room
-        and age >= OVERSIZE_TTL_SECONDS
         and progress < OVERSIZE_MAX_PROGRESS
         and size > MAX_SINGLE_BYTES
+    )
+    if oversize:
+        record["oversize_confirms"] = min(
+            20, _as_int(record.get("oversize_confirms"), 0) + 1
+        )
+    else:
+        record.pop("oversize_confirms", None)
+    if (
+        oversize
+        and task_age >= oversize_ttl
+        and _as_int(record.get("oversize_confirms"), 0) >= OVERSIZE_CONFIRMATIONS
     ):
         return True, "oversize-permanent"
 
@@ -774,8 +929,8 @@ def eviction_reason(
             (guard.get("blocked_since") or {}).get(torrent_hash),
             _as_float(record.get("blocked_since"), 0.0),
         )
-        if blocked_at > 0 and at - blocked_at >= CAPACITY_BLOCKED_TTL_SECONDS:
-            return True, "capacity-blocked-7d"
+        if blocked_at > 0 and at - blocked_at >= blocked_ttl:
+            return True, "capacity-blocked-ttl"
         return False, "capacity-blocked-wait"
 
     # Seedless is evidence only after three windows and at least an hour of
@@ -784,17 +939,21 @@ def eviction_reason(
     if swarm_seedless(torrent):
         windows = _as_int(record.get("seedless_windows"), 0)
         if (
-            age >= SEEDLESS_SECONDS
+            task_age >= seedless_ttl
             and windows >= SEEDLESS_WINDOWS_REQUIRED
             and active >= SEEDLESS_MIN_ACTIVE_SECONDS
+            and at - last_progress >= seedless_ttl
         ):
-            return True, "seedless-48h"
+            return True, "seedless-ttl"
         return False, "seedless-window"
 
-    if age >= NO_PROGRESS_SECONDS:
-        return True, "no-progress-72h"
+    if (
+        active >= NO_PROGRESS_ACTIVE_SECONDS
+        and at - last_progress >= no_progress_ttl
+    ):
+        return True, "no-progress-ttl"
 
-    if torrent_state in {"downloading", "forcedDL", "stalledDL"} and active >= SLOW_ACTIVE_SECONDS:
+    if torrent_state in {"downloading", "forcedDL", "stalledDL"} and active >= slow_active:
         speed_since = _as_float(record.get("speed_since"), at)
         speed_left = _as_int(record.get("speed_left"), left)
         elapsed = at - speed_since
@@ -802,12 +961,12 @@ def eviction_reason(
             average = (speed_left - left) / elapsed if elapsed > 0 else 0.0
             eta = left / average if average > 0 else float("inf")
             if (
-                age >= SLOW_MIN_AGE_SECONDS
+                task_age >= slow_age_ttl
                 and progress < SLOW_MAX_PROGRESS
                 and average < SLOW_SPEED_BYTES
-                and eta > SLOW_ETA_SECONDS
+                and eta > slow_eta_ttl
             ):
-                return True, f"slow-48h-{int(average)}Bps"
+                return True, f"slow-ttl-{int(average)}Bps"
     return False, "waiting"
 
 
@@ -1100,14 +1259,20 @@ def _pending_bytes(state: dict[str, Any]) -> int:
     return total
 
 
-def budget_allows(state: dict[str, Any], at: float, candidate_bytes: int = 0) -> bool:
+def budget_allows(
+    state: dict[str, Any],
+    at: float,
+    candidate_bytes: int = 0,
+    max_day: int | None = None,
+) -> bool:
     """Rolling 24h count/byte budget, including reserved pending intents."""
+    max_day = MAX_DELETIONS_PER_DAY if max_day is None else max_day
     events = _rolling_events(state, at)
     if events or isinstance(state.get("budget_events"), list):
         recent = [e for e in events if at - _as_float(e.get("ts"), at) < 86400]
         used_bytes = sum(max(0, _as_int(e.get("bytes"))) for e in recent)
         return (
-            len(recent) < MAX_DELETIONS_PER_DAY
+            len(recent) < max_day
             and used_bytes + _pending_bytes(state) + max(0, candidate_bytes)
             <= MAX_BYTES_PER_DAY
         )
@@ -1117,7 +1282,7 @@ def budget_allows(state: dict[str, Any], at: float, candidate_bytes: int = 0) ->
     if not isinstance(budget, dict) or budget.get("day") != day:
         return True
     return (
-        _as_int(budget.get("count")) < MAX_DELETIONS_PER_DAY
+        _as_int(budget.get("count")) < max_day
         and _as_int(budget.get("bytes")) + max(0, candidate_bytes) <= MAX_BYTES_PER_DAY
     )
 
@@ -1393,6 +1558,74 @@ def save_cold(cold: dict[str, Any]) -> None:
         tmp.replace(COLD_PATH)
     except OSError as exc:
         print(f"cold write failed: {exc}", file=sys.stderr, flush=True)
+
+
+def park_rotation(
+    torrent_hash: str,
+    torrent: dict[str, Any],
+    reason: str,
+    cold: dict[str, Any],
+    at: float,
+) -> bool:
+    """Stop one crawling torrent without deleting anything.
+
+    The slot is the scarce resource.  Keep the partial files, record a short
+    cold retry, and let the guard admit the next candidate.  Deletion remains
+    a separate, evidence-gated transaction; rotation must never delete.
+    """
+    entry = cold.get(torrent_hash)
+    if not isinstance(entry, dict):
+        entry = {"attempts": 0, "first_cold_at": at}
+    entry.update(
+        {
+            "name": torrent.get("name") or entry.get("name") or "",
+            "reason": reason,
+            "bytes_done": max(
+                _as_int(torrent.get("size")) - _as_int(torrent.get("amount_left")),
+                0,
+            ),
+            "size": _as_int(torrent.get("size")),
+            "parked_at": at,
+            "retry_at": at + ROTATE_RETRY_SECONDS,
+            "state": "cold",
+        }
+    )
+    if DRY_RUN:
+        log_event(
+            {
+                "ts": iso(at),
+                "hash": torrent_hash,
+                "name": entry["name"],
+                "reason": reason,
+                "action": "would-rotate-park",
+            }
+        )
+        cold[torrent_hash] = entry
+        return True
+    try:
+        stop_torrent(torrent_hash)
+    except (OSError, urllib.error.URLError) as exc:
+        log_event(
+            {
+                "ts": iso(at),
+                "hash": torrent_hash,
+                "reason": reason,
+                "error": str(exc),
+                "action": "rotate-park-failed",
+            }
+        )
+        return False
+    cold[torrent_hash] = entry
+    log_event(
+        {
+            "ts": iso(at),
+            "hash": torrent_hash,
+            "name": entry["name"],
+            "reason": reason,
+            "action": "rotate-parked",
+        }
+    )
+    return True
 
 
 def cold_park(
@@ -1676,6 +1909,9 @@ def run() -> int:
     cold = load_cold()
     at = now()
     guard = load_guard()
+    pressure = bool(guard.get("pressure"))
+    max_run = PRESSURE_MAX_DELETIONS_PER_RUN if pressure else MAX_DELETIONS_PER_RUN
+    max_day = PRESSURE_MAX_DELETIONS_PER_DAY if pressure else MAX_DELETIONS_PER_DAY
 
     if guard_paused():
         # A guard pause is deliberate: do not delete anything while qB is
@@ -1707,6 +1943,14 @@ def run() -> int:
     if released:
         log_event({"ts": iso(at), "action": "cold-released", "count": released})
 
+    waiting = any(
+        not is_active(item)
+        and _as_int(item.get("amount_left")) > 0
+        and str(item.get("hash") or "") not in cold
+        and str(item.get("hash") or "") not in guard.get("blocked", set())
+        for item in torrents
+        if isinstance(item, dict)
+    )
     seen: set[str] = set()
     deleted_this_run = 0
     for torrent in torrents:
@@ -1750,10 +1994,9 @@ def run() -> int:
         else:
             record.pop("blocked_since", None)
         reset_stall_clock(record, torrent, at)
-        record["active_seconds"] = max(
-            _as_float(record.get("active_seconds"), 0.0),
-            _as_float(torrent.get("time_active"), 0.0),
-        )
+        observe_active(record, torrent, at)
+        if moved(record, torrent):
+            record["last_progress"] = at
         if _as_int(torrent.get("size"), 0) <= 0 or torrent.get("has_metadata") is False:
             record["meta_probes"] = min(
                 20, _as_int(record.get("meta_probes"), 0) + 1
@@ -1767,7 +2010,21 @@ def run() -> int:
         else:
             record["seedless_windows"] = 0
 
-        remove, reason = eviction_reason(torrent, record, guard, at, state)
+        if (
+            str(torrent.get("state") or "") in {"downloading", "forcedDL", "stalledDL"}
+            and torrent_hash not in guard.get("blocked", set())
+        ):
+            rotate, rotate_reason = rotate_stalled(
+                record, torrent, at, waiting
+            )
+            if rotate and park_rotation(
+                torrent_hash, torrent, rotate_reason, cold, at
+            ):
+                continue
+
+        remove, reason = eviction_reason(
+            torrent, record, guard, at, state, pressure=pressure
+        )
         if not remove:
             record.update(
                 {
@@ -1778,9 +2035,11 @@ def run() -> int:
             )
             continue
 
-        if deleted_this_run >= MAX_DELETIONS_PER_RUN:
+        if deleted_this_run >= max_run:
             break
-        if not budget_allows(state, at, downloaded_bytes(torrent)):
+        if not budget_allows(
+            state, at, downloaded_bytes(torrent), max_day=max_day
+        ):
             log_event(
                 {
                     "ts": iso(at),
@@ -1817,7 +2076,7 @@ def run() -> int:
         if DRY_RUN:
             delete_torrent(torrent_hash, torrent, reason, delete_files=True)
             deleted_this_run += 1
-            if deleted_this_run >= MAX_DELETIONS_PER_RUN:
+            if deleted_this_run >= max_run:
                 break
             continue
         operation_id = begin_eviction(state, torrent, reason, at, True)
@@ -1880,7 +2139,7 @@ def run() -> int:
         records.pop(torrent_hash, None)
         cold.pop(torrent_hash, None)
         deleted_this_run += 1
-        if deleted_this_run >= MAX_DELETIONS_PER_RUN:
+        if deleted_this_run >= max_run:
             break
 
     for torrent_hash in list(records):

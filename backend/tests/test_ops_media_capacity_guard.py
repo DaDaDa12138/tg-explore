@@ -648,3 +648,109 @@ def test_an_old_state_without_queue_metadata_is_accepted() -> None:
     )
     assert plan.start == ["large"]
     assert guard.blocked_hashes(state) == {}
+
+
+def test_plan_admission_prefers_a_new_seed_over_an_old_wait(monkeypatch: Any) -> None:
+    now = 1_000_000.0
+    monkeypatch.setattr(guard.time, "time", lambda: now)
+    torrents = [
+        {
+            "hash": "old",
+            "state": "stoppedDL",
+            "amount_left": guard.GiB,
+            "added_on": now - 10 * 86400,
+            "has_metadata": True,
+            "num_complete": 5,
+        },
+        {
+            "hash": "new",
+            "state": "stoppedDL",
+            "amount_left": guard.GiB,
+            "added_on": now - 3600,
+            "has_metadata": True,
+            "num_complete": 5,
+        },
+    ]
+    plan = guard.plan_admission(
+        torrents,
+        guard.RESERVE_BYTES + 2 * guard.GiB,
+        queue_since={"old": now - 2 * 86400, "new": now - 3600},
+        admit_seq=0,
+    )
+    assert plan.start == ["new"]
+
+
+def test_plan_admission_reserves_every_fourth_slot_for_an_old_wait(
+    monkeypatch: Any,
+) -> None:
+    now = 1_000_000.0
+    monkeypatch.setattr(guard.time, "time", lambda: now)
+    torrents = [
+        {
+            "hash": "old",
+            "state": "stoppedDL",
+            "amount_left": guard.GiB,
+            "added_on": now - 10 * 86400,
+            "has_metadata": True,
+            "num_complete": 5,
+        },
+        {
+            "hash": "new",
+            "state": "stoppedDL",
+            "amount_left": guard.GiB,
+            "added_on": now - 3600,
+            "has_metadata": True,
+            "num_complete": 5,
+        },
+    ]
+    plan = guard.plan_admission(
+        torrents,
+        guard.RESERVE_BYTES + 2 * guard.GiB,
+        queue_since={"old": now - 2 * 86400, "new": now - 3600},
+        admit_seq=3,
+    )
+    assert plan.start == ["old"]
+
+
+def test_plan_admission_always_finishes_near_complete_first(
+    monkeypatch: Any,
+) -> None:
+    now = 1_000_000.0
+    monkeypatch.setattr(guard.time, "time", lambda: now)
+    torrents = [
+        {
+            "hash": "near",
+            "state": "stoppedDL",
+            "amount_left": 128 * 1024**2,
+            "progress": 0.99,
+            "added_on": now - 10 * 86400,
+            "has_metadata": True,
+            "num_complete": 5,
+        },
+        {
+            "hash": "new",
+            "state": "stoppedDL",
+            "amount_left": guard.GiB,
+            "added_on": now - 3600,
+            "has_metadata": True,
+            "num_complete": 5,
+        },
+    ]
+    plan = guard.plan_admission(
+        torrents,
+        guard.RESERVE_BYTES + 2 * guard.GiB,
+        queue_since={"near": now - 10 * 86400, "new": now - 3600},
+        admit_seq=3,
+    )
+    assert plan.start == ["near"]
+
+
+def test_admission_gate_pauses_at_warning_and_resumes_at_health(
+    monkeypatch: Any,
+) -> None:
+    monkeypatch.setattr(guard, "PAUSE_BYTES", 10)
+    monkeypatch.setattr(guard, "RESUME_BYTES", 20)
+    assert guard.admission_gate(9, {}) == "pause"
+    assert guard.admission_gate(15, {"qb_paused": True}) == "wait"
+    assert guard.admission_gate(15, {}) == "admit"
+    assert guard.admission_gate(20, {"qb_paused": True}) == "admit"
