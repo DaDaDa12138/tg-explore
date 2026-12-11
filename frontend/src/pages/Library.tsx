@@ -176,7 +176,7 @@ function LibraryPicker({
   onCreate: () => void;
 }) {
   return (
-    <div className="flex w-full min-w-0 flex-wrap items-center gap-2 sm:w-auto">
+    <div className="flex min-w-0 flex-1 items-center gap-2 sm:w-auto sm:flex-none">
       <Select
         aria-label="选择媒体库"
         className="min-w-0 flex-1 sm:w-auto sm:flex-none sm:min-w-[15rem]"
@@ -191,7 +191,8 @@ function LibraryPicker({
         ))}
       </Select>
       <Button icon={Plus} variant="secondary" className="shrink-0" onClick={onCreate}>
-        新建媒体库
+        <span className="sm:hidden">新建</span>
+        <span className="hidden sm:inline">新建媒体库</span>
       </Button>
     </div>
   );
