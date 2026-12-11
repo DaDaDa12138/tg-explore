@@ -544,21 +544,21 @@ def test_start_pipeline_drops_markers_for_running_units(monkeypatch: Any) -> Non
     assert started == ["down.service"]
 
 
-def test_oversize_torrent_blocked_past_the_ttl_is_deleted() -> None:
+def test_oversize_torrent_blocked_past_the_ttl_is_never_deleted() -> None:
     size = guard.MAX_SINGLE_BYTES - 1
     client = FakeQB(
         [{"hash": "b", "state": "stoppedDL", "size": size, "amount_left": size}]
     )
-    stamp = guard.time.time() - guard.OVERSIZE_TTL_SECONDS - 60
+    stamp = guard.time.time() - 86400
     state: dict[str, Any] = {"blocked_hashes": {"b": stamp}}
 
     guard.enforce_limits(client, client.torrents(), state, free=guard.RESERVE_BYTES)
 
-    # Six hours of "blocked and still does not fit" means it will never run on
-    # this disk; keeping it only hides the backlog.
-    assert client.deleted == ["b"]
+    # Capacity pressure must never delete user-owned data. The block stays and
+    # a later pass can admit it when the disk has room.
+    assert client.deleted == []
     assert client.stopped == []
-    assert state["blocked_hashes"] == {}
+    assert state["blocked_hashes"] == {"b": stamp}
 
 
 def test_oversize_torrent_that_fits_again_is_admitted_not_deleted() -> None:
@@ -566,7 +566,7 @@ def test_oversize_torrent_that_fits_again_is_admitted_not_deleted() -> None:
     client = FakeQB(
         [{"hash": "b", "state": "stoppedDL", "size": left, "amount_left": left}]
     )
-    stamp = guard.time.time() - guard.OVERSIZE_TTL_SECONDS - 60
+    stamp = guard.time.time() - 86400
     state: dict[str, Any] = {"blocked_hashes": {"b": stamp}}
     free = guard.RESERVE_BYTES + left + guard.RESUME_HEADROOM_BYTES
 

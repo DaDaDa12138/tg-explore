@@ -74,6 +74,12 @@ WRITE_METHODS = "OPTIONS, PROPFIND, GET, HEAD, PUT, DELETE, MKCOL, MOVE, PROPPAT
 READY_STATUSES = (LIB_FILE_DONE, LIB_FILE_VERIFYING)
 WRITE_CONTENT_METHODS = {"PUT", "DELETE", "MKCOL", "MOVE", "COPY", "PROPPATCH", "LOCK", "UNLOCK"}
 RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
+# Small ranges are sent as one ASGI body frame.  Starlette's streaming
+# response on ASGI 2.3 uses a task group that can cancel the body after the
+# final chunk but before the empty terminal frame, which uvicorn reports as
+# "ASGI callable returned without completing response".  A single frame has
+# no separate terminal send and is safe for the image probes that trigger it.
+BUFFERED_BODY_BYTES = 8 * 1024 * 1024
 GLOBAL_TOKEN_KEY = "library_dav_global"
 
 def folder_name(name: str, library_id: int) -> str:
@@ -1232,13 +1238,41 @@ class WebDAVApp:
             return
 
         released = False
-        body_state = {"completed": False, "sent": 0, "failed": False, "error": ""}
 
         def release() -> None:
             nonlocal released
             if not released:
                 released = True
                 self._stream_slots.release()
+
+        if length <= BUFFERED_BODY_BYTES:
+            try:
+                payload = bytearray()
+                async for chunk in self.streamer.iter_range(library, file_row, start, length):
+                    payload.extend(chunk)
+                if len(payload) != length:
+                    raise RuntimeError(
+                        f"buffered body ended at {len(payload)} of {length} bytes"
+                    )
+            except MissingPart as exc:
+                log.warning("library stream %s is not readable: %s", file_row.rel_path, exc)
+                release()
+                headers.pop("content-length", None)
+                await self._plain(send, 500, f"file index is incomplete: {exc}")
+                return
+            except BaseException:
+                release()
+                raise
+            release()
+            await Response(
+                bytes(payload),
+                status_code=status,
+                headers=headers,
+                media_type=headers.pop("content-type", None),
+            )(scope, receive, send)
+            return
+
+        body_state = {"completed": False, "sent": 0, "failed": False, "error": ""}
 
         async def body():
             try:
