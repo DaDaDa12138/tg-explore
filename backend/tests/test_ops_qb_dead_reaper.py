@@ -602,6 +602,49 @@ def test_cold_entry_started_by_someone_else_becomes_warm() -> None:
     assert cold["c" * 40]["state"] == "warm"
 
 
+def test_cold_release_resets_stale_rotation_and_active_evidence() -> None:
+    h = "d" * 40
+    tor = torrent(
+        hash=h,
+        state="stalledDL",
+        progress=0.87,
+        amount_left=736_329_728,
+        size=5_649_727_488,
+    )
+    cold = {h: {"state": "cold", "attempts": 1}}
+    records = {
+        h: {
+            "active_seconds": 11_001.0,
+            "active_total_seconds": 12_208.0,
+            "no_progress_active_seconds": 10_085.0,
+            "last_progress": AT - 8_000,
+            "progress_base_left": 737_280_000,
+            "rotate_since": AT - 8_000,
+            "rotate_left": 736_935_936,
+            "speed_since": AT - 100_000,
+            "speed_left": 5_647_482_880,
+        }
+    }
+
+    assert reaper.release_started_cold(cold, {h: tor}, records, AT) == 1
+    rec = records[h]
+    assert cold[h]["state"] == "warm"
+    assert rec["active_seconds"] == 0.0
+    assert rec["active_window"] is False
+    assert rec["no_progress_active_seconds"] == 0.0
+    assert rec["last_progress"] == AT
+    assert rec["progress_base_left"] == 736_329_728
+    assert "rotate_since" not in rec
+    assert "rotate_left" not in rec
+    assert rec["speed_since"] == AT
+    assert rec["speed_left"] == 736_329_728
+
+    # A fresh admission must not be rotated by the pre-park window.
+    rotate, reason = reaper.rotate_stalled(rec, tor, AT + 2, True)
+    assert rotate is False
+    assert reason == "rotate-window"
+
+
 
 # --- iteration-017 conditional eviction policy ---------------------------
 

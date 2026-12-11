@@ -1793,15 +1793,21 @@ def cold_park(
 def release_started_cold(
     cold: dict[str, Any],
     torrents: dict[str, dict[str, Any]],
+    records: dict[str, dict[str, Any]] | None = None,
+    at: float | None = None,
 ) -> int:
     """Mark cold entries whose torrent was started by someone else as warm.
 
-    Only the reaper may start a parked torrent.  The metadata warm-up, a guard
-    resume or a qB restart can start one anyway, and while the entry still says
-    "cold" the main loop skips it ("parked on purpose") -- so a torrent that is
-    actually running never gets rotated again and can sit stalled forever
-    (2026-12-09: three cold torrents ran with no rotation after the old warm-up
-    restarted them).
+    Only the guard may start a parked torrent.  A guard resume or a qB restart
+    can start one while the entry still says "cold"; the main loop would skip
+    it ("parked on purpose"), so it must be released to normal rotation.
+
+    A released torrent gets a fresh observation window.  Its previous attempt
+    may have accumulated hours of active/no-progress time before the cold park;
+    reusing those clocks makes a freshly resumed torrent look stale and the
+    reaper parks it again within one run (2026-12-11 e54).  Keep
+    ``active_total_seconds`` for long-term evidence, but reset the current
+    window, no-progress clock, progress baseline and rotation/speed windows.
     """
     released = 0
     for torrent_hash, entry in cold.items():
@@ -1814,6 +1820,19 @@ def release_started_cold(
             continue
         entry["state"] = "warm"
         released += 1
+        record = records.get(torrent_hash) if records is not None else None
+        if isinstance(record, dict) and at is not None:
+            left = _as_int(torrent.get("amount_left"), 0)
+            record["active_seconds"] = 0.0
+            record["active_window"] = False
+            record.pop("active_seen", None)
+            record["no_progress_active_seconds"] = 0.0
+            record["last_progress"] = at
+            record["progress_base_left"] = left
+            record.pop("rotate_since", None)
+            record.pop("rotate_left", None)
+            record["speed_since"] = at
+            record["speed_left"] = left
     return released
 
 
@@ -1957,7 +1976,7 @@ def run() -> int:
     # Cold entries are candidates only.  The capacity guard is the sole
     # process allowed to start/resume a download; the reaper must not open a
     # second start path here.
-    released = release_started_cold(cold, by_hash)
+    released = release_started_cold(cold, by_hash, records, at)
     if released:
         log_event({"ts": iso(at), "action": "cold-released", "count": released})
 
