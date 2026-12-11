@@ -1590,13 +1590,6 @@ def stop_torrent(torrent_hash: str) -> None:
         api("/api/v2/torrents/pause", {"hashes": torrent_hash})
 
 
-def start_torrent(torrent_hash: str) -> None:
-    try:
-        api("/api/v2/torrents/start", {"hashes": torrent_hash})
-    except (OSError, urllib.error.URLError):
-        api("/api/v2/torrents/resume", {"hashes": torrent_hash})
-
-
 def load_cold() -> dict[str, Any]:
     try:
         data = json.loads(COLD_PATH.read_text("utf-8"))
@@ -1797,48 +1790,6 @@ def cold_park(
     return "parked"
 
 
-def retry_cold(
-    cold: dict[str, Any],
-    torrents: dict[str, dict[str, Any]],
-    records: dict[str, Any],
-    at: float,
-) -> int:
-    """Restart parked torrents whose retry time has come.
-
-    A cold retry must not steal the single active slot from a torrent that is
-    already downloading.  qB will queue the running task instead, so the
-    resumed cold entry can sit at zero bytes while the real work waits.  The
-    guard owns admission; the reaper only retries when no download is active.
-    """
-    if any(is_active(item) for item in torrents.values()):
-        return 0
-    started = 0
-    for torrent_hash, entry in list(cold.items()):
-        if not isinstance(entry, dict):
-            cold.pop(torrent_hash, None)
-            continue
-        if at < _as_float(entry.get("retry_at"), 0):
-            continue
-        torrent = torrents.get(torrent_hash)
-        if torrent is None:
-            cold.pop(torrent_hash, None)
-            continue
-        if DRY_RUN:
-            entry["retry_at"] = at + COLD_RETRY_SECONDS
-            started += 1
-            continue
-        try:
-            start_torrent(torrent_hash)
-        except (OSError, urllib.error.URLError):
-            continue
-        entry["retry_at"] = at + COLD_RETRY_SECONDS
-        entry["last_retry_at"] = at
-        entry["state"] = "warm"
-        records.pop(torrent_hash, None)
-        started += 1
-    return started
-
-
 def release_started_cold(
     cold: dict[str, Any],
     torrents: dict[str, dict[str, Any]],
@@ -2003,9 +1954,9 @@ def run() -> int:
         if isinstance(item, dict) and item.get("hash")
     }
     reconcile_pending(state, at)
-    restarted = retry_cold(cold, by_hash, records, at)
-    if restarted:
-        log_event({"ts": iso(at), "action": "cold-retry", "started": restarted})
+    # Cold entries are candidates only.  The capacity guard is the sole
+    # process allowed to start/resume a download; the reaper must not open a
+    # second start path here.
     released = release_started_cold(cold, by_hash)
     if released:
         log_event({"ts": iso(at), "action": "cold-released", "count": released})

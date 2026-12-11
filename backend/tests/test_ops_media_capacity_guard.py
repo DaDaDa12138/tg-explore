@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
 from typing import Any
 
@@ -419,6 +420,60 @@ def test_plan_admission_only_admits_finishable_torrents_when_staged_is_over() ->
     assert plan.start == ["done"]
 
 
+def test_plan_admission_resumes_an_admitted_torrent_over_soft_gate() -> None:
+    torrents = [
+        {"hash": "admitted", "state": "stoppedDL", "amount_left": 2 * guard.GiB},
+        {"hash": "other", "state": "stoppedDL", "amount_left": 3 * guard.GiB // 2},
+    ]
+    plan = guard.plan_admission(
+        torrents,
+        guard.RESERVE_BYTES + 5 * guard.GiB,
+        staged_over=True,
+        resume={"admitted"},
+    )
+    assert plan.start == ["admitted"]
+
+
+def test_plan_admission_resumes_an_admitted_torrent_without_guard_ownership() -> None:
+    torrents = [
+        {"hash": "admitted", "state": "stoppedDL", "amount_left": 100}
+    ]
+    plan = guard.plan_admission(
+        torrents,
+        guard.RESERVE_BYTES + guard.GiB,
+        owned=set(),
+        resume={"admitted"},
+    )
+    assert plan.start == ["admitted"]
+
+
+def test_plan_admission_does_not_resume_beyond_the_room() -> None:
+    torrents = [
+        {"hash": "admitted", "state": "stoppedDL", "amount_left": 5 * guard.GiB}
+    ]
+    plan = guard.plan_admission(
+        torrents,
+        guard.RESERVE_BYTES + 2 * guard.GiB,
+        staged_over=True,
+        resume={"admitted"},
+    )
+    assert plan.start == []
+    assert plan.need == 0
+
+
+def test_plan_admission_does_not_bypass_soft_gate_without_admission() -> None:
+    torrents = [
+        {"hash": "big", "state": "stoppedDL", "amount_left": 2 * guard.GiB},
+        {"hash": "other", "state": "stoppedDL", "amount_left": 3 * guard.GiB // 2},
+    ]
+    plan = guard.plan_admission(
+        torrents,
+        guard.RESERVE_BYTES + 5 * guard.GiB,
+        staged_over=True,
+    )
+    assert plan.start == []
+
+
 def test_plan_admission_skips_blocked_hashes() -> None:
     torrents = [{"hash": "a", "state": "stoppedDL", "amount_left": 100}]
     plan = guard.plan_admission(torrents, guard.RESERVE_BYTES + 1000, frozenset(), {"a"})
@@ -426,9 +481,9 @@ def test_plan_admission_skips_blocked_hashes() -> None:
     assert plan.need == 0
 
 
-def test_plan_admission_never_starts_a_cold_torrent() -> None:
-    # The reaper's parking lot owns the retry schedule; admission must not
-    # undo a rotation by starting the same hash again on the next tick.
+def test_plan_admission_does_not_start_a_cold_torrent_before_due() -> None:
+    # A cold entry that is not due remains parked; only the guard may later
+    # promote it once its retry time arrives.
     torrents = [
         {"hash": "cold", "state": "stoppedDL", "amount_left": 100},
         {"hash": "warm", "state": "stoppedDL", "amount_left": 900},
@@ -439,12 +494,104 @@ def test_plan_admission_never_starts_a_cold_torrent() -> None:
     assert plan.start == ["warm"]
 
 
+def test_plan_admission_starts_a_due_cold_torrent() -> None:
+    torrents = [
+        {"hash": "cold", "state": "stoppedDL", "amount_left": 100},
+        {"hash": "warm", "state": "stoppedDL", "amount_left": 900 * 1024**2},
+    ]
+    plan = guard.plan_admission(
+        torrents,
+        guard.RESERVE_BYTES + 2 * guard.GiB,
+        {"cold"},
+        cold_due={"cold"},
+    )
+    assert plan.start == ["cold"]
+
+
+def test_plan_admission_cold_due_still_fits_the_soft_gate() -> None:
+    torrents = [
+        {"hash": "cold", "state": "stoppedDL", "amount_left": 2 * guard.GiB},
+        {"hash": "small", "state": "stoppedDL", "amount_left": 100},
+    ]
+    plan = guard.plan_admission(
+        torrents,
+        guard.RESERVE_BYTES + 3 * guard.GiB,
+        {"cold"},
+        cold_due={"cold"},
+        staged_over=True,
+    )
+    # The due cold entry is still too large for the soft gate; the small
+    # ordinary candidate wins.
+    assert plan.start == ["small"]
+
+
+def test_plan_admission_cold_due_near_finish_passes_soft_gate() -> None:
+    torrents = [
+        {"hash": "cold", "state": "stoppedDL", "amount_left": 736 * 1024**2}
+    ]
+    plan = guard.plan_admission(
+        torrents,
+        guard.RESERVE_BYTES + 3 * guard.GiB,
+        {"cold"},
+        cold_due={"cold"},
+        staged_over=True,
+    )
+    assert plan.start == ["cold"]
+
+
+def test_plan_admission_cold_due_does_not_override_the_active_slot() -> None:
+    torrents = [
+        {"hash": "active", "state": "downloading", "amount_left": 100},
+        {"hash": "cold", "state": "stoppedDL", "amount_left": 100},
+    ]
+    plan = guard.plan_admission(
+        torrents,
+        guard.RESERVE_BYTES + 2 * guard.GiB,
+        {"cold"},
+        cold_due={"cold"},
+        slots=1,
+    )
+    assert plan.start == ["active"]
+
+
+def test_cold_due_hashes_reads_only_due_cold_entries(tmp_path: Path) -> None:
+    path = tmp_path / "cold.json"
+    path.write_text(
+        json.dumps(
+            {
+                "due": {"state": "cold", "retry_at": 100},
+                "early": {"state": "cold", "retry_at": 200},
+                "warm": {"state": "warm", "retry_at": 100},
+                "missing": {"state": "cold"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert guard.cold_due_hashes(path, now=150) == {"due"}
+
+
 def test_plan_admission_picks_up_a_torrent_qb_stopped_on_its_own() -> None:
     # qB demotes a torrent to stoppedDL when it promotes another; those are
     # candidates too, or the pipeline sits idle with nothing downloading.
     torrents = [{"hash": "demoted", "state": "stoppedDL", "amount_left": 100}]
     plan = guard.plan_admission(torrents, guard.RESERVE_BYTES + 1000)
     assert plan.start == ["demoted"]
+
+
+def test_resume_hashes_records_admitted_generation(monkeypatch: Any) -> None:
+    monkeypatch.setattr(guard.time, "sleep", lambda _: None)
+
+    class Client:
+        def start(self, hashes: list[str]) -> bool:
+            return True
+
+        def torrents(self) -> list[dict[str, object]]:
+            return [{"hash": "a", "state": "downloading", "amount_left": 123}]
+
+    state: dict[str, Any] = {"paused_hashes": ["a"]}
+    guard.resume_hashes(Client(), state, ["a"])
+    assert state["admitted_hashes"]["a"]["left"] == 123
+    assert state["paused_hashes"] == []
 
 
 def test_alert_timestamps_live_outside_state(tmp_path, monkeypatch: Any) -> None:

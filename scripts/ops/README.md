@@ -54,7 +54,7 @@ Session\Preallocation=false
 qB 会把多出来的种子置为 stopped/queued，guard 不会把这些“非策略停止”的种子加入恢复队列。
 `MaxActiveDownloads=1` 负责下载槽位（宿主机 2026-12-08 起固定为 1：单槽下载，磁盘占用可预测，避免多槽同时写缓存把 64 GiB 的盘打满），`MaxActiveTorrents=3` 留出元数据抓取与做种的空间（宿主机实测值；
 不要设成 50，磁盘只有 64 GiB，同时开太多种子会让准入判定长期处于暂停侧）。
-guard 不再按 active 数量停止种子；并发只由 qB 控制，避免 guard 和 qB 队列互相 stop/resume 形成抖动。高水位时 guard 一次启动所有自己停止的 hash，qB 按 `MaxActiveDownloads=1` 自行排队；guard 侧的准入预留量由 `CAPACITY_ACTIVE_SLOTS` 与之对齐（默认 1），只把最大的一个 `amount_left` 计入需求。
+guard 不再按 active 数量停止种子；并发只由 qB 控制，避免 guard 和 qB 队列互相 stop/resume 形成抖动。高水位时 guard 一次启动所有自己停止的 hash，qB 按 `MaxActiveDownloads=1` 自行排队；guard 侧的准入预留量由 `CAPACITY_ACTIVE_SLOTS` 与之对齐（默认 1），只把最大的一个 `amount_left` 计入需求。**启动/恢复的唯一入口是 guard**：reaper 只观察、暂停、冷却和淘汰，不能再直接 start 冷条目。
 
 准入判定的欠量 `need` 会把 guard 自己停掉的 hash（`paused_hashes`）一并计入，这是硬约束：只算 active 时，一次暂停会让欠量归零，下一周期立刻满足恢复条件，再下一周期又因欠量回来而暂停——2026-12-09 07:46–08:03 就是这样把 39 个种子每 16–32 秒 stop/start 一次，17 分钟里下载吞吐为零。恢复条件因此也不再额外加 4 GiB 余量：`free - CAPACITY_RESERVE_BYTES >= need` 与暂停条件互补，不会在边界上来回翻。
 
@@ -103,12 +103,12 @@ python3 scripts/ops/rss_media_repair.py --db /opt/tg-copy/data/tgcopy.db \
 
 ## 容量准入（2026-12-09 重写）
 
-`plan_admission(torrents, free, cold, blocked, staged_over=…, slots=…)` 取代了旧的 `download_need()` + `admission_paused()/admission_resumed()`：
+`plan_admission(torrents, free, cold, blocked, cold_due=…, resume=…, staged_over=…, slots=…)` 取代了旧的 `download_need()` + `admission_paused()/admission_resumed()`：
 
 - **运行中的种子**：只要 `amount_left <= free - CAPACITY_RESERVE_BYTES` 就保留，否则停掉（park）。
-- **候选池**：**所有**停着的种子，不只是本 guard 停过的。qB 自己会为了提升别的种子把当前种子降成 `stoppedDL`，旧逻辑只从 `paused_hashes` 里挑，结果两边都不管、整条管线空转（2026-12-09 深夜实测）。唯一排除项是 reaper 的 `cold.json`（`CAPACITY_COLD_PATH`），否则 guard 每 16 秒就会把 reaper 刚轮转掉的种子重新启动，轮转永远无效。
-- **排序**：按 `amount_left` 升序，先收尾最便宜的——把文件下完、上传、删源，才是真正把数据从盘上拿走。
-- **`staged_over`**：只是软闸，超过 `CAPACITY_MAX_STAGED_BYTES` 时只准入 `amount_left <= CAPACITY_FINISH_BYTES`（默认 1 GiB）的种子，不再参与暂停/恢复判定。
+- **候选池**：**所有**停着的种子，不只是本 guard 停过的。qB 自己会为了提升别的种子把当前种子降成 `stoppedDL`，旧逻辑只从 `paused_hashes` 里挑，结果两边都不管、整条管线空转（2026-12-09 深夜实测）。未到期的 `cold.json`（`CAPACITY_COLD_PATH`）条目仍排除，否则 guard 每 16 秒就会把 reaper 刚轮转掉的种子重新启动；到期条目回到候选池，但仍须通过容量、所有权和优先级，启动权始终只有 guard。
+- **排序**：先近完成，再有真实 swarm 的新种子，再到期 cold / 等待超过 24h 的旧任务；每第 4 次准入留给最老的等待者，避免新种子饿死大文件。把文件下完、上传、删源，才是真正把数据从盘上拿走。
+- **`staged_over`**：只是软闸，超过 `CAPACITY_MAX_STAGED_BYTES` 时只准入 `amount_left <= CAPACITY_FINISH_BYTES`（默认 1 GiB）的种子；已经准入过、被中断的同一代（`admitted_hashes`）可以继续，但剩余字节仍必须放得进 `free - reserve`，不是无条件放行。它不参与暂停/恢复判定。
 - **暂停**：只有 `free < CAPACITY_PAUSE_BYTES` 才整体暂停（`pause_qb`），这是唯一的全局刹车。
 
 `paused_hashes` 现在只是账本：每轮用 qB 实际存在的 hash 过滤一次，被删除的种子不会留在里面。
@@ -156,7 +156,7 @@ python3 scripts/ops/rss_media_repair.py --db /opt/tg-copy/data/tgcopy.db \
 
 ### 槽位轮换
 
-单下载槽下，一个 10 KiB/s 的活跃任务会占住队列数天。`rotate_stalled()` 用窗口内实际字节增量（不是瞬时 `dlspeed`）计算均速：连续 30 分钟 <64 KiB/s、进度 <95%、且存在等待者时，调用 qB stop 精确 hash 并把条目放入 `cold.json`，保留全部 partial 文件，2 小时后重试。轮换**从不删除**；近完成、用户暂停、保护标签和 blocked 任务不参与。`cold.json` 同时被 guard 排除，避免 guard 下一周期又把刚轮换的任务启动。
+单下载槽下，一个 10 KiB/s 的活跃任务会占住队列数天。`rotate_stalled()` 用窗口内实际字节增量（不是瞬时 `dlspeed`）计算均速：连续 30 分钟 <64 KiB/s、进度 <95%、且存在等待者时，调用 qB stop 精确 hash 并把条目放入 `cold.json`，保留全部 partial 文件，2 小时后重试。轮换**从不删除**；近完成、用户暂停、保护标签和 blocked 任务不参与。`cold.json` 的未到期条目被 guard 排除，避免 guard 下一周期又把刚轮换的任务启动；到期后只作为 guard 的候选，reaper 不再直接 start。
 
 准入 planner 的顺序是：近完成 → 48 h 内且 metadata/swarm 有证据的新种 → 等待 ≥24 h 的旧任务 → 其余；每第 4 次准入保留一个旧等待者，避免持续新种把旧队列饿死。未知 metadata/种源只获得有界探测，不假定新=健康。
 

@@ -412,45 +412,6 @@ def test_cold_park_expires_after_the_attempt_budget(monkeypatch) -> None:
     assert "c" * 40 not in cold
 
 
-def test_retry_cold_restarts_due_entries(monkeypatch) -> None:
-    started: list[str] = []
-    monkeypatch.setattr(reaper, "start_torrent", lambda h: started.append(h))
-    cold: dict[str, object] = {
-        "d" * 40: {"state": "cold", "retry_at": AT - 1, "bytes_done": 10}
-    }
-    records: dict[str, object] = {"d" * 40: {"since": 0}}
-    torrents = {"d" * 40: torrent(state="stoppedDL")}
-    assert reaper.retry_cold(cold, torrents, records, AT) == 1
-    assert started == ["d" * 40]
-    assert cold["d" * 40]["state"] == "warm"
-    assert "d" * 40 not in records
-
-
-def test_retry_cold_does_not_steal_active_slot(monkeypatch) -> None:
-    started: list[str] = []
-    monkeypatch.setattr(reaper, "start_torrent", lambda h: started.append(h))
-    cold: dict[str, object] = {
-        "d" * 40: {"state": "cold", "retry_at": AT - 1, "bytes_done": 10}
-    }
-    torrents = {
-        "d" * 40: torrent(state="stoppedDL"),
-        "f" * 40: torrent(state="downloading"),
-    }
-    assert reaper.retry_cold(cold, torrents, {}, AT) == 0
-    assert started == []
-    assert cold["d" * 40]["state"] == "cold"
-
-
-def test_retry_cold_skips_entries_not_due(monkeypatch) -> None:
-    started: list[str] = []
-    monkeypatch.setattr(reaper, "start_torrent", lambda h: started.append(h))
-    cold: dict[str, object] = {
-        "e" * 40: {"state": "cold", "retry_at": AT + 100, "bytes_done": 10}
-    }
-    assert reaper.retry_cold(cold, {"e" * 40: torrent(state="stoppedDL")}, {}, AT) == 0
-    assert started == []
-
-
 def test_enforce_cold_budget_evicts_oldest(monkeypatch) -> None:
     monkeypatch.setattr(reaper, "COLD_MAX_BYTES", 1000)
     monkeypatch.setattr(reaper, "delete_torrent", lambda h, t, r, **k: True)
