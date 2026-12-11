@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "TG Copy",
-    "version": "0.1.12"
+    "version": "0.1.13"
   },
   "paths": {
     "/healthz": {

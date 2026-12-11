@@ -179,7 +179,7 @@ function LibraryPicker({
     <div className="flex min-w-0 flex-1 items-center gap-2 sm:w-auto sm:flex-none">
       <Select
         aria-label="选择媒体库"
-        className="min-w-0 flex-1 sm:w-auto sm:flex-none sm:min-w-[15rem]"
+        className="min-w-0 flex-1 sm:w-[15rem] sm:flex-none"
         value={value ?? ""}
         onChange={(event) => onChange(Number(event.target.value))}
       >
