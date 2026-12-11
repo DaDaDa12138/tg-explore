@@ -6,9 +6,12 @@ directly at their final names. Its own task row reaches DONE only after that
 handler returns, so the task completion is the producer event.
 
 Ownership is not inferred from a unique time-window directory. The ORGANIZE
-task must have a DONE SCRAPE parent linked as ``organize:<library_id>`` and that
-parent must carry the release ``number``. Only directories whose name starts
-with that number (and that were touched in the task window) are eligible. A
+task must have exactly one DONE SCRAPE parent in the same root generation,
+whose payload ``media_file_id`` is one of the ORGANIZE task's
+``media_file_ids``. Amane's link key is normally ``organize:<media_file_id>``
+(older/odd producers may use another suffix), so the key is not trusted as
+identity by itself. Only directories whose name starts with the parent's
+release ``number`` (and that were touched in the task window) are eligible. A
 missing/ambiguous match is retried with bounded backoff, then recorded in the
 persistent ``needs_review`` map instead of being silently dropped.
 """
@@ -38,13 +41,32 @@ WITH organized AS (
            json_extract(t.payload, '$.library_id') AS library_id,
            l.video_template AS video_template,
            (
-               SELECT tl.parent_task_id
+               SELECT COUNT(DISTINCT p.id)
                FROM task_links tl
                JOIN tasks p ON p.id = tl.parent_task_id
                WHERE tl.child_task_id = t.id
+                 AND tl.key LIKE 'organize:%'
                  AND p.type = 'SCRAPE' AND p.status = 'DONE'
-               ORDER BY tl.created_at DESC
-               LIMIT 1
+                 AND p.root_task_id IS NOT NULL
+                 AND p.root_task_id = t.root_task_id
+                 AND json_extract(p.payload, '$.media_file_id') IS NOT NULL
+                 AND json_extract(p.payload, '$.media_file_id') IN (
+                     SELECT value FROM json_each(t.payload, '$.media_file_ids')
+                 )
+           ) AS parent_candidates,
+           (
+               SELECT CASE WHEN COUNT(DISTINCT p.id) = 1 THEN MAX(p.id) END
+               FROM task_links tl
+               JOIN tasks p ON p.id = tl.parent_task_id
+               WHERE tl.child_task_id = t.id
+                 AND tl.key LIKE 'organize:%'
+                 AND p.type = 'SCRAPE' AND p.status = 'DONE'
+                 AND p.root_task_id IS NOT NULL
+                 AND p.root_task_id = t.root_task_id
+                 AND json_extract(p.payload, '$.media_file_id') IS NOT NULL
+                 AND json_extract(p.payload, '$.media_file_id') IN (
+                     SELECT value FROM json_each(t.payload, '$.media_file_ids')
+                 )
            ) AS parent_id
     FROM tasks t
     JOIN libraries l ON l.id = json_extract(t.payload, '$.library_id')
@@ -449,7 +471,11 @@ def run(args: argparse.Namespace) -> dict:
         number = parent_number(task)
         if not number:
             deferred.pop(task_id, None)
-            entry = _review_entry(task, "no DONE SCRAPE parent with a release number", 0, now)
+            if int(task["parent_candidates"] or 0) > 1:
+                reason = "ambiguous DONE SCRAPE parents for one organize task"
+            else:
+                reason = "no DONE SCRAPE parent with a release number"
+            entry = _review_entry(task, reason, 0, now)
             review[str(task_id)] = entry
             report["needs_review"].append(entry)
             continue

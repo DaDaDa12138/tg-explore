@@ -565,9 +565,11 @@ sudo /usr/bin/python3 /opt/tg-copy/scripts/amane_bundle_marker.py            # d
 sudo /usr/bin/python3 /opt/tg-copy/scripts/amane_bundle_marker.py --apply    # 写声明
 ```
 
-工具只接受 `organized=1`、`failed/conflicted/skipped=0` 的任务，并通过 `task_links` 找到 DONE 的
-SCRAPE 父任务，取其 `number`；只有目录名等于该 number 或以 `number-`/`number ` 开头、且在任务时间窗内
-被触碰的候选才有效。候选不是恰好一个时进入 `deferred`，不生成声明。`--prune` 只清理配置输出根之下的
+工具只接受 `organized=1`、`failed/conflicted/skipped=0` 的任务，并通过 `task_links` 找到**恰好一个**
+DONE 的 SCRAPE 父任务：父任务必须与 ORGANIZE 任务有相同的非空 `root_task_id`，且父任务的
+`payload.media_file_id` 必须出现在 ORGANIZE 的 `payload.media_file_ids` 中。`organize:<key>` 的 key
+后缀只作定位，不当作 library id 或可信身份。父任务数量为 0 或多个、跨 generation、跨媒体文件或父任务
+未完成时一律不生成声明并进入 `needs_review`；候选不是恰好一个时进入 `deferred`，不生成声明。`--prune` 只清理配置输出根之下的
 空 bundle，拒绝符号链接和仍含文件的目录。
 
 声明格式 `tgcopy-bundle/1`，记录 `source_task_id`、`number`、`bundle_identity`（device/inode），

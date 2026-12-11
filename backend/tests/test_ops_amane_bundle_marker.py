@@ -26,7 +26,7 @@ def _make_db(path: Path, root: Path, when: datetime, number: str = "ADN-805") ->
         CREATE TABLE libraries (id INTEGER PRIMARY KEY, path TEXT, video_template TEXT);
         CREATE TABLE tasks (
             id INTEGER PRIMARY KEY, type TEXT, status TEXT, started_at TEXT,
-            finished_at TEXT, payload TEXT, result TEXT
+            finished_at TEXT, payload TEXT, result TEXT, root_task_id INTEGER
         );
         CREATE TABLE task_links (
             parent_task_id INTEGER, child_task_id INTEGER, key TEXT,
@@ -39,20 +39,20 @@ def _make_db(path: Path, root: Path, when: datetime, number: str = "ADN-805") ->
         (str(root), str(root / "{year}" / "{number}" / "{number}.{ext}")),
     )
     conn.execute(
-        "INSERT INTO tasks VALUES (100, 'SCRAPE', 'DONE', ?, ?, ?, ?)",
+        "INSERT INTO tasks VALUES (100, 'SCRAPE', 'DONE', ?, ?, ?, ?, 100)",
         (
             _iso(when - timedelta(seconds=5)),
             _iso(when - timedelta(seconds=2)),
-            json.dumps({"number": number}),
+            json.dumps({"number": number, "media_file_id": 1}),
             json.dumps({"type": "scrape"}),
         ),
     )
     conn.execute(
-        "INSERT INTO tasks VALUES (7, 'ORGANIZE', 'DONE', ?, ?, ?, ?)",
+        "INSERT INTO tasks VALUES (7, 'ORGANIZE', 'DONE', ?, ?, ?, ?, 100)",
         (
             _iso(when - timedelta(seconds=1)),
             _iso(when),
-            json.dumps({"library_id": 1}),
+            json.dumps({"library_id": 1, "media_file_ids": [1]}),
             json.dumps({"organized": 1, "failed": 0}),
         ),
     )
@@ -64,23 +64,25 @@ def _make_db(path: Path, root: Path, when: datetime, number: str = "ADN-805") ->
 def _add_task(db: Path, task_id: int, parent_id: int, when: datetime, number: str) -> None:
     conn = sqlite3.connect(db)
     conn.execute(
-        "INSERT INTO tasks VALUES (?, 'SCRAPE', 'DONE', ?, ?, ?, ?)",
+        "INSERT INTO tasks VALUES (?, 'SCRAPE', 'DONE', ?, ?, ?, ?, ?)",
         (
             parent_id,
             _iso(when - timedelta(seconds=5)),
             _iso(when - timedelta(seconds=2)),
-            json.dumps({"number": number}),
+            json.dumps({"number": number, "media_file_id": 1}),
             json.dumps({"type": "scrape"}),
+            parent_id,
         ),
     )
     conn.execute(
-        "INSERT INTO tasks VALUES (?, 'ORGANIZE', 'DONE', ?, ?, ?, ?)",
+        "INSERT INTO tasks VALUES (?, 'ORGANIZE', 'DONE', ?, ?, ?, ?, ?)",
         (
             task_id,
             _iso(when - timedelta(seconds=1)),
             _iso(when),
-            json.dumps({"library_id": 1}),
+            json.dumps({"library_id": 1, "media_file_ids": [1]}),
             json.dumps({"organized": 1, "failed": 0}),
+            parent_id,
         ),
     )
     conn.execute("INSERT INTO task_links VALUES (?, ?, 'organize:1', ?)", (parent_id, task_id, _iso(when)))
@@ -490,3 +492,160 @@ def test_wrong_organize_link_key_still_finds_the_scrape_parent(tmp_path):
         text=True,
     )
     assert (bundle / ".tgcopy-done").is_file(), result.stdout
+
+
+def _add_extra_parent(
+    db: Path,
+    *,
+    parent_id: int,
+    child_id: int,
+    when: datetime,
+    number: str = "ADN-805",
+    media_file_id: int = 1,
+    root_task_id: int = 100,
+    key: str = "organize:1",
+) -> None:
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "INSERT INTO tasks VALUES (?, 'SCRAPE', 'DONE', ?, ?, ?, ?, ?)",
+        (
+            parent_id,
+            _iso(when - timedelta(seconds=5)),
+            _iso(when - timedelta(seconds=2)),
+            json.dumps({"number": number, "media_file_id": media_file_id}),
+            json.dumps({"type": "scrape"}),
+            root_task_id,
+        ),
+    )
+    conn.execute(
+        "INSERT INTO task_links VALUES (?, ?, ?, ?)",
+        (parent_id, child_id, key, _iso(when)),
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_multiple_distinct_scrape_parents_fail_closed(tmp_path):
+    root = tmp_path / "finish"
+    bundle = root / "2026" / "ADN-805"
+    bundle.mkdir(parents=True)
+    (bundle / "ADN-805.mp4").write_bytes(b"x")
+    when = datetime.now(timezone.utc)
+    db = tmp_path / "amane.db"
+    _make_db(db, root, when)
+    _add_extra_parent(db, parent_id=101, child_id=7, when=when, root_task_id=100)
+    checkpoint = tmp_path / "state.json"
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "--db", str(db), "--checkpoint", str(checkpoint), "--apply"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    report = json.loads(result.stdout)
+    assert report["marked"] == []
+    assert "ambiguous DONE SCRAPE parents" in report["needs_review"][0]["reason"]
+    assert not (bundle / ".tgcopy-done").exists()
+
+
+def test_cross_generation_scrape_parent_fails_closed(tmp_path):
+    root = tmp_path / "finish"
+    bundle = root / "2026" / "ADN-805"
+    bundle.mkdir(parents=True)
+    (bundle / "ADN-805.mp4").write_bytes(b"x")
+    when = datetime.now(timezone.utc)
+    db = tmp_path / "amane.db"
+    _make_db(db, root, when)
+    conn = sqlite3.connect(db)
+    conn.execute("UPDATE tasks SET root_task_id = 999 WHERE id = 100")
+    conn.commit()
+    conn.close()
+    checkpoint = tmp_path / "state.json"
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "--db", str(db), "--checkpoint", str(checkpoint), "--apply"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    report = json.loads(result.stdout)
+    assert report["marked"] == []
+    assert "no DONE SCRAPE parent" in report["needs_review"][0]["reason"]
+    assert not (bundle / ".tgcopy-done").exists()
+
+
+def test_scrape_parent_for_a_different_media_file_fails_closed(tmp_path):
+    root = tmp_path / "finish"
+    bundle = root / "2026" / "ADN-805"
+    bundle.mkdir(parents=True)
+    (bundle / "ADN-805.mp4").write_bytes(b"x")
+    when = datetime.now(timezone.utc)
+    db = tmp_path / "amane.db"
+    _make_db(db, root, when)
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "UPDATE tasks SET payload = ? WHERE id = 100",
+        (json.dumps({"number": "ADN-805", "media_file_id": 2}),),
+    )
+    conn.commit()
+    conn.close()
+    checkpoint = tmp_path / "state.json"
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "--db", str(db), "--checkpoint", str(checkpoint), "--apply"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    report = json.loads(result.stdout)
+    assert report["marked"] == []
+    assert "no DONE SCRAPE parent" in report["needs_review"][0]["reason"]
+    assert not (bundle / ".tgcopy-done").exists()
+
+
+def test_a_failed_scrape_parent_is_not_eligible(tmp_path):
+    root = tmp_path / "finish"
+    bundle = root / "2026" / "ADN-805"
+    bundle.mkdir(parents=True)
+    (bundle / "ADN-805.mp4").write_bytes(b"x")
+    when = datetime.now(timezone.utc)
+    db = tmp_path / "amane.db"
+    _make_db(db, root, when)
+    conn = sqlite3.connect(db)
+    conn.execute("UPDATE tasks SET status = 'FAILED' WHERE id = 100")
+    conn.commit()
+    conn.close()
+    checkpoint = tmp_path / "state.json"
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "--db", str(db), "--checkpoint", str(checkpoint), "--apply"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    report = json.loads(result.stdout)
+    assert report["marked"] == []
+    assert not (bundle / ".tgcopy-done").exists()
+
+
+def test_duplicate_link_to_the_same_parent_is_not_ambiguous(tmp_path):
+    root = tmp_path / "finish"
+    bundle = root / "2026" / "ADN-805"
+    bundle.mkdir(parents=True)
+    (bundle / "ADN-805.mp4").write_bytes(b"x")
+    when = datetime.now(timezone.utc)
+    db = tmp_path / "amane.db"
+    _make_db(db, root, when)
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "INSERT INTO task_links VALUES (100, 7, 'organize:2', ?)",
+        (_iso(when),),
+    )
+    conn.commit()
+    conn.close()
+    checkpoint = tmp_path / "state.json"
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "--db", str(db), "--checkpoint", str(checkpoint), "--apply"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    report = json.loads(result.stdout)
+    assert len(report["marked"]) == 1
+    assert (bundle / ".tgcopy-done").is_file()
