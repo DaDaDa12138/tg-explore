@@ -387,7 +387,12 @@ def test_library_watch_tick_queues_settled_files(client, admin, tmp_path):
     assert len(rows) == 1
     assert rows[0].kind == "upload"
     assert rows[0].paths_json == ["Movies/note.md"]
-    assert rows[0].options_json == {"source": "watch", "ephemeral": True}
+    assert rows[0].options_json == {
+        "source": "watch",
+        "ephemeral": True,
+        "source_id": 1,
+        "watch_source_id": 1,
+    }
 
 
 def test_library_watch_tick_scans_while_upload_job_active(client, admin, tmp_path):
