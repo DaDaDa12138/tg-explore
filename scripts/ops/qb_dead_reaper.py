@@ -1803,7 +1803,15 @@ def retry_cold(
     records: dict[str, Any],
     at: float,
 ) -> int:
-    """Restart parked torrents whose retry time has come."""
+    """Restart parked torrents whose retry time has come.
+
+    A cold retry must not steal the single active slot from a torrent that is
+    already downloading.  qB will queue the running task instead, so the
+    resumed cold entry can sit at zero bytes while the real work waits.  The
+    guard owns admission; the reaper only retries when no download is active.
+    """
+    if any(is_active(item) for item in torrents.values()):
+        return 0
     started = 0
     for torrent_hash, entry in list(cold.items()):
         if not isinstance(entry, dict):
