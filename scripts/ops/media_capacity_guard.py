@@ -560,7 +560,11 @@ def plan_admission(
         # A stoppedDL torrent is only ours if the guard parked it. A user pause
         # must never be undone by admission. qB's own queued/meta states are
         # safe to promote because qB, not the user, is holding them.
-        return hash_ in owned or str(torrent.get("state", "")) in {"queuedDL", "metaDL"}
+        return (
+            hash_ in owned
+            or hash_ in resume
+            or str(torrent.get("state", "")) in {"queuedDL", "metaDL"}
+        )
 
     pool = [torrent for torrent in torrents if eligible_stopped(torrent)]
     if queue_since is None:

@@ -434,6 +434,19 @@ def test_plan_admission_resumes_an_admitted_torrent_over_soft_gate() -> None:
     assert plan.start == ["admitted"]
 
 
+def test_plan_admission_resumes_an_admitted_torrent_without_guard_ownership() -> None:
+    torrents = [
+        {"hash": "admitted", "state": "stoppedDL", "amount_left": 100}
+    ]
+    plan = guard.plan_admission(
+        torrents,
+        guard.RESERVE_BYTES + guard.GiB,
+        owned=set(),
+        resume={"admitted"},
+    )
+    assert plan.start == ["admitted"]
+
+
 def test_plan_admission_does_not_resume_beyond_the_room() -> None:
     torrents = [
         {"hash": "admitted", "state": "stoppedDL", "amount_left": 5 * guard.GiB}
