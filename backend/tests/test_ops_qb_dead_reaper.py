@@ -801,6 +801,21 @@ def test_cooldown_blocks_a_recently_evicted_hash() -> None:
     ) == (False, "cooldown-hold")
 
 
+def test_archive_cooldown_is_hydrated_without_state_metadata(monkeypatch, tmp_path) -> None:
+    archive = tmp_path / "evictions.jsonl"
+    archive.write_text(
+        '{"action":"evict","ts":"1970-01-12T13:00:00+00:00","hash":"' + "a" * 40 + '"}\n'
+        '{"action":"evict","ts":"1969-12-01T00:00:00+00:00","hash":"' + "b" * 40 + '"}\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(reaper, "EVICTION_ARCHIVE", archive)
+    state: dict[str, object] = {}
+    assert reaper.hydrate_archive_cooldowns(state, AT) is True
+    assert state["cooldowns"]["a" * 40] > AT
+    assert "b" * 40 not in state["cooldowns"]
+    assert reaper.hydrate_archive_cooldowns(state, AT) is False
+
+
 def test_pending_intent_reserves_rolling_budget() -> None:
     state = {
         "budget_events": [],

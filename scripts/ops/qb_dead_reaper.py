@@ -836,6 +836,46 @@ def _archive_line(payload: dict[str, Any]) -> bool:
         return False
 
 
+def hydrate_archive_cooldowns(state: dict[str, Any], at: float) -> bool:
+    """Seed 7-day cooldowns from confirmed archive lines.
+
+    The first deployment of the transaction code predates cooldown metadata in
+    the state file.  Without this, a hash evicted before the upgrade could be
+    re-added upstream and selected again immediately.
+    """
+    cooldowns = state.setdefault("cooldowns", {})
+    if not isinstance(cooldowns, dict):
+        cooldowns = {}
+        state["cooldowns"] = cooldowns
+    changed = False
+    try:
+        lines = EVICTION_ARCHIVE.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return False
+    cutoff = at - EVICTION_COOLDOWN_SECONDS
+    for line in lines[-EVICTION_ARCHIVE_MAX_LINES:]:
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(item, dict) or item.get("action") != "evict":
+            continue
+        digest = str(item.get("hash") or "").strip().lower()
+        if len(digest) != 40 or any(char not in "0123456789abcdef" for char in digest):
+            continue
+        try:
+            stamp = datetime.fromisoformat(str(item.get("ts") or "")).timestamp()
+        except (TypeError, ValueError):
+            continue
+        if stamp < cutoff:
+            continue
+        until = stamp + EVICTION_COOLDOWN_SECONDS
+        if cooldowns.get(digest, 0) < until:
+            cooldowns[digest] = until
+            changed = True
+    return changed
+
+
 def archive_has(operation_id: str) -> bool:
     if not operation_id or DRY_RUN:
         return False
@@ -1541,6 +1581,7 @@ def reclaim_frozen(
 
 def run() -> int:
     state = load_state()
+    hydrate_archive_cooldowns(state, now())
     records = state.setdefault("torrents", {})
     cold = load_cold()
     at = now()

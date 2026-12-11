@@ -156,7 +156,7 @@ python3 scripts/ops/rss_media_repair.py --db /opt/tg-copy/data/tgcopy.db \
 - 删除前先把 intent（operation_id、hash、generation、路径、reason、字节数）写入 `reaper_state.json` 并 fsync；API 请求前再标记 `REQUESTED`。只有 qB 确认 hash 消失后才写 `evictions.jsonl`、记预算和 7 天冷却；归档失败保留 `CONFIRMED_ARCHIVE_FAILED`，不重复删除。
 - 删除前重新读取同一 hash，比较 `added_on`、大小、标签、分类、路径、状态、进度和剩余字节；变化则跳过。
 - 只有路径不被其他种子共享时才 `deleteFiles=true`；删除后再次查询，确认 hash 消失；失败/超时立即停止本轮，保留 intent 和额度，下一轮先对账，不自动重试同一 generation。
-- `/opt/qbittorrent/evictions.jsonl` 为 0600、最多 500 行，保存 operation_id、hash、名称、大小、实际 downloaded、进度、原因和 magnet；不写入公开仓库。`cooldowns` 记录 7 天内不再自动删除同一 hash；外部重新添加本身无法被宿主机拦截，这是当前边界。
+- `/opt/qbittorrent/evictions.jsonl` 为 0600、最多 500 行，保存 operation_id、hash、名称、大小、实际 downloaded、进度、原因和 magnet；不写入公开仓库。`cooldowns` 记录 7 天内不再自动删除同一 hash；升级到该逻辑前已归档的删除会从 `evictions.jsonl` 回填 7 天冷却。外部重新添加本身无法被宿主机拦截，这是当前边界。
 - 历史误删的 `69da08fa` 不会被重新添加。
 
 ### 水位
