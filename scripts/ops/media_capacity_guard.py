@@ -474,6 +474,13 @@ class Admission(NamedTuple):
     need: int
 
 
+def prune_queue_since(
+    queue_since: dict[str, float], present: set[str] | frozenset[str]
+) -> dict[str, float]:
+    """Drop queue ages for hashes qB no longer has."""
+    return {hash_: since for hash_, since in queue_since.items() if hash_ in present}
+
+
 def admission_gate(free: int, state: dict[str, Any]) -> str:
     """Return pause, wait, or admit for qB capacity hysteresis."""
     if free < PAUSE_BYTES:
@@ -1002,6 +1009,9 @@ def run_once(*, dry_run: bool = False) -> dict[str, Any]:
                 for key, value in (state.get("queue_since") or {}).items()
                 if str(key) and isinstance(value, (int, float))
             }
+            # A hash removed by handoff/eviction must not keep a queue age
+            # forever; it distorts the every-fourth-admission fairness clock.
+            queue_since = prune_queue_since(queue_since, present)
             for torrent in torrents:
                 hash_ = str(torrent.get("hash", ""))
                 if not hash_:

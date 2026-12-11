@@ -754,3 +754,9 @@ def test_admission_gate_pauses_at_warning_and_resumes_at_health(
     assert guard.admission_gate(15, {"qb_paused": True}) == "wait"
     assert guard.admission_gate(15, {}) == "admit"
     assert guard.admission_gate(20, {"qb_paused": True}) == "admit"
+
+
+def test_prune_queue_since_drops_removed_hashes() -> None:
+    assert guard.prune_queue_since(
+        {"kept": 10.0, "handed-off": 20.0}, {"kept", "new"}
+    ) == {"kept": 10.0}
