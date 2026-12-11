@@ -70,6 +70,21 @@ export function AreaChart({ data, series, height = 220, className, emptyLabel = 
     [data, series]
   );
 
+  if (!data.length || total === 0) {
+    return (
+      <div
+        className={cn(
+          "flex items-center justify-center rounded-control border border-dashed border-line bg-surface/40 px-4 text-center text-xs text-fg-subtle",
+          className
+        )}
+        style={{ height }}
+        role="status"
+      >
+        {emptyLabel}
+      </div>
+    );
+  }
+
   const pointsFor = (key: string) =>
     data.map((point, index) => ({ x: PADDING.left + index * step, y: scaleY(point.values[key] ?? 0) }));
 
