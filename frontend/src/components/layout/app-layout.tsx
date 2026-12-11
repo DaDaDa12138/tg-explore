@@ -387,7 +387,7 @@ export function AppLayout({ publicApi, apiId }: { publicApi: boolean; apiId: num
           </div>
         </header>
 
-        <main id="main" tabIndex={-1} className="mx-auto w-full max-w-[1440px] flex-1 px-4 pb-24 pt-5 md:px-6 md:pb-10 md:pt-6">
+        <main id="main" tabIndex={-1} className="mx-auto w-full max-w-[1440px] flex-1 px-4 pb-[calc(6rem+env(safe-area-inset-bottom))] pt-5 md:px-6 md:pb-10 md:pt-6">
           <div key={location.pathname} className="animate-fade-up">
             {/* Pages are lazy chunks; keep the shell (sidebar, header, status bar) on screen
                 while the chunk for the new route arrives instead of blanking the app. */}

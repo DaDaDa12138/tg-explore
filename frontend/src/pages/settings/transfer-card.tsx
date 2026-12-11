@@ -22,9 +22,35 @@ const TRANSFER_LABELS: Record<keyof SettingsSummary["transfer"], { label: string
 };
 
 export function TransferCard({ data, isLoading }: { data?: SettingsSummary; isLoading: boolean }) {
+  const keys = Object.keys(TRANSFER_LABELS) as (keyof SettingsSummary["transfer"])[];
+  const primary = keys.slice(0, 4);
+  const advanced = keys.slice(4);
+
+  function row(key: keyof SettingsSummary["transfer"]) {
+    const meta = TRANSFER_LABELS[key];
+    const value = data?.transfer[key];
+    return (
+      <div key={key} className="flex items-start justify-between gap-3 px-4 py-2.5">
+        <div className="min-w-0">
+          <dt className="text-sm text-fg">{meta.label}</dt>
+          <dd className="mt-0.5 text-xs text-fg-subtle">{meta.hint}</dd>
+        </div>
+        <span className="shrink-0 rounded-control bg-surface-2 px-2 py-0.5 font-mono text-xs text-fg">
+          {typeof value === "boolean" ? (value ? "开" : "关") : value}
+          {meta.unit ? <span className="ml-0.5 text-fg-subtle">{meta.unit}</span> : null}
+        </span>
+      </div>
+    );
+  }
+
   return (
     <Card>
-      <CardHeader icon={Gauge} title="传输参数" description="由环境变量控制，修改后需重启容器" />
+      <CardHeader
+        icon={Gauge}
+        title="传输参数"
+        description="服务端环境变量控制，只读；修改后需重启容器"
+        actions={<span className="rounded-full bg-surface-2 px-2 py-0.5 text-[10px] text-fg-subtle">只读</span>}
+      />
       <CardBody className="space-y-0 p-0">
         {isLoading || !data ? (
           <div className="space-y-2 p-4">
@@ -34,22 +60,17 @@ export function TransferCard({ data, isLoading }: { data?: SettingsSummary; isLo
           </div>
         ) : (
           <dl className="divide-y divide-line">
-            {(Object.keys(TRANSFER_LABELS) as (keyof SettingsSummary["transfer"])[]).map((key) => {
-              const meta = TRANSFER_LABELS[key];
-              const value = data.transfer[key];
-              return (
-                <div key={key} className="flex items-start justify-between gap-3 px-4 py-2.5">
-                  <div className="min-w-0">
-                    <dt className="text-sm text-fg">{meta.label}</dt>
-                    <dd className="mt-0.5 text-xs text-fg-subtle">{meta.hint}</dd>
-                  </div>
-                  <span className="shrink-0 rounded-control bg-surface-2 px-2 py-0.5 font-mono text-xs text-fg">
-                    {typeof value === "boolean" ? (value ? "开" : "关") : value}
-                    {meta.unit ? <span className="ml-0.5 text-fg-subtle">{meta.unit}</span> : null}
-                  </span>
-                </div>
-              );
-            })}
+            {primary.map(row)}
+            <div className="px-4 py-2">
+              <details className="group">
+                <summary className="flex cursor-pointer list-none [&::-webkit-details-marker]:hidden items-center justify-between gap-2 rounded-control px-1 py-1 text-xs text-fg-muted hover:bg-surface-2 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-primary/75">
+                  <span>高级参数（{advanced.length} 项）</span>
+                  <span className="text-fg-subtle group-open:hidden">展开</span>
+                  <span className="hidden text-fg-subtle group-open:inline">收起</span>
+                </summary>
+                <dl className="mt-1 divide-y divide-line border-t border-line">{advanced.map(row)}</dl>
+              </details>
+            </div>
           </dl>
         )}
       </CardBody>

@@ -152,6 +152,7 @@ python3 scripts/ops/rss_media_repair.py --db /opt/tg-copy/data/tgcopy.db \
 
 ### 删除预算与记录
 
+- 旧状态只有 `budget: {day,count,bytes}` 时，`migrate_state()` 会在启动时把它转成 `budget_events`：优先使用 `evictions.jsonl` 的确认记录，没有记录时只把同一天的旧额度记到当前时刻；缺失的 `pending_evictions` 初始化为空，不伪造删除意图。迁移后即使没有候选也会落盘。
 - 每轮最多 `QB_REAPER_MAX_DELETIONS_PER_RUN=3`，滚动 24 小时最多 10 个 / 10 GiB **实际已下载字节**（`size - amount_left`，不是名义总大小；删除一个 11.5 GB 但只下载 45 MB 的种子只计 45 MB）。窗口按事件时间计算，不按日历日，跨午夜、重启和并发执行都不会重置；未完成的 intent 也预留字节额度。
 - 删除前先把 intent（operation_id、hash、generation、路径、reason、字节数）写入 `reaper_state.json` 并 fsync；API 请求前再标记 `REQUESTED`。只有 qB 确认 hash 消失后才写 `evictions.jsonl`、记预算和 7 天冷却；归档失败保留 `CONFIRMED_ARCHIVE_FAILED`，不重复删除。
 - 删除前重新读取同一 hash，比较 `added_on`、大小、标签、分类、路径、状态、进度和剩余字节；变化则跳过。

@@ -359,6 +359,8 @@ export interface LibraryJob {
   manifest_state: string;
   manifest_state_effective: string;
   manifest_attempts: number;
+  source_id: number | null;
+  watch_source_id: number | null;
   created_at: string | null;
 }
 

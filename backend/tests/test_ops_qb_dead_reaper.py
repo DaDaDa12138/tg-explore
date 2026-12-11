@@ -891,3 +891,50 @@ def test_archive_is_private_and_bounded(monkeypatch, tmp_path) -> None:
     lines = (tmp_path / "evictions.jsonl").read_text().splitlines()
     assert len(lines) == 2
     assert (tmp_path / "evictions.jsonl").stat().st_mode & 0o777 == 0o600
+
+
+def test_legacy_state_migrates_archive_budget_without_a_candidate(monkeypatch, tmp_path) -> None:
+    archive = tmp_path / "evictions.jsonl"
+    archive.write_text(
+        '{"action":"evict","ts":"1970-01-12T12:46:40+00:00",'
+        '"hash":"' + "a" * 40 + '","size":1000,"amount_left":400}\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(reaper, "EVICTION_ARCHIVE", archive)
+    state: dict[str, object] = {
+        "budget": {"day": "1970-01-12", "count": 1, "bytes": 600},
+        "torrents": {},
+    }
+    assert reaper.migrate_state(state, AT) is True
+    assert state["budget_events"] == [
+        {
+            "ts": AT - 3600,
+            "bytes": 600,
+            "hash": "a" * 40,
+            "operation_id": "archive:" + "a" * 40 + ":" + str(AT - 3600),
+        }
+    ]
+    assert state["pending_evictions"] == {}
+    assert reaper.migrate_state(state, AT) is False
+
+
+def test_legacy_state_without_archive_preserves_same_day_budget(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(reaper, "EVICTION_ARCHIVE", tmp_path / "missing.jsonl")
+    state: dict[str, object] = {
+        "budget": {"day": "1970-01-12", "count": 1, "bytes": 600},
+        "torrents": {},
+    }
+    assert reaper.migrate_state(state, AT) is True
+    assert state["budget_events"][0]["ts"] == AT
+    assert state["budget_events"][0]["bytes"] == 600
+    assert state["budget_events"][0]["operation_id"] == "legacy-budget"
+
+
+def test_legacy_state_old_day_budget_is_not_revived(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(reaper, "EVICTION_ARCHIVE", tmp_path / "missing.jsonl")
+    state: dict[str, object] = {
+        "budget": {"day": "1970-01-11", "count": 1, "bytes": 600},
+        "torrents": {},
+    }
+    assert reaper.migrate_state(state, AT) is True
+    assert state["budget_events"] == []

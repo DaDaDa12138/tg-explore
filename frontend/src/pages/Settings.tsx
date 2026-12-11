@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { ShieldAlert } from "lucide-react";
 import { TwoFactorCard } from "../components/security-card";
 import { useBackups, useSettings, useSystemInfo } from "../data/queries";
@@ -10,6 +11,35 @@ import { ProxyCard } from "./settings/proxy-card";
 import { SystemCard } from "./settings/system-card";
 import { TransferCard } from "./settings/transfer-card";
 
+const SECTIONS = [
+  { id: "settings-common", label: "常用" },
+  { id: "settings-security", label: "账号与安全" },
+  { id: "settings-transfer", label: "传输" },
+  { id: "settings-system", label: "系统维护" },
+];
+
+function SettingsSection({
+  id,
+  title,
+  description,
+  children,
+}: {
+  id: string;
+  title: string;
+  description: string;
+  children: ReactNode;
+}) {
+  return (
+    <section id={id} className="scroll-mt-24 space-y-3">
+      <div>
+        <h2 className="text-sm font-semibold text-fg">{title}</h2>
+        <p className="mt-0.5 text-xs text-fg-muted">{description}</p>
+      </div>
+      {children}
+    </section>
+  );
+}
+
 export default function SettingsPage({ publicApi, apiId }: { publicApi: boolean; apiId: number }) {
   const { data, isLoading, error, refetch } = useSettings();
   const { data: system } = useSystemInfo();
@@ -18,7 +48,7 @@ export default function SettingsPage({ publicApi, apiId }: { publicApi: boolean;
 
   return (
     <div className="space-y-4">
-      <PageHeader title="设置" description="网络出口、传输参数与界面外观" />
+      <PageHeader title="设置" description="常用、账号安全、传输与维护；低频参数按需展开" />
       {publicApi ? (
         <Card className="border-warn/40 bg-warn/5">
           <CardBody className="flex items-start gap-3">
@@ -35,17 +65,59 @@ export default function SettingsPage({ publicApi, apiId }: { publicApi: boolean;
         </Card>
       ) : null}
 
-      <div className="grid gap-4 lg:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)]">
-        <ProxyCard data={data} isLoading={isLoading} error={error} onRetry={() => void refetch()} />
+      <nav aria-label="设置分区" className="flex flex-wrap gap-1.5 text-xs">
+        {SECTIONS.map((section) => (
+          <a
+            key={section.id}
+            href={`#${section.id}`}
+            className="rounded-full border border-line bg-surface px-2.5 py-1 text-fg-muted transition hover:border-line-control-hover hover:text-fg focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-primary/75"
+          >
+            {section.label}
+          </a>
+        ))}
+      </nav>
 
-        <div className="space-y-4">
-          <TwoFactorCard />
-          <AppearanceCard />
+      <div className="space-y-6">
+        <SettingsSection
+          id="settings-common"
+          title="常用"
+          description="外观与网络出口；日常只需要改这里。"
+        >
+          <div className="grid items-start gap-4 lg:grid-cols-2">
+            <AppearanceCard />
+            <ProxyCard data={data} isLoading={isLoading} error={error} onRetry={() => void refetch()} />
+          </div>
+        </SettingsSection>
+
+        <SettingsSection
+          id="settings-security"
+          title="账号与安全"
+          description="两步验证与 Telegram 应用凭据；凭据变更后需要重启容器。"
+        >
+          <div className="grid items-start gap-4 lg:grid-cols-2">
+            <TwoFactorCard />
+            <CredentialsCard publicApi={publicApi} apiId={apiId} />
+          </div>
+        </SettingsSection>
+
+        <SettingsSection
+          id="settings-transfer"
+          title="传输"
+          description="服务端并发、限速与重试参数；只读，修改环境变量后重启容器。"
+        >
           <TransferCard data={data} isLoading={isLoading} />
-          <SystemCard system={system} />
-          <BackupCard backupList={backupList} />
-          <CredentialsCard publicApi={publicApi} apiId={apiId} />
-        </div>
+        </SettingsSection>
+
+        <SettingsSection
+          id="settings-system"
+          title="系统维护"
+          description="运行状态、自动备份与恢复边界。"
+        >
+          <div className="grid items-start gap-4 lg:grid-cols-2">
+            <SystemCard system={system} />
+            <BackupCard backupList={backupList} />
+          </div>
+        </SettingsSection>
       </div>
     </div>
   );
