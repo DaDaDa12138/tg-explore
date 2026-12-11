@@ -3158,6 +3158,10 @@ export interface components {
             manifest_state_effective: string;
             /** Manifest Attempts */
             manifest_attempts: number;
+            /** Source Id */
+            source_id?: number | null;
+            /** Watch Source Id */
+            watch_source_id?: number | null;
             /** Created At */
             created_at: string | null;
         };

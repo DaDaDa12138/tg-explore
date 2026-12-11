@@ -8457,6 +8457,28 @@
             "type": "integer",
             "title": "Manifest Attempts"
           },
+          "source_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Id"
+          },
+          "watch_source_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Watch Source Id"
+          },
           "created_at": {
             "anyOf": [
               {
