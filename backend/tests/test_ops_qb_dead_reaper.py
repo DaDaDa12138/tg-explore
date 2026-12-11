@@ -621,6 +621,7 @@ def guard(**overrides: object) -> dict[str, object]:
     value: dict[str, object] = {
         "paused": set(),
         "blocked": set(),
+        "blocked_since": {},
         "room": 10 * 1024**3,
         "free": 20 * 1024**3,
     }
@@ -720,17 +721,55 @@ def test_slow_rule_requires_48h_and_six_hours_active() -> None:
 
 def test_oversize_requires_room_and_six_hours() -> None:
     item = torrent(
-        size=20 * 1024**3,
+        size=21 * 1024**3,
         amount_left=15 * 1024**3,
         progress=0.01,
         num_complete=4,
     )
     assert reaper.eviction_reason(
         item, record(since=AT - 21601), guard(room=10 * 1024**3), AT
-    ) == (True, "oversize-no-room")
+    ) == (True, "oversize-permanent")
     assert reaper.eviction_reason(
         item, record(since=AT - 60), guard(room=10 * 1024**3), AT
     ) == (False, "waiting")
+
+
+def test_temporary_no_room_is_not_treated_as_permanent_oversize() -> None:
+    item = torrent(
+        size=12 * 1024**3,
+        amount_left=11 * 1024**3,
+        progress=0.003,
+        num_complete=4,
+    )
+    assert reaper.eviction_reason(
+        item, record(since=AT - 21601), guard(room=10 * 1024**3), AT
+    ) == (False, "waiting")
+
+
+def test_capacity_blocked_uses_the_guard_timestamp_for_seven_days() -> None:
+    item = torrent(
+        hash="b" * 40,
+        size=12 * 1024**3,
+        amount_left=11 * 1024**3,
+        progress=0.003,
+        num_complete=4,
+    )
+    g = guard(
+        blocked={"b" * 40},
+        blocked_since={"b" * 40: AT - 7 * 86400},
+        room=10 * 1024**3,
+    )
+    assert reaper.eviction_reason(
+        item, record(since=AT - 60), g, AT
+    ) == (True, "capacity-blocked-7d")
+    g = guard(
+        blocked={"b" * 40},
+        blocked_since={"b" * 40: AT - 60},
+        room=10 * 1024**3,
+    )
+    assert reaper.eviction_reason(
+        item, record(since=AT - 60), g, AT
+    ) == (False, "capacity-blocked-wait")
 
 
 def test_near_complete_gets_an_extra_day() -> None:
@@ -752,6 +791,47 @@ def test_budget_limits_are_persistent() -> None:
     assert reaper.budget_allows(state, AT, 1) is False
     state["budget"] = {"day": "1970-01-12", "count": 0, "bytes": 10 * 1024**3 - 1}
     assert reaper.budget_allows(state, AT, 1) is True
+
+
+def test_cooldown_blocks_a_recently_evicted_hash() -> None:
+    item = torrent(state="stalledDL", size=21 * 1024**3, amount_left=15 * 1024**3)
+    state = {"cooldowns": {"a" * 40: AT + 60}}
+    assert reaper.eviction_reason(
+        item, record(since=AT - 21601), guard(room=10 * 1024**3), AT, state
+    ) == (False, "cooldown-hold")
+
+
+def test_pending_intent_reserves_rolling_budget() -> None:
+    state = {
+        "budget_events": [],
+        "pending_evictions": {
+            "op": {"status": "REQUESTED", "bytes": 10 * 1024**3 + 1}
+        },
+    }
+    assert reaper.budget_allows(state, AT) is False
+
+
+def test_archived_pending_intent_is_reconciled_without_duplicate_delete(monkeypatch) -> None:
+    state = {
+        "pending_evictions": {
+            "op": {"status": "REQUESTED", "hash": "a" * 40, "bytes": 1}
+        }
+    }
+    monkeypatch.setattr(reaper, "archive_has", lambda operation_id: True)
+    monkeypatch.setattr(reaper, "save_state", lambda value: None)
+    assert reaper.reconcile_pending(state, AT) == 1
+    assert state["pending_evictions"] == {}
+
+
+def test_rolling_budget_counts_only_the_last_24_hours() -> None:
+    state: dict[str, object] = {
+        "budget_events": [
+            {"ts": AT - 90000, "bytes": 10 * 1024**3, "hash": "old"},
+            {"ts": AT - 3600, "bytes": 1024, "hash": "new"},
+        ]
+    }
+    assert reaper.budget_allows(state, AT) is True
+    assert reaper.budget_allows(state, AT, 10 * 1024**3) is False
 
 
 def test_budget_counts_downloaded_bytes_not_nominal_size() -> None:

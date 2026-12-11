@@ -33,7 +33,7 @@ qBittorrent 的种子/Amane，并在高水位恢复；`qbittorrent-handoff` 负�
 - `CAPACITY_GATE_ABOVE_BYTES=10737418240`（10 GiB）：单种子**准入**闸口（10–20 GiB 的大种靠它放行，2026-12-08 起从 `CAPACITY_MAX_SINGLE_BYTES` 拆出），不是永久封禁。超过该值的种子按剩余量判定：`free - CAPACITY_RESERVE_BYTES - amount_left` 是“垫余”，下载过程中 `free` 与 `amount_left` 同速下降，垫余恒定，所以一次判定就覆盖整段下载。垫余 ≥ `CAPACITY_RESUME_HEADROOM_BYTES`（4 GiB）才解除封禁并 start，已放行的只要垫余 ≥ 0 就继续，垫余为负则停止并写入 `blocked_hashes`（带时间戳，7 天 TTL）。抬升要 4 GiB 余量、回落只要 0，避免在边界上每周期 start/stop 抖动。封禁也不是 qB 里的持久状态：只要别的脚本（恢复脚本、`resume_qb`、qB 重启）把它重新 start，它就会回到队列，所以每个周期都按真实状态复核，非 `stoppedDL/pausedDL` 就再停一次（2026-12-08 恢复 354 个种子时，55 个超限种就是靠外部 start 绕过了上限）。`blocked_hashes` 里已经从 qB 消失的 hash 会在下一周期被清掉，否则同一 hash 重新加种会被误封到 TTL 到期。加种入口不在宿主机上（浏览器/WebUI 直接调 qB API，`torrents/add` 只出现在 ttrss 的访问日志里），没有前置拒绝的钩子，这里只能做准入控制。
 - `CAPACITY_OVERSIZE_TTL_SECONDS`：已废弃，保留仅为兼容旧 env；容量守卫**不再自动删除任何种子**。被闸口挡住的种子保留在 qB 与 `blocked_hashes` 中，由操作者决定删除或等待空间恢复；2026-12-11 曾因 6 小时 TTL 删除用户 19.48 GB 目标任务，已移除该行为。
 - `CAPACITY_MAX_SINGLE_BYTES=21474836480`（20 GiB）：单种子**硬上限**。超过它的种子不论磁盘多空都不启动——停掉、写 `blocked_hashes`、告警键 `oversize-hard:<hash16>`，一个种子不能吃掉整块盘。它与上面那条闸口分工明确：闸口决定“什么时候可以下”，上限决定“多大就不下”。
-- `CAPACITY_BLOCK_TTL_SECONDS=604800`（7 天）：超限封禁的过期时间。旧版 `blocked_hashes` 是无时间戳的永久黑名单（2026-12-06 残留 24 条），现在每个 hash 带封禁时间，到期自动放行；读到的旧列表会以当次时间为起点重新计时。
+- `CAPACITY_BLOCK_TTL_SECONDS=691200`（8 天）：超限封禁的过期时间。旧版 `blocked_hashes` 是无时间戳的永久黑名单（2026-12-06 残留 24 条），现在每个 hash 带封禁时间，到期自动放行；读到的旧列表会以当次时间为起点重新计时。这里故意比 reaper 的 7 天 capacity-blocked 规则多留 1 天，否则 guard 先清掉 blocked 时间戳，reaper 永远看不到“已满 7 天”的候选。
 - `CAPACITY_EMERGENCY_BYTES=4294967296`（4 GiB）：紧急线，低于此值连 qB 容器一起停。
 - `CAPACITY_EMERGENCY_RESUME_BYTES=12884901888`（12 GiB）：管线服务的完整恢复线。
 - `CAPACITY_ALERTS_PATH=/opt/media-capacity/alerts.json`：告警去重时间戳的独立文件（不再写进 `state.json`，避免 `run_once` 用开头快照覆盖导致连发）。
@@ -143,8 +143,8 @@ python3 scripts/ops/rss_media_repair.py --db /opt/tg-copy/data/tgcopy.db \
 | `seedless-48h` | `num_complete=0`，已过 48 小时、3 个窗口、至少 1 小时活动 |
 | `no-progress-72h` | 72 小时没有有效进度 |
 | `slow-48h-*` | 已存在 48 小时、活动 6 小时、平均 <64 KiB/s、ETA >7 天 |
-| `oversize-no-room` | `amount_left` 大于 guard 当前 room，已观察 6 小时且进度 <5% |
-| `capacity-blocked-7d` | guard 标记 blocked 超过 7 天 |
+| `oversize-permanent` | 任务 `size` 超过 guard 的 20 GiB 单任务硬上限，已观察 6 小时且进度 <5%；只是当前 room 不足的 10–15 GiB 任务不算永久超大 |
+| `capacity-blocked-7d` | guard 标记 blocked 超过 7 天（guard 保留 8 天时间戳作为缓冲） |
 | `near-complete-no-progress` | 接近完成（≥`KEEP_PROGRESS` 或剩余 ≤512 MiB）再等 72 小时 + 24 小时 |
 | `queue-backlog` | 无元数据且排队 30 天 |
 
@@ -152,10 +152,11 @@ python3 scripts/ops/rss_media_repair.py --db /opt/tg-copy/data/tgcopy.db \
 
 ### 删除预算与记录
 
-- 每轮最多 `QB_REAPER_MAX_DELETIONS_PER_RUN=3`，每天最多 10 个 / 10 GiB **实际已下载字节**（`size - amount_left`，不是名义总大小；删除一个 11.5 GB 但只下载 45 MB 的种子只计 45 MB）。
+- 每轮最多 `QB_REAPER_MAX_DELETIONS_PER_RUN=3`，滚动 24 小时最多 10 个 / 10 GiB **实际已下载字节**（`size - amount_left`，不是名义总大小；删除一个 11.5 GB 但只下载 45 MB 的种子只计 45 MB）。窗口按事件时间计算，不按日历日，跨午夜、重启和并发执行都不会重置；未完成的 intent 也预留字节额度。
+- 删除前先把 intent（operation_id、hash、generation、路径、reason、字节数）写入 `reaper_state.json` 并 fsync；API 请求前再标记 `REQUESTED`。只有 qB 确认 hash 消失后才写 `evictions.jsonl`、记预算和 7 天冷却；归档失败保留 `CONFIRMED_ARCHIVE_FAILED`，不重复删除。
 - 删除前重新读取同一 hash，比较 `added_on`、大小、标签、分类、路径、状态、进度和剩余字节；变化则跳过。
-- 只有路径不被其他种子共享时才 `deleteFiles=true`；删除后再次查询，确认 hash 消失；失败立即停止本轮。
-- `/opt/qbittorrent/evictions.jsonl` 为 0600、最多 500 行，保存 hash、名称、大小、实际 downloaded、进度、原因和 magnet；不写入公开仓库。
+- 只有路径不被其他种子共享时才 `deleteFiles=true`；删除后再次查询，确认 hash 消失；失败/超时立即停止本轮，保留 intent 和额度，下一轮先对账，不自动重试同一 generation。
+- `/opt/qbittorrent/evictions.jsonl` 为 0600、最多 500 行，保存 operation_id、hash、名称、大小、实际 downloaded、进度、原因和 magnet；不写入公开仓库。`cooldowns` 记录 7 天内不再自动删除同一 hash；外部重新添加本身无法被宿主机拦截，这是当前边界。
 - 历史误删的 `69da08fa` 不会被重新添加。
 
 ### 水位
@@ -175,7 +176,7 @@ sudo systemctl start qbittorrent-dead-reaper.service
 sudo tail -n 30 /opt/qbittorrent/reaper.log
 ```
 
-先看 `would-delete`，再设 `QB_REAPER_DRY_RUN=0`，从小批量 `MAX_DELETIONS_PER_RUN=1` 开始，确认 `evictions.jsonl`、qB 列表和磁盘后再恢复正常 3/轮并启动 timer。2026-12-11 的首个实际批次删除了 `76e47f8f…`（名义 11.54 GB、实际已下载 45.3 MB，`oversize-no-room`），记录在 `evictions.jsonl`。
+先看 `would-delete`，再设 `QB_REAPER_DRY_RUN=0`，从小批量 `MAX_DELETIONS_PER_RUN=1` 开始，确认 `evictions.jsonl`、qB 列表和磁盘后再恢复正常 3/轮并启动 timer。2026-12-11 的首个实际批次删除了 `76e47f8f…`（名义 11.54 GB、实际已下载 45.3 MB）。按 iteration-018 的修正口径，它属于“当前 room 不足”的容量淘汰，而不是永久超过 20 GiB 的单任务硬上限；历史记录保留原始 `oversize-no-room` 字符串，新规则使用 `oversize-permanent` / `capacity-blocked-7d`。记录在 `evictions.jsonl`。
 
 ## 入库完整性门禁（tg-copy）
 

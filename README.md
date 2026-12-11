@@ -37,6 +37,13 @@ tg-copy 自动上传
 
 ### 2026-12-11
 
+- **v0.1.10 容量账本与淘汰事务**：把“永久超过单任务硬上限”和“暂时没有 room”分开；
+  reaper 的 oversize 规则只处理 `size > 20 GiB` 且观察满 6 小时的任务，容量 blocked 必须满
+  7 天；guard 保留 8 天 blocked 时间戳作为缓冲。淘汰预算改为滚动 24 小时，按实际已下载
+  字节计，跨午夜/重启/并发不重置；删除前先持久化 intent 并 fsync，确认 hash 消失后才写
+  `evictions.jsonl`、记预算和 7 天冷却；重启后按 pending 对账，不重复删除同一 generation。
+  新增 watch job 的 `source_id`/`watch_source_id`，历史任务不猜测回填。guard 状态输出整数
+  `total_bytes`/`health_bytes`/`warning_bytes`/`hard_bytes`，以实际挂载为准。
 - **v0.1.9 小范围整帧返回**：v0.1.8 的自然日志仍有 63 次
   `ASGI callable returned without completing response`，全部发生在 206 图片响应之后；
   Starlette 1.10/ASGI 2.3 的流式任务组可能在最后一个数据块后、空终止帧前被取消。

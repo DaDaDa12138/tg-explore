@@ -371,6 +371,30 @@ def test_image_full_body_close_does_not_log_asgi_incomplete(live_app):
         _stop(server, thread)
 
 
+def test_buffered_image_overlong_upstream_returns_500_and_releases_slot(live_app):
+    app = live_app
+
+    async def overlong(library, file_row, start, length):
+        yield b"o" * (length + 1)
+
+    app.state.library_streamer.iter_range = overlong
+    server, thread, base = _start(app)
+    try:
+        with httpx.Client(timeout=10) as client:
+            seed = client.post(f"{base}/__seed")
+            assert seed.status_code == 200, seed.text
+            library = seed.json()["library"]
+            response = client.get(
+                f"{base}/dav/{library}/poster.jpg",
+                auth=("dav", TOKEN),
+                headers={"Range": "bytes=0-1048575"},
+            )
+            assert response.status_code == 500
+            assert _slots(app)._value == 2
+    finally:
+        _stop(server, thread)
+
+
 def test_head_range_does_not_acquire_a_stream_slot(live_app):
     """HEAD returns the range headers without reading the body or taking a slot."""
     app = live_app

@@ -179,6 +179,12 @@ MAX_DELETIONS_PER_DAY = int(
 MAX_BYTES_PER_DAY = int(
     os.environ.get("QB_REAPER_MAX_BYTES_PER_DAY", str(10 * 1024**3))
 )
+MAX_SINGLE_BYTES = int(
+    os.environ.get("QB_REAPER_MAX_SINGLE_BYTES", str(20 * 1024**3))
+)
+EVICTION_COOLDOWN_SECONDS = float(
+    os.environ.get("QB_REAPER_COOLDOWN_SECONDS", str(7 * 86400))
+)
 EVICTION_ARCHIVE = Path(
     os.environ.get("QB_REAPER_ARCHIVE", "/opt/qbittorrent/evictions.jsonl")
 )
@@ -284,13 +290,27 @@ def load_state() -> dict[str, Any]:
 
 
 def save_state(state: dict[str, Any]) -> None:
+    """Persist state atomically before any qB mutation.
+
+    The fsync is intentional: a pre-delete intent is only useful if it survives
+    a host crash between saving the state and calling qBittorrent.
+    """
     STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
     temporary = STATE_PATH.with_suffix(STATE_PATH.suffix + ".tmp")
-    temporary.write_text(
-        json.dumps(state, ensure_ascii=False, sort_keys=True),
-        encoding="utf-8",
-    )
+    with temporary.open("w", encoding="utf-8") as handle:
+        handle.write(json.dumps(state, ensure_ascii=False, sort_keys=True))
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.chmod(temporary, 0o600)
     os.replace(temporary, STATE_PATH)
+    try:
+        directory = os.open(STATE_PATH.parent, os.O_DIRECTORY)
+    except OSError:
+        return
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
 
 def guard_paused() -> bool:
@@ -612,14 +632,21 @@ def load_guard() -> dict[str, Any]:
     status = _read_json(GUARD_STATUS)
     state = _read_json(GUARD_STATE)
     qb = status.get("qb") if isinstance(status.get("qb"), dict) else {}
+    raw_blocked = state.get("blocked_hashes") or {}
+    blocked_since: dict[str, float] = {}
+    if isinstance(raw_blocked, dict):
+        for item, stamp in raw_blocked.items():
+            blocked_since[str(item)] = _as_float(stamp, 0.0)
+    elif isinstance(raw_blocked, list):
+        for item in raw_blocked:
+            blocked_since[str(item)] = 0.0
     return {
         "status": status,
         "paused": {
             str(item) for item in (state.get("paused_hashes") or []) if item
         },
-        "blocked": {
-            str(item) for item in (state.get("blocked_hashes") or []) if item
-        },
+        "blocked": set(blocked_since),
+        "blocked_since": blocked_since,
         "room": _as_int(qb.get("room"), -1),
         "free": _as_int(status.get("free"), -1),
         "reserve": _as_int(status.get("reserve_bytes"), -1),
@@ -664,6 +691,7 @@ def eviction_reason(
     record: dict[str, Any],
     guard: dict[str, Any],
     at: float,
+    state: dict[str, Any] | None = None,
 ) -> tuple[bool, str]:
     """Return the single evidence-based reason to evict, or (False, reason).
 
@@ -675,7 +703,14 @@ def eviction_reason(
     protected = protected_reason(torrent, guard, at)
     if protected:
         return False, protected
-    state = str(torrent.get("state") or "")
+    if state is not None:
+        cooldown = _as_float(
+            (state.get("cooldowns") or {}).get(str(torrent.get("hash") or "")),
+            0.0,
+        )
+        if cooldown > at:
+            return False, "cooldown-hold"
+    torrent_state = str(torrent.get("state") or "")
     progress = _as_float(torrent.get("progress"))
     left = _as_int(torrent.get("amount_left"), 0)
     size = _as_int(torrent.get("size"), 0)
@@ -691,21 +726,21 @@ def eviction_reason(
     if size <= 0 or torrent.get("has_metadata") is False:
         probes = _as_int(record.get("meta_probes"), 0)
         born = born_at(torrent, record, at)
-        if state in {"metaDL", "forcedMetaDL"}:
+        if torrent_state in {"metaDL", "forcedMetaDL"}:
             if at - born >= META_BLACKHOLE_SECONDS and probes >= META_PROBES_REQUIRED:
                 return True, "metadata-blackhole"
             return False, "metadata-pending"
-        if state in PAUSED_STATES:
+        if torrent_state in PAUSED_STATES:
             if at - born >= META_BLACKHOLE_SECONDS and probes >= META_PROBES_REQUIRED:
                 return True, "metadata-paused-blackhole"
             return False, "metadata-paused-pending"
-        if state == "queuedDL":
+        if torrent_state == "queuedDL":
             if at - born >= QUEUE_TTL_SECONDS:
                 return True, "queue-backlog"
             return False, "queued"
         return False, "metadata-pending"
 
-    if state == "queuedDL":
+    if torrent_state == "queuedDL":
         if age >= QUEUE_TTL_SECONDS:
             return True, "queue-backlog"
         return False, "queued-for-slot"
@@ -729,11 +764,17 @@ def eviction_reason(
         and left > room
         and age >= OVERSIZE_TTL_SECONDS
         and progress < OVERSIZE_MAX_PROGRESS
+        and size > MAX_SINGLE_BYTES
     ):
-        return True, "oversize-no-room"
+        return True, "oversize-permanent"
 
-    if str(torrent.get("hash") or "") in guard.get("blocked", set()):
-        if age >= CAPACITY_BLOCKED_TTL_SECONDS:
+    torrent_hash = str(torrent.get("hash") or "")
+    if torrent_hash in guard.get("blocked", set()):
+        blocked_at = _as_float(
+            (guard.get("blocked_since") or {}).get(torrent_hash),
+            _as_float(record.get("blocked_since"), 0.0),
+        )
+        if blocked_at > 0 and at - blocked_at >= CAPACITY_BLOCKED_TTL_SECONDS:
             return True, "capacity-blocked-7d"
         return False, "capacity-blocked-wait"
 
@@ -753,7 +794,7 @@ def eviction_reason(
     if age >= NO_PROGRESS_SECONDS:
         return True, "no-progress-72h"
 
-    if state in {"downloading", "forcedDL", "stalledDL"} and active >= SLOW_ACTIVE_SECONDS:
+    if torrent_state in {"downloading", "forcedDL", "stalledDL"} and active >= SLOW_ACTIVE_SECONDS:
         speed_since = _as_float(record.get("speed_since"), at)
         speed_left = _as_int(record.get("speed_left"), left)
         elapsed = at - speed_since
@@ -770,15 +811,17 @@ def eviction_reason(
     return False, "waiting"
 
 
-def _archive_line(payload: dict[str, Any]) -> None:
-    """Append a bounded private eviction record; never fail the eviction on it."""
+def _archive_line(payload: dict[str, Any]) -> bool:
+    """Append a bounded private eviction record; return False on write failure."""
     if DRY_RUN:
-        return
+        return True
     try:
         EVICTION_ARCHIVE.parent.mkdir(parents=True, exist_ok=True)
         os.chmod(EVICTION_ARCHIVE.parent, 0o700)
         with EVICTION_ARCHIVE.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
         os.chmod(EVICTION_ARCHIVE, 0o600)
         lines = EVICTION_ARCHIVE.read_text(encoding="utf-8").splitlines()
         if len(lines) > EVICTION_ARCHIVE_MAX_LINES:
@@ -787,17 +830,41 @@ def _archive_line(payload: dict[str, Any]) -> None:
             temporary.write_text("\n".join(keep) + "\n", encoding="utf-8")
             os.chmod(temporary, 0o600)
             os.replace(temporary, EVICTION_ARCHIVE)
+        return True
     except OSError as exc:
         log_event({"ts": iso(), "action": "archive-failed", "error": str(exc)})
+        return False
+
+
+def archive_has(operation_id: str) -> bool:
+    if not operation_id or DRY_RUN:
+        return False
+    try:
+        lines = EVICTION_ARCHIVE.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return False
+    for line in lines[-EVICTION_ARCHIVE_MAX_LINES:]:
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(item, dict) and item.get("operation_id") == operation_id:
+            return True
+    return False
 
 
 def archive_eviction(
-    torrent: dict[str, Any], reason: str, delete_files: bool
-) -> None:
-    _archive_line(
+    torrent: dict[str, Any],
+    reason: str,
+    delete_files: bool,
+    operation_id: str = "",
+) -> bool:
+    return _archive_line(
         {
             "ts": iso(),
             "action": "evict",
+            "status": "CONFIRMED",
+            "operation_id": operation_id,
             "hash": str(torrent.get("hash") or ""),
             "name": str(torrent.get("name") or "")[:300],
             "size": _as_int(torrent.get("size")),
@@ -816,13 +883,17 @@ def archive_eviction(
     )
 
 
-def fetch_torrent(torrent_hash: str) -> dict[str, Any] | None:
+def fetch_torrent(
+    torrent_hash: str, *, strict: bool = False
+) -> dict[str, Any] | None:
     try:
         payload = json.loads(
             api("/api/v2/torrents/info?hashes=" + urllib.parse.quote(torrent_hash))
             or b"[]"
         )
     except (OSError, ValueError, urllib.error.URLError):
+        if strict:
+            raise
         return None
     if isinstance(payload, list) and payload and isinstance(payload[0], dict):
         return payload[0]
@@ -869,22 +940,258 @@ def downloaded_bytes(torrent: dict[str, Any]) -> int:
     return max(0, _as_int(torrent.get("size")) - _as_int(torrent.get("amount_left")))
 
 
+def _rolling_events(state: dict[str, Any], at: float) -> list[dict[str, Any]]:
+    raw = state.get("budget_events")
+    if not isinstance(raw, list):
+        return []
+    events: list[dict[str, Any]] = []
+    cutoff = at - 7 * 86400
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        ts = _as_float(item.get("ts"), 0.0)
+        if ts >= cutoff:
+            events.append(item)
+    state["budget_events"] = events
+    return events
+
+
+def _pending_bytes(state: dict[str, Any]) -> int:
+    pending = state.get("pending_evictions")
+    if not isinstance(pending, dict):
+        return 0
+    total = 0
+    for item in pending.values():
+        if not isinstance(item, dict):
+            continue
+        if item.get("status") in {"CONFIRMED", "CANCELLED", "CANCELLED_PRE_REQUEST"}:
+            continue
+        if item.get("budget_recorded"):
+            continue
+        total += max(0, _as_int(item.get("bytes")))
+    return total
+
+
 def budget_allows(state: dict[str, Any], at: float, candidate_bytes: int = 0) -> bool:
+    """Rolling 24h count/byte budget, including reserved pending intents."""
+    events = _rolling_events(state, at)
+    if events or isinstance(state.get("budget_events"), list):
+        recent = [e for e in events if at - _as_float(e.get("ts"), at) < 86400]
+        used_bytes = sum(max(0, _as_int(e.get("bytes"))) for e in recent)
+        return (
+            len(recent) < MAX_DELETIONS_PER_DAY
+            and used_bytes + _pending_bytes(state) + max(0, candidate_bytes)
+            <= MAX_BYTES_PER_DAY
+        )
+    # Legacy calendar-day state remains readable until the first new record.
     day = datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%d")
     budget = state.get("budget")
     if not isinstance(budget, dict) or budget.get("day") != day:
-        budget = {"day": day, "count": 0, "bytes": 0}
-        state["budget"] = budget
+        return True
     return (
         _as_int(budget.get("count")) < MAX_DELETIONS_PER_DAY
         and _as_int(budget.get("bytes")) + max(0, candidate_bytes) <= MAX_BYTES_PER_DAY
     )
 
 
-def record_budget(state: dict[str, Any], torrent: dict[str, Any]) -> None:
+def record_budget(
+    state: dict[str, Any],
+    torrent: dict[str, Any],
+    operation_id: str = "",
+    at: float | None = None,
+) -> None:
+    stamp = now() if at is None else at
+    events = _rolling_events(state, stamp)
+    if operation_id and any(
+        isinstance(e, dict) and e.get("operation_id") == operation_id for e in events
+    ):
+        return
+    byte_count = downloaded_bytes(torrent)
+    events.append(
+        {
+            "ts": stamp,
+            "bytes": byte_count,
+            "hash": str(torrent.get("hash") or ""),
+            "operation_id": operation_id,
+        }
+    )
+    state["budget_events"] = events
+    # Keep the old shape for older readers; it is no longer authoritative.
     budget = state.setdefault("budget", {"day": "", "count": 0, "bytes": 0})
+    if not budget.get("day"):
+        budget["day"] = datetime.fromtimestamp(stamp, timezone.utc).strftime("%Y-%m-%d")
     budget["count"] = _as_int(budget.get("count")) + 1
-    budget["bytes"] = _as_int(budget.get("bytes")) + downloaded_bytes(torrent)
+    budget["bytes"] = _as_int(budget.get("bytes")) + byte_count
+
+
+def begin_eviction(
+    state: dict[str, Any],
+    torrent: dict[str, Any],
+    reason: str,
+    at: float,
+    delete_files: bool,
+) -> str:
+    """Persist the intent before the qB API call; raise if it cannot be saved."""
+    torrent_hash = str(torrent.get("hash") or "")
+    operation_id = f"{torrent_hash}:{int(at)}:{os.urandom(3).hex()}"
+    pending = state.setdefault("pending_evictions", {})
+    if not isinstance(pending, dict):
+        pending = {}
+        state["pending_evictions"] = pending
+    pending[operation_id] = {
+        "operation_id": operation_id,
+        "status": "PENDING",
+        "created_at": at,
+        "hash": torrent_hash,
+        "name": str(torrent.get("name") or "")[:300],
+        "size": _as_int(torrent.get("size")),
+        "bytes": downloaded_bytes(torrent),
+        "amount_left": _as_int(torrent.get("amount_left")),
+        "progress": round(_as_float(torrent.get("progress")), 6),
+        "added_on": _as_int(torrent.get("added_on")),
+        "tags": str(torrent.get("tags") or "")[:300],
+        "category": str(torrent.get("category") or "")[:100],
+        "save_path": str(torrent.get("save_path") or "")[:300],
+        "content_path": str(torrent.get("content_path") or "")[:500],
+        "magnet_uri": str(torrent.get("magnet_uri") or "")[:8192],
+        "reason": reason,
+        "delete_files": delete_files,
+        "budget_recorded": False,
+    }
+    save_state(state)
+    return operation_id
+
+
+def mark_eviction_requested(state: dict[str, Any], operation_id: str) -> None:
+    item = (state.get("pending_evictions") or {}).get(operation_id)
+    if not isinstance(item, dict):
+        raise RuntimeError("eviction intent disappeared")
+    item["status"] = "REQUESTED"
+    item["requested_at"] = now()
+    save_state(state)
+
+
+def complete_eviction(
+    state: dict[str, Any],
+    operation_id: str,
+    torrent: dict[str, Any],
+    reason: str,
+    at: float,
+) -> bool:
+    """Record a verified deletion, budget and cooldown; keep intent on failure."""
+    pending = state.get("pending_evictions") or {}
+    item = pending.get(operation_id)
+    if not isinstance(item, dict):
+        return False
+    archived = archive_eviction(torrent, reason, bool(item.get("delete_files")), operation_id)
+    item["status"] = "CONFIRMED" if archived else "CONFIRMED_ARCHIVE_FAILED"
+    item["completed_at"] = at
+    if not item.get("budget_recorded"):
+        record_budget(state, torrent, operation_id, at)
+        item["budget_recorded"] = True
+    cooldowns = state.setdefault("cooldowns", {})
+    if not isinstance(cooldowns, dict):
+        cooldowns = {}
+        state["cooldowns"] = cooldowns
+    cooldowns[str(torrent.get("hash") or "")] = at + EVICTION_COOLDOWN_SECONDS
+    if archived:
+        pending.pop(operation_id, None)
+    save_state(state)
+    return archived
+
+
+def reconcile_pending(state: dict[str, Any], at: float) -> int:
+    """Resolve crash-left intents; never re-request an unconfirmed deletion."""
+    pending = state.get("pending_evictions")
+    if not isinstance(pending, dict):
+        return 0
+    resolved = 0
+    for operation_id, item in list(pending.items()):
+        if not isinstance(item, dict):
+            pending.pop(operation_id, None)
+            continue
+        status = item.get("status")
+        if archive_has(operation_id):
+            if not item.get("budget_recorded"):
+                torrent = {
+                    "hash": item.get("hash"),
+                    "downloaded": item.get("bytes"),
+                }
+                record_budget(state, torrent, operation_id, at)
+                item["budget_recorded"] = True
+            cooldowns = state.setdefault("cooldowns", {})
+            if isinstance(cooldowns, dict):
+                cooldowns[str(item.get("hash") or "")] = at + EVICTION_COOLDOWN_SECONDS
+            pending.pop(operation_id, None)
+            resolved += 1
+            continue
+        if status == "CONFIRMED_ARCHIVE_FAILED":
+            torrent = {
+                "hash": item.get("hash"),
+                "name": item.get("name"),
+                "size": item.get("size"),
+                "downloaded": item.get("bytes"),
+                "amount_left": item.get("amount_left"),
+                "progress": item.get("progress"),
+                "category": item.get("category"),
+                "tags": item.get("tags"),
+                "save_path": item.get("save_path"),
+                "content_path": item.get("content_path"),
+                "magnet_uri": item.get("magnet_uri"),
+                "added_on": item.get("added_on"),
+            }
+            if archive_eviction(torrent, str(item.get("reason") or ""), True, operation_id):
+                item["status"] = "CONFIRMED"
+                pending.pop(operation_id, None)
+                resolved += 1
+            continue
+        if status == "PENDING":
+            # Saved but the API was never called (or the crash happened before
+            # the request marker).  Safe to cancel.
+            item["status"] = "CANCELLED_PRE_REQUEST"
+            pending.pop(operation_id, None)
+            resolved += 1
+            continue
+        if status not in {"REQUESTED", "UNKNOWN", "DELETE_UNVERIFIED"}:
+            continue
+        try:
+            current = fetch_torrent(str(item.get("hash") or ""), strict=True)
+        except (OSError, ValueError, urllib.error.URLError) as exc:
+            log_event({"ts": iso(at), "action": "pending-unknown", "error": str(exc)})
+            continue
+        if current is None:
+            # The hash is gone.  Record it as reconciled rather than deleting
+            # again; a re-added generation gets a fresh added_on and is not
+            # touched by this intent.
+            torrent = {
+                "hash": item.get("hash"),
+                "name": item.get("name"),
+                "size": item.get("size"),
+                "downloaded": item.get("bytes"),
+                "amount_left": item.get("amount_left"),
+                "progress": item.get("progress"),
+                "category": item.get("category"),
+                "tags": item.get("tags"),
+                "save_path": item.get("save_path"),
+                "content_path": item.get("content_path"),
+                "magnet_uri": item.get("magnet_uri"),
+                "added_on": item.get("added_on"),
+            }
+            if archive_eviction(torrent, str(item.get("reason") or ""), True, operation_id):
+                item["status"] = "CONFIRMED"
+                if not item.get("budget_recorded"):
+                    record_budget(state, torrent, operation_id, at)
+                    item["budget_recorded"] = True
+                pending.pop(operation_id, None)
+                resolved += 1
+            continue
+        # Still present: the delete did not complete.  Do not retry the same
+        # generation automatically; a changed generation is also cancelled.
+        item["status"] = "CANCELLED_STILL_PRESENT"
+        pending.pop(operation_id, None)
+        resolved += 1
+    save_state(state)
+    return resolved
 
 
 def delete_torrent(
@@ -1261,6 +1568,7 @@ def run() -> int:
         for item in torrents
         if isinstance(item, dict) and item.get("hash")
     }
+    reconcile_pending(state, at)
     restarted = retry_cold(cold, by_hash, records, at)
     if restarted:
         log_event({"ts": iso(at), "action": "cold-retry", "started": restarted})
@@ -1303,6 +1611,13 @@ def run() -> int:
             }
             records[torrent_hash] = record
 
+        if torrent_hash in guard.get("blocked", set()):
+            if not record.get("blocked_since"):
+                record["blocked_since"] = _as_float(
+                    (guard.get("blocked_since") or {}).get(torrent_hash), at
+                )
+        else:
+            record.pop("blocked_since", None)
         reset_stall_clock(record, torrent, at)
         record["active_seconds"] = max(
             _as_float(record.get("active_seconds"), 0.0),
@@ -1321,7 +1636,7 @@ def run() -> int:
         else:
             record["seedless_windows"] = 0
 
-        remove, reason = eviction_reason(torrent, record, guard, at)
+        remove, reason = eviction_reason(torrent, record, guard, at, state)
         if not remove:
             record.update(
                 {
@@ -1374,6 +1689,8 @@ def run() -> int:
             if deleted_this_run >= MAX_DELETIONS_PER_RUN:
                 break
             continue
+        operation_id = begin_eviction(state, torrent, reason, at, True)
+        mark_eviction_requested(state, operation_id)
         if not delete_torrent(torrent_hash, torrent, reason, delete_files=True):
             log_event(
                 {
@@ -1381,21 +1698,54 @@ def run() -> int:
                     "action": "delete-failed-stop-batch",
                     "hash": torrent_hash,
                     "reason": reason,
+                    "operation_id": operation_id,
                 }
             )
             break
-        if fetch_torrent(torrent_hash) is not None:
+        try:
+            still_there = fetch_torrent(torrent_hash, strict=True)
+        except (OSError, ValueError, urllib.error.URLError) as exc:
+            pending = state.get("pending_evictions") or {}
+            if isinstance(pending.get(operation_id), dict):
+                pending[operation_id]["status"] = "UNKNOWN"
+                pending[operation_id]["error"] = str(exc)
+            save_state(state)
+            log_event(
+                {
+                    "ts": iso(at),
+                    "action": "delete-unknown-stop-batch",
+                    "hash": torrent_hash,
+                    "reason": reason,
+                    "operation_id": operation_id,
+                }
+            )
+            break
+        if still_there is not None:
+            pending = state.get("pending_evictions") or {}
+            if isinstance(pending.get(operation_id), dict):
+                pending[operation_id]["status"] = "DELETE_UNVERIFIED"
+            save_state(state)
             log_event(
                 {
                     "ts": iso(at),
                     "action": "delete-unverified-stop-batch",
                     "hash": torrent_hash,
                     "reason": reason,
+                    "operation_id": operation_id,
                 }
             )
             break
-        archive_eviction(torrent, reason, True)
-        record_budget(state, torrent)
+        if not complete_eviction(state, operation_id, torrent, reason, at):
+            log_event(
+                {
+                    "ts": iso(at),
+                    "action": "archive-failed-stop-batch",
+                    "hash": torrent_hash,
+                    "reason": reason,
+                    "operation_id": operation_id,
+                }
+            )
+            break
         records.pop(torrent_hash, None)
         cold.pop(torrent_hash, None)
         deleted_this_run += 1

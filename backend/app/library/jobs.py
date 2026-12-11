@@ -695,7 +695,12 @@ class LibraryWorker:
                 kind="upload",
                 root=str(Path(library.root).expanduser().resolve()),
                 paths_json=paths,
-                options_json={"source": "watch", "ephemeral": True},
+                options_json={
+                    "source": "watch",
+                    "ephemeral": True,
+                    "source_id": int(source.id),
+                    "watch_source_id": int(source.id),
+                },
                 status=LIB_JOB_QUEUED,
                 next_run_at=stamp,
                 total=len(paths),

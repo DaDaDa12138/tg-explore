@@ -83,7 +83,7 @@ GATE_ABOVE_BYTES = env_int("CAPACITY_GATE_ABOVE_BYTES", 10 * GiB)
 # An oversize torrent was blocked forever in the old list form: even after the
 # user freed space it stayed in blocked_hashes with no release date.  Blocks now
 # carry a timestamp and expire, so a bigger disk or a changed limit can retry.
-BLOCK_TTL_SECONDS = float(env_int("CAPACITY_BLOCK_TTL_SECONDS", 7 * 86400))
+BLOCK_TTL_SECONDS = float(env_int("CAPACITY_BLOCK_TTL_SECONDS", 8 * 86400))
 # A gated torrent is never deleted by the guard.  It may be user-owned or
 # intentionally paused; deleting it (with files) is an operator decision, not
 # a capacity action.  Keep the block and its data until the operator resolves
@@ -289,6 +289,13 @@ def tree_bytes(root: Path, *, allocated: bool = False) -> int:
 def free_bytes() -> int:
     try:
         return shutil.disk_usage(DOWNLOAD_ROOT).free
+    except OSError:
+        return 0
+
+
+def total_bytes() -> int:
+    try:
+        return shutil.disk_usage(DOWNLOAD_ROOT).total
     except OSError:
         return 0
 
@@ -815,6 +822,10 @@ def enforce_limits(
 def run_once(*, dry_run: bool = False) -> dict[str, Any]:
     state = read_json(STATE_PATH, {})
     free = free_bytes()
+    total = total_bytes()
+    health_bytes = max(15 * GiB, int(total * 30 // 100))
+    warning_bytes = max(10 * GiB, int(total * 20 // 100))
+    hard_bytes = max(5 * GiB, int(total * 15 // 100))
     staged_roots = (DOWNLOAD_ROOT, READY_ROOT, FINISH_ROOT, FAIL_ROOT)
     staged = sum(tree_bytes(root, allocated=True) for root in staged_roots)
     staged_logical = sum(tree_bytes(root) for root in staged_roots)
@@ -827,6 +838,12 @@ def run_once(*, dry_run: bool = False) -> dict[str, Any]:
     status: dict[str, Any] = {
         "ts": int(time.time()),
         "free": free,
+        "total_bytes": total,
+        "health_bytes": health_bytes,
+        "warning_bytes": warning_bytes,
+        "hard_bytes": hard_bytes,
+        "max_single_bytes": MAX_SINGLE_BYTES,
+        "active_slots": ACTIVE_SLOTS,
         "staged": staged,
         "staged_logical": staged_logical,
         "cache": cache,
