@@ -127,59 +127,55 @@ python3 scripts/ops/rss_media_repair.py --db /opt/tg-copy/data/tgcopy.db \
 
 `HYGIENE_DRY_RUN=1 python3 /opt/disk-hygiene/disk_hygiene.py` 可以只看不删。
 
-## 死种回收
+## 死种回收（iteration-017 条件自动淘汰）
 
-`qb_dead_reaper.py` 不是按“种子存在了多久”删除，而是按**实际下载时间**判断：排队、等待元数据、被 guard 暂停的时间都不计入停滞时钟——`reset_stall_clock()` 在种子离开 `queuedDL`/`metaDL`/暂停态时把 `since` 重置为当前时刻。2026-12-08 复盘发现，旧逻辑会把“排队 4 小时后刚开始下载”的种子按 3 小时无进展直接删掉。
+`qb_dead_reaper.py` 是**唯一允许删除 qB 种子的组件**。容量 guard 只负责暂停/恢复，任何 guard 代码都不再删除种子；2026-12-11 的误删事故（F016-01）就是旧 guard 在 6 小时 TTL 后 `deleteFiles=true` 造成的。
 
-默认策略（与宿主机 `/opt/qbittorrent/reaper.env` 同步）：
+### 保护优先
 
-- **整群无种**：`num_complete=0`（swarm 里没有任何人持有完整文件）且已过 `QB_REAPER_SEEDLESS_GRACE_SECONDS=1800` 宽限 → 删除，reason `swarm-seedless`。单槽下载时这是释放槽位的主要途径：等待一个不可能完成的种子没有意义。
-- 未完成种子连续 `QB_REAPER_STALL_SECONDS=10800` 秒没有进展，且 `num_seeds=0` 或处于 `stalledDL`/`metaDL`/`forcedMetaDL`/`missingFiles`：删除。
-- 有 seeds 但连续 `QB_REAPER_HARD_STALL_SECONDS=21600` 秒没有进展：删除。
-- 进度达到 `QB_REAPER_KEEP_PROGRESS=0.995` 的任务不自动删除；但整群无种且超 `HARD_STALL` 时仍删，reason `near-complete-no-seeds`。
-- **元数据黑洞**：只有 `metaDL`/`forcedMetaDL`（真正在取元数据）超过 `QB_REAPER_NO_METADATA_SECONDS=21600` 才删。`queuedDL` 的磁力链**不再按 2 小时删**：qB 只给已启动的种子取元数据，排队中拿不到元数据不代表死种（2026-12-08 抽 10 个被删的 queuedDL 磁力重新加种，7 个在 3 分钟内拿到元数据）。**没有元数据**的排队磁力链改用 `QB_REAPER_QUEUE_TTL_SECONDS=2592000`（30 天）兜底，reason `queue-ttl`（单槽 + 50 个积压时，72 小时只能轮到十来个，其余从未尝试就被删）；已经拿到元数据（`size>0`）的排队种子不设 TTL——它只是在等 qB 那一个下载槽位，恢复大批量积压时可能排队数天，reason `queued-for-slot`，等被提升为活动态后再按停滞规则判定。
-- **近完成短重试**：`amount_left <= QB_REAPER_COLD_NEAR_LEFT=1073741824`（1 GiB）的 cold 条目按 `QB_REAPER_COLD_NEAR_RETRY_SECONDS=600`（10 分钟）重试，而不是 12 小时，且不消耗 `COLD_ATTEMPTS` 预算（最多 `QB_REAPER_COLD_NEAR_MAX_RETRIES=6` 次，之后回到常规 cold 计时；期间只要真有进展，预算清零）。2026-12-09 深夜：两个 98.5% / 78.9% 的种子躺在 cold 里各占 9.3 GB / 3.6 GB，磁盘只剩 14 GiB，guard 只从自己的 `paused_hashes` 里挑种子，永远轮不到它们。
-- **无元数据且被暂停的磁力**：`stoppedDL`/`pausedDL` 且 `size<=0` 的种子超过 `QB_REAPER_NO_METADATA_PAUSED_SECONDS=43200`（12 小时）直接删除，reason `no-metadata-paused`。qB 只给**已启动**的种子取元数据，被 guard 停住的盲种永远拿不到元数据，也不可能自愈；年龄取 qB 的 `added_on`（`born_at()`），因为 reaper_state 被重置后 `first_seen` 会归零，12 小时的磁力会被当成刚加的。2026-12-09 实测清掉 10 个（qB 29 → 19 种）。
-- **guard 暂停判定**：`guard_paused()` 只认 `status.json` 的 `actions` 含 `pause-qb` 或 qB 容器 `paused/exited/dead`。曾经把 `qb.paused_hashes > 0` 也当成暂停信号，而准入控制正常工作时这个数永远大于 0，reaper 因此**永久 frozen**（2026-12-09 23:28–00:03，六小时没有死种回收、cold 重试和轮转）。
-- **前线停滞（frontier）**：整群丢了种子之后，剩下的 leecher 会停在同一个百分比上——没有任何 peer 比我们更完整，缺失的分片根本不在 swarm 里，速度归零且永远不会恢复。当没有连接种子、且所有 peer 的进度都不超过我们 `QB_REAPER_FRONTIER_MARGIN=0.01`（1%）时开始计时，超过 `QB_REAPER_FRONTIER_SECONDS=900`（15 分钟）就 cold 停放（文件保留、12 小时后重试），reason `frontier-stalled`。旧逻辑要等 3 小时无进展才释放槽位，2026-12-08 的 STARS-952 就卡在 73.55%（peer 最高 74.06%，0 种子）白占唯一槽位。数据来自 `GET /api/v2/sync/torrentPeers?hash=…`，只对 `downloading` 且未达 `KEEP_PROGRESS` 的种子查询，每轮最多几个请求。
-- **元数据预热**：`qb_meta_warmup.py` 临时把 `max_active_downloads` 抬到 12、全局限速 1 MiB/s，让排队中的磁力链拿到元数据，结束后（含异常）恢复原偏好。预热期间会先 `systemctl stop media-capacity-guard`、结束（先恢复单槽）后再 `start`：guard 按单槽计算需求，12 个槽一起放开时只要其中一个暴露成 20 GiB 大种，它就算出负垫余并把**全部**种子停掉，连刚拿到的元数据也一起中断（2026-12-08 首轮预热 11/48 就是这个原因）。限速 1 MiB/s 下十分钟最多几百 MB，停机窗口没有磁盘风险。qB 只给拿到下载槽的种子取元数据，单槽下 48 个排队磁力链会一直是 `size=0`，既无法判断死活，也永远轮不到。10 分钟最多下载几百 MB。
-  预热是**轮转扫描**而不是一次性开槽：拿到元数据的种子立刻被再次 stop（把槽位让给下一个），
-  在活动态里超过 `QB_META_ROTATE=90` 秒仍拿不到元数据的也 stop 掉（该 swarm 这次没给，下一轮再试），
-  `attempted` 集合保证每个盲种一轮只尝试一次，所以一轮就能走完整个积压而不是停在前 12 个。
-  实测 2026-12-08：48 个盲种 → 第一轮 36 个里 29 个拿到元数据（约 2.5 分钟），
-  第二轮 7 个里 5 个，合计 34/36；剩下 2 个 tracker 报有 peer 但始终不给元数据。
-  **cold 队列不参与重启**：预热结束时会把停掉的已知种子重新 start，而 cold.json 里的种子是被 reaper 故意停住、由它自己按 12 小时重试的；
-  若不排除，每轮预热都会把它们放回唯一下载槽（2026-12-09 实测：JUQ-162 31.56%/0 种子被复活抢槽，IPZZ-977 8.07% 被挤回队列）。
-  现在 `cold_hashes()` 读 `QB_META_COLD_PATH`（默认 /opt/qbittorrent/cold.json），这些 hash 既不 stop 也不 start。
-  手动补跑：`cd /opt/qbittorrent && set -a && . ./reaper.env && set +a && QB_URL=http://127.0.0.1:8080 python3 -u qb_meta_warmup.py --slots 7 --rate 2097152 --timeout 420 --rotate 180`（凭据在 reaper.env，stop.env 里也有）。
-- **慢速任务**：进度低于 `QB_REAPER_SLOW_MAX_PROGRESS=0.30` 的活动任务，在 `QB_REAPER_SLOW_SECONDS=7200` 窗口内平均低于 `QB_REAPER_SLOW_SPEED_BYTES=262144`（256 KiB/s）且过了 900 秒宽限就判慢，走 cold 停放（停止 + 记入 cold.json，文件保留，12 小时后重试），不删文件。单槽下载下 44 KiB/s 的种子会把队列堵 53 小时（8 GiB 计），1730 GiB 的积压永远轮不到，所以阈值从 10 KiB/s 提到 256 KiB/s：单槽时“轮转”比“救活某一个冷门种”更重要。
-- `queuedDL`、`checking*`、`moving` 不删除；`QB_REAPER_INCLUDE_STOPPED=0`（默认）时 `stoppedDL`/`pausedDL` 整类跳过——guard 的暂停不是停滞，旧值 1 会让每次容量暂停都变成 3 小时删除倒计时。
-- **非破坏性删除（cold）**：已经下了一部分（`size - amount_left > 0`）的种子不再直接 `deleteFiles`，而是 `stop` 后记入 `/opt/qbittorrent/cold.json`，`QB_REAPER_COLD_RETRY_SECONDS=43200` 后自动重启重试；累计 `QB_REAPER_COLD_ATTEMPTS=3` 次或超过 `QB_REAPER_COLD_MAX_AGE_SECONDS=604800` 才真正删文件。`QB_REAPER_COLD_MAX_BYTES=21474836480` 是冷缓存的磁盘上限，超出按最久停放顺序淘汰。零字节条目没有可保留的数据，直接删。
-- **槽位轮转（rotate）**：单下载槽下，一个 10 KiB/s 的种子能把队列堵几十小时（2026-12-08 实测 ABF-280：67.76%、剩 2.32 GiB、9.8 KiB/s、1 个连接种子，按此速度还要 68 小时）。所以新增 `rotate_stalled()`：活动种子（`downloading`/`stalledDL`/`forcedDL`）的 `dlspeed` 连续 `QB_REAPER_ROTATE_SECONDS=1800` 低于 `QB_REAPER_ROTATE_SPEED_BYTES=262144`，且队列里另有拿到元数据的 `queuedDL` 在等槽位时，走 `cold_park`（reason `rotate-slow-<speed>Bps`，文件保留）把槽位让出去，12 小时后自动重试。进度 ≥ `QB_REAPER_ROTATE_MAX_PROGRESS=0.98` 的不动；队列空着也不转（没有可转的对象）。手动把某个慢种让位：`cold_park(hash, torrent, 'manual-rotate', cold, now)` + `stop_torrent(hash)`，2026-12-08 对 JUQ-162（6.95 GiB、31.56%、0 连接种子）就是这么做的。
-- 容量 guard 处于 `pause-qb` 时走 `reclaim_frozen()`，只清理“`amount_left` 六小时未变且整群无种”的冻结条目（reason `frozen-no-swarm-seeds`），其余保持不动并重置计时/测速窗口。
-- 删除前写 `/opt/qbittorrent/reaper.log`，记录 hash、名称、状态、进度、原因；`QB_REAPER_DRY_RUN=1` 时只记录不删除。
+删除前依次拒绝：已完成/做种、`keep`/`protected`/`tgcopy-keep`/`no-reap` 标签、非 guard 拥有的用户暂停、下载根目录之外、与其他种子共享的路径、接近完成、以及本轮已确认但被重新确认失败的条目。qB 的 `stoppedDL` 无法区分“用户暂停”和“guard 暂停”，所以只有出现在 guard `paused_hashes`/`blocked_hashes` 里的 hash 才可能进入淘汰；其余一律视为用户暂停。
 
-安装：
+### 规则
+
+| 原因 | 条件 |
+| --- | --- |
+| `metadata-blackhole` / `metadata-paused-blackhole` | 无元数据或 `size<=0`，已过 24 小时且至少 3 次探测 |
+| `seedless-48h` | `num_complete=0`，已过 48 小时、3 个窗口、至少 1 小时活动 |
+| `no-progress-72h` | 72 小时没有有效进度 |
+| `slow-48h-*` | 已存在 48 小时、活动 6 小时、平均 <64 KiB/s、ETA >7 天 |
+| `oversize-no-room` | `amount_left` 大于 guard 当前 room，已观察 6 小时且进度 <5% |
+| `capacity-blocked-7d` | guard 标记 blocked 超过 7 天 |
+| `near-complete-no-progress` | 接近完成（≥`KEEP_PROGRESS` 或剩余 ≤512 MiB）再等 72 小时 + 24 小时 |
+| `queue-backlog` | 无元数据且排队 30 天 |
+
+“接近完成”优先于无种/无进度规则，不会被当天删除。`num_seeds=0` 只是一次连接状态，不作为唯一证据；种子群事实用 `num_complete`。
+
+### 删除预算与记录
+
+- 每轮最多 `QB_REAPER_MAX_DELETIONS_PER_RUN=3`，每天最多 10 个 / 10 GiB。
+- 删除前重新读取同一 hash，比较 `added_on`、大小、标签、分类、路径、状态、进度和剩余字节；变化则跳过。
+- 只有路径不被其他种子共享时才 `deleteFiles=true`；删除后再次查询，确认 hash 消失；失败立即停止本轮。
+- `/opt/qbittorrent/evictions.jsonl` 为 0600、最多 500 行，保存 hash、名称、大小、进度、原因和 magnet；不写入公开仓库。
+- 历史误删的 `69da08fa` 不会被重新添加。
+
+### 水位
+
+以生产 `/` 实际容量为准：健康 `≥max(15 GiB, 30%)`，预警 `<max(10 GiB, 20%)`，硬保留 `max(5 GiB, 15%)`。guard 继续负责暂停/恢复；reaper 只删除低价值未完成项，避免为了“腾空间”删除已完成媒体或冲突文件。
+
+### 安装与观察
 
 ```bash
 sudo install -m 755 scripts/ops/qb_dead_reaper.py /opt/qbittorrent/
 sudo install -m 644 scripts/ops/systemd/qbittorrent-dead-reaper.service /etc/systemd/system/
 sudo install -m 644 scripts/ops/systemd/qbittorrent-dead-reaper.timer /etc/systemd/system/
 sudo install -m 600 scripts/ops/reaper.env.example /opt/qbittorrent/reaper.env
-sudo editor /opt/qbittorrent/reaper.env   # 填入 QB_PASS；先保持 DRY_RUN=1
+sudo editor /opt/qbittorrent/reaper.env   # 填 QB_PASS；先保持 DRY_RUN=1
 sudo systemctl daemon-reload
-sudo systemctl enable --now qbittorrent-dead-reaper.timer
-```
-
-先观察：
-
-```bash
 sudo systemctl start qbittorrent-dead-reaper.service
-sudo tail -n 20 /opt/qbittorrent/reaper.log
-sudo journalctl -u qbittorrent-dead-reaper.service -n 30
+sudo tail -n 30 /opt/qbittorrent/reaper.log
 ```
 
-确认 `would-delete` 候选合理后，把 `QB_REAPER_DRY_RUN=0`，再 `systemctl restart qbittorrent-dead-reaper.timer`。
+先看 `would-delete`，再设 `QB_REAPER_DRY_RUN=0`，从小批量 `MAX_DELETIONS_PER_RUN=1` 开始，确认 `evictions.jsonl`、qB 列表和磁盘后再恢复正常 3/轮并启动 timer。2026-12-11 的首个实际批次删除了 `76e47f8f…`（名义 11.54 GB、实际已下载 45.3 MB，`oversize-no-room`），记录在 `evictions.jsonl`。
 
 ## 入库完整性门禁（tg-copy）
 

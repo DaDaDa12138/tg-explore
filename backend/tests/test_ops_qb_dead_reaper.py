@@ -613,3 +613,169 @@ def test_cold_entry_started_by_someone_else_becomes_warm() -> None:
     assert cold["b" * 40]["state"] == "cold"
     assert cold["c" * 40]["state"] == "warm"
 
+
+
+# --- iteration-017 conditional eviction policy ---------------------------
+
+def guard(**overrides: object) -> dict[str, object]:
+    value: dict[str, object] = {
+        "paused": set(),
+        "blocked": set(),
+        "room": 10 * 1024**3,
+        "free": 20 * 1024**3,
+    }
+    value.update(overrides)
+    return value
+
+
+def test_protected_tags_and_user_pause_are_never_evicted() -> None:
+    tagged = torrent(tags="suk, keep", state="stoppedDL")
+    assert reaper.eviction_reason(tagged, record(), guard(), AT) == (
+        False,
+        "protected-tag",
+    )
+    user_paused = torrent(state="stoppedDL", tags="suk")
+    assert reaper.eviction_reason(user_paused, record(), guard(), AT) == (
+        False,
+        "user-paused",
+    )
+    complete = torrent(progress=1.0, state="stoppedUP")
+    assert reaper.eviction_reason(complete, record(), guard(), AT) == (
+        False,
+        "complete",
+    )
+
+
+def test_metadata_blackhole_requires_a_day_and_three_probes() -> None:
+    item = torrent(
+        size=0,
+        amount_left=0,
+        progress=0.0,
+        state="metaDL",
+        has_metadata=False,
+        added_on=AT - 86401,
+    )
+    assert reaper.eviction_reason(
+        item, record(since=AT - 86401, meta_probes=2), guard(), AT
+    ) == (False, "metadata-pending")
+    assert reaper.eviction_reason(
+        item, record(since=AT - 86401, meta_probes=3), guard(), AT
+    ) == (True, "metadata-blackhole")
+
+
+def test_seedless_needs_48h_three_windows_and_one_hour_active() -> None:
+    item = torrent(
+        num_complete=0,
+        num_seeds=0,
+        size=8 * 1024**3,
+        amount_left=4 * 1024**3,
+    )
+    young = record(since=AT - 172801, seedless_windows=2, active_seconds=7200)
+    assert reaper.eviction_reason(item, young, guard(), AT) == (
+        False,
+        "seedless-window",
+    )
+    ready = record(since=AT - 172801, seedless_windows=3, active_seconds=7200)
+    assert reaper.eviction_reason(item, ready, guard(), AT) == (
+        True,
+        "seedless-48h",
+    )
+
+
+def test_no_progress_waits_72h() -> None:
+    item = torrent(
+        num_complete=4,
+        num_seeds=0,
+        state="stalledDL",
+        size=8 * 1024**3,
+        amount_left=4 * 1024**3,
+    )
+    assert reaper.eviction_reason(
+        item, record(since=AT - 259199), guard(), AT
+    ) == (False, "waiting")
+    assert reaper.eviction_reason(
+        item, record(since=AT - 259201), guard(), AT
+    ) == (True, "no-progress-72h")
+
+
+def test_slow_rule_requires_48h_and_six_hours_active() -> None:
+    item = torrent(
+        state="downloading",
+        progress=0.2,
+        amount_left=2 * 1024**3,
+        size=8 * 1024**3,
+        num_complete=10,
+        num_seeds=1,
+        time_active=21600,
+    )
+    rec = record(
+        since=AT - 172801,
+        speed_since=AT - 1800,
+        speed_left=2 * 1024**3,
+        active_seconds=21600,
+    )
+    assert reaper.eviction_reason(item, rec, guard(), AT)[0] is True
+    assert reaper.eviction_reason(item, rec, guard(), AT)[1].startswith("slow-48h-")
+
+
+def test_oversize_requires_room_and_six_hours() -> None:
+    item = torrent(
+        size=20 * 1024**3,
+        amount_left=15 * 1024**3,
+        progress=0.01,
+        num_complete=4,
+    )
+    assert reaper.eviction_reason(
+        item, record(since=AT - 21601), guard(room=10 * 1024**3), AT
+    ) == (True, "oversize-no-room")
+    assert reaper.eviction_reason(
+        item, record(since=AT - 60), guard(room=10 * 1024**3), AT
+    ) == (False, "waiting")
+
+
+def test_near_complete_gets_an_extra_day() -> None:
+    item = torrent(progress=0.99, amount_left=10 * 1024**2, state="stalledDL")
+    assert reaper.eviction_reason(
+        item, record(since=AT - 259200), guard(), AT
+    ) == (False, "near-complete-kept")
+    assert reaper.eviction_reason(
+        item, record(since=AT - 345601), guard(), AT
+    ) == (True, "near-complete-no-progress")
+
+
+def test_budget_limits_are_persistent() -> None:
+    state: dict[str, object] = {}
+    assert reaper.budget_allows(state, AT) is True
+    state["budget"] = {"day": "1970-01-12", "count": 10, "bytes": 0}
+    assert reaper.budget_allows(state, AT) is False
+    state["budget"] = {"day": "1970-01-12", "count": 0, "bytes": 10 * 1024**3}
+    assert reaper.budget_allows(state, AT) is False
+
+
+def test_reconfirm_rejects_a_changed_generation(monkeypatch) -> None:
+    item = torrent(tags="suk", category="suk", content_path="/downloads/a")
+    monkeypatch.setattr(reaper, "fetch_torrent", lambda h: dict(item))
+    assert reaper.reconfirm(item) is True
+    monkeypatch.setattr(
+        reaper, "fetch_torrent", lambda h: dict(item, added_on=123)
+    )
+    assert reaper.reconfirm(item) is False
+
+
+def test_exclusive_path_rejects_a_shared_tree() -> None:
+    item = torrent(content_path="/downloads/a")
+    other = torrent(hash="b" * 40, content_path="/downloads/a/sub")
+    assert reaper.exclusive_path(item, {"a" * 40: item, "b" * 40: other}) is False
+    other["content_path"] = "/downloads/b"
+    assert reaper.exclusive_path(item, {"a" * 40: item, "b" * 40: other}) is True
+
+
+def test_archive_is_private_and_bounded(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(reaper, "EVICTION_ARCHIVE", tmp_path / "evictions.jsonl")
+    monkeypatch.setattr(reaper, "DRY_RUN", False)
+    monkeypatch.setattr(reaper, "EVICTION_ARCHIVE_MAX_LINES", 2)
+    for _ in range(3):
+        reaper.archive_eviction(torrent(), "no-progress-72h", True)
+    lines = (tmp_path / "evictions.jsonl").read_text().splitlines()
+    assert len(lines) == 2
+    assert (tmp_path / "evictions.jsonl").stat().st_mode & 0o777 == 0o600

@@ -1,17 +1,27 @@
 #!/usr/bin/env python3
-"""Reap incomplete qBittorrent torrents that have stopped making progress.
+"""Conditionally evict low-value incomplete qBittorrent downloads.
 
-A wall-clock timeout is unsafe: a large but healthy torrent can take more than
-an hour, and the capacity guard deliberately pauses all downloads when the disk
-is tight.  This reaper therefore measures *no progress*, not total age:
+This is the single controller allowed to delete qB torrents.  The capacity
+guard may stop/start them, but never deletes.  Deletion is evidence-based and
+conservative: completed media, keep-tagged tasks, user pauses, paths outside
+the managed download root, shared trees and nearly finished files are protected
+before any rule is evaluated.
 
-* one hour with no progress and no seeds is treated as dead;
-* six hours with no progress even with seeds is treated as dead;
-* an active download below 50 KiB/s averaged over 30 minutes, with less than
-  50% progress, is treated as slow and deleted after a 15 minute grace period;
-* completed, queued, checking and (by default) user-stopped torrents are left
-  alone;
-* nothing is deleted while the capacity guard has qBittorrent paused.
+Rules (all measured from observed state, not one last_activity sample):
+
+* metadata black hole: no metadata for 24 h after at least 3 probes;
+* seedless swarm: num_complete == 0 for 48 h, 3 windows, >= 1 h active;
+* no progress: 72 h;
+* slow: >= 48 h old, >= 6 h active, average < 64 KiB/s, ETA > 7 days;
+* oversize: cannot fit current guard room, >= 6 h, progress < 5%;
+* capacity-blocked: blocked by the guard for 7 days;
+* near-complete: protected until 72 h + 24 h grace;
+* queue backlog: metadata-less queued entry for 30 days.
+
+Each run is capped at 3 deletions / 10 per day / 10 GiB per day, re-confirms
+the exact hash, archives a bounded private record, deletes files only for an
+exclusive path, and stops the batch on any unverified deletion.  Nothing is
+deleted while the capacity guard has qBittorrent paused.
 
 The script only uses the Python standard library and qBittorrent's Web API.
 """
@@ -40,6 +50,9 @@ LOG_PATH = Path(os.environ.get("QB_REAPER_LOG", "/opt/qbittorrent/reaper.log"))
 GUARD_STATUS = Path(
     os.environ.get("QB_GUARD_STATUS", "/run/media-capacity/status.json")
 )
+GUARD_STATE = Path(
+    os.environ.get("QB_GUARD_STATE", "/opt/media-capacity/state.json")
+)
 STALL_SECONDS = float(os.environ.get("QB_REAPER_STALL_SECONDS", "3600"))
 HARD_STALL_SECONDS = float(os.environ.get("QB_REAPER_HARD_STALL_SECONDS", "21600"))
 MIN_PROGRESS_BYTES = int(os.environ.get("QB_REAPER_MIN_PROGRESS_BYTES", "1048576"))
@@ -51,10 +64,8 @@ SEEDLESS_GRACE_SECONDS = float(
 )
 # Slow-download policy.  This uses average bytes gained over a window, not the
 # instantaneous qB speed, so a task that briefly reports 0 B/s is not killed.
-SLOW_SPEED_BYTES = int(os.environ.get("QB_REAPER_SLOW_SPEED_BYTES", "51200"))
 SLOW_SECONDS = float(os.environ.get("QB_REAPER_SLOW_SECONDS", "1800"))
 SLOW_GRACE_SECONDS = float(os.environ.get("QB_REAPER_SLOW_GRACE_SECONDS", "900"))
-SLOW_MAX_PROGRESS = float(os.environ.get("QB_REAPER_SLOW_MAX_PROGRESS", "0.5"))
 # Never throw away a nearly finished file just because the last few peers
 # disappeared.  The remaining bytes are cheap to keep and expensive to redownload.
 KEEP_PROGRESS = float(os.environ.get("QB_REAPER_KEEP_PROGRESS", "0.90"))
@@ -110,6 +121,71 @@ NEAR_MAX_RETRIES = int(os.environ.get("QB_REAPER_COLD_NEAR_MAX_RETRIES", "6"))
 NO_METADATA_PAUSED_SECONDS = float(
     os.environ.get("QB_REAPER_NO_METADATA_PAUSED_SECONDS", "43200")
 )
+# --- Conditional eviction policy (iteration-017) -------------------------
+# This reaper is the only component allowed to delete qB torrents.  The
+# capacity guard may stop/start torrents, but it must never delete them.
+# Deletion is a last resort for project-managed, low-value incomplete tasks;
+# user-paused tasks, keep-tagged tasks, completed media and conflict bundles
+# are protected before any rule is evaluated.
+PROTECTED_TAGS = {
+    item.strip().lower()
+    for item in os.environ.get(
+        "QB_REAPER_PROTECTED_TAGS", "keep,protected,tgcopy-keep,no-reap"
+    ).split(",")
+    if item.strip()
+}
+META_BLACKHOLE_SECONDS = float(
+    os.environ.get("QB_REAPER_META_BLACKHOLE_SECONDS", "86400")
+)
+META_PROBES_REQUIRED = int(os.environ.get("QB_REAPER_META_PROBES_REQUIRED", "3"))
+SEEDLESS_SECONDS = float(os.environ.get("QB_REAPER_SEEDLESS_SECONDS", "172800"))
+SEEDLESS_WINDOWS_REQUIRED = int(
+    os.environ.get("QB_REAPER_SEEDLESS_WINDOWS_REQUIRED", "3")
+)
+SEEDLESS_MIN_ACTIVE_SECONDS = float(
+    os.environ.get("QB_REAPER_SEEDLESS_MIN_ACTIVE_SECONDS", "3600")
+)
+NO_PROGRESS_SECONDS = float(
+    os.environ.get("QB_REAPER_NO_PROGRESS_SECONDS", "259200")
+)
+SLOW_MIN_AGE_SECONDS = float(
+    os.environ.get("QB_REAPER_SLOW_MIN_AGE_SECONDS", "172800")
+)
+SLOW_ACTIVE_SECONDS = float(
+    os.environ.get("QB_REAPER_SLOW_ACTIVE_SECONDS", "21600")
+)
+SLOW_ETA_SECONDS = float(os.environ.get("QB_REAPER_SLOW_ETA_SECONDS", "604800"))
+SLOW_SPEED_BYTES = int(os.environ.get("QB_REAPER_SLOW_SPEED_BYTES", "65536"))
+SLOW_MAX_PROGRESS = float(os.environ.get("QB_REAPER_SLOW_MAX_PROGRESS", "0.95"))
+OVERSIZE_TTL_SECONDS = float(
+    os.environ.get("QB_REAPER_OVERSIZE_TTL_SECONDS", "21600")
+)
+OVERSIZE_MAX_PROGRESS = float(
+    os.environ.get("QB_REAPER_OVERSIZE_MAX_PROGRESS", "0.05")
+)
+CAPACITY_BLOCKED_TTL_SECONDS = float(
+    os.environ.get("QB_REAPER_CAPACITY_BLOCKED_TTL_SECONDS", "604800")
+)
+NEAR_COMPLETE_GRACE_SECONDS = float(
+    os.environ.get("QB_REAPER_NEAR_COMPLETE_GRACE_SECONDS", "86400")
+)
+NEAR_COMPLETE_LEFT_BYTES = int(
+    os.environ.get("QB_REAPER_NEAR_COMPLETE_LEFT_BYTES", str(512 * 1024**2))
+)
+MAX_DELETIONS_PER_RUN = int(os.environ.get("QB_REAPER_MAX_DELETIONS_PER_RUN", "3"))
+MAX_DELETIONS_PER_DAY = int(
+    os.environ.get("QB_REAPER_MAX_DELETIONS_PER_DAY", "10")
+)
+MAX_BYTES_PER_DAY = int(
+    os.environ.get("QB_REAPER_MAX_BYTES_PER_DAY", str(10 * 1024**3))
+)
+EVICTION_ARCHIVE = Path(
+    os.environ.get("QB_REAPER_ARCHIVE", "/opt/qbittorrent/evictions.jsonl")
+)
+EVICTION_ARCHIVE_MAX_LINES = int(
+    os.environ.get("QB_REAPER_ARCHIVE_MAX_LINES", "500")
+)
+
 DRY_RUN = os.environ.get("QB_REAPER_DRY_RUN", "0").strip().lower() in {
     "1",
     "true",
@@ -523,6 +599,285 @@ def should_delete(
     return False, "slow-but-has-seeds"
 
 
+def _read_json(path: Path) -> dict[str, Any]:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def load_guard() -> dict[str, Any]:
+    """Read guard state for pause ownership and real capacity headroom."""
+    status = _read_json(GUARD_STATUS)
+    state = _read_json(GUARD_STATE)
+    qb = status.get("qb") if isinstance(status.get("qb"), dict) else {}
+    return {
+        "status": status,
+        "paused": {
+            str(item) for item in (state.get("paused_hashes") or []) if item
+        },
+        "blocked": {
+            str(item) for item in (state.get("blocked_hashes") or []) if item
+        },
+        "room": _as_int(qb.get("room"), -1),
+        "free": _as_int(status.get("free"), -1),
+        "reserve": _as_int(status.get("reserve_bytes"), -1),
+    }
+
+
+def torrent_tags(torrent: dict[str, Any]) -> set[str]:
+    return {
+        item.strip().lower()
+        for item in str(torrent.get("tags") or "").split(",")
+        if item.strip()
+    }
+
+
+def protected_reason(
+    torrent: dict[str, Any], guard: dict[str, Any], at: float
+) -> str | None:
+    """Return why a torrent must not be auto-deleted, or None."""
+    torrent_hash = str(torrent.get("hash") or "")
+    state = str(torrent.get("state") or "")
+    progress = _as_float(torrent.get("progress"))
+    if progress >= 0.999999 or state in COMPLETE_STATES:
+        return "complete"
+    if torrent_tags(torrent) & PROTECTED_TAGS:
+        return "protected-tag"
+    if state in PAUSED_STATES:
+        if torrent_hash not in guard["paused"] and torrent_hash not in guard["blocked"]:
+            # qB cannot tell a user pause from a guard pause.  Only hashes the
+            # guard owns are eligible; anything else was stopped by a person.
+            return "user-paused"
+        if not INCLUDE_STOPPED:
+            return "paused-disabled"
+    path = str(torrent.get("content_path") or torrent.get("save_path") or "")
+    allowed = os.environ.get("QB_REAPER_ALLOWED_ROOTS", "/downloads").split(",")
+    if path and not any(path == root or path.startswith(root.rstrip("/") + "/") for root in allowed):
+        return "path-outside-managed-root"
+    return None
+
+
+def eviction_reason(
+    torrent: dict[str, Any],
+    record: dict[str, Any],
+    guard: dict[str, Any],
+    at: float,
+) -> tuple[bool, str]:
+    """Return the single evidence-based reason to evict, or (False, reason).
+
+    All thresholds are measured from observed progress/active time, not from a
+    single ``last_activity`` sample.  Near-complete media gets an extra day;
+    completed media, keep tags, user pauses and downstream/conflict paths are
+    rejected before this function is reached.
+    """
+    protected = protected_reason(torrent, guard, at)
+    if protected:
+        return False, protected
+    state = str(torrent.get("state") or "")
+    progress = _as_float(torrent.get("progress"))
+    left = _as_int(torrent.get("amount_left"), 0)
+    size = _as_int(torrent.get("size"), 0)
+    since = _as_float(record.get("since"), at)
+    age = max(0.0, at - since)
+    active = max(
+        _as_float(torrent.get("time_active"), 0.0),
+        _as_float(record.get("active_seconds"), 0.0),
+    )
+
+    # A magnet with no metadata cannot make progress.  Do not kill on the
+    # first zero; require a day and at least three independent observations.
+    if size <= 0 or torrent.get("has_metadata") is False:
+        probes = _as_int(record.get("meta_probes"), 0)
+        born = born_at(torrent, record, at)
+        if state in {"metaDL", "forcedMetaDL"}:
+            if at - born >= META_BLACKHOLE_SECONDS and probes >= META_PROBES_REQUIRED:
+                return True, "metadata-blackhole"
+            return False, "metadata-pending"
+        if state in PAUSED_STATES:
+            if at - born >= META_BLACKHOLE_SECONDS and probes >= META_PROBES_REQUIRED:
+                return True, "metadata-paused-blackhole"
+            return False, "metadata-paused-pending"
+        if state == "queuedDL":
+            if at - born >= QUEUE_TTL_SECONDS:
+                return True, "queue-backlog"
+            return False, "queued"
+        return False, "metadata-pending"
+
+    if state == "queuedDL":
+        if age >= QUEUE_TTL_SECONDS:
+            return True, "queue-backlog"
+        return False, "queued-for-slot"
+
+    # Never sacrifice the last few percent, or a file with a downstream
+    # reference, just because the last peers disappeared.
+    near = progress >= KEEP_PROGRESS or (
+        left > 0 and left <= NEAR_COMPLETE_LEFT_BYTES
+    )
+    if near:
+        if age >= NO_PROGRESS_SECONDS + NEAR_COMPLETE_GRACE_SECONDS:
+            return True, "near-complete-no-progress"
+        return False, "near-complete-kept"
+
+    # An item that cannot fit even the current guard room is not going to
+    # complete while the disk is full.  Require six hours and near-zero
+    # progress, so a large but healthy download is not cut off.
+    room = guard.get("room", -1)
+    if (
+        room >= 0
+        and left > room
+        and age >= OVERSIZE_TTL_SECONDS
+        and progress < OVERSIZE_MAX_PROGRESS
+    ):
+        return True, "oversize-no-room"
+
+    if str(torrent.get("hash") or "") in guard.get("blocked", set()):
+        if age >= CAPACITY_BLOCKED_TTL_SECONDS:
+            return True, "capacity-blocked-7d"
+        return False, "capacity-blocked-wait"
+
+    # Seedless is evidence only after three windows and at least an hour of
+    # active attempts.  num_complete == 0 is the swarm fact; num_seeds == 0 is
+    # only our current connection state.
+    if swarm_seedless(torrent):
+        windows = _as_int(record.get("seedless_windows"), 0)
+        if (
+            age >= SEEDLESS_SECONDS
+            and windows >= SEEDLESS_WINDOWS_REQUIRED
+            and active >= SEEDLESS_MIN_ACTIVE_SECONDS
+        ):
+            return True, "seedless-48h"
+        return False, "seedless-window"
+
+    if age >= NO_PROGRESS_SECONDS:
+        return True, "no-progress-72h"
+
+    if state in {"downloading", "forcedDL", "stalledDL"} and active >= SLOW_ACTIVE_SECONDS:
+        speed_since = _as_float(record.get("speed_since"), at)
+        speed_left = _as_int(record.get("speed_left"), left)
+        elapsed = at - speed_since
+        if elapsed >= SLOW_SECONDS and speed_left >= left:
+            average = (speed_left - left) / elapsed if elapsed > 0 else 0.0
+            eta = left / average if average > 0 else float("inf")
+            if (
+                age >= SLOW_MIN_AGE_SECONDS
+                and progress < SLOW_MAX_PROGRESS
+                and average < SLOW_SPEED_BYTES
+                and eta > SLOW_ETA_SECONDS
+            ):
+                return True, f"slow-48h-{int(average)}Bps"
+    return False, "waiting"
+
+
+def _archive_line(payload: dict[str, Any]) -> None:
+    """Append a bounded private eviction record; never fail the eviction on it."""
+    if DRY_RUN:
+        return
+    try:
+        EVICTION_ARCHIVE.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(EVICTION_ARCHIVE.parent, 0o700)
+        with EVICTION_ARCHIVE.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n")
+        os.chmod(EVICTION_ARCHIVE, 0o600)
+        lines = EVICTION_ARCHIVE.read_text(encoding="utf-8").splitlines()
+        if len(lines) > EVICTION_ARCHIVE_MAX_LINES:
+            keep = lines[-EVICTION_ARCHIVE_MAX_LINES:]
+            temporary = EVICTION_ARCHIVE.with_suffix(".tmp")
+            temporary.write_text("\n".join(keep) + "\n", encoding="utf-8")
+            os.chmod(temporary, 0o600)
+            os.replace(temporary, EVICTION_ARCHIVE)
+    except OSError as exc:
+        log_event({"ts": iso(), "action": "archive-failed", "error": str(exc)})
+
+
+def archive_eviction(
+    torrent: dict[str, Any], reason: str, delete_files: bool
+) -> None:
+    _archive_line(
+        {
+            "ts": iso(),
+            "action": "evict",
+            "hash": str(torrent.get("hash") or ""),
+            "name": str(torrent.get("name") or "")[:300],
+            "size": _as_int(torrent.get("size")),
+            "amount_left": _as_int(torrent.get("amount_left")),
+            "progress": round(_as_float(torrent.get("progress")), 6),
+            "category": str(torrent.get("category") or "")[:100],
+            "tags": str(torrent.get("tags") or "")[:300],
+            "save_path": str(torrent.get("save_path") or "")[:300],
+            "content_path": str(torrent.get("content_path") or "")[:500],
+            "magnet_uri": str(torrent.get("magnet_uri") or "")[:8192],
+            "added_on": _as_int(torrent.get("added_on")),
+            "reason": reason,
+            "delete_files": delete_files,
+        }
+    )
+
+
+def fetch_torrent(torrent_hash: str) -> dict[str, Any] | None:
+    try:
+        payload = json.loads(
+            api("/api/v2/torrents/info?hashes=" + urllib.parse.quote(torrent_hash))
+            or b"[]"
+        )
+    except (OSError, ValueError, urllib.error.URLError):
+        return None
+    if isinstance(payload, list) and payload and isinstance(payload[0], dict):
+        return payload[0]
+    return None
+
+
+def reconfirm(torrent: dict[str, Any]) -> bool:
+    """Re-read the exact hash and reject a changed generation/state/path."""
+    torrent_hash = str(torrent.get("hash") or "")
+    current = fetch_torrent(torrent_hash)
+    if not current:
+        return False
+    for key in ("hash", "added_on", "size", "tags", "category", "content_path", "state"):
+        if str(current.get(key)) != str(torrent.get(key)):
+            return False
+    if abs(_as_float(current.get("progress")) - _as_float(torrent.get("progress"))) > 1e-9:
+        return False
+    if _as_int(current.get("amount_left")) != _as_int(torrent.get("amount_left")):
+        return False
+    return True
+
+
+def exclusive_path(torrent: dict[str, Any], all_torrents: dict[str, dict[str, Any]]) -> bool:
+    """True only when no other torrent references the same download tree."""
+    path = str(torrent.get("content_path") or torrent.get("save_path") or "").rstrip("/")
+    if not path:
+        return False
+    for other_hash, other in all_torrents.items():
+        if other_hash == str(torrent.get("hash") or ""):
+            continue
+        other_path = str(other.get("content_path") or other.get("save_path") or "").rstrip("/")
+        if not other_path:
+            continue
+        if path == other_path or path.startswith(other_path + "/") or other_path.startswith(path + "/"):
+            return False
+    return True
+
+
+def budget_allows(state: dict[str, Any], at: float) -> bool:
+    day = datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%d")
+    budget = state.get("budget")
+    if not isinstance(budget, dict) or budget.get("day") != day:
+        budget = {"day": day, "count": 0, "bytes": 0}
+        state["budget"] = budget
+    return (
+        _as_int(budget.get("count")) < MAX_DELETIONS_PER_DAY
+        and _as_int(budget.get("bytes")) < MAX_BYTES_PER_DAY
+    )
+
+
+def record_budget(state: dict[str, Any], torrent: dict[str, Any]) -> None:
+    budget = state.setdefault("budget", {"day": "", "count": 0, "bytes": 0})
+    budget["count"] = _as_int(budget.get("count")) + 1
+    budget["bytes"] = _as_int(budget.get("bytes")) + _as_int(torrent.get("size"))
+
+
 def delete_torrent(
     torrent_hash: str,
     torrent: dict[str, Any],
@@ -873,22 +1228,18 @@ def run() -> int:
     records = state.setdefault("torrents", {})
     cold = load_cold()
     at = now()
+    guard = load_guard()
 
     if guard_paused():
-        # Downloads are frozen on purpose, so a pause is not a stall.  Still
-        # reclaim torrents whose swarm has no seeds at all once they have sat
-        # unchanged for a hard window, otherwise a frozen queue can never
-        # shrink and the capacity guard never resumes.
-        reclaimed = reclaim_frozen(records, at, cold)
-        enforce_cold_budget(cold, {}, at)
-        save_cold(cold)
+        # A guard pause is deliberate: do not delete anything while qB is
+        # frozen.  The guard itself never deletes; the reaper resumes after
+        # the pause clears.
         save_state(state)
         log_event(
             {
                 "ts": iso(at),
                 "action": "frozen",
                 "reason": "capacity-guard-paused",
-                "reclaimed": reclaimed,
             }
         )
         return 0
@@ -901,19 +1252,15 @@ def run() -> int:
         for item in torrents
         if isinstance(item, dict) and item.get("hash")
     }
-    queue_waiting = any(
-        str(item.get("state") or "") == "queuedDL"
-        and _as_int(item.get("size")) > 0
-        for item in by_hash.values()
-    )
     restarted = retry_cold(cold, by_hash, records, at)
     if restarted:
         log_event({"ts": iso(at), "action": "cold-retry", "started": restarted})
     released = release_started_cold(cold, by_hash)
     if released:
         log_event({"ts": iso(at), "action": "cold-released", "count": released})
-    seen: set[str] = set()
 
+    seen: set[str] = set()
+    deleted_this_run = 0
     for torrent in torrents:
         if not isinstance(torrent, dict):
             continue
@@ -935,7 +1282,7 @@ def run() -> int:
         record = records.get(torrent_hash)
         if not isinstance(record, dict):
             left = _as_int(torrent.get("amount_left"))
-            records[torrent_hash] = {
+            record = {
                 "name": torrent.get("name") or "",
                 "amount_left": left,
                 "progress": progress,
@@ -945,68 +1292,106 @@ def run() -> int:
                 "speed_since": at,
                 "speed_left": left,
             }
-            continue
+            records[torrent_hash] = record
 
         reset_stall_clock(record, torrent, at)
+        record["active_seconds"] = max(
+            _as_float(record.get("active_seconds"), 0.0),
+            _as_float(torrent.get("time_active"), 0.0),
+        )
+        if _as_int(torrent.get("size"), 0) <= 0 or torrent.get("has_metadata") is False:
+            record["meta_probes"] = min(
+                20, _as_int(record.get("meta_probes"), 0) + 1
+            )
+        else:
+            record.pop("meta_probes", None)
+        if swarm_seedless(torrent):
+            record["seedless_windows"] = min(
+                20, _as_int(record.get("seedless_windows"), 0) + 1
+            )
+        else:
+            record["seedless_windows"] = 0
 
-        remove, reason = slow_delete_reason(torrent, record, at)
-        if remove:
-            if cold_park(torrent_hash, torrent, reason, cold, at) != "failed":
-                records.pop(torrent_hash, None)
-            else:
-                refresh_speed_window(record, torrent, at)
-            continue
-
-        refresh_speed_window(record, torrent, at)
-
-        rotate, rotate_reason = rotate_stalled(record, torrent, at, queue_waiting)
-        if rotate:
-            if cold_park(torrent_hash, torrent, rotate_reason, cold, at) != "failed":
-                records.pop(torrent_hash, None)
-                continue
-            record.pop("rotate_since", None)
-
-        if "first_seen" not in record:
-            record["first_seen"] = _as_float(record.get("since"), at)
-        if "speed_since" not in record:
-            record["speed_since"] = at
-        if "speed_left" not in record:
-            record["speed_left"] = _as_int(torrent.get("amount_left"), 0)
-
-        if progressed(record, torrent):
-            record.pop("frontier_since", None)
+        remove, reason = eviction_reason(torrent, record, guard, at)
+        if not remove:
             record.update(
                 {
                     "name": torrent.get("name") or "",
                     "amount_left": _as_int(torrent.get("amount_left")),
                     "progress": progress,
-                    "since": at,
-                    "last_progress": at,
                 }
             )
             continue
 
-        stalled, frontier_reason = frontier_stalled(
-            torrent, fetch_peers(torrent_hash), record, at
-        )
-        if stalled:
-            if cold_park(torrent_hash, torrent, frontier_reason, cold, at) != "failed":
-                records.pop(torrent_hash, None)
+        if deleted_this_run >= MAX_DELETIONS_PER_RUN:
+            break
+        if not budget_allows(state, at):
+            log_event(
+                {
+                    "ts": iso(at),
+                    "action": "budget-stop",
+                    "reason": "daily limit reached",
+                }
+            )
+            break
+        if not reconfirm(torrent):
+            log_event(
+                {
+                    "ts": iso(at),
+                    "action": "skip-reconfirm",
+                    "hash": torrent_hash,
+                    "reason": reason,
+                }
+            )
+            continue
+        if not exclusive_path(torrent, by_hash):
+            log_event(
+                {
+                    "ts": iso(at),
+                    "action": "skip-shared-path",
+                    "hash": torrent_hash,
+                    "reason": reason,
+                }
+            )
             continue
 
-        remove, reason = should_delete(torrent, record, at)
-        if remove:
-            if cold_park(torrent_hash, torrent, reason, cold, at) != "failed":
-                records.pop(torrent_hash, None)
+        # The path is exclusive to this incomplete torrent and the task is
+        # below every keep threshold.  Files are useless without the torrent
+        # record, so remove them together.  Archive only after qB confirms the
+        # hash is gone, so a failed delete cannot leave a false eviction record.
+        if DRY_RUN:
+            delete_torrent(torrent_hash, torrent, reason, delete_files=True)
+            deleted_this_run += 1
+            if deleted_this_run >= MAX_DELETIONS_PER_RUN:
+                break
             continue
-
-        record.update(
-            {
-                "name": torrent.get("name") or "",
-                "amount_left": _as_int(torrent.get("amount_left")),
-                "progress": progress,
-            }
-        )
+        if not delete_torrent(torrent_hash, torrent, reason, delete_files=True):
+            log_event(
+                {
+                    "ts": iso(at),
+                    "action": "delete-failed-stop-batch",
+                    "hash": torrent_hash,
+                    "reason": reason,
+                }
+            )
+            break
+        if fetch_torrent(torrent_hash) is not None:
+            log_event(
+                {
+                    "ts": iso(at),
+                    "action": "delete-unverified-stop-batch",
+                    "hash": torrent_hash,
+                    "reason": reason,
+                }
+            )
+            break
+        archive_eviction(torrent, reason, True)
+        record_budget(state, torrent)
+        records.pop(torrent_hash, None)
+        cold.pop(torrent_hash, None)
+        deleted_this_run += 1
+        if deleted_this_run >= MAX_DELETIONS_PER_RUN:
+            break
 
     for torrent_hash in list(records):
         if torrent_hash not in seen:
@@ -1015,9 +1400,16 @@ def run() -> int:
         if torrent_hash not in seen:
             cold.pop(torrent_hash, None)
 
-    enforce_cold_budget(cold, by_hash, at)
-    save_cold(cold)
     save_state(state)
+    save_cold(cold)
+    log_event(
+        {
+            "ts": iso(at),
+            "action": "run-complete",
+            "deleted": deleted_this_run,
+            "budget": state.get("budget", {}),
+        }
+    )
     return 0
 
 

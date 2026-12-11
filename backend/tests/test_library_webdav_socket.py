@@ -20,6 +20,7 @@ from app.config import Settings
 TOKEN = "socket-test-token"
 SIZE = 9 * 1024 * 1024
 IMAGE_SIZE = 4 * 1024 * 1024
+EXACT_SIZE = 8 * 1024 * 1024
 
 
 def _free_port() -> int:
@@ -105,6 +106,25 @@ async def _seed(request):
         session.add(
             LibraryPart(
                 file_id=image_row.id, idx=0, offset=0, length=IMAGE_SIZE, message_id=7002
+            )
+        )
+        exact_row = LibraryFile(
+            library_id=library.id,
+            rel_path="exact.bin",
+            name="exact.bin",
+            media_kind="video",
+            size=EXACT_SIZE,
+            sha256="e" * 64,
+            status=LIB_FILE_DONE,
+            part_count=1,
+            mime="application/octet-stream",
+            parts_json=[],
+        )
+        session.add(exact_row)
+        await session.flush()
+        session.add(
+            LibraryPart(
+                file_id=exact_row.id, idx=0, offset=0, length=EXACT_SIZE, message_id=7003
             )
         )
         return JSONResponse({"library": int(library.id)})
@@ -348,4 +368,95 @@ def test_image_full_body_close_does_not_log_asgi_incomplete(live_app):
             ), [record.getMessage() for record in records]
     finally:
         uvicorn_log.removeHandler(capture)
+        _stop(server, thread)
+
+
+def test_head_range_does_not_acquire_a_stream_slot(live_app):
+    """HEAD returns the range headers without reading the body or taking a slot."""
+    app = live_app
+    server, thread, base = _start(app)
+    try:
+        with httpx.Client(timeout=10) as client:
+            seed = client.post(f"{base}/__seed")
+            assert seed.status_code == 200, seed.text
+            library = seed.json()["library"]
+            response = client.head(
+                f"{base}/dav/{library}/poster.jpg",
+                auth=("dav", TOKEN),
+                headers={"Range": "bytes=0-4095"},
+            )
+            assert response.status_code == 206
+            assert response.headers["content-length"] == "4096"
+            assert response.headers["content-range"] == f"bytes 0-4095/{IMAGE_SIZE}"
+            assert _slots(app)._value == 2
+    finally:
+        _stop(server, thread)
+
+
+def test_unsatisfiable_range_returns_416_without_a_slot(live_app):
+    app = live_app
+    server, thread, base = _start(app)
+    try:
+        with httpx.Client(timeout=10) as client:
+            seed = client.post(f"{base}/__seed")
+            assert seed.status_code == 200, seed.text
+            library = seed.json()["library"]
+            response = client.get(
+                f"{base}/dav/{library}/poster.jpg",
+                auth=("dav", TOKEN),
+                headers={"Range": f"bytes={IMAGE_SIZE + 1}-"},
+            )
+            assert response.status_code == 416
+            assert response.headers["content-range"] == f"bytes */{IMAGE_SIZE}"
+            assert _slots(app)._value == 2
+    finally:
+        _stop(server, thread)
+
+
+def test_full_buffered_image_returns_exact_bytes_and_releases_slot(live_app):
+    app = live_app
+
+    async def fast_image(library, file_row, start, length):
+        yield b"i" * length
+
+    app.state.library_streamer.iter_range = fast_image
+    server, thread, base = _start(app)
+    try:
+        with httpx.Client(timeout=10) as client:
+            seed = client.post(f"{base}/__seed")
+            assert seed.status_code == 200, seed.text
+            library = seed.json()["library"]
+            response = client.get(
+                f"{base}/dav/{library}/poster.jpg",
+                auth=("dav", TOKEN),
+            )
+            assert response.status_code == 200
+            assert len(response.content) == IMAGE_SIZE
+            assert _slots(app)._value == 2
+    finally:
+        _stop(server, thread)
+
+
+def test_exact_eight_mib_boundary_is_buffered(live_app):
+    """At exactly 8 MiB the body must be one frame, not a StreamingResponse."""
+    app = live_app
+
+    async def fast(library, file_row, start, length):
+        yield b"e" * length
+
+    app.state.library_streamer.iter_range = fast
+    server, thread, base = _start(app)
+    try:
+        with httpx.Client(timeout=20) as client:
+            seed = client.post(f"{base}/__seed")
+            assert seed.status_code == 200, seed.text
+            library = seed.json()["library"]
+            response = client.get(
+                f"{base}/dav/{library}/exact.bin",
+                auth=("dav", TOKEN),
+            )
+            assert response.status_code == 200
+            assert len(response.content) == EXACT_SIZE
+            assert _slots(app)._value == 2
+    finally:
         _stop(server, thread)
