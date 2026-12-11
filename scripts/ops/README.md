@@ -152,10 +152,10 @@ python3 scripts/ops/rss_media_repair.py --db /opt/tg-copy/data/tgcopy.db \
 
 ### 删除预算与记录
 
-- 每轮最多 `QB_REAPER_MAX_DELETIONS_PER_RUN=3`，每天最多 10 个 / 10 GiB。
+- 每轮最多 `QB_REAPER_MAX_DELETIONS_PER_RUN=3`，每天最多 10 个 / 10 GiB **实际已下载字节**（`size - amount_left`，不是名义总大小；删除一个 11.5 GB 但只下载 45 MB 的种子只计 45 MB）。
 - 删除前重新读取同一 hash，比较 `added_on`、大小、标签、分类、路径、状态、进度和剩余字节；变化则跳过。
 - 只有路径不被其他种子共享时才 `deleteFiles=true`；删除后再次查询，确认 hash 消失；失败立即停止本轮。
-- `/opt/qbittorrent/evictions.jsonl` 为 0600、最多 500 行，保存 hash、名称、大小、进度、原因和 magnet；不写入公开仓库。
+- `/opt/qbittorrent/evictions.jsonl` 为 0600、最多 500 行，保存 hash、名称、大小、实际 downloaded、进度、原因和 magnet；不写入公开仓库。
 - 历史误删的 `69da08fa` 不会被重新添加。
 
 ### 水位

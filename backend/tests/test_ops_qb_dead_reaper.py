@@ -749,7 +749,24 @@ def test_budget_limits_are_persistent() -> None:
     state["budget"] = {"day": "1970-01-12", "count": 10, "bytes": 0}
     assert reaper.budget_allows(state, AT) is False
     state["budget"] = {"day": "1970-01-12", "count": 0, "bytes": 10 * 1024**3}
-    assert reaper.budget_allows(state, AT) is False
+    assert reaper.budget_allows(state, AT, 1) is False
+    state["budget"] = {"day": "1970-01-12", "count": 0, "bytes": 10 * 1024**3 - 1}
+    assert reaper.budget_allows(state, AT, 1) is True
+
+
+def test_budget_counts_downloaded_bytes_not_nominal_size() -> None:
+    state: dict[str, object] = {"budget": {"day": "1970-01-12", "count": 0, "bytes": 0}}
+    item = torrent(
+        size=11_539_560_044,
+        amount_left=11_494_225_516,
+        downloaded=45_334_528,
+    )
+    reaper.record_budget(state, item)
+    assert state["budget"] == {
+        "day": "1970-01-12",
+        "count": 1,
+        "bytes": 45_334_528,
+    }
 
 
 def test_reconfirm_rejects_a_changed_generation(monkeypatch) -> None:

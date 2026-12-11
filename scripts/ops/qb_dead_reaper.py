@@ -801,6 +801,7 @@ def archive_eviction(
             "hash": str(torrent.get("hash") or ""),
             "name": str(torrent.get("name") or "")[:300],
             "size": _as_int(torrent.get("size")),
+            "downloaded": downloaded_bytes(torrent),
             "amount_left": _as_int(torrent.get("amount_left")),
             "progress": round(_as_float(torrent.get("progress")), 6),
             "category": str(torrent.get("category") or "")[:100],
@@ -860,7 +861,15 @@ def exclusive_path(torrent: dict[str, Any], all_torrents: dict[str, dict[str, An
     return True
 
 
-def budget_allows(state: dict[str, Any], at: float) -> bool:
+def downloaded_bytes(torrent: dict[str, Any]) -> int:
+    """Bytes actually on disk for this torrent, not its nominal size."""
+    value = _as_int(torrent.get("downloaded"), -1)
+    if value >= 0:
+        return value
+    return max(0, _as_int(torrent.get("size")) - _as_int(torrent.get("amount_left")))
+
+
+def budget_allows(state: dict[str, Any], at: float, candidate_bytes: int = 0) -> bool:
     day = datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%d")
     budget = state.get("budget")
     if not isinstance(budget, dict) or budget.get("day") != day:
@@ -868,14 +877,14 @@ def budget_allows(state: dict[str, Any], at: float) -> bool:
         state["budget"] = budget
     return (
         _as_int(budget.get("count")) < MAX_DELETIONS_PER_DAY
-        and _as_int(budget.get("bytes")) < MAX_BYTES_PER_DAY
+        and _as_int(budget.get("bytes")) + max(0, candidate_bytes) <= MAX_BYTES_PER_DAY
     )
 
 
 def record_budget(state: dict[str, Any], torrent: dict[str, Any]) -> None:
     budget = state.setdefault("budget", {"day": "", "count": 0, "bytes": 0})
     budget["count"] = _as_int(budget.get("count")) + 1
-    budget["bytes"] = _as_int(budget.get("bytes")) + _as_int(torrent.get("size"))
+    budget["bytes"] = _as_int(budget.get("bytes")) + downloaded_bytes(torrent)
 
 
 def delete_torrent(
@@ -1325,7 +1334,7 @@ def run() -> int:
 
         if deleted_this_run >= MAX_DELETIONS_PER_RUN:
             break
-        if not budget_allows(state, at):
+        if not budget_allows(state, at, downloaded_bytes(torrent)):
             log_event(
                 {
                     "ts": iso(at),
