@@ -533,13 +533,17 @@ def test_frontier_stall_without_peer_data_keeps_waiting() -> None:
 
 
 def test_rotate_stalled_parks_after_the_window_when_a_queue_waits() -> None:
-    tor = torrent(state="downloading", dlspeed=10240, progress=0.5)
-    rec = {"rotate_since": AT - reaper.ROTATE_SECONDS - 1}
+    left = 4 * 1024**3
+    tor = torrent(state="downloading", dlspeed=10240, progress=0.5, amount_left=left)
+    rec = {
+        "rotate_since": AT - reaper.ROTATE_SECONDS - 1,
+        "rotate_left": left + 10240 * reaper.ROTATE_SECONDS,
+    }
 
     rotate, reason = reaper.rotate_stalled(rec, tor, AT, True)
 
     assert rotate is True
-    assert reason == "rotate-slow-10240Bps"
+    assert reason.startswith("rotate-slow-")
 
 
 def test_rotate_stalled_waits_out_the_window() -> None:
@@ -553,14 +557,22 @@ def test_rotate_stalled_waits_out_the_window() -> None:
 
 
 def test_rotate_stalled_resets_when_the_speed_recovers() -> None:
-    tor = torrent(state="downloading", dlspeed=reaper.ROTATE_SPEED_BYTES, progress=0.5)
-    rec = {"rotate_since": AT - reaper.ROTATE_SECONDS - 1}
+    left = 4 * 1024**3
+    tor = torrent(
+        state="downloading", dlspeed=reaper.ROTATE_SPEED_BYTES, progress=0.5,
+        amount_left=left,
+    )
+    rec = {
+        "rotate_since": AT - reaper.ROTATE_SECONDS - 1,
+        "rotate_left": left + reaper.ROTATE_SPEED_BYTES * (reaper.ROTATE_SECONDS + 10),
+    }
 
     rotate, reason = reaper.rotate_stalled(rec, tor, AT, True)
 
     assert rotate is False
     assert reason == "rotate-fast-enough"
-    assert "rotate_since" not in rec
+    assert rec["rotate_since"] == AT
+    assert rec["rotate_left"] == left
 
 
 def test_rotate_stalled_needs_someone_waiting_for_the_slot() -> None:
@@ -664,26 +676,32 @@ def test_metadata_blackhole_requires_a_day_and_three_probes() -> None:
     ) == (True, "metadata-blackhole")
 
 
-def test_seedless_needs_48h_three_windows_and_one_hour_active() -> None:
+def test_seedless_needs_12h_three_windows_and_one_hour_active() -> None:
     item = torrent(
         num_complete=0,
         num_seeds=0,
         size=8 * 1024**3,
         amount_left=4 * 1024**3,
     )
-    young = record(since=AT - 172801, seedless_windows=2, active_seconds=7200)
+    young = record(
+        since=AT - 43201, last_progress=AT - 43201,
+        seedless_windows=2, active_seconds=7200,
+    )
     assert reaper.eviction_reason(item, young, guard(), AT) == (
         False,
         "seedless-window",
     )
-    ready = record(since=AT - 172801, seedless_windows=3, active_seconds=7200)
+    ready = record(
+        since=AT - 43201, last_progress=AT - 43201,
+        seedless_windows=3, active_seconds=7200,
+    )
     assert reaper.eviction_reason(item, ready, guard(), AT) == (
         True,
-        "seedless-48h",
+        "seedless-ttl",
     )
 
 
-def test_no_progress_waits_72h() -> None:
+def test_no_progress_waits_24h() -> None:
     item = torrent(
         num_complete=4,
         num_seeds=0,
@@ -692,14 +710,18 @@ def test_no_progress_waits_72h() -> None:
         amount_left=4 * 1024**3,
     )
     assert reaper.eviction_reason(
-        item, record(since=AT - 259199), guard(), AT
+        item,
+        record(since=AT - 86399, last_progress=AT - 86399, active_seconds=7200),
+        guard(), AT,
     ) == (False, "waiting")
     assert reaper.eviction_reason(
-        item, record(since=AT - 259201), guard(), AT
-    ) == (True, "no-progress-72h")
+        item,
+        record(since=AT - 86401, last_progress=AT - 86401, active_seconds=7200),
+        guard(), AT,
+    ) == (True, "no-progress-ttl")
 
 
-def test_slow_rule_requires_48h_and_six_hours_active() -> None:
+def test_slow_rule_requires_24h_and_three_hours_active() -> None:
     item = torrent(
         state="downloading",
         progress=0.2,
@@ -710,24 +732,31 @@ def test_slow_rule_requires_48h_and_six_hours_active() -> None:
         time_active=21600,
     )
     rec = record(
-        since=AT - 172801,
+        since=AT - 86401,
         speed_since=AT - 1800,
         speed_left=2 * 1024**3,
-        active_seconds=21600,
+        active_seconds=10800,
     )
     assert reaper.eviction_reason(item, rec, guard(), AT)[0] is True
-    assert reaper.eviction_reason(item, rec, guard(), AT)[1].startswith("slow-48h-")
+    assert reaper.eviction_reason(item, rec, guard(), AT)[1].startswith("slow-ttl-")
 
 
-def test_oversize_requires_room_and_six_hours() -> None:
+def test_oversize_requires_room_six_hours_and_three_confirmations() -> None:
     item = torrent(
         size=21 * 1024**3,
         amount_left=15 * 1024**3,
         progress=0.01,
         num_complete=4,
     )
+    rec = record(since=AT - 21601)
     assert reaper.eviction_reason(
-        item, record(since=AT - 21601), guard(room=10 * 1024**3), AT
+        item, rec, guard(room=10 * 1024**3), AT
+    ) == (False, "waiting")
+    assert reaper.eviction_reason(
+        item, rec, guard(room=10 * 1024**3), AT
+    ) == (False, "waiting")
+    assert reaper.eviction_reason(
+        item, rec, guard(room=10 * 1024**3), AT
     ) == (True, "oversize-permanent")
     assert reaper.eviction_reason(
         item, record(since=AT - 60), guard(room=10 * 1024**3), AT
@@ -746,7 +775,7 @@ def test_temporary_no_room_is_not_treated_as_permanent_oversize() -> None:
     ) == (False, "waiting")
 
 
-def test_capacity_blocked_uses_the_guard_timestamp_for_seven_days() -> None:
+def test_capacity_blocked_uses_the_guard_timestamp_for_three_days() -> None:
     item = torrent(
         hash="b" * 40,
         size=12 * 1024**3,
@@ -756,12 +785,12 @@ def test_capacity_blocked_uses_the_guard_timestamp_for_seven_days() -> None:
     )
     g = guard(
         blocked={"b" * 40},
-        blocked_since={"b" * 40: AT - 7 * 86400},
+        blocked_since={"b" * 40: AT - 3 * 86400},
         room=10 * 1024**3,
     )
     assert reaper.eviction_reason(
         item, record(since=AT - 60), g, AT
-    ) == (True, "capacity-blocked-7d")
+    ) == (True, "capacity-blocked-ttl")
     g = guard(
         blocked={"b" * 40},
         blocked_since={"b" * 40: AT - 60},
@@ -772,13 +801,13 @@ def test_capacity_blocked_uses_the_guard_timestamp_for_seven_days() -> None:
     ) == (False, "capacity-blocked-wait")
 
 
-def test_near_complete_gets_an_extra_day() -> None:
+def test_near_complete_gets_an_extra_half_day() -> None:
     item = torrent(progress=0.99, amount_left=10 * 1024**2, state="stalledDL")
     assert reaper.eviction_reason(
-        item, record(since=AT - 259200), guard(), AT
+        item, record(since=AT - 129599, last_progress=AT - 129599), guard(), AT
     ) == (False, "near-complete-kept")
     assert reaper.eviction_reason(
-        item, record(since=AT - 345601), guard(), AT
+        item, record(since=AT - 129601, last_progress=AT - 129601), guard(), AT
     ) == (True, "near-complete-no-progress")
 
 
@@ -938,3 +967,111 @@ def test_legacy_state_old_day_budget_is_not_revived(monkeypatch, tmp_path) -> No
     }
     assert reaper.migrate_state(state, AT) is True
     assert state["budget_events"] == []
+
+
+def test_pressure_shortens_no_progress_but_still_requires_active_time() -> None:
+    item = torrent(
+        state="stalledDL",
+        progress=0.5,
+        amount_left=4 * 1024**3,
+        size=8 * 1024**3,
+        num_complete=4,
+        num_seeds=1,
+    )
+    rec = record(
+        since=AT - 43201,
+        last_progress=AT - 43201,
+        active_seconds=7200,
+    )
+    assert reaper.eviction_reason(item, rec, guard(), AT) == (False, "waiting")
+    assert reaper.eviction_reason(
+        item, rec, guard(), AT, pressure=True
+    ) == (True, "no-progress-ttl")
+
+    short = record(
+        since=AT - 43201,
+        last_progress=AT - 43201,
+        active_seconds=3600,
+    )
+    assert reaper.eviction_reason(
+        item, short, guard(), AT, pressure=True
+    ) == (False, "waiting")
+
+
+def test_old_torrent_with_recent_progress_is_not_reaped() -> None:
+    item = torrent(
+        state="stalledDL",
+        progress=0.5,
+        amount_left=4 * 1024**3,
+        size=8 * 1024**3,
+        num_complete=4,
+        num_seeds=1,
+    )
+    rec = record(
+        since=AT - 7 * 86400,
+        first_seen=AT - 7 * 86400,
+        last_progress=AT - 60,
+        active_seconds=7200,
+    )
+    assert reaper.eviction_reason(item, rec, guard(), AT) == (False, "waiting")
+
+
+def test_oversize_confirmations_reset_when_room_recovers() -> None:
+    item = torrent(
+        size=21 * 1024**3,
+        amount_left=15 * 1024**3,
+        progress=0.01,
+        num_complete=4,
+    )
+    rec = record(since=AT - 21601)
+    tight = guard(room=10 * 1024**3)
+    for _ in range(reaper.OVERSIZE_CONFIRMATIONS):
+        reaper.eviction_reason(item, rec, tight, AT)
+    assert rec["oversize_confirms"] == reaper.OVERSIZE_CONFIRMATIONS
+    assert reaper.eviction_reason(
+        item, rec, guard(room=100 * 1024**3), AT
+    ) == (False, "waiting")
+    assert "oversize_confirms" not in rec
+    assert reaper.eviction_reason(item, rec, tight, AT) == (False, "waiting")
+
+
+def test_metadata_pressure_uses_three_hours_and_probes() -> None:
+    item = torrent(
+        size=0,
+        amount_left=0,
+        progress=0.0,
+        state="metaDL",
+        has_metadata=False,
+        added_on=AT - 10801,
+    )
+    rec = record(since=AT - 10801, meta_probes=3)
+    assert reaper.eviction_reason(item, rec, guard(), AT) == (
+        False,
+        "metadata-pending",
+    )
+    assert reaper.eviction_reason(
+        item, rec, guard(), AT, pressure=True
+    ) == (True, "metadata-blackhole")
+
+
+def test_rotation_parks_without_deleting(monkeypatch) -> None:
+    monkeypatch.setattr(reaper, "DRY_RUN", True)
+    cold: dict[str, object] = {}
+    item = torrent(state="downloading", amount_left=4 * 1024**3)
+    assert reaper.park_rotation("a" * 40, item, "rotate-slow-0Bps", cold, AT)
+    entry = cold["a" * 40]
+    assert isinstance(entry, dict)
+    assert entry["state"] == "cold"
+    assert entry["retry_at"] == AT + reaper.ROTATE_RETRY_SECONDS
+    assert entry["reason"] == "rotate-slow-0Bps"
+
+
+def test_active_window_counts_current_download_time_only() -> None:
+    rec: dict[str, object] = {}
+    active = torrent(state="downloading")
+    reaper.observe_active(rec, active, AT - 3600)
+    reaper.observe_active(rec, active, AT)
+    assert rec["active_seconds"] == 3600
+    reaper.observe_active(rec, torrent(state="stoppedDL"), AT + 60)
+    assert rec["active_seconds"] == 0
+    assert rec["active_window"] is False

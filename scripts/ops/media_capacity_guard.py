@@ -474,6 +474,15 @@ class Admission(NamedTuple):
     need: int
 
 
+def admission_gate(free: int, state: dict[str, Any]) -> str:
+    """Return pause, wait, or admit for qB capacity hysteresis."""
+    if free < PAUSE_BYTES:
+        return "pause"
+    if state.get("qb_paused") and free < RESUME_BYTES:
+        return "wait"
+    return "admit"
+
+
 def plan_admission(
     torrents: list[dict[str, Any]],
     free: int,
@@ -484,6 +493,7 @@ def plan_admission(
     slots: int | None = None,
     owned: frozenset[str] | set[str] | None = None,
     queue_since: dict[str, float] | None = None,
+    admit_seq: int = 0,
 ) -> Admission:
     """Choose which torrents may run, by fit instead of by total debt.
 
@@ -545,10 +555,46 @@ def plan_admission(
     if queue_since is None:
         pool.sort(key=amount_left)
     else:
-        # Oldest wait first, then cheapest. A single huge torrent can no longer
-        # be starved forever by a stream of small ones, while small files still
-        # finish first when they have waited as long.
-        pool.sort(key=lambda torrent: (queue_since.get(hash_of(torrent), 0.0), amount_left(torrent)))
+        # Prefer near-complete work, then a new torrent with real swarm
+        # evidence, but never let a stream of new arrivals starve an old
+        # qualified task.  Every fourth admission is reserved for the oldest
+        # non-near-complete waiter; near-complete work always stays first.
+        now_ts = time.time()
+
+        def priority(torrent: dict[str, Any]) -> tuple[float, float, int]:
+            hash_ = hash_of(torrent)
+            left = amount_left(torrent)
+            progress = float(torrent.get("progress") or 0.0)
+            near = progress >= 0.95 or (0 < left <= 512 * 1024 * 1024)
+            waited = now_ts - queue_since.get(hash_, now_ts)
+            added = float(torrent.get("added_on") or 0.0)
+            new_seed = (
+                added > 0
+                and now_ts - added <= 48 * 3600
+                and bool(torrent.get("has_metadata", True))
+                and int(torrent.get("num_complete") or 0) > 0
+            )
+            if near:
+                rank = 0
+            elif new_seed:
+                rank = 1
+            elif waited >= 24 * 3600:
+                rank = 2
+            else:
+                rank = 3
+            return (rank, queue_since.get(hash_, now_ts), left)
+
+        if admit_seq % 4 == 3:
+            pool.sort(key=lambda torrent: (
+                0 if (
+                    float(torrent.get("progress") or 0.0) >= 0.95
+                    or 0 < amount_left(torrent) <= 512 * 1024 * 1024
+                ) else 1,
+                queue_since.get(hash_of(torrent), now_ts),
+                amount_left(torrent),
+            ))
+        else:
+            pool.sort(key=priority)
     for torrent in pool:
         if len(start) >= slots:
             break
@@ -835,6 +881,12 @@ def run_once(*, dry_run: bool = False) -> dict[str, Any]:
     if clear_stale_amane_flag(state, amane_status) and not dry_run:
         log(f"cleared stale amane_paused flag (container={amane_status})")
     staged_over = staged > MAX_STAGED_BYTES
+    raw_pressure = free < health_bytes or staged_over
+    streak = int(state.get("pressure_streak", 0) or 0)
+    streak = streak + 1 if raw_pressure else max(0, streak - 1)
+    if not dry_run:
+        state["pressure_streak"] = streak
+    pressure = streak >= 2
     status: dict[str, Any] = {
         "ts": int(time.time()),
         "free": free,
@@ -860,6 +912,8 @@ def run_once(*, dry_run: bool = False) -> dict[str, Any]:
         "qb": {"container": qb_status},
         "amane": {"container": amane_status},
         "staged_over": staged_over,
+        "pressure": pressure,
+        "pressure_streak": streak,
         "actions": [],
     }
     # staged only stops new downloads; it no longer gates the resume path, so a
@@ -956,6 +1010,10 @@ def run_once(*, dry_run: bool = False) -> dict[str, Any]:
                     queue_since.pop(hash_, None)
                 elif hash_ not in queue_since:
                     queue_since[hash_] = now
+            running = {
+                str(t.get("hash", "")) for t in torrents if is_active(t)
+            }
+            admit_seq = int(state.get("admission_round", 0) or 0)
             plan = plan_admission(
                 torrents,
                 free,
@@ -964,6 +1022,7 @@ def run_once(*, dry_run: bool = False) -> dict[str, Any]:
                 staged_over=staged_over,
                 owned=set(state.get("paused_hashes", [])),
                 queue_since=queue_since,
+                admit_seq=admit_seq,
             )
             room = free - RESERVE_BYTES
             status["qb"]["need"] = plan.need
@@ -971,10 +1030,19 @@ def run_once(*, dry_run: bool = False) -> dict[str, Any]:
             status["qb"]["headroom"] = RESUME_HEADROOM_BYTES
             status["qb"]["admit"] = len(plan.start)
             status["qb"]["park"] = len(plan.stop)
-            if free < PAUSE_BYTES:
+            gate = admission_gate(free, state)
+            if gate == "pause":
                 pause_qb(client, state)
+                state["qb_paused"] = True
                 status["actions"].append("pause-qb")
+            elif gate == "wait":
+                # Hysteresis: once capacity forced a pause, do not resume
+                # admission until the healthy watermark, not merely above the
+                # warning line.  This prevents pause/resume churn.
+                status["actions"].append("qb-paused-wait-resume")
             else:
+                if state.get("qb_paused"):
+                    state["qb_paused"] = False
                 if plan.stop:
                     client.stop(plan.stop)
                     tracked = {str(h) for h in state.get("paused_hashes", [])}
@@ -984,14 +1052,13 @@ def run_once(*, dry_run: bool = False) -> dict[str, Any]:
                         f"parked {len(plan.stop)} qB torrent(s) that cannot "
                         f"finish inside {room} bytes"
                     )
-                running = {
-                    str(t.get("hash", "")) for t in torrents if is_active(t)
-                }
                 resume_hashes(
                     client,
                     state,
                     [h for h in plan.start if h not in running],
                 )
+                if any(h not in running for h in plan.start):
+                    state["admission_round"] = admit_seq + 1
                 for hash_ in plan.start:
                     queue_since.pop(hash_, None)
             state["queue_since"] = queue_since
