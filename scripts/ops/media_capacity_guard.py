@@ -84,11 +84,11 @@ GATE_ABOVE_BYTES = env_int("CAPACITY_GATE_ABOVE_BYTES", 10 * GiB)
 # user freed space it stayed in blocked_hashes with no release date.  Blocks now
 # carry a timestamp and expire, so a bigger disk or a changed limit can retry.
 BLOCK_TTL_SECONDS = float(env_int("CAPACITY_BLOCK_TTL_SECONDS", 7 * 86400))
-# A gated torrent that never fits is dead weight: it sits in qB's list, keeps
-# its partial data and can never start while the disk stays this full.  After
-# this long blocked it is deleted, files included, which is what the operator
-# does by hand.  0 disables the sweep.
-OVERSIZE_TTL_SECONDS = float(env_int("CAPACITY_OVERSIZE_TTL_SECONDS", 6 * 3600))
+# A gated torrent is never deleted by the guard.  It may be user-owned or
+# intentionally paused; deleting it (with files) is an operator decision, not
+# a capacity action.  Keep the block and its data until the operator resolves
+# it.  CAPACITY_OVERSIZE_TTL_SECONDS is retained only as a deprecated config
+# key so old env files do not break startup.
 PAUSED_STATES = {"stoppedDL", "pausedDL"}
 EMERGENCY_BYTES = env_int("CAPACITY_EMERGENCY_BYTES", 5 * GiB)
 EMERGENCY_RESUME_BYTES = env_int("CAPACITY_EMERGENCY_RESUME_BYTES", 18 * GiB)
@@ -745,34 +745,9 @@ def enforce_limits(
     for stale in [h for h in blocked if h not in live]:
         blocked.pop(stale, None)
         changed = True
-    if OVERSIZE_TTL_SECONDS > 0 and blocked:
-        now = time.time()
-        by_hash = {str(t.get("hash", "")): t for t in torrents}
-        expired = []
-        for hash_, at in blocked.items():
-            if now - at < OVERSIZE_TTL_SECONDS:
-                continue
-            torrent = by_hash.get(hash_)
-            # Space may have appeared while it was blocked; admitting beats
-            # deleting, so only the ones that still do not fit are swept.
-            if torrent is not None and oversize_slack(free, torrent) >= RESUME_HEADROOM_BYTES:
-                continue
-            expired.append(hash_)
-        if expired and client.delete(expired):
-            for hash_ in expired:
-                blocked.pop(hash_, None)
-            changed = True
-            torrents = [t for t in torrents if str(t.get("hash", "")) not in set(expired)]
-            log(
-                f"deleted {len(expired)} oversize torrent(s) blocked for more "
-                f"than {int(OVERSIZE_TTL_SECONDS)}s: "
-                + ", ".join(h[:8] for h in expired)
-            )
-            alert(
-                "oversize-ttl",
-                f"deleted {len(expired)} oversized qB torrent(s) that could not "
-                f"be admitted within {int(OVERSIZE_TTL_SECONDS)} s",
-            )
+    # Never delete a blocked torrent here.  The old TTL sweep removed user
+    # data when the disk stayed full; ownership and data retention belong to
+    # the operator.  A later pass admits it automatically when room appears.
     for torrent in torrents:
         size = torrent_size(torrent)
         if size <= GATE_ABOVE_BYTES:
