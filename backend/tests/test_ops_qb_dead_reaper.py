@@ -1130,3 +1130,40 @@ def test_generation_change_resets_active_evidence() -> None:
     reaper.observe_active(rec, torrent(state="downloading", added_on=200), AT + 3601)
     assert rec["active_total_seconds"] == 0
     assert rec["active_seconds"] == 0
+
+
+def test_cumulative_sub_mib_progress_prevents_a_false_no_progress_clock() -> None:
+    rec = {
+        "amount_left": 10 * 1024 * 1024,
+        "progress_base_left": 10 * 1024 * 1024,
+        "last_progress": AT,
+        "no_progress_active_seconds": 3600.0,
+    }
+    # Each sample is below one MiB, but together they are real progress.
+    assert not reaper.observe_progress(
+        rec, torrent(amount_left=10 * 1024 * 1024 - 400 * 1024), AT + 300
+    )
+    assert not reaper.observe_progress(
+        rec, torrent(amount_left=10 * 1024 * 1024 - 800 * 1024), AT + 600
+    )
+    assert reaper.observe_progress(
+        rec, torrent(amount_left=10 * 1024 * 1024 - 1200 * 1024), AT + 900
+    )
+    assert rec["last_progress"] == AT + 900
+    assert rec["no_progress_active_seconds"] == 0.0
+    assert rec["progress_base_left"] == 10 * 1024 * 1024 - 1200 * 1024
+
+
+def test_recheck_or_selected_file_change_restarts_the_progress_baseline() -> None:
+    rec = {
+        "amount_left": 10 * 1024 * 1024,
+        "progress_base_left": 10 * 1024 * 1024,
+        "last_progress": AT,
+        "no_progress_active_seconds": 7200.0,
+    }
+    assert reaper.observe_progress(
+        rec, torrent(amount_left=12 * 1024 * 1024), AT + 300
+    )
+    assert rec["progress_base_left"] == 12 * 1024 * 1024
+    assert rec["last_progress"] == AT + 300
+    assert rec["no_progress_active_seconds"] == 0.0

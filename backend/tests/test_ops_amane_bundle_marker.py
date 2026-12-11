@@ -464,3 +464,29 @@ def test_an_old_checkpoint_without_review_is_readable(tmp_path):
     )
     payload = json.loads(result.stdout)
     assert payload == {"needs_review": {}, "deferred": {}}
+
+
+def test_wrong_organize_link_key_still_finds_the_scrape_parent(tmp_path):
+    """Amane can emit organize:2 for a library-1 task when two media files exist.
+
+    The parent link must be resolved by the SCRAPE type, not only by the exact
+    key, otherwise the completed bundle is left in finish and never uploaded.
+    """
+    root = tmp_path / "finish"
+    bundle = root / "2026" / "ADN-805"
+    bundle.mkdir(parents=True)
+    (bundle / "ADN-805.mp4").write_bytes(b"x")
+    db = tmp_path / "amane.db"
+    _make_db(db, root, datetime.now(timezone.utc))
+    conn = sqlite3.connect(db)
+    conn.execute("UPDATE task_links SET key='organize:2' WHERE child_task_id=7")
+    conn.commit()
+    conn.close()
+    checkpoint = tmp_path / "state.json"
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "--db", str(db), "--checkpoint", str(checkpoint), "--apply"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert (bundle / ".tgcopy-done").is_file(), result.stdout

@@ -409,6 +409,32 @@ def progressed(record: dict[str, Any], torrent: dict[str, Any]) -> bool:
     ) + 1e-9
 
 
+def observe_progress(record: dict[str, Any], torrent: dict[str, Any], at: float) -> bool:
+    """Update last_progress from cumulative bytes, not one sample.
+
+    A slow but real task can move less than one MiB between two five-minute
+    reaper samples and still make steady progress.  Keeping a byte baseline
+    lets several small deltas add up instead of letting the no-progress clock
+    delete a task that is merely slow.  A recheck or selected-file change that
+    increases ``amount_left`` is a generation change for progress purposes and
+    restarts the baseline without treating the increase as a failure.
+    """
+    left = _as_int(torrent.get("amount_left"), -1)
+    if left < 0:
+        return False
+    base = record.get("progress_base_left")
+    if not isinstance(base, (int, float)):
+        record["progress_base_left"] = left
+        return False
+    base = int(base)
+    if left > base or base - left >= MIN_PROGRESS_BYTES:
+        record["progress_base_left"] = left
+        record["last_progress"] = at
+        record["no_progress_active_seconds"] = 0.0
+        return True
+    return False
+
+
 def is_active(torrent: dict[str, Any]) -> bool:
     """States that already own or are trying to own a download slot."""
     return str(torrent.get("state") or "") in {
@@ -1909,6 +1935,7 @@ def reclaim_frozen(
                 "progress": progress,
                 "since": at,
                 "last_progress": at,
+                "progress_base_left": left,
                 "first_seen": at,
                 "speed_since": at,
                 "speed_left": left,
@@ -2012,6 +2039,7 @@ def run() -> int:
                 "progress": progress,
                 "since": at,
                 "last_progress": at,
+                "progress_base_left": left,
                 "first_seen": at,
                 "speed_since": at,
                 "speed_left": left,
@@ -2027,9 +2055,8 @@ def run() -> int:
             record.pop("blocked_since", None)
         reset_stall_clock(record, torrent, at)
         active_delta = observe_active(record, torrent, at)
-        if progressed(record, torrent):
-            record["last_progress"] = at
-            record["no_progress_active_seconds"] = 0.0
+        if observe_progress(record, torrent, at):
+            pass
         elif active_delta:
             record["no_progress_active_seconds"] = min(
                 604800.0,

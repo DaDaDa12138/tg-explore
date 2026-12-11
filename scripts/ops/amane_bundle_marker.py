@@ -40,8 +40,9 @@ WITH organized AS (
            (
                SELECT tl.parent_task_id
                FROM task_links tl
+               JOIN tasks p ON p.id = tl.parent_task_id
                WHERE tl.child_task_id = t.id
-                 AND tl.key = 'organize:' || json_extract(t.payload, '$.library_id')
+                 AND p.type = 'SCRAPE' AND p.status = 'DONE'
                ORDER BY tl.created_at DESC
                LIMIT 1
            ) AS parent_id
