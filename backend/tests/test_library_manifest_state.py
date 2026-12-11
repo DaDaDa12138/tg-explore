@@ -259,3 +259,37 @@ def test_a_job_without_a_manifest_still_reports_none():
     )
     out = _job_out(row)
     assert out["manifest_state_effective"] == "none"
+
+
+def test_job_source_ids_are_read_from_options_without_backfilling():
+    from types import SimpleNamespace
+
+    from app.api.routes_library import _job_out
+
+    row = SimpleNamespace(
+        id=3,
+        library_id=1,
+        kind="upload",
+        root="/tmp",
+        paths_json=[],
+        options_json={"source": "watch", "source_id": 7, "watch_source_id": 8},
+        status="done",
+        total=1,
+        done=1,
+        skipped=0,
+        failed=0,
+        bytes_total=1,
+        bytes_done=1,
+        error="",
+        started_at=None,
+        finished_at=None,
+        next_run_at=None,
+        manifest_message_id=None,
+        manifest_state="none",
+        manifest_attempts=0,
+        created_at=None,
+    )
+    out = _job_out(row)
+    assert out["source_id"] == 7
+    assert out["watch_source_id"] == 8
+    assert _job_out(SimpleNamespace(**{**row.__dict__, "options_json": None}))["source_id"] is None

@@ -131,11 +131,12 @@ export function BackupCard({ backupList }: { backupList?: BackupList }) {
               </ul>
             ) : (
               <p className="text-[11px] leading-relaxed text-fg-subtle">
-                还没有备份文件，第一份会在启动几分钟后自动写入 data/backups。
+                还没有自动备份文件；启用后第一份会在启动几分钟后写入 data/backups。
               </p>
             )}
             <p className="text-[11px] leading-relaxed text-fg-subtle">
-              备份走 SQLite 在线备份接口，不用停机；超出份数的旧文件会自动轮转删除。
+              备份走 SQLite 在线备份接口，不用停机；只轮转自动备份，超出保留份数的旧文件会被删除。
+              部署前的一致性备份（<code className="font-mono">tgcopy-pre-deploy-*.db</code>）由运维脚本单独保留，不在此列表。
             </p>
           </>
         ) : (

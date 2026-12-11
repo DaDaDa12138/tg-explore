@@ -1,7 +1,6 @@
-import { Download, HardDrive } from "lucide-react";
+import { HardDrive } from "lucide-react";
 import { fmtAgo, fmtBytes, fmtDuration } from "../../lib/format";
 import { Badge } from "../../components/ui/badge";
-import { Button } from "../../components/ui/button";
 import { Card, CardBody, CardHeader } from "../../components/ui/card";
 import { Skeleton } from "../../components/ui/feedback";
 import type { SystemInfo } from "../../types";
@@ -11,8 +10,8 @@ export function SystemCard({ system }: { system?: SystemInfo }) {
     <Card>
       <CardHeader
         icon={HardDrive}
-        title="系统与备份"
-        description="运行状态与数据库快照"
+        title="运行状态"
+        description="服务端版本、数据库与磁盘概况"
         actions={system ? <Badge tone="neutral">v{system.version}</Badge> : null}
       />
       <CardBody className="space-y-3">
@@ -47,17 +46,8 @@ export function SystemCard({ system }: { system?: SystemInfo }) {
                 Object.values(system.maintenance.removed ?? {}).reduce((sum, value) => sum + value, 0) +
                 " 条历史记录"}
             </p>
-            <Button
-              variant="secondary"
-              icon={Download}
-              onClick={() => {
-                window.location.href = "/api/system/backup";
-              }}
-            >
-              下载数据库备份
-            </Button>
             <p className="text-[11px] leading-relaxed text-fg-subtle">
-              备份走 SQLite 在线备份接口，不用停机。恢复时把文件放回 data 目录并重启容器。
+              这里只显示运行状态；下载与轮转策略见下方「自动备份」。
             </p>
           </>
         ) : (

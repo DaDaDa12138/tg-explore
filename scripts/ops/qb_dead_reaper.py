@@ -876,6 +876,94 @@ def hydrate_archive_cooldowns(state: dict[str, Any], at: float) -> bool:
     return changed
 
 
+def migrate_state(state: dict[str, Any], at: float) -> bool:
+    """Upgrade the legacy day-budget shape without inventing history.
+
+    Older deployments persisted only ``budget: {day, count, bytes}``.  The
+    rolling 24 h budget needs an event timestamp, so use the confirmed archive
+    entry when one exists; otherwise treat a same-day legacy count as having
+    happened now.  That is deliberately conservative: the remaining quota is
+    never freed early.  Missing ``pending_evictions`` is initialised empty, not
+    fabricated.  The caller persists the result even when no candidate exists.
+    """
+    changed = False
+    cooldowns = state.get("cooldowns")
+    if not isinstance(cooldowns, dict):
+        state["cooldowns"] = {}
+        changed = True
+    pending = state.get("pending_evictions")
+    if not isinstance(pending, dict):
+        state["pending_evictions"] = {}
+        changed = True
+    events = state.get("budget_events")
+    if not isinstance(events, list):
+        events = []
+        state["budget_events"] = events
+        changed = True
+
+    if events:
+        return changed
+
+    archived: list[dict[str, Any]] = []
+    try:
+        lines = EVICTION_ARCHIVE.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        lines = []
+    for line in lines[-EVICTION_ARCHIVE_MAX_LINES:]:
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(item, dict) or item.get("action") != "evict":
+            continue
+        digest = str(item.get("hash") or "").strip().lower()
+        if len(digest) != 40 or any(char not in "0123456789abcdef" for char in digest):
+            continue
+        try:
+            stamp = datetime.fromisoformat(str(item.get("ts") or "")).timestamp()
+        except (TypeError, ValueError):
+            continue
+        if not (at - 86400 <= stamp <= at + 300):
+            continue
+        archived.append(
+            {
+                "ts": stamp,
+                "bytes": downloaded_bytes(item),
+                "hash": digest,
+                "operation_id": str(item.get("operation_id") or f"archive:{digest}:{stamp}"),
+            }
+        )
+
+    if archived:
+        seen: set[str] = set()
+        for item in archived:
+            key = str(item["operation_id"])
+            if key in seen:
+                continue
+            seen.add(key)
+            events.append(item)
+        changed = True
+    else:
+        legacy = state.get("budget")
+        day = datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%d")
+        if (
+            isinstance(legacy, dict)
+            and legacy.get("day") == day
+            and _as_int(legacy.get("count")) > 0
+            and _as_int(legacy.get("bytes")) > 0
+        ):
+            events.append(
+                {
+                    "ts": at,
+                    "bytes": _as_int(legacy.get("bytes")),
+                    "hash": "",
+                    "operation_id": "legacy-budget",
+                }
+            )
+            changed = True
+    return changed
+
+
 def archive_has(operation_id: str) -> bool:
     if not operation_id or DRY_RUN:
         return False
@@ -1581,7 +1669,9 @@ def reclaim_frozen(
 
 def run() -> int:
     state = load_state()
-    hydrate_archive_cooldowns(state, now())
+    at = now()
+    migrate_state(state, at)
+    hydrate_archive_cooldowns(state, at)
     records = state.setdefault("torrents", {})
     cold = load_cold()
     at = now()

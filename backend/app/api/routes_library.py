@@ -79,6 +79,8 @@ class LibraryJobOut(BaseModel):
     manifest_state: str
     manifest_state_effective: str
     manifest_attempts: int
+    source_id: int | None = None
+    watch_source_id: int | None = None
     created_at: str | None
 
 
@@ -208,6 +210,17 @@ def _manifest_state_effective(row: LibraryJob) -> str:
     return state
 
 
+def _job_option_int(row: LibraryJob, key: str) -> int | None:
+    options = getattr(row, "options_json", None)
+    options = options if isinstance(options, dict) else {}
+    value = options.get(key)
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
+
+
 def _job_out(row: LibraryJob) -> dict:
     return {
         "id": row.id,
@@ -230,6 +243,8 @@ def _job_out(row: LibraryJob) -> dict:
         "manifest_state": row.manifest_state,
         "manifest_state_effective": _manifest_state_effective(row),
         "manifest_attempts": int(row.manifest_attempts),
+        "source_id": _job_option_int(row, "source_id"),
+        "watch_source_id": _job_option_int(row, "watch_source_id"),
         "created_at": utc_iso(row.created_at),
     }
 

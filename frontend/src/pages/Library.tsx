@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  ChevronDown,
   ChevronRight,
   Database,
   FileVideo,
@@ -90,6 +91,23 @@ const JOB_LABEL: Record<string, string> = {
   import: "导入频道",
 };
 
+const MANIFEST_LABEL: Record<string, string> = {
+  none: "未发送",
+  pending: "待发送",
+  sent: "已发送",
+  failed: "发送失败",
+  unknown: "结果未知",
+  legacy_recorded: "历史记录",
+};
+
+function jobSourceLabel(job: LibraryJob, sources: LibraryWatchSource[]): string {
+  const id = job.source_id ?? job.watch_source_id;
+  if (!id) return "手动上传或历史任务（无来源记录）";
+  const source = sources.find((row) => row.id === id);
+  if (!source) return `自动源 #${id}（已删除或不在当前媒体库）`;
+  return `${source.label || source.path || "自动源"} · #${id}`;
+}
+
 function toneFor(status: string) {
   return STATUS_TONE[status] ?? "neutral";
 }
@@ -105,6 +123,47 @@ function progressOf(job: LibraryJob | null | undefined): number {
   return 0;
 }
 
+function LibrarySummary({
+  library,
+  stats,
+  accountName,
+  watchEnabled,
+  watchTotal,
+}: {
+  library: LibraryRow;
+  stats?: LibraryStats;
+  accountName: string;
+  watchEnabled: number;
+  watchTotal: number;
+}) {
+  const failed = stats?.files?.failed ?? library.failed;
+  return (
+    <Card className="mb-3">
+      <CardBody className="flex flex-wrap items-center gap-x-4 gap-y-1.5 px-3 py-2 text-xs text-fg-muted">
+        <span className="min-w-0 max-w-full truncate text-sm font-semibold text-fg">{library.name}</span>
+        <span className="whitespace-nowrap">
+          总占用 <b className="font-semibold text-fg">{fmtBytes(stats?.bytes ?? library.bytes)}</b>
+        </span>
+        <span className="whitespace-nowrap">
+          已完成 <b className="font-semibold text-fg">{fmtNumber(stats?.files?.done ?? library.files)}</b>
+        </span>
+        <span className="whitespace-nowrap">
+          失败 <b className={failed ? "font-semibold text-danger" : "font-semibold text-fg"}>{fmtNumber(failed)}</b>
+        </span>
+        <span className="min-w-0 max-w-full truncate">
+          账号 <span className="text-fg">{accountName}</span>
+        </span>
+        <span className="whitespace-nowrap">
+          自动上传{" "}
+          <span className="text-fg">
+            {watchEnabled > 0 ? `${watchEnabled}/${watchTotal} 个源` : "未开启"}
+          </span>
+        </span>
+      </CardBody>
+    </Card>
+  );
+}
+
 function LibraryPicker({
   libraries,
   value,
@@ -117,10 +176,10 @@ function LibraryPicker({
   onCreate: () => void;
 }) {
   return (
-    <div className="flex flex-wrap items-center gap-2">
+    <div className="flex min-w-0 flex-1 items-center gap-2 sm:w-auto sm:flex-none">
       <Select
         aria-label="选择媒体库"
-        className="w-auto min-w-[15rem]"
+        className="min-w-0 flex-1 sm:w-auto sm:flex-none sm:min-w-[15rem]"
         value={value ?? ""}
         onChange={(event) => onChange(Number(event.target.value))}
       >
@@ -131,8 +190,9 @@ function LibraryPicker({
           </option>
         ))}
       </Select>
-      <Button icon={Plus} variant="secondary" onClick={onCreate}>
-        新建媒体库
+      <Button icon={Plus} variant="secondary" className="shrink-0" onClick={onCreate}>
+        <span className="sm:hidden">新建</span>
+        <span className="hidden sm:inline">新建媒体库</span>
       </Button>
     </div>
   );
@@ -360,7 +420,7 @@ export default function LibraryPage() {
         title="媒体库"
         description={`当前账号：${accounts.find((row) => row.id === selectedId)?.display_name ?? "未选择"}。这里只显示该账号绑定的媒体库；上传、下载、校验和删除都使用同一个账号。`}
         actions={
-          <div className="flex items-center gap-2">
+          <div className="flex w-full min-w-0 flex-wrap items-center gap-2 sm:w-auto">
             <LibraryPicker
               libraries={rows}
               value={libraryId}
@@ -412,46 +472,26 @@ export default function LibraryPage() {
         </Card>
       ) : (
         <>
-          <Tabs items={tabs} value={tab} onChange={(value) => setTab(value as TabKey)} className="mb-4" />
           {library ? (
-            <Card className="mb-4">
-              <CardBody className="grid grid-cols-2 gap-3 text-xs text-fg-muted sm:grid-cols-5">
-                <div>
-                  <p className="text-fg-subtle">总占用</p>
-                  <p className="mt-0.5 text-base font-semibold text-fg">{fmtBytes(stats.data?.bytes ?? library.bytes)}</p>
-                </div>
-                <div>
-                  <p className="text-fg-subtle">已完成文件</p>
-                  <p className="mt-0.5 text-base font-semibold text-fg">{fmtNumber(stats.data?.files?.done ?? library.files)}</p>
-                </div>
-                <div>
-                  <p className="text-fg-subtle">失败</p>
-                  <p className={cn("mt-0.5 text-base font-semibold", (stats.data?.files?.failed ?? library.failed) ? "text-danger" : "text-fg")}>
-                    {fmtNumber(stats.data?.files?.failed ?? library.failed)}
-                  </p>
-                </div>
-                <div>
-                  <p className="text-fg-subtle">绑定账号</p>
-                  <p className="mt-0.5 truncate text-base font-semibold text-fg">
-                    {accounts.find((row) => row.id === library.account_id)?.display_name ?? `#${library.account_id}`}
-                  </p>
-                </div>
-                <div>
-                  <p className="text-fg-subtle">自动上传</p>
-                  <p className="mt-0.5 text-base font-semibold text-fg">
-                    {enabledWatchCount > 0 ? `${enabledWatchCount} 个源` : "未开启"}
-                  </p>
-                  {watchRows.length > 0 ? (
-                    <p className="mt-0.5 truncate text-[10px] text-fg-subtle">
-                      共 {watchRows.length} 个监听目录
-                    </p>
-                  ) : null}
-                </div>
-              </CardBody>
-            </Card>
+            <LibrarySummary
+              library={library}
+              stats={stats.data}
+              accountName={
+                accounts.find((row) => row.id === library.account_id)?.display_name ??
+                `#${library.account_id}`
+              }
+              watchEnabled={enabledWatchCount}
+              watchTotal={watchRows.length}
+            />
           ) : null}
+          <Tabs items={tabs} value={tab} onChange={(value) => setTab(value as TabKey)} className="mb-4" />
           {tab === "upload" ? (
-            <UploadTab library={library} recentJobs={jobs.data?.items ?? []} onQueued={refreshLibrary} />
+            <UploadTab
+              library={library}
+              recentJobs={jobs.data?.items ?? []}
+              onQueued={refreshLibrary}
+              onOpenJobs={() => setTab("jobs")}
+            />
           ) : tab === "content" ? (
             <ContentTab library={library} active={jobActive} onChanged={refreshLibrary} />
           ) : tab === "access" ? (
@@ -468,7 +508,12 @@ export default function LibraryPage() {
               }}
             />
           ) : (
-            <JobsTab jobs={jobs.data?.items ?? []} loading={jobs.isLoading} onChanged={refreshLibrary} />
+            <JobsTab
+              jobs={jobs.data?.items ?? []}
+              sources={watchRows}
+              loading={jobs.isLoading}
+              onChanged={refreshLibrary}
+            />
           )}
         </>
       )}
@@ -523,10 +568,12 @@ function UploadTab({
   library,
   recentJobs,
   onQueued,
+  onOpenJobs,
 }: {
   library: LibraryRow | null;
   recentJobs: LibraryJob[];
   onQueued: () => Promise<void>;
+  onOpenJobs: () => void;
 }) {
   const roots = useQuery({
     queryKey: ["library-roots"],
@@ -554,9 +601,6 @@ function UploadTab({
   const mediaFiles = (browse.data?.entries ?? []).filter((entry) => !entry.is_dir);
   const uploadJobs = recentJobs.filter((job) => job.kind === "upload");
   const currentJob = uploadJobs[0] ?? null;
-  const olderJobs = currentJob
-    ? recentJobs.filter((job) => job.id !== currentJob.id).slice(0, 5)
-    : recentJobs.slice(0, 5);
 
   function toggle(next: string) {
     setSelected((old) => {
@@ -660,39 +704,11 @@ function UploadTab({
                 </p>
               ) : null}
 
-              <div className="border-t border-line pt-3">
-                <div className="mb-2 flex items-center justify-between">
-                  <p className="text-xs font-medium text-fg">最近任务</p>
-                  <span className="text-[11px] text-fg-subtle">最近 5 条</span>
-                </div>
-                {olderJobs.length > 0 ? (
-                  <div className="space-y-2">
-                    {olderJobs.map((job) => (
-                      <div key={job.id} className="rounded-control border border-line px-3 py-2.5">
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex min-w-0 items-center gap-2">
-                            <Badge tone={toneFor(job.status)}>{labelFor(job.status)}</Badge>
-                            <span className="truncate text-xs text-fg-muted">
-                              {JOB_LABEL[job.kind] ?? job.kind} · #{job.id}
-                            </span>
-                          </div>
-                          <span className="shrink-0 text-[11px] text-fg-subtle">{progressOf(job).toFixed(0)}%</span>
-                        </div>
-                        <ProgressBar
-                          className="mt-2"
-                          value={progressOf(job)}
-                          tone={job.status === "failed" ? "danger" : "primary"}
-                        />
-                        <p className="mt-1.5 truncate text-[11px] text-fg-subtle">
-                          {fmtNumber(job.done)} / {fmtNumber(job.total)} 文件 · 失败 {fmtNumber(job.failed)} ·{" "}
-                          {job.started_at ? fmtAgo(job.started_at) : "—"}
-                        </p>
-                      </div>
-                    ))}
-                  </div>
-                ) : (
-                  <p className="text-xs text-fg-subtle">暂无更早的任务记录。</p>
-                )}
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
+                <p className="text-xs text-fg-subtle">历史任务、失败原因与 manifest 状态都在任务页。</p>
+                <Button size="sm" variant="secondary" onClick={onOpenJobs}>
+                  查看全部任务
+                </Button>
               </div>
             </>
           ) : (
@@ -1593,14 +1609,17 @@ function AccessTab({
 
 function JobsTab({
   jobs,
+  sources,
   loading,
   onChanged,
 }: {
   jobs: LibraryJob[];
+  sources: LibraryWatchSource[];
   loading: boolean;
   onChanged: () => Promise<void>;
 }) {
   const [busy, setBusy] = useState<number | null>(null);
+  const [expanded, setExpanded] = useState<number | null>(null);
 
   async function act(job: LibraryJob, action: "pause" | "resume" | "cancel") {
     setBusy(job.id);
@@ -1639,55 +1658,120 @@ function JobsTab({
                 <TableEmpty colSpan={5}>还没有任务。</TableEmpty>
               ) : (
                 jobs.map((job) => (
-                  <Tr key={job.id}>
-                    <Td>
-                      <p className="text-sm text-fg">{JOB_LABEL[job.kind] ?? job.kind} #{job.id}</p>
-                      <p className="truncate text-[11px] text-fg-subtle">{job.paths.length ? job.paths.join("、") : "整个根目录"}</p>
-                      {job.manifest_state_effective === "legacy_recorded" ? (
-                        <p className="text-[11px] text-fg-subtle">manifest 已记录（历史）</p>
-                      ) : null}
-                    </Td>
-                    <Td>
-                      <Badge tone={toneFor(job.status)} dot>{labelFor(job.status)}</Badge>
-                    </Td>
-                    <Td className="min-w-[10rem]">
-                      <ProgressBar value={progressOf(job)} tone={job.status === "failed" ? "danger" : "primary"} />
-                      <p className="mt-1 text-[11px] text-fg-subtle">
-                        {job.done}/{job.total} · {fmtBytes(job.bytes_done)} / {fmtBytes(job.bytes_total)}
-                      </p>
-                    </Td>
-                    <Td className="whitespace-nowrap text-xs text-fg-muted">{job.created_at ? fmtDate(job.created_at) : "—"}</Td>
-                    <Td>
-                      <div className="flex justify-end gap-1">
-                        {job.status === "paused" ? (
-                          <Button size="icon-sm" variant="ghost" title="恢复" loading={busy === job.id} onClick={() => void act(job, "resume")}>
-                            <Play className="h-4 w-4" />
-                          </Button>
-                        ) : (
+                  <Fragment key={job.id}>
+                    <Tr>
+                      <Td>
+                        <div className="flex min-w-0 items-start gap-1.5">
                           <Button
                             size="icon-sm"
                             variant="ghost"
-                            title="暂停"
+                            className="mt-0.5 shrink-0"
+                            title={expanded === job.id ? "收起详情" : "展开详情"}
+                            aria-expanded={expanded === job.id}
+                            onClick={() => setExpanded(expanded === job.id ? null : job.id)}
+                          >
+                            <ChevronDown
+                              className={cn("h-4 w-4 transition-transform", expanded === job.id && "rotate-180")}
+                            />
+                          </Button>
+                          <div className="min-w-0">
+                            <p className="text-sm text-fg">{JOB_LABEL[job.kind] ?? job.kind} #{job.id}</p>
+                            <p className="truncate text-[11px] text-fg-subtle">
+                              {job.paths.length ? job.paths.join("、") : "整个根目录"}
+                            </p>
+                            <p className="mt-0.5 truncate text-[11px] text-fg-subtle">
+                              {jobSourceLabel(job, sources)}
+                            </p>
+                          </div>
+                        </div>
+                      </Td>
+                      <Td>
+                        <Badge tone={toneFor(job.status)} dot>{labelFor(job.status)}</Badge>
+                      </Td>
+                      <Td className="min-w-[10rem]">
+                        <ProgressBar value={progressOf(job)} tone={job.status === "failed" ? "danger" : "primary"} />
+                        <p className="mt-1 text-[11px] text-fg-subtle">
+                          {job.done}/{job.total} · {fmtBytes(job.bytes_done)} / {fmtBytes(job.bytes_total)}
+                        </p>
+                      </Td>
+                      <Td className="whitespace-nowrap text-xs text-fg-muted">{job.created_at ? fmtDate(job.created_at) : "—"}</Td>
+                      <Td>
+                        <div className="flex justify-end gap-1">
+                          {job.status === "paused" ? (
+                            <Button size="icon-sm" variant="ghost" title="恢复" loading={busy === job.id} onClick={() => void act(job, "resume")}>
+                              <Play className="h-4 w-4" />
+                            </Button>
+                          ) : (
+                            <Button
+                              size="icon-sm"
+                              variant="ghost"
+                              title="暂停"
+                              loading={busy === job.id}
+                              disabled={!ACTIVE_JOB.has(job.status)}
+                              onClick={() => void act(job, "pause")}
+                            >
+                              <Pause className="h-4 w-4" />
+                            </Button>
+                          )}
+                          <Button
+                            size="icon-sm"
+                            variant="ghost"
+                            title="取消"
                             loading={busy === job.id}
                             disabled={!ACTIVE_JOB.has(job.status)}
-                            onClick={() => void act(job, "pause")}
+                            onClick={() => void act(job, "cancel")}
                           >
-                            <Pause className="h-4 w-4" />
+                            <X className="h-4 w-4" />
                           </Button>
-                        )}
-                        <Button
-                          size="icon-sm"
-                          variant="ghost"
-                          title="取消"
-                          loading={busy === job.id}
-                          disabled={!ACTIVE_JOB.has(job.status)}
-                          onClick={() => void act(job, "cancel")}
-                        >
-                          <X className="h-4 w-4" />
-                        </Button>
-                      </div>
-                    </Td>
-                  </Tr>
+                        </div>
+                      </Td>
+                    </Tr>
+                    {expanded === job.id ? (
+                      <Tr className="bg-surface-2/30">
+                        <Td colSpan={5} className="px-4 py-3">
+                          <div className="grid gap-3 text-xs sm:grid-cols-2 lg:grid-cols-3">
+                            <div className="min-w-0">
+                              <p className="text-fg-subtle">来源</p>
+                              <p className="mt-0.5 break-words text-fg">{jobSourceLabel(job, sources)}</p>
+                            </div>
+                            <div className="min-w-0">
+                              <p className="text-fg-subtle">Manifest</p>
+                              <p className="mt-0.5 text-fg">
+                                {MANIFEST_LABEL[job.manifest_state_effective] ?? job.manifest_state_effective}
+                                {job.manifest_message_id ? ` · 消息 #${job.manifest_message_id}` : ""}
+                                {job.manifest_attempts ? ` · 尝试 ${job.manifest_attempts} 次` : ""}
+                              </p>
+                            </div>
+                            <div className="min-w-0">
+                              <p className="text-fg-subtle">时间</p>
+                              <p className="mt-0.5 text-fg">
+                                开始 {job.started_at ? fmtDate(job.started_at) : "—"} · 完成{" "}
+                                {job.finished_at ? fmtDate(job.finished_at) : "—"}
+                              </p>
+                            </div>
+                            <div className="min-w-0 sm:col-span-2">
+                              <p className="text-fg-subtle">路径</p>
+                              <p className="mt-0.5 break-all font-mono text-[11px] text-fg-muted">
+                                {job.root || "—"}
+                                {job.paths.length ? ` / ${job.paths.join("、")}` : "（整个根目录）"}
+                              </p>
+                            </div>
+                            <div className="min-w-0">
+                              <p className="text-fg-subtle">清理 / 完成证据</p>
+                              <p className="mt-0.5 leading-relaxed text-fg-muted">
+                                以 manifest 状态和服务端文件记录为准；当前接口没有独立的清理回执字段。
+                              </p>
+                            </div>
+                          </div>
+                          {job.error ? (
+                            <p className="mt-3 rounded-control border border-danger/30 bg-danger/5 p-2.5 text-xs leading-relaxed text-danger">
+                              {job.error}
+                            </p>
+                          ) : null}
+                        </Td>
+                      </Tr>
+                    ) : null}
+                  </Fragment>
                 ))
               )}
             </tbody>
