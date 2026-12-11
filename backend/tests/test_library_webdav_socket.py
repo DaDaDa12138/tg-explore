@@ -18,7 +18,7 @@ import pytest
 from app.config import Settings
 
 TOKEN = "socket-test-token"
-SIZE = 1024 * 1024
+SIZE = 9 * 1024 * 1024
 IMAGE_SIZE = 4 * 1024 * 1024
 
 
@@ -185,7 +185,7 @@ def test_client_disconnect_mid_body_releases_the_slot(live_app):
 
     async def slow_range(library, file_row, start, length):
         for offset in range(0, length, 64 * 1024):
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.01)
             chunk = b"x" * min(64 * 1024, length - offset)
             seen["bytes"] += len(chunk)
             yield chunk
@@ -256,11 +256,14 @@ def test_image_range_disconnect_does_not_produce_a_short_body_error(live_app, ca
     import logging
 
     app = live_app
+    seen = {"bytes": 0}
 
     async def slow_image(library, file_row, start, length):
         for offset in range(0, length, 64 * 1024):
             await asyncio.sleep(0.01)
-            yield b"i" * min(64 * 1024, length - offset)
+            chunk = b"i" * min(64 * 1024, length - offset)
+            seen["bytes"] += len(chunk)
+            yield chunk
 
     app.state.library_streamer.iter_range = slow_image
     records: list[logging.LogRecord] = []
@@ -289,6 +292,9 @@ def test_image_range_disconnect_does_not_produce_a_short_body_error(live_app, ca
             while _slots(app)._value != 2 and time.time() < deadline:
                 time.sleep(0.02)
             assert _slots(app)._value == 2
+            # A buffered image is read in full before the single body frame;
+            # a streaming response would stop near the first client read.
+            assert seen["bytes"] == 1024 * 1024
             assert "Response content shorter than Content-Length" not in caplog.text
             assert "Traceback" not in caplog.text
             assert not any(

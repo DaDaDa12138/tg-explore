@@ -14,6 +14,15 @@ from app.library.cache import ChunkCache
 from starlette.requests import ClientDisconnect
 
 
+@pytest.fixture(autouse=True)
+def _force_streaming(monkeypatch):
+    # These tests exercise the StreamingResponse cancellation/short-body paths;
+    # the production small-range buffer has its own socket test.
+    from app.library import webdav as webdav_module
+
+    monkeypatch.setattr(webdav_module, "BUFFERED_BODY_BYTES", 0)
+
+
 def test_cache_reloads_a_truncated_chunk(tmp_path):
     cache = ChunkCache(tmp_path, max_bytes=1024 * 1024, chunk_bytes=8, min_free_bytes=0)
     path = cache.path_for(1, "a" * 64, 0, 0)
