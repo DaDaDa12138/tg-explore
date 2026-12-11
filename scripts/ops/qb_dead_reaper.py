@@ -154,6 +154,9 @@ NO_PROGRESS_SECONDS = float(
 NO_PROGRESS_ACTIVE_SECONDS = float(
     os.environ.get("QB_REAPER_NO_PROGRESS_ACTIVE_SECONDS", "7200")
 )
+NO_PROGRESS_RESET_GAP_SECONDS = int(
+    os.environ.get("QB_REAPER_NO_PROGRESS_RESET_GAP_SECONDS", "21600")
+)
 SLOW_MIN_AGE_SECONDS = float(
     os.environ.get("QB_REAPER_SLOW_MIN_AGE_SECONDS", "86400")
 )
@@ -424,30 +427,44 @@ def is_active(torrent: dict[str, Any]) -> bool:
 DOWNLOAD_ACTIVE_STATES = {"downloading", "forcedDL", "stalledDL"}
 
 
-def observe_active(record: dict[str, Any], torrent: dict[str, Any], at: float) -> None:
-    """Track active download opportunity in this reaper session, not qB totals.
+def observe_active(record: dict[str, Any], torrent: dict[str, Any], at: float) -> float:
+    """Track active opportunity without losing it at every cold rotation.
 
-    qB's ``time_active`` is cumulative across days and survives guard pauses;
-    using it made an old paused task look like it had already been given hours
-    of current opportunity.  Count only intervals where the task was actually
-    in a download state, reset on pause/queue.
+    ``active_seconds`` is the current continuous window; ``active_total_seconds``
+    survives a reaper cold park so several short attempts can add up.  Both are
+    reset when qB's generation (hash + added_on) changes, and neither includes
+    queued/paused time.  Return the active delta for the no-progress clock.
     """
+    generation = f"{torrent.get('hash') or ''}:{_as_int(torrent.get('added_on'), 0)}"
+    if record.get("generation") not in (None, generation):
+        record["attempt_generation"] = record.get("generation")
+        record["active_seconds"] = 0.0
+        record["active_total_seconds"] = 0.0
+        record["no_progress_active_seconds"] = 0.0
+        record["active_window"] = False
+        record.pop("active_seen", None)
+    record["generation"] = generation
     if str(torrent.get("state") or "") in DOWNLOAD_ACTIVE_STATES:
         previous = record.get("active_seen")
         if record.get("active_window") is not True or previous is None:
-            record["active_seconds"] = 0
+            record["active_seconds"] = 0.0
             previous = at
+        delta = max(0.0, at - _as_float(previous, at))
         record["active_seconds"] = min(
             86400.0,
-            _as_float(record.get("active_seconds"), 0.0)
-            + max(0.0, at - _as_float(previous, at)),
+            _as_float(record.get("active_seconds"), 0.0) + delta,
+        )
+        record["active_total_seconds"] = min(
+            604800.0,
+            _as_float(record.get("active_total_seconds"), 0.0) + delta,
         )
         record["active_window"] = True
         record["active_seen"] = at
-    else:
-        record["active_seconds"] = 0.0
-        record["active_window"] = False
-        record["active_seen"] = at
+        return delta
+    record["active_seconds"] = 0.0
+    record["active_window"] = False
+    record["active_seen"] = at
+    return 0.0
 
 
 def moved(record: dict[str, Any], torrent: dict[str, Any]) -> bool:
@@ -653,9 +670,12 @@ def reset_stall_clock(
         record.setdefault("inactive_since", at)
         return
     if "inactive_since" in record:
-        record.pop("inactive_since", None)
+        inactive_since = _as_float(record.pop("inactive_since"), at)
         record["since"] = at
-        record["last_progress"] = at
+        # A short cold rotation must not wipe accumulated evidence.  A long
+        # pause (user/guard/service gap) starts a fresh no-progress window.
+        if at - inactive_since > NO_PROGRESS_RESET_GAP_SECONDS:
+            record["no_progress_active_seconds"] = 0.0
 
 
 def born_at(torrent: dict[str, Any], record: dict[str, Any], at: float) -> float:
@@ -840,7 +860,14 @@ def eviction_reason(
         at - _as_float(record.get("first_seen", record.get("since", at)), at),
     )
     last_progress = _as_float(record.get("last_progress"), since)
-    active = _as_float(record.get("active_seconds"), 0.0)
+    active = _as_float(
+        record.get("active_total_seconds"),
+        _as_float(record.get("active_seconds"), 0.0),
+    )
+    no_progress_active = _as_float(
+        record.get("no_progress_active_seconds"),
+        max(0.0, at - last_progress),
+    )
     meta_ttl = PRESSURE_META_BLACKHOLE_SECONDS if pressure else META_BLACKHOLE_SECONDS
     seedless_ttl = PRESSURE_SEEDLESS_SECONDS if pressure else SEEDLESS_SECONDS
     no_progress_ttl = PRESSURE_NO_PROGRESS_SECONDS if pressure else NO_PROGRESS_SECONDS
@@ -896,7 +923,10 @@ def eviction_reason(
         left > 0 and left <= NEAR_COMPLETE_LEFT_BYTES
     )
     if near:
-        if at - last_progress >= no_progress_ttl + near_grace:
+        if (
+            at - last_progress >= no_progress_ttl + near_grace
+            and no_progress_active >= NO_PROGRESS_ACTIVE_SECONDS
+        ):
             return True, "near-complete-no-progress"
         return False, "near-complete-kept"
 
@@ -943,12 +973,14 @@ def eviction_reason(
             and windows >= SEEDLESS_WINDOWS_REQUIRED
             and active >= SEEDLESS_MIN_ACTIVE_SECONDS
             and at - last_progress >= seedless_ttl
+            and no_progress_active >= SEEDLESS_MIN_ACTIVE_SECONDS
         ):
             return True, "seedless-ttl"
         return False, "seedless-window"
 
     if (
         active >= NO_PROGRESS_ACTIVE_SECONDS
+        and no_progress_active >= NO_PROGRESS_ACTIVE_SECONDS
         and at - last_progress >= no_progress_ttl
     ):
         return True, "no-progress-ttl"
@@ -1994,9 +2026,15 @@ def run() -> int:
         else:
             record.pop("blocked_since", None)
         reset_stall_clock(record, torrent, at)
-        observe_active(record, torrent, at)
-        if moved(record, torrent):
+        active_delta = observe_active(record, torrent, at)
+        if progressed(record, torrent):
             record["last_progress"] = at
+            record["no_progress_active_seconds"] = 0.0
+        elif active_delta:
+            record["no_progress_active_seconds"] = min(
+                604800.0,
+                _as_float(record.get("no_progress_active_seconds"), 0.0) + active_delta,
+            )
         if _as_int(torrent.get("size"), 0) <= 0 or torrent.get("has_metadata") is False:
             record["meta_probes"] = min(
                 20, _as_int(record.get("meta_probes"), 0) + 1
