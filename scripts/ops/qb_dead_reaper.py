@@ -627,14 +627,20 @@ def rotate_stalled(
     whole window counts, and only while another torrent is waiting for the
     slot: with an empty queue there is nothing to rotate to.  Nothing is
     discarded -- cold_park keeps the partial files.  A nearly finished torrent
-    is left alone, its last megabytes are worth more than a fresh start.
+    keeps its slot while it is still moving, but a completely stalled one is
+    parked after the same no-progress window: it is not deleted, just made
+    available for a later retry, so its last piece cannot block the queue for
+    hours.  Actual eviction still has its separate 24h near-complete grace.
     """
     if not queue_waiting:
         record.pop("rotate_since", None)
         return False, "rotate-no-queue"
     if _as_float(torrent.get("progress")) >= ROTATE_MAX_PROGRESS:
-        record.pop("rotate_since", None)
-        return False, "rotate-near-complete"
+        if _as_int(torrent.get("dlspeed"), 0) > 0:
+            record.pop("rotate_since", None)
+            return False, "rotate-near-complete-active"
+        if _as_float(record.get("no_progress_active_seconds"), 0.0) < ROTATE_SECONDS:
+            return False, "rotate-near-complete-window"
     if str(torrent.get("state") or "") not in {
         "downloading",
         "stalledDL",
