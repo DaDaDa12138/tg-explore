@@ -156,7 +156,7 @@ python3 scripts/ops/rss_media_repair.py --db /opt/tg-copy/data/tgcopy.db \
 
 ### 槽位轮换
 
-单下载槽下，一个 10 KiB/s 的活跃任务会占住队列数天。`rotate_stalled()` 用窗口内实际字节增量（不是瞬时 `dlspeed`）计算均速：连续 30 分钟 <64 KiB/s、进度 <95%、且存在等待者时，调用 qB stop 精确 hash 并把条目放入 `cold.json`，保留全部 partial 文件，2 小时后重试。轮换**从不删除**；近完成、用户暂停、保护标签和 blocked 任务不参与。`cold.json` 的未到期条目被 guard 排除，避免 guard 下一周期又把刚轮换的任务启动；到期后只作为 guard 的候选，reaper 不再直接 start。
+单下载槽下，一个 10 KiB/s 的活跃任务会占住队列数天。`rotate_stalled()` 用窗口内实际字节增量（不是瞬时 `dlspeed`）计算均速：连续 30 分钟 <64 KiB/s、且存在等待者时，调用 qB stop 精确 hash 并把条目放入 `cold.json`，保留全部 partial 文件，2 小时后重试。轮换**从不删除**；用户暂停、保护标签和 blocked 任务不参与。近完成任务只要还在移动就保留槽位；若已连续 30 分钟完全无进展，也会被停车冷却（不删除），避免最后 1 MiB 永久占住单槽；它的 24 h 近完成删除保护仍独立生效。`cold.json` 的未到期条目被 guard 排除，避免 guard 下一周期又把刚轮换的任务启动；到期后只作为 guard 的候选，reaper 不再直接 start。
 
 准入 planner 的顺序是：近完成 → 48 h 内且 metadata/swarm 有证据的新种 → 等待 ≥24 h 的旧任务 → 其余；每第 4 次准入保留一个旧等待者，避免持续新种把旧队列饿死。未知 metadata/种源只获得有界探测，不假定新=健康。
 
