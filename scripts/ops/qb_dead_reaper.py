@@ -648,6 +648,10 @@ def rotate_stalled(
             return False, "rotate-near-complete-active"
         if _as_float(record.get("no_progress_active_seconds"), 0.0) < ROTATE_SECONDS:
             return False, "rotate-near-complete-window"
+        if _as_int(torrent.get("amount_left"), 0) > 0:
+            # The no-progress clock is the window that matters here; a
+            # newly-created rotate_since must not add another 30 minutes.
+            return True, "rotate-slow-0Bps"
     if str(torrent.get("state") or "") not in {
         "downloading",
         "stalledDL",
