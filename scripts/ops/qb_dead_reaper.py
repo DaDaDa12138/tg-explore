@@ -615,6 +615,37 @@ def slow_delete_reason(
     return False, "slow-fast-enough"
 
 
+def has_waiting_candidate(
+    torrents: list[dict[str, Any]],
+    cold: dict[str, Any],
+    blocked: set[str] | frozenset[str],
+    at: float,
+) -> bool:
+    """Return whether a stopped torrent can take the slot after a rotation.
+
+    A cold entry is normally not a candidate: it is deliberately parked.  Once
+    its retry time is due, however, the guard may admit it as soon as the slot
+    is free.  Counting only a qB ``queuedDL`` waiter missed that case, so an
+    active crawler could hold the single slot forever while every alternative
+    was parked and due.  The guard remains the only process that starts it.
+    """
+    for item in torrents:
+        if not isinstance(item, dict) or is_active(item):
+            continue
+        if _as_int(item.get("amount_left")) <= 0:
+            continue
+        hash_ = str(item.get("hash") or "")
+        if not hash_ or hash_ in blocked:
+            continue
+        entry = cold.get(hash_)
+        if isinstance(entry, dict) and entry.get("state") == "cold":
+            retry_at = _as_float(entry.get("retry_at"), 0.0)
+            if retry_at <= 0 or retry_at > at:
+                continue
+        return True
+    return False
+
+
 def rotate_stalled(
     record: dict[str, Any],
     torrent: dict[str, Any],
@@ -1997,13 +2028,8 @@ def run() -> int:
     if released:
         log_event({"ts": iso(at), "action": "cold-released", "count": released})
 
-    waiting = any(
-        not is_active(item)
-        and _as_int(item.get("amount_left")) > 0
-        and str(item.get("hash") or "") not in cold
-        and str(item.get("hash") or "") not in guard.get("blocked", set())
-        for item in torrents
-        if isinstance(item, dict)
+    waiting = has_waiting_candidate(
+        torrents, cold, guard.get("blocked", set()), at
     )
     seen: set[str] = set()
     deleted_this_run = 0

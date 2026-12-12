@@ -551,6 +551,25 @@ def test_rotate_stalled_resets_when_the_speed_recovers() -> None:
     assert rec["rotate_left"] == left
 
 
+def test_due_cold_retry_counts_as_a_waiting_candidate() -> None:
+    parked = torrent(hash="b" * 40, state="stoppedDL", amount_left=500)
+    cold = {"b" * 40: {"state": "cold", "retry_at": AT - 1}}
+
+    assert reaper.has_waiting_candidate([parked], cold, set(), AT) is True
+
+    cold["b" * 40]["retry_at"] = AT + 1
+    assert reaper.has_waiting_candidate([parked], cold, set(), AT) is False
+
+
+def test_waiting_candidate_ignores_active_and_blocked_torrents() -> None:
+    active = torrent(hash="c" * 40, state="downloading")
+    blocked = torrent(hash="d" * 40, state="stoppedDL")
+    cold = {"d" * 40: {"state": "cold", "retry_at": AT - 1}}
+
+    assert reaper.has_waiting_candidate([active], {}, set(), AT) is False
+    assert reaper.has_waiting_candidate([blocked], cold, {"d" * 40}, AT) is False
+
+
 def test_rotate_stalled_needs_someone_waiting_for_the_slot() -> None:
     tor = torrent(state="downloading", dlspeed=10240, progress=0.5)
     rec = {"rotate_since": AT - reaper.ROTATE_SECONDS - 1}
