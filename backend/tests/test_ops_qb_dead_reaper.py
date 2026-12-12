@@ -588,6 +588,23 @@ def test_rotate_stalled_parks_a_stalled_near_complete_torrent() -> None:
     assert reason.startswith("rotate-slow-")
 
 
+def test_rotate_stalled_parks_a_stalled_near_complete_without_a_queue() -> None:
+    left = 1024 * 1024
+    tor = torrent(
+        state="stalledDL", dlspeed=0, progress=0.9997, amount_left=left
+    )
+    rec = {
+        "rotate_since": AT - reaper.ROTATE_SECONDS - 1,
+        "rotate_left": left + 1024 * 1024,
+        "no_progress_active_seconds": reaper.ROTATE_SECONDS + 1,
+    }
+
+    rotate, reason = reaper.rotate_stalled(rec, tor, AT, False)
+
+    assert rotate is True
+    assert reason.startswith("rotate-slow-")
+
+
 def test_rotate_stalled_ignores_a_queued_torrent() -> None:
     tor = torrent(state="queuedDL", dlspeed=0, progress=0.5)
     rec = {"rotate_since": AT - reaper.ROTATE_SECONDS - 1}
