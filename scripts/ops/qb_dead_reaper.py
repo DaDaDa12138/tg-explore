@@ -632,10 +632,17 @@ def rotate_stalled(
     available for a later retry, so its last piece cannot block the queue for
     hours.  Actual eviction still has its separate 24h near-complete grace.
     """
-    if not queue_waiting:
+    near = _as_float(torrent.get("progress")) >= ROTATE_MAX_PROGRESS
+    near_stalled = (
+        near
+        and _as_int(torrent.get("dlspeed"), 0) <= 0
+        and _as_float(record.get("no_progress_active_seconds"), 0.0)
+        >= ROTATE_SECONDS
+    )
+    if not queue_waiting and not near_stalled:
         record.pop("rotate_since", None)
         return False, "rotate-no-queue"
-    if _as_float(torrent.get("progress")) >= ROTATE_MAX_PROGRESS:
+    if near:
         if _as_int(torrent.get("dlspeed"), 0) > 0:
             record.pop("rotate_since", None)
             return False, "rotate-near-complete-active"
