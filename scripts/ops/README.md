@@ -109,9 +109,11 @@ python3 scripts/ops/rss_media_repair.py --db /opt/tg-copy/data/tgcopy.db \
 - **候选池**：**所有**停着的种子，不只是本 guard 停过的。qB 自己会为了提升别的种子把当前种子降成 `stoppedDL`，旧逻辑只从 `paused_hashes` 里挑，结果两边都不管、整条管线空转（2026-12-09 深夜实测）。未到期的 `cold.json`（`CAPACITY_COLD_PATH`）条目仍排除，否则 guard 每 16 秒就会把 reaper 刚轮转掉的种子重新启动；到期条目回到候选池，但仍须通过容量、所有权和优先级，启动权始终只有 guard。
 - **排序**：先近完成，再有真实 swarm 的新种子，再到期 cold / 等待超过 24h 的旧任务；每第 4 次准入留给最老的等待者，避免新种子饿死大文件。把文件下完、上传、删源，才是真正把数据从盘上拿走。
 - **`staged_over`**：只是软闸，超过 `CAPACITY_MAX_STAGED_BYTES` 时只准入 `amount_left <= CAPACITY_FINISH_BYTES`（默认 1 GiB）的种子；已经准入过、被中断的同一代（`admitted_hashes`）可以继续，但剩余字节仍必须放得进 `free - reserve`，不是无条件放行。它不参与暂停/恢复判定。
+- **启动确认**：`/torrents/start` 返回 200 不代表种子已离开 `stoppedDL`。`resume_hashes()` 在 `CAPACITY_CONFIRM_POLLS`（默认 5）× `CAPACITY_CONFIRM_INTERVAL_SECONDS`（默认 1s）内轮询实际状态；只有非 `stoppedDL/pausedDL` 才记为一次成功准入。仍停着时写 `admission_pending`，最多 `CAPACITY_ADMISSION_MAX_ATTEMPTS`（默认 3）次，之后退避 `CAPACITY_ADMISSION_RETRY_SECONDS`（默认 300s）；不把 paused 快照当成功。
+- **代次身份**：`admitted_hashes` 记录确认时的 `size`、`added_on`、`left`；hash 被删除后重新添加（generation 变化）不能继承旧授权。`admission_round` 只在确认成功时递增，`queue_since` 只对成功的 hash 出队。
 - **暂停**：只有 `free < CAPACITY_PAUSE_BYTES` 才整体暂停（`pause_qb`），这是唯一的全局刹车。
 
-`paused_hashes` 现在只是账本：每轮用 qB 实际存在的 hash 过滤一次，被删除的种子不会留在里面。
+`paused_hashes` 现在只是账本：每轮用 qB 实际存在的 hash 过滤一次，被删除的种子不会留在里面。`python3 scripts/ops/media_capacity_guard.py --status` 是只读诊断，只打印 state/status 与 mtime，不写状态；未知参数直接退出，避免旧的手工 `status` 进程再覆盖 daemon schema。
 
 ## 磁盘卫生（disk_hygiene.py，2026-12-10）
 
