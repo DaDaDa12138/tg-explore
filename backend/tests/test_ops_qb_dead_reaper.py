@@ -338,6 +338,11 @@ def test_cold_park_keeps_a_partial_download(monkeypatch) -> None:
     monkeypatch.setattr(reaper, "stop_torrent", lambda h: calls.append(("stop", h)))
     monkeypatch.setattr(
         reaper,
+        "fetch_torrent",
+        lambda _hash: {"state": "stoppedDL", "added_on": 0, "size": 8 * 1024**3},
+    )
+    monkeypatch.setattr(
+        reaper,
         "delete_torrent",
         lambda h, t, r, **k: calls.append(("delete", h)) or True,
     )
@@ -356,6 +361,11 @@ def test_cold_park_keeps_a_partial_download(monkeypatch) -> None:
 def test_cold_park_retries_a_near_complete_torrent_soon(monkeypatch) -> None:
     """Finishing the last megabytes is the cheapest way to free disk."""
     monkeypatch.setattr(reaper, "stop_torrent", lambda h: None)
+    monkeypatch.setattr(
+        reaper,
+        "fetch_torrent",
+        lambda _hash: {"state": "stoppedDL", "added_on": 0, "size": 8 * 1024**3},
+    )
     monkeypatch.setattr(reaper, "delete_torrent", lambda *a, **k: True)
     cold: dict[str, object] = {}
     item = torrent(size=8 * 1024**3, amount_left=200 * 1024**2, progress=0.97)
@@ -1131,11 +1141,8 @@ def test_rotation_parks_without_deleting(monkeypatch) -> None:
     cold: dict[str, object] = {}
     item = torrent(state="downloading", amount_left=4 * 1024**3)
     assert reaper.park_rotation("a" * 40, item, "rotate-slow-0Bps", cold, AT)
-    entry = cold["a" * 40]
-    assert isinstance(entry, dict)
-    assert entry["state"] == "cold"
-    assert entry["retry_at"] == AT + reaper.ROTATE_RETRY_SECONDS
-    assert entry["reason"] == "rotate-slow-0Bps"
+    # Dry-run is an observation only: no qB call and no cold-state mutation.
+    assert cold == {}
 
 
 def test_active_window_counts_current_download_time_only() -> None:
@@ -1323,6 +1330,11 @@ def test_guard_paused_stopped_torrent_is_still_admitted_for_evaluation(monkeypat
 def test_rotate_park_records_the_system_cold_generation(monkeypatch) -> None:
     monkeypatch.setattr(reaper, "DRY_RUN", False)
     monkeypatch.setattr(reaper, "stop_torrent", lambda _hash: None)
+    monkeypatch.setattr(
+        reaper,
+        "fetch_torrent",
+        lambda _hash: {"state": "stoppedDL", "added_on": 1234, "size": 1024},
+    )
     item = torrent(state="downloading", added_on=1234, size=1024, amount_left=500)
     cold: dict[str, object] = {}
     assert reaper.park_rotation(str(item["hash"]), item, "rotate-slow-0Bps", cold, AT) is True
@@ -1344,3 +1356,51 @@ def test_cold_park_does_not_record_a_failed_stop(monkeypatch) -> None:
     cold: dict[str, object] = {}
     assert reaper.cold_park(str(item["hash"]), item, "slow", cold, AT) == "failed"
     assert item["hash"] not in cold
+
+
+def test_rotate_park_requires_stopped_readback(monkeypatch) -> None:
+    monkeypatch.setattr(reaper, "DRY_RUN", False)
+    monkeypatch.setattr(reaper, "stop_torrent", lambda _hash: None)
+    monkeypatch.setattr(
+        reaper,
+        "fetch_torrent",
+        lambda _hash: {"state": "downloading", "added_on": 1234, "size": 1024},
+    )
+    item = torrent(state="downloading", added_on=1234, size=1024, amount_left=500)
+    cold: dict[str, object] = {}
+    assert reaper.park_rotation(str(item["hash"]), item, "rotate-slow-0Bps", cold, AT) is False
+    assert item["hash"] not in cold
+
+
+def test_cold_park_requires_stopped_readback(monkeypatch) -> None:
+    monkeypatch.setattr(reaper, "DRY_RUN", False)
+    monkeypatch.setattr(reaper, "stop_torrent", lambda _hash: None)
+    monkeypatch.setattr(
+        reaper,
+        "fetch_torrent",
+        lambda _hash: {"state": "downloading", "added_on": 1234, "size": 1024},
+    )
+    item = torrent(state="downloading", added_on=1234, size=1024, amount_left=500)
+    cold: dict[str, object] = {}
+    assert reaper.cold_park(str(item["hash"]), item, "slow", cold, AT) == "failed"
+    assert item["hash"] not in cold
+
+
+def test_dry_run_does_not_mutate_cold(monkeypatch) -> None:
+    monkeypatch.setattr(reaper, "DRY_RUN", True)
+    item = torrent(state="downloading", added_on=1234, size=1024, amount_left=500)
+    cold: dict[str, object] = {}
+    assert reaper.park_rotation(str(item["hash"]), item, "rotate-slow-0Bps", cold, AT) is True
+    assert cold == {}
+    assert reaper.cold_park(str(item["hash"]), item, "slow", cold, AT) == "parked"
+    assert cold == {}
+
+
+def test_dry_run_expired_cold_does_not_mutate_state(monkeypatch) -> None:
+    monkeypatch.setattr(reaper, "DRY_RUN", True)
+    item = torrent(size=8 * 1024**3, amount_left=4 * 1024**3)
+    cold: dict[str, object] = {
+        "c" * 40: {"attempts": reaper.COLD_ATTEMPTS, "first_cold_at": AT - 10}
+    }
+    assert reaper.cold_park("c" * 40, item, "expired", cold, AT) == "deleted"
+    assert "c" * 40 in cold
