@@ -268,6 +268,10 @@ SKIP_STATES = {
 USER_PAUSED_STATES = {"pausedDL"}
 SYSTEM_STOPPED_STATES = {"stoppedDL"}
 PAUSED_STATES = USER_PAUSED_STATES | SYSTEM_STOPPED_STATES
+STOP_CONFIRM_POLLS = int(os.environ.get("QB_REAPER_STOP_CONFIRM_POLLS", "5"))
+STOP_CONFIRM_INTERVAL_SECONDS = float(
+    os.environ.get("QB_REAPER_STOP_CONFIRM_INTERVAL_SECONDS", "1")
+)
 # States in which the torrent is not trying: queued for a slot, waiting for
 # metadata, paused, or not started yet.  Time spent here must not count as a
 # stall, otherwise a magnet that waited four hours in the queue is deleted on
@@ -1675,6 +1679,31 @@ def stop_torrent(torrent_hash: str) -> None:
         api("/api/v2/torrents/pause", {"hashes": torrent_hash})
 
 
+def confirm_stopped(torrent_hash: str, expected: dict[str, Any]) -> bool:
+    """Require qB to report the same generation in a stopped state.
+
+    A successful HTTP call is not proof: qB can accept the request and keep
+    the torrent queued/active, or a re-added hash can point at a new
+    generation.  Only a bounded readback of the exact hash, added_on and size
+    allows the cold record to claim system ownership.
+    """
+    expected_added = _as_int(expected.get("added_on"), 0)
+    expected_size = _as_int(expected.get("size"), 0)
+    for attempt in range(max(1, STOP_CONFIRM_POLLS)):
+        current = fetch_torrent(torrent_hash)
+        if current and str(current.get("state") or "") in PAUSED_STATES:
+            actual_added = _as_int(current.get("added_on"), 0)
+            actual_size = _as_int(current.get("size"), 0)
+            if (
+                (not expected_added or not actual_added or expected_added == actual_added)
+                and (not expected_size or not actual_size or expected_size == actual_size)
+            ):
+                return True
+        if attempt + 1 < max(1, STOP_CONFIRM_POLLS):
+            time.sleep(max(0.0, STOP_CONFIRM_INTERVAL_SECONDS))
+    return False
+
+
 def load_cold() -> dict[str, Any]:
     try:
         data = json.loads(COLD_PATH.read_text("utf-8"))
@@ -1723,7 +1752,7 @@ def park_rotation(
             "size": _as_int(torrent.get("size")),
             "added_on": _as_int(torrent.get("added_on"), 0),
             "source": "reaper-park",
-            "stop_confirmed": not DRY_RUN,
+            "stop_confirmed": False,
             "parked_at": at,
             "retry_at": at + ROTATE_RETRY_SECONDS,
             "state": "cold",
@@ -1739,7 +1768,6 @@ def park_rotation(
                 "action": "would-rotate-park",
             }
         )
-        cold[torrent_hash] = entry
         return True
     try:
         stop_torrent(torrent_hash)
@@ -1754,6 +1782,17 @@ def park_rotation(
             }
         )
         return False
+    if not confirm_stopped(torrent_hash, torrent):
+        log_event(
+            {
+                "ts": iso(at),
+                "hash": torrent_hash,
+                "reason": reason,
+                "action": "rotate-park-unconfirmed",
+            }
+        )
+        return False
+    entry["stop_confirmed"] = True
     cold[torrent_hash] = entry
     log_event(
         {
@@ -1792,7 +1831,7 @@ def cold_park(
     entry["size"] = size
     entry["added_on"] = _as_int(torrent.get("added_on"), 0)
     entry["source"] = "reaper-cold"
-    entry["stop_confirmed"] = not DRY_RUN
+    entry["stop_confirmed"] = False
     entry["parked_at"] = at
     entry["state"] = "cold"
     if done > previous_done:
@@ -1812,7 +1851,8 @@ def cold_park(
         at - _as_float(entry.get("first_cold_at"), at) >= COLD_MAX_AGE_SECONDS
     )
     if done <= 0 or expired:
-        cold.pop(torrent_hash, None)
+        if not DRY_RUN:
+            cold.pop(torrent_hash, None)
         if DRY_RUN:
             log_event(
                 {
@@ -1840,7 +1880,6 @@ def cold_park(
             return "deleted"
         return "failed"
     if DRY_RUN:
-        cold[torrent_hash] = entry
         log_event(
             {
                 "ts": iso(at),
@@ -1867,6 +1906,18 @@ def cold_park(
             }
         )
         return "failed"
+    if not confirm_stopped(torrent_hash, torrent):
+        log_event(
+            {
+                "ts": iso(at),
+                "hash": torrent_hash,
+                "name": entry.get("name") or "",
+                "reason": reason,
+                "action": "cold-park-unconfirmed",
+            }
+        )
+        return "failed"
+    entry["stop_confirmed"] = True
     cold[torrent_hash] = entry
     log_event(
         {
