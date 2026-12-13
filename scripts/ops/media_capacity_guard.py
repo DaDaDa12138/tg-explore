@@ -784,11 +784,16 @@ def admission_matches(torrent: dict[str, Any], record: Any) -> bool:
         return False
     current_size = torrent_size(torrent)
     stored_size = int(record.get("size") or 0)
-    if current_size > 0 and stored_size > 0 and current_size != stored_size:
-        return False
     current_added = int(float(torrent.get("added_on") or 0))
     stored_added = int(record.get("added_on") or 0)
-    if current_added > 0 and stored_added > 0 and current_added != stored_added:
+    # added_on is the generation anchor.  A legacy record without it cannot
+    # prove that the current torrent is the one that was admitted; refusing it
+    # is safer than inheriting an old authorization after a re-add.
+    if current_added <= 0 or stored_added <= 0:
+        return False
+    if current_added != stored_added:
+        return False
+    if current_size > 0 and stored_size > 0 and current_size != stored_size:
         return False
     return True
 

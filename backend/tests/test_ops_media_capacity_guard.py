@@ -915,6 +915,8 @@ def test_admission_matches_rejects_a_new_generation() -> None:
     assert not guard.admission_matches(current, {"size": 100, "added_on": 10})
     assert not guard.admission_matches(current, {"size": 99, "added_on": 20})
     assert not guard.admission_matches(current, {})
+    # Legacy records with only {at,left} cannot prove generation identity.
+    assert not guard.admission_matches(current, {"at": 1, "left": 0})
 
 
 def test_resume_hashes_does_not_record_an_unconfirmed_start(
