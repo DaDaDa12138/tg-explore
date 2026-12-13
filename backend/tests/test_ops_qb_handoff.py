@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -222,3 +223,26 @@ def test_quarantine_invalid_removes_record_and_moves_media(
     assert Path(detail).exists()
     assert state == {}
 
+
+
+def test_completion_marker_records_bounded_qb_origin(tmp_path: Path) -> None:
+    item = tmp_path / "movie.mkv"
+    item.write_bytes(b"bytes")
+
+    qb_handoff.write_completion_marker(
+        item,
+        torrent_hash="a" * 40,
+        torrent_name="Example.Release",
+        torrent_size=5,
+        added_on=1797000000,
+        completed_at=1797000100,
+    )
+
+    claim = json.loads((tmp_path / "movie.mkv.tgcopy-done").read_text())
+    assert claim["kind"] == "qb-handoff"
+    assert claim["torrent_hash"] == "a" * 40
+    assert claim["torrent_name"] == "Example.Release"
+    assert claim["torrent_size"] == 5
+    assert claim["added_on"] == 1797000000
+    assert claim["completed_at"] == 1797000100
+    assert claim["at"] > 0

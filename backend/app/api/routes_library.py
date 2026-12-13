@@ -58,6 +58,17 @@ JOB_KINDS = {"upload", "reindex", "verify", "cleanup", "import"}
 ACTIVE_JOB_STATUSES = {LIB_JOB_QUEUED, LIB_JOB_SCANNING, LIB_JOB_RUNNING, LIB_JOB_PAUSED}
 
 
+class LibraryJobOrigin(BaseModel):
+    kind: str
+    torrent_hash_short: str | None = None
+    torrent_name: str | None = None
+    torrent_size: int | None = None
+    added_on: int | None = None
+    completed_at: int | None = None
+    handoff_at: float | None = None
+    count: int | None = None
+
+
 class LibraryJobOut(BaseModel):
     id: int
     library_id: int
@@ -81,6 +92,7 @@ class LibraryJobOut(BaseModel):
     manifest_attempts: int
     source_id: int | None = None
     watch_source_id: int | None = None
+    origin: LibraryJobOrigin | None = None
     created_at: str | None
 
 
@@ -221,6 +233,46 @@ def _job_option_int(row: LibraryJob, key: str) -> int | None:
     return number if number > 0 else None
 
 
+def _job_origin(row: LibraryJob) -> dict | None:
+    options = getattr(row, "options_json", None)
+    if not isinstance(options, dict):
+        return None
+    raw = options.get("origin")
+    if not isinstance(raw, dict):
+        return None
+    kind = str(raw.get("kind") or "")
+    if kind == "ambiguous":
+        try:
+            count = int(raw.get("count") or 0)
+        except (TypeError, ValueError):
+            count = 0
+        return {"kind": "ambiguous", "count": max(0, count)}
+    if kind != "qb-handoff":
+        return None
+    short = str(raw.get("torrent_hash_short") or "")
+    if len(short) != 12 or any(c not in "0123456789abcdefABCDEF" for c in short):
+        return None
+
+    def _int(key: str) -> int:
+        try:
+            return max(0, int(raw.get(key) or 0))
+        except (TypeError, ValueError):
+            return 0
+    try:
+        handoff_at = max(0.0, float(raw.get("handoff_at") or 0))
+    except (TypeError, ValueError):
+        handoff_at = 0.0
+    return {
+        "kind": "qb-handoff",
+        "torrent_hash_short": short,
+        "torrent_name": str(raw.get("torrent_name") or "")[:255] or None,
+        "torrent_size": _int("torrent_size"),
+        "added_on": _int("added_on"),
+        "completed_at": _int("completed_at"),
+        "handoff_at": handoff_at,
+    }
+
+
 def _job_out(row: LibraryJob) -> dict:
     return {
         "id": row.id,
@@ -245,6 +297,7 @@ def _job_out(row: LibraryJob) -> dict:
         "manifest_attempts": int(row.manifest_attempts),
         "source_id": _job_option_int(row, "source_id"),
         "watch_source_id": _job_option_int(row, "watch_source_id"),
+        "origin": _job_origin(row),
         "created_at": utc_iso(row.created_at),
     }
 

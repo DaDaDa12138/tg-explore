@@ -361,7 +361,19 @@ export interface LibraryJob {
   manifest_attempts: number;
   source_id: number | null;
   watch_source_id: number | null;
+  origin?: LibraryJobOrigin | null;
   created_at: string | null;
+}
+
+export interface LibraryJobOrigin {
+  kind: "qb-handoff" | "ambiguous" | string;
+  torrent_hash_short?: string | null;
+  torrent_name?: string | null;
+  torrent_size?: number | null;
+  added_on?: number | null;
+  completed_at?: number | null;
+  handoff_at?: number | null;
+  count?: number | null;
 }
 
 export interface LibraryFileRow {

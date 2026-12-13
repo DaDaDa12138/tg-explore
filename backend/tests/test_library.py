@@ -1558,6 +1558,55 @@ def test_per_source_marker_blocks_even_when_the_global_mode_is_settle(client, tm
     assert client.portal.call(jobs_count) == 1
 
 
+def test_completion_marker_copies_qb_origin_to_job(client, tmp_path):
+    import json
+    import os
+
+    inbox = tmp_path / "Inbox"
+    inbox.mkdir()
+    item = inbox / "movie.mkv"
+    item.write_bytes(b"bytes")
+    worker = _watch_worker(
+        client, tmp_path, source_path=inbox, completion_mode="marker", watch_completion="marker"
+    )
+    client.portal.call(worker._watch_tick)
+    stat = item.stat()
+    (inbox / "movie.mkv.tgcopy-done").write_text(
+        json.dumps(
+            {
+                "kind": "qb-handoff",
+                "name": item.name,
+                "at": 1797000200.0,
+                "torrent_hash": "a" * 40,
+                "torrent_name": "Example.Release",
+                "torrent_size": stat.st_size,
+                "added_on": 1797000000,
+                "completed_at": 1797000100,
+                "size": stat.st_size,
+                "mtime_ns": os.stat(item).st_mtime_ns,
+            }
+        )
+    )
+    client.portal.call(worker._watch_tick)
+    client.portal.call(worker._watch_tick)
+
+    async def origin():
+        async with client.app.state.db.read() as session:
+            row = (await session.execute(select(LibraryJob))).scalars().first()
+            assert row is not None
+            dto = routes_library._job_out(row)
+            return row.options_json.get("origin"), dto.get("origin")
+
+    raw, dto = client.portal.call(origin)
+    assert raw["torrent_hash"] == "a" * 40
+    assert raw["torrent_hash_short"] == "a" * 12
+    assert dto["kind"] == "qb-handoff"
+    assert dto["torrent_hash_short"] == "a" * 12
+    assert "torrent_hash" not in dto
+    assert dto["torrent_name"] == "Example.Release"
+    assert dto["handoff_at"] == 1797000200.0
+
+
 def test_completion_marker_rejects_a_stale_claim(client, tmp_path):
     import json
 
