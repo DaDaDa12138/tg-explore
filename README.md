@@ -35,6 +35,10 @@ tg-copy 自动上传
 
 ## 更新日志
 
+### 2026-12-13
+
+- **死种回收区分系统冷却与用户暂停**：qB 5 的 `pausedDL` 始终按用户暂停保护；`stoppedDL` 只有来自 guard `paused_hashes`/`blocked_hashes`，或 `cold.json` 中带同代次 `source`、`stop_confirmed`、`added_on`/`size` 的系统冷却记录，才进入正常证据门。旧 cold 记录没有来源时继续保护，不批量回填；系统冷却到期后也只作为 guard 的候选，reaper 不启动、不删除未成熟项。`park_rotation`/`cold_park` 只在 stop 成功后落 cold，失败或 dry-run 不产生所有权。
+
 ### 2026-12-11
 
 - **v0.1.13 平板宽度修复**：媒体库选择器在 768px 不再按选项文本撑宽页面；

@@ -265,7 +265,9 @@ SKIP_STATES = {
     "moving",
     "queuedForChecking",
 }
-PAUSED_STATES = {"stoppedDL", "pausedDL"}
+USER_PAUSED_STATES = {"pausedDL"}
+SYSTEM_STOPPED_STATES = {"stoppedDL"}
+PAUSED_STATES = USER_PAUSED_STATES | SYSTEM_STOPPED_STATES
 # States in which the torrent is not trying: queued for a slot, waiting for
 # metadata, paused, or not started yet.  Time spent here must not count as a
 # stall, otherwise a magnet that waited four hours in the queue is deleted on
@@ -873,8 +875,36 @@ def torrent_tags(torrent: dict[str, Any]) -> set[str]:
     }
 
 
+def cold_owned(torrent: dict[str, Any], cold: dict[str, Any] | None) -> bool:
+    """Return True only for a same-generation torrent stopped by the reaper.
+
+    A cold entry without explicit provenance is an old/ambiguous record and
+    stays protected.  New parks carry the qB generation fields; a hash that was
+    re-added with a different ``added_on`` or size must not inherit the old
+    ownership.
+    """
+    if not isinstance(cold, dict):
+        return False
+    entry = cold.get(str(torrent.get("hash") or ""))
+    if not isinstance(entry, dict) or entry.get("state") != "cold":
+        return False
+    if entry.get("source") not in {"reaper-park", "reaper-cold", "reaper-legacy"}:
+        return False
+    if not entry.get("stop_confirmed"):
+        return False
+    for key in ("added_on", "size"):
+        expected = _as_int(entry.get(key), 0)
+        actual = _as_int(torrent.get(key), 0)
+        if expected > 0 and actual > 0 and expected != actual:
+            return False
+    return True
+
+
 def protected_reason(
-    torrent: dict[str, Any], guard: dict[str, Any], at: float
+    torrent: dict[str, Any],
+    guard: dict[str, Any],
+    at: float,
+    cold: dict[str, Any] | None = None,
 ) -> str | None:
     """Return why a torrent must not be auto-deleted, or None."""
     torrent_hash = str(torrent.get("hash") or "")
@@ -884,10 +914,16 @@ def protected_reason(
         return "complete"
     if torrent_tags(torrent) & PROTECTED_TAGS:
         return "protected-tag"
-    if state in PAUSED_STATES:
-        if torrent_hash not in guard["paused"] and torrent_hash not in guard["blocked"]:
-            # qB cannot tell a user pause from a guard pause.  Only hashes the
-            # guard owns are eligible; anything else was stopped by a person.
+    if state in USER_PAUSED_STATES:
+        # qB 5 distinguishes a user pause from a system stop.  A pausedDL is
+        # always a person's hold, even if an old cold record still exists.
+        return "user-paused"
+    if state in SYSTEM_STOPPED_STATES:
+        if torrent_hash in guard["paused"] or torrent_hash in guard["blocked"]:
+            pass
+        elif not cold_owned(torrent, cold):
+            # No trustworthy same-generation system-stop provenance: keep the
+            # conservative user-paused classification instead of guessing.
             return "user-paused"
         if not INCLUDE_STOPPED:
             return "paused-disabled"
@@ -905,6 +941,7 @@ def eviction_reason(
     at: float,
     state: dict[str, Any] | None = None,
     pressure: bool = False,
+    cold: dict[str, Any] | None = None,
 ) -> tuple[bool, str]:
     """Return the single evidence-based reason to evict, or (False, reason).
 
@@ -913,7 +950,7 @@ def eviction_reason(
     completed media, keep tags, user pauses and downstream/conflict paths are
     rejected before this function is reached.
     """
-    protected = protected_reason(torrent, guard, at)
+    protected = protected_reason(torrent, guard, at, cold)
     if protected:
         return False, protected
     if state is not None:
@@ -1684,6 +1721,9 @@ def park_rotation(
                 0,
             ),
             "size": _as_int(torrent.get("size")),
+            "added_on": _as_int(torrent.get("added_on"), 0),
+            "source": "reaper-park",
+            "stop_confirmed": not DRY_RUN,
             "parked_at": at,
             "retry_at": at + ROTATE_RETRY_SECONDS,
             "state": "cold",
@@ -1750,6 +1790,9 @@ def cold_park(
     entry["reason"] = reason
     entry["bytes_done"] = done
     entry["size"] = size
+    entry["added_on"] = _as_int(torrent.get("added_on"), 0)
+    entry["source"] = "reaper-cold"
+    entry["stop_confirmed"] = not DRY_RUN
     entry["parked_at"] = at
     entry["state"] = "cold"
     if done > previous_done:
@@ -1796,8 +1839,8 @@ def cold_park(
             )
             return "deleted"
         return "failed"
-    cold[torrent_hash] = entry
     if DRY_RUN:
+        cold[torrent_hash] = entry
         log_event(
             {
                 "ts": iso(at),
@@ -1824,6 +1867,7 @@ def cold_park(
             }
         )
         return "failed"
+    cold[torrent_hash] = entry
     log_event(
         {
             "ts": iso(at),
@@ -2049,7 +2093,11 @@ def run() -> int:
         parked = cold.get(torrent_hash)
         if isinstance(parked, dict) and parked.get("state") == "cold":
             # Parked on purpose: stopped, files kept, waiting for its retry.
-            continue
+            # A due entry with same-generation provenance is eligible for the
+            # normal evidence gate; a legacy/ambiguous entry stays protected.
+            retry_at = _as_float(parked.get("retry_at"), at)
+            if retry_at > at or not cold_owned(torrent, cold):
+                continue
 
         record = records.get(torrent_hash)
         if not isinstance(record, dict):
@@ -2109,7 +2157,7 @@ def run() -> int:
                 continue
 
         remove, reason = eviction_reason(
-            torrent, record, guard, at, state, pressure=pressure
+            torrent, record, guard, at, state, pressure=pressure, cold=cold
         )
         if not remove:
             record.update(

@@ -1239,3 +1239,108 @@ def test_recheck_or_selected_file_change_restarts_the_progress_baseline() -> Non
     assert rec["progress_base_left"] == 12 * 1024 * 1024
     assert rec["last_progress"] == AT + 300
     assert rec["no_progress_active_seconds"] == 0.0
+
+
+# --- iteration-031 system-cold ownership --------------------------------
+
+def test_system_cold_requires_same_generation_provenance() -> None:
+    item = torrent(state="stoppedDL", added_on=1234, size=1024)
+    entry = {
+        "state": "cold",
+        "source": "reaper-park",
+        "stop_confirmed": True,
+        "added_on": 1234,
+        "size": 1024,
+    }
+    assert reaper.cold_owned(item, {item["hash"]: entry}) is True
+
+    assert reaper.cold_owned(
+        item, {item["hash"]: {**entry, "added_on": 999}}
+    ) is False
+    assert reaper.cold_owned(
+        item, {item["hash"]: {**entry, "size": 2048}}
+    ) is False
+    assert reaper.cold_owned(
+        item, {item["hash"]: {**entry, "stop_confirmed": False}}
+    ) is False
+    assert reaper.cold_owned(
+        item, {item["hash"]: {**entry, "source": None}}
+    ) is False
+
+
+def test_user_paused_is_protected_even_with_a_cold_record() -> None:
+    item = torrent(state="pausedDL", added_on=1234, size=1024)
+    entry = {
+        "state": "cold",
+        "source": "reaper-park",
+        "stop_confirmed": True,
+        "added_on": 1234,
+        "size": 1024,
+    }
+    assert reaper.protected_reason(
+        item, guard(), AT, {item["hash"]: entry}
+    ) == "user-paused"
+
+
+def test_system_stopped_cold_is_not_misclassified_as_user_paused(monkeypatch) -> None:
+    monkeypatch.setattr(reaper, "INCLUDE_STOPPED", True)
+    item = torrent(state="stoppedDL", added_on=1234, size=1024)
+    entry = {
+        "state": "cold",
+        "source": "reaper-park",
+        "stop_confirmed": True,
+        "added_on": 1234,
+        "size": 1024,
+    }
+    assert reaper.protected_reason(
+        item, guard(), AT, {item["hash"]: entry}
+    ) is None
+
+
+def test_legacy_or_unowned_stopped_torrent_stays_user_paused() -> None:
+    item = torrent(state="stoppedDL", added_on=1234, size=1024)
+    legacy = {
+        "state": "cold",
+        "source": None,
+        "stop_confirmed": None,
+        "added_on": None,
+        "size": 1024,
+    }
+    assert reaper.protected_reason(
+        item, guard(), AT, {item["hash"]: legacy}
+    ) == "user-paused"
+    assert reaper.protected_reason(item, guard(), AT, None) == "user-paused"
+
+
+def test_guard_paused_stopped_torrent_is_still_admitted_for_evaluation(monkeypatch) -> None:
+    monkeypatch.setattr(reaper, "INCLUDE_STOPPED", True)
+    item = torrent(state="stoppedDL", added_on=1234, size=1024)
+    assert reaper.protected_reason(
+        item, guard(paused={item["hash"]}), AT, None
+    ) is None
+
+
+def test_rotate_park_records_the_system_cold_generation(monkeypatch) -> None:
+    monkeypatch.setattr(reaper, "DRY_RUN", False)
+    monkeypatch.setattr(reaper, "stop_torrent", lambda _hash: None)
+    item = torrent(state="downloading", added_on=1234, size=1024, amount_left=500)
+    cold: dict[str, object] = {}
+    assert reaper.park_rotation(str(item["hash"]), item, "rotate-slow-0Bps", cold, AT) is True
+    entry = cold[item["hash"]]
+    assert entry["source"] == "reaper-park"
+    assert entry["stop_confirmed"] is True
+    assert entry["added_on"] == 1234
+    assert entry["size"] == 1024
+
+
+def test_cold_park_does_not_record_a_failed_stop(monkeypatch) -> None:
+    monkeypatch.setattr(reaper, "DRY_RUN", False)
+    monkeypatch.setattr(
+        reaper,
+        "stop_torrent",
+        lambda _hash: (_ for _ in ()).throw(OSError("qB unavailable")),
+    )
+    item = torrent(state="downloading", added_on=1234, size=1024, amount_left=500)
+    cold: dict[str, object] = {}
+    assert reaper.cold_park(str(item["hash"]), item, "slow", cold, AT) == "failed"
+    assert item["hash"] not in cold
