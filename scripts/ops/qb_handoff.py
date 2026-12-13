@@ -374,16 +374,39 @@ def quarantine_invalid(
     return True, str(dest)
 
 
-def write_completion_marker(path: Path) -> None:
+def write_completion_marker(
+    path: Path,
+    *,
+    torrent_hash: str = "",
+    torrent_name: str = "",
+    torrent_size: int = 0,
+    added_on: int = 0,
+    completed_at: int = 0,
+) -> None:
     """Claim that ``path`` is fully written and ready for tg-copy.
 
     The watcher only honours this in ``LIBRARY_WATCH_COMPLETION=marker`` mode.
     The claim is written after the atomic handoff move, never before: a crash
     during the move leaves no marker, so the bytes stay unqueued instead of
     being uploaded as a prefix.
+
+    A qB handoff also records a bounded origin identity.  It is deliberately
+    metadata-only: no download path, magnet, credentials or qB control data.
+    The watcher copies this to the job for traceability; it is not an
+    authorization to delete or re-add the torrent.
     """
     marker = path / ".tgcopy-done" if path.is_dir() else path.with_name(path.name + ".tgcopy-done")
-    payload = {"kind": "qb-handoff", "name": path.name, "at": time.time()}
+    payload: dict[str, Any] = {"kind": "qb-handoff", "name": path.name, "at": time.time()}
+    if torrent_hash:
+        payload.update(
+            {
+                "torrent_hash": str(torrent_hash),
+                "torrent_name": str(torrent_name or path.name),
+                "torrent_size": int(torrent_size or 0),
+                "added_on": int(added_on or 0),
+                "completed_at": int(completed_at or 0),
+            }
+        )
     try:
         marker.parent.mkdir(parents=True, exist_ok=True)
         tmp = marker.with_name(marker.name + ".tmp")
@@ -751,7 +774,14 @@ def run_once(*, dry_run: bool = False) -> dict[str, Any]:
             os.utime(dest, None)
         except OSError as exc:
             log(f"failed to refresh handoff mtime for {dest}: {exc}")
-        write_completion_marker(dest)
+        write_completion_marker(
+            dest,
+            torrent_hash=hash_,
+            torrent_name=str(torrent.get("name") or dest.name),
+            torrent_size=int(torrent.get("size") or 0),
+            added_on=int(torrent.get("added_on") or 0),
+            completed_at=int(torrent.get("completion_on") or 0),
+        )
         removed = remove_unselected(dest, files)
         state.pop(hash_, None)
         write_json(STATE_PATH, state)

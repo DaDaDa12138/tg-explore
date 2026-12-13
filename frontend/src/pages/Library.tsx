@@ -100,6 +100,21 @@ const MANIFEST_LABEL: Record<string, string> = {
   legacy_recorded: "历史记录",
 };
 
+function epochLabel(value?: number | null): string {
+  if (!value || value <= 0) return "—";
+  return fmtDate(new Date(value * 1000).toISOString());
+}
+
+function originLabel(job: LibraryJob): string {
+  const origin = job.origin;
+  if (!origin) return "未记录（历史任务或非 qB 来源）";
+  if (origin.kind === "ambiguous") return `来源链不唯一（${origin.count ?? 0} 个 qB 交接）`;
+  if (origin.kind !== "qb-handoff") return "未记录（历史任务或非 qB 来源）";
+  const hash = origin.torrent_hash_short ? `qB ${origin.torrent_hash_short}` : "qB 交接";
+  const name = origin.torrent_name ? ` · ${origin.torrent_name}` : "";
+  return `${hash}${name}`;
+}
+
 function jobSourceLabel(job: LibraryJob, sources: LibraryWatchSource[]): string {
   const id = job.source_id ?? job.watch_source_id;
   if (!id) return "手动上传或历史任务（无来源记录）";
@@ -1733,6 +1748,7 @@ function JobsTab({
                             <div className="min-w-0">
                               <p className="text-fg-subtle">来源</p>
                               <p className="mt-0.5 break-words text-fg">{jobSourceLabel(job, sources)}</p>
+                              <p className="mt-0.5 break-words text-[11px] text-fg-subtle">{originLabel(job)}</p>
                             </div>
                             <div className="min-w-0">
                               <p className="text-fg-subtle">Manifest</p>
@@ -1748,6 +1764,12 @@ function JobsTab({
                                 开始 {job.started_at ? fmtDate(job.started_at) : "—"} · 完成{" "}
                                 {job.finished_at ? fmtDate(job.finished_at) : "—"}
                               </p>
+                              {job.origin?.kind === "qb-handoff" ? (
+                                <p className="mt-0.5 text-[11px] text-fg-subtle">
+                                  下载完成 {epochLabel(job.origin.completed_at)} · 交接{" "}
+                                  {epochLabel(job.origin.handoff_at)}
+                                </p>
+                              ) : null}
                             </div>
                             <div className="min-w-0 sm:col-span-2">
                               <p className="text-fg-subtle">路径</p>

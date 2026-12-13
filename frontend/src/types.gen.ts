@@ -3116,6 +3116,25 @@ export interface components {
              */
             verify_mode: string;
         };
+        /** LibraryJobOrigin */
+        LibraryJobOrigin: {
+            /** Kind */
+            kind: string;
+            /** Torrent Hash Short */
+            torrent_hash_short?: string | null;
+            /** Torrent Name */
+            torrent_name?: string | null;
+            /** Torrent Size */
+            torrent_size?: number | null;
+            /** Added On */
+            added_on?: number | null;
+            /** Completed At */
+            completed_at?: number | null;
+            /** Handoff At */
+            handoff_at?: number | null;
+            /** Count */
+            count?: number | null;
+        };
         /** LibraryJobOut */
         LibraryJobOut: {
             /** Id */
@@ -3162,6 +3181,7 @@ export interface components {
             source_id?: number | null;
             /** Watch Source Id */
             watch_source_id?: number | null;
+            origin?: components["schemas"]["LibraryJobOrigin"] | null;
             /** Created At */
             created_at: string | null;
         };
