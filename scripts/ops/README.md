@@ -135,7 +135,7 @@ python3 scripts/ops/rss_media_repair.py --db /opt/tg-copy/data/tgcopy.db \
 
 ### 保护优先
 
-删除前依次拒绝：已完成/做种、`keep`/`protected`/`tgcopy-keep`/`no-reap` 标签、非 guard 拥有的用户暂停、下载根目录之外、与其他种子共享的路径、接近完成、以及本轮已确认但被重新确认失败的条目。qB 的 `stoppedDL` 无法区分“用户暂停”和“guard 暂停”，所以只有出现在 guard `paused_hashes`/`blocked_hashes` 里的 hash 才可能进入淘汰；其余一律视为用户暂停。
+删除前依次拒绝：已完成/做种、`keep`/`protected`/`tgcopy-keep`/`no-reap` 标签、用户暂停、下载根目录之外、与其他种子共享的路径、接近完成、以及本轮已确认但被重新确认失败的条目。qB 5 的 `pausedDL` 是用户暂停，始终保护；`stoppedDL` 可能是 guard 停止、reaper 冷却停车，也可能是用户主动 stop，因此只有 guard `paused_hashes`/`blocked_hashes` 拥有的 hash，或 `cold.json` 中带**同代次**来源证据（`source=reaper-park|reaper-cold`、`stop_confirmed=true`、`added_on`/`size` 与当前种子一致）的 hash 才可能进入评估。没有来源的旧 cold、hash 重加后 `added_on`/size 变化、以及任何 `pausedDL` 一律保持用户/未知保护。
 
 ### 规则（健康 / 压力）
 
@@ -158,7 +158,7 @@ python3 scripts/ops/rss_media_repair.py --db /opt/tg-copy/data/tgcopy.db \
 
 ### 槽位轮换
 
-单下载槽下，一个 10 KiB/s 的活跃任务会占住队列数天。`rotate_stalled()` 用窗口内实际字节增量（不是瞬时 `dlspeed`）计算均速：连续 30 分钟 <64 KiB/s、且存在等待者时，调用 qB stop 精确 hash 并把条目放入 `cold.json`，保留全部 partial 文件，2 小时后重试。等待者包括 qB 的 `queuedDL`、普通停着的候选，以及 **retry_at 已到期的 cold 条目**（它们已回到 guard 候选池）；未到期 cold 不算，避免无替代时热循环。轮换**从不删除**；用户暂停、保护标签和 blocked 任务不参与。近完成任务只要还在移动就保留槽位；若已连续 30 分钟完全无进展，也会被停车冷却（不删除），避免最后 1 MiB 永久占住单槽；它的 24 h 近完成删除保护仍独立生效。`cold.json` 的未到期条目被 guard 排除，避免 guard 下一周期又把刚轮换的任务启动；到期后只作为 guard 的候选，reaper 不再直接 start。
+单下载槽下，一个 10 KiB/s 的活跃任务会占住队列数天。`rotate_stalled()` 用窗口内实际字节增量（不是瞬时 `dlspeed`）计算均速：连续 30 分钟 <64 KiB/s、且存在等待者时，调用 qB stop 精确 hash 并把条目放入 `cold.json`，保留全部 partial 文件，2 小时后重试。等待者包括 qB 的 `queuedDL`、普通停着的候选，以及 **retry_at 已到期的 cold 条目**（它们已回到 guard 候选池）；未到期 cold 不算，避免无替代时热循环。轮换**从不删除**；用户暂停、保护标签和 blocked 任务不参与。近完成任务只要还在移动就保留槽位；若已连续 30 分钟完全无进展，也会被停车冷却（不删除），避免最后 1 MiB 永久占住单槽；它的 24 h 近完成删除保护仍独立生效。`cold.json` 的未到期条目被 guard 排除，避免 guard 下一周期又把刚轮换的任务启动；到期后只作为 guard 的候选，reaper 不再直接 start。只有带同代次系统来源的到期 cold 条目会进入正常证据门（仍不启动、不删除未成熟项）；旧条目缺少 `source`/`added_on` 时继续按用户暂停保护，不批量回填。`park_rotation()`/`cold_park()` 只有在 stop 成功后才写入 cold，`stop_confirmed=false` 的 dry-run/失败条目不具备所有权。
 
 准入 planner 的顺序是：近完成 → 48 h 内且 metadata/swarm 有证据的新种 → 等待 ≥24 h 的旧任务 → 其余；每第 4 次准入保留一个旧等待者，避免持续新种把旧队列饿死。未知 metadata/种源只获得有界探测，不假定新=健康。
 
