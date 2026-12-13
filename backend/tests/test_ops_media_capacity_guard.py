@@ -907,3 +907,89 @@ def test_prune_queue_since_drops_removed_hashes() -> None:
     assert guard.prune_queue_since(
         {"kept": 10.0, "handed-off": 20.0}, {"kept", "new"}
     ) == {"kept": 10.0}
+
+
+def test_admission_matches_rejects_a_new_generation() -> None:
+    current = {"hash": "a", "size": 100, "added_on": 20}
+    assert guard.admission_matches(current, {"size": 100, "added_on": 20})
+    assert not guard.admission_matches(current, {"size": 100, "added_on": 10})
+    assert not guard.admission_matches(current, {"size": 99, "added_on": 20})
+    assert not guard.admission_matches(current, {})
+
+
+def test_resume_hashes_does_not_record_an_unconfirmed_start(
+    monkeypatch: Any,
+) -> None:
+    monkeypatch.setattr(guard.time, "sleep", lambda _: None)
+    client = FakeQB(
+        [{"hash": "a", "state": "stoppedDL"}],
+        start_state="stoppedDL",
+        start_effective=True,
+    )
+    state: dict[str, Any] = {"paused_hashes": ["a"]}
+
+    confirmed = guard.resume_hashes(client, state, ["a"])
+
+    assert confirmed == []
+    assert "a" not in state.get("admitted_hashes", {})
+    assert state["paused_hashes"] == ["a"]
+    assert state["admission_pending"]["a"]["attempts"] == 1
+
+
+def test_resume_hashes_confirms_queued_state(monkeypatch: Any) -> None:
+    monkeypatch.setattr(guard.time, "sleep", lambda _: None)
+    client = FakeQB([{"hash": "a", "state": "stoppedDL"}], start_state="queuedDL")
+    state: dict[str, Any] = {"paused_hashes": ["a"]}
+
+    confirmed = guard.resume_hashes(client, state, ["a"])
+
+    assert confirmed == ["a"]
+    assert state["paused_hashes"] == []
+    assert state["admitted_hashes"]["a"]["added_on"] == 0
+    assert "a" not in state["admission_pending"]
+
+
+def test_resume_hashes_confirms_after_a_bounded_delay(monkeypatch: Any) -> None:
+    monkeypatch.setattr(guard.time, "sleep", lambda _: None)
+
+    class Delayed:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def start(self, hashes: list[str]) -> bool:
+            return True
+
+        def torrents(self) -> list[dict[str, object]]:
+            self.calls += 1
+            state = "stoppedDL" if self.calls < 3 else "downloading"
+            return [{"hash": "a", "state": state, "amount_left": 42}]
+
+    client = Delayed()
+    state: dict[str, Any] = {"paused_hashes": ["a"]}
+    confirmed = guard.resume_hashes(client, state, ["a"])
+
+    assert confirmed == ["a"]
+    assert state["admitted_hashes"]["a"]["left"] == 42
+
+
+def test_plan_admission_skips_a_pending_retry() -> None:
+    torrents = [{"hash": "a", "state": "stoppedDL", "amount_left": 100}]
+    plan = guard.plan_admission(
+        torrents,
+        guard.RESERVE_BYTES + 1000,
+        pending_retry={"a"},
+    )
+    assert plan.start == []
+
+
+def test_status_is_read_only(tmp_path: Path, monkeypatch: Any, capsys: Any) -> None:
+    state = tmp_path / "state.json"
+    status = tmp_path / "status.json"
+    monkeypatch.setattr(guard, "STATE_PATH", state)
+    monkeypatch.setattr(guard, "STATUS_PATH", status)
+    monkeypatch.setattr(guard.sys, "argv", ["guard", "--status"])
+
+    assert guard.main() == 0
+    assert not state.exists()
+    assert not status.exists()
+    assert '"state"' in capsys.readouterr().out

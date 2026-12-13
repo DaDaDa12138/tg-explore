@@ -105,6 +105,16 @@ POLL_SECONDS = max(2, env_int("CAPACITY_POLL_SECONDS", 15))
 DU_SECONDS = max(POLL_SECONDS, env_int("CAPACITY_DU_SECONDS", 30))
 ALERT_INTERVAL = max(60, env_int("CAPACITY_ALERT_INTERVAL", 1800))
 SETTLE_SECONDS = max(3, env_int("CAPACITY_SETTLE_SECONDS", 10))
+# qB accepts /torrents/start before the torrent actually leaves stoppedDL.
+# Confirm over a short bounded window; an HTTP 200 or one second is not proof.
+CONFIRM_POLLS = max(1, env_int("CAPACITY_CONFIRM_POLLS", 5))
+CONFIRM_INTERVAL_SECONDS = max(
+    0.1, float(os.environ.get("CAPACITY_CONFIRM_INTERVAL_SECONDS", "1"))
+)
+ADMISSION_MAX_ATTEMPTS = max(1, env_int("CAPACITY_ADMISSION_MAX_ATTEMPTS", 3))
+ADMISSION_RETRY_SECONDS = max(
+    30, env_int("CAPACITY_ADMISSION_RETRY_SECONDS", 300)
+)
 
 ACTIVE_STATES = {
     "downloading",
@@ -503,6 +513,7 @@ def plan_admission(
     owned: frozenset[str] | set[str] | None = None,
     queue_since: dict[str, float] | None = None,
     admit_seq: int = 0,
+    pending_retry: frozenset[str] | set[str] = frozenset(),
 ) -> Admission:
     """Choose which torrents may run, by fit instead of by total debt.
 
@@ -554,6 +565,8 @@ def plan_admission(
         if hash_ in cold and hash_ not in cold_due:
             return False
         if amount_left(torrent) <= 0:
+            return False
+        if hash_ in pending_retry:
             return False
         if owned is None:
             return True
@@ -750,60 +763,139 @@ def blocked_hashes(
     return blocked
 
 
+def admission_record(torrent: dict[str, Any]) -> dict[str, Any]:
+    """Identity-bearing evidence for one confirmed admission.
+
+    The hash alone is not a generation: qB can remove and re-add the same
+    magnet with the same hash.  Pin the size and added timestamp observed at
+    confirmation so a later run cannot inherit an old authorization.
+    """
+    return {
+        "at": int(time.time()),
+        "left": amount_left(torrent),
+        "size": torrent_size(torrent),
+        "added_on": int(float(torrent.get("added_on") or 0)),
+    }
+
+
+def admission_matches(torrent: dict[str, Any], record: Any) -> bool:
+    """True when a stored admission still describes this torrent generation."""
+    if not isinstance(record, dict) or not record:
+        return False
+    current_size = torrent_size(torrent)
+    stored_size = int(record.get("size") or 0)
+    if current_size > 0 and stored_size > 0 and current_size != stored_size:
+        return False
+    current_added = int(float(torrent.get("added_on") or 0))
+    stored_added = int(record.get("added_on") or 0)
+    if current_added > 0 and stored_added > 0 and current_added != stored_added:
+        return False
+    return True
+
+
 def resume_hashes(
     client: QBClient,
     state: dict[str, Any],
     hashes: list[str],
-) -> None:
-    """Start exactly the hashes the planner chose and keep the rest parked.
+) -> list[str]:
+    """Start exactly the hashes the planner chose and confirm them.
 
-    Starting every tracked hash let qB's own queue pick the next torrent, which
-    is how a 19 GiB file kept taking the only slot on a disk with 4 GiB of room.
+    qB accepts ``/torrents/start`` before the torrent leaves stoppedDL.  A
+    single one-second snapshot therefore cannot prove a failed start, and an
+    HTTP 200 cannot prove a successful one.  Poll a bounded window, record only
+    confirmed non-paused states, and keep a retryable pending entry otherwise.
     """
     blocked = set(blocked_hashes(state))
-    hashes = [h for h in (str(h) for h in hashes) if h and h not in blocked]
+    requested = [
+        h for h in (str(h) for h in hashes) if h and h not in blocked
+    ]
     tracked = {str(h) for h in state.get("paused_hashes", [])}
     tracked.difference_update(blocked)
     admitted = state.setdefault("admitted_hashes", {})
     if not isinstance(admitted, dict):
         admitted = {}
         state["admitted_hashes"] = admitted
-    if not hashes:
+    pending = state.setdefault("admission_pending", {})
+    if not isinstance(pending, dict):
+        pending = {}
+        state["admission_pending"] = pending
+    if not requested:
         state["paused_hashes"] = sorted(tracked)
-        return
-    if not client.start(hashes):
-        log(f"resume failed: qB start rejected {len(hashes)} torrent(s)")
-        return
-    time.sleep(1)
-    current = {
-        str(t.get("hash", "")): t
-        for t in client.torrents()
-    }
-    remaining: list[str] = []
-    for hash_ in hashes:
-        torrent = current.get(hash_)
-        if torrent is None:
-            log(f"resume dropped missing qB torrent {hash_[:8]}")
-            tracked.discard(hash_)
-            continue
-        current_state = str(torrent.get("state", ""))
-        if current_state in PAUSED_STATES:
-            remaining.append(hash_)
-            tracked.add(hash_)
+        return []
+
+    def remember_pending(hash_: str, state_name: str) -> None:
+        previous = pending.get(hash_) if isinstance(pending.get(hash_), dict) else {}
+        attempts = int(previous.get("attempts", 0) or 0) + 1
+        now = time.time()
+        if attempts >= ADMISSION_MAX_ATTEMPTS:
+            retry_at = now + ADMISSION_RETRY_SECONDS
             log(
-                f"resume did not take for {hash_[:8]} "
-                f"(state={current_state}); will retry"
+                f"admission pending limit reached for {hash_[:8]} "
+                f"(state={state_name}); retry in {ADMISSION_RETRY_SECONDS}s"
             )
         else:
+            retry_at = now + CONFIRM_INTERVAL_SECONDS
+        pending[hash_] = {
+            "at": now,
+            "attempts": attempts,
+            "last_state": state_name,
+            "retry_at": retry_at,
+        }
+        tracked.add(hash_)
+
+    if not client.start(requested):
+        log(f"resume failed: qB start rejected {len(requested)} torrent(s)")
+        for hash_ in requested:
+            remember_pending(hash_, "start-rejected")
+            admitted.pop(hash_, None)
+        state["paused_hashes"] = sorted(tracked)
+        return []
+
+    confirmed: list[str] = []
+    remaining = set(requested)
+    current: dict[str, dict[str, Any]] = {}
+    for poll in range(CONFIRM_POLLS):
+        current = {
+            str(t.get("hash", "")): t
+            for t in client.torrents()
+        }
+        for hash_ in list(remaining):
+            torrent = current.get(hash_)
+            if torrent is None:
+                log(f"resume dropped missing qB torrent {hash_[:8]}")
+                tracked.discard(hash_)
+                pending.pop(hash_, None)
+                admitted.pop(hash_, None)
+                remaining.discard(hash_)
+                continue
+            current_state = str(torrent.get("state", ""))
+            if current_state in PAUSED_STATES:
+                continue
             tracked.discard(hash_)
-            admitted[hash_] = {
-                "at": int(time.time()),
-                "left": amount_left(torrent),
-            }
+            pending.pop(hash_, None)
+            admitted[hash_] = admission_record(torrent)
+            confirmed.append(hash_)
+            remaining.discard(hash_)
+        if not remaining:
+            break
+        if poll + 1 < CONFIRM_POLLS:
+            time.sleep(CONFIRM_INTERVAL_SECONDS)
+
+    for hash_ in remaining:
+        torrent = current.get(hash_)
+        remember_pending(
+            hash_,
+            str((torrent or {}).get("state", "unknown")),
+        )
+        # A stopped snapshot is not a confirmed authorization.  Drop an older
+        # record so it cannot bypass a later fresh admission decision.
+        admitted.pop(hash_, None)
     state["paused_hashes"] = sorted(tracked)
-    resumed = len(hashes) - len(remaining)
-    if resumed:
-        log(f"resumed {resumed} qB torrent(s); {len(remaining)} still stopped")
+    if confirmed:
+        log(f"resumed {len(confirmed)} qB torrent(s); {len(remaining)} still stopped")
+    elif remaining:
+        log(f"resume pending for {len(remaining)} qB torrent(s)")
+    return confirmed
 
 
 def resume_qb(client: QBClient, state: dict[str, Any]) -> None:
@@ -1051,17 +1143,36 @@ def run_once(*, dry_run: bool = False) -> dict[str, Any]:
             if not isinstance(admitted, dict):
                 admitted = {}
                 state["admitted_hashes"] = admitted
-            for hash_, torrent in (
-                (str(t.get("hash", "")), t) for t in torrents
-            ):
+            pending = state.setdefault("admission_pending", {})
+            if not isinstance(pending, dict):
+                pending = {}
+                state["admission_pending"] = pending
+            by_hash = {str(t.get("hash", "")): t for t in torrents}
+            cold = cold_hashes()
+            for hash_, torrent in by_hash.items():
                 if hash_ and (
                     amount_left(torrent) <= 0
                     or float(torrent.get("progress") or 0.0) >= 0.999999
                 ):
                     admitted.pop(hash_, None)
+                    pending.pop(hash_, None)
             for hash_ in list(admitted):
-                if str(hash_) not in present:
+                torrent = by_hash.get(str(hash_))
+                if torrent is None:
                     admitted.pop(hash_, None)
+                    continue
+                if not admission_matches(torrent, admitted[hash_]):
+                    log(f"admission identity changed for {str(hash_)[:8]}; releasing")
+                    admitted.pop(hash_, None)
+            for hash_ in list(pending):
+                torrent = by_hash.get(str(hash_))
+                if torrent is None or (
+                    amount_left(torrent) <= 0
+                    or float(torrent.get("progress") or 0.0) >= 0.999999
+                ):
+                    pending.pop(hash_, None)
+                elif str(hash_) in cold and not is_active(torrent):
+                    pending.pop(hash_, None)
             # Admission control: admit only torrents whose remaining bytes fit
             # in the room that exists.  A fixed free-space test or a debt test
             # over every paused torrent both deadlock once the partials on disk
@@ -1087,8 +1198,18 @@ def run_once(*, dry_run: bool = False) -> dict[str, Any]:
                 str(t.get("hash", "")) for t in torrents if is_active(t)
             }
             admit_seq = int(state.get("admission_round", 0) or 0)
-            cold = cold_hashes()
             cold_due = cold_due_hashes()
+            # A cold park is an intentional release of the slot.  Its old
+            # admission record must not turn into a permanent resume bypass;
+            # when it is due again it is admitted as a fresh generation.
+            for hash_ in list(admitted):
+                torrent = by_hash.get(str(hash_))
+                if (
+                    torrent is not None
+                    and str(hash_) in cold
+                    and not is_active(torrent)
+                ):
+                    admitted.pop(hash_, None)
             resume = {
                 str(hash_)
                 for hash_ in admitted
@@ -1097,6 +1218,15 @@ def run_once(*, dry_run: bool = False) -> dict[str, Any]:
                     str(t.get("hash", "")) == str(hash_) and is_active(t)
                     for t in torrents
                 )
+                and admission_matches(
+                    by_hash[str(hash_)], admitted[str(hash_)]
+                )
+            }
+            pending_retry = {
+                str(hash_)
+                for hash_, item in pending.items()
+                if isinstance(item, dict)
+                and float(item.get("retry_at", 0) or 0) > now
             }
             plan = plan_admission(
                 torrents,
@@ -1109,6 +1239,7 @@ def run_once(*, dry_run: bool = False) -> dict[str, Any]:
                 owned=set(state.get("paused_hashes", [])),
                 queue_since=queue_since,
                 admit_seq=admit_seq,
+                pending_retry=pending_retry,
             )
             room = free - RESERVE_BYTES
             status["qb"]["need"] = plan.need
@@ -1139,15 +1270,19 @@ def run_once(*, dry_run: bool = False) -> dict[str, Any]:
                         f"parked {len(plan.stop)} qB torrent(s) that cannot "
                         f"finish inside {room} bytes"
                     )
-                resume_hashes(
+                confirmed = resume_hashes(
                     client,
                     state,
                     [h for h in plan.start if h not in running],
                 )
-                if any(h not in running for h in plan.start):
-                    state["admission_round"] = admit_seq + 1
-                for hash_ in plan.start:
-                    queue_since.pop(hash_, None)
+                if confirmed:
+                    state["admission_round"] = admit_seq + len(confirmed)
+                    for hash_ in confirmed:
+                        queue_since.pop(hash_, None)
+                status["qb"]["start_confirmed"] = len(confirmed)
+                status["qb"]["start_pending"] = len(
+                    state.get("admission_pending") or {}
+                )
             state["queue_since"] = queue_since
             enforce_limits(client, torrents, state, free)
             status["qb"]["torrents"] = len(torrents)
@@ -1167,6 +1302,25 @@ def run_once(*, dry_run: bool = False) -> dict[str, Any]:
 
 
 def main() -> int:
+    known = {"--once", "--dry-run", "--status"}
+    unknown = [arg for arg in sys.argv[1:] if arg not in known]
+    if unknown:
+        print(f"unknown argument(s): {' '.join(unknown)}", file=sys.stderr)
+        return 2
+    if "--status" in sys.argv:
+        # Read-only diagnostic.  It must never rewrite state or status: two
+        # writers (daemon + old manual status process) were what produced the
+        # pre-026 status schema in AUD-124.
+        payload = {
+            "state": read_json(STATE_PATH, {}),
+            "status": read_json(STATUS_PATH, {}),
+            "state_mtime": STATE_PATH.stat().st_mtime
+            if STATE_PATH.exists() else None,
+            "status_mtime": STATUS_PATH.stat().st_mtime
+            if STATUS_PATH.exists() else None,
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
     once = "--once" in sys.argv
     dry_run = "--dry-run" in sys.argv
     if dry_run:
