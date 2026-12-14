@@ -993,6 +993,34 @@ def test_exclusive_path_rejects_a_shared_tree() -> None:
     assert reaper.exclusive_path(item, {"a" * 40: item, "b" * 40: other}) is True
 
 
+def test_exclusive_path_ignores_metadata_only_roots() -> None:
+    item = torrent(content_path="/downloads/show/item", save_path="/downloads")
+    meta = torrent(
+        hash="b" * 40,
+        state="metaDL",
+        progress=0,
+        size=0,
+        downloaded=0,
+        content_path="/downloads",
+        save_path="/downloads",
+    )
+    assert reaper.exclusive_path(item, {"a" * 40: item, "b" * 40: meta}) is True
+
+
+def test_exclusive_path_still_rejects_a_real_overlapping_payload() -> None:
+    item = torrent(content_path="/downloads/show/item", save_path="/downloads")
+    other = torrent(
+        hash="b" * 40,
+        state="stoppedDL",
+        progress=0.2,
+        size=1024,
+        downloaded=200,
+        content_path="/downloads/show",
+        save_path="/downloads",
+    )
+    assert reaper.exclusive_path(item, {"a" * 40: item, "b" * 40: other}) is False
+
+
 def test_archive_is_private_and_bounded(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(reaper, "EVICTION_ARCHIVE", tmp_path / "evictions.jsonl")
     monkeypatch.setattr(reaper, "DRY_RUN", False)
