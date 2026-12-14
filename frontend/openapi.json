@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "TG Copy",
-    "version": "0.1.16"
+    "version": "0.1.17"
   },
   "paths": {
     "/healthz": {
@@ -4663,6 +4663,54 @@
                 }
               ],
               "title": "Anchor Id"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "queued",
+                    "scanning",
+                    "running",
+                    "paused",
+                    "cancelled",
+                    "done",
+                    "failed"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status"
+            }
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "upload",
+                    "reindex",
+                    "verify",
+                    "cleanup",
+                    "import"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Kind"
             }
           }
         ],

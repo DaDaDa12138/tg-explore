@@ -37,16 +37,24 @@ const ACCOUNT = {
 type MockState = { authenticated: boolean; jobsRequests: URLSearchParams[] };
 const state: MockState = { authenticated: true, jobsRequests: [] };
 
-function job(id: number, origin: Record<string, unknown> | null = null) {
+const MOCK_STATUSES = ["done", "failed", "cancelled"] as const;
+const MOCK_KINDS = ["upload", "verify", "cleanup", "import"] as const;
+
+function job(
+  id: number,
+  origin: Record<string, unknown> | null = null,
+  status: string = "done",
+  kind: string = "upload",
+) {
   return {
     id,
     library_id: 1,
-    kind: "upload",
+    kind,
     root: "/fixture/library",
     paths: [`/fixture/library/Shows/TASK-${id}/video.mkv`],
-    status: "done",
+    status,
     total: 24,
-    done: 24,
+    done: status === "done" ? 24 : 0,
     skipped: 0,
     failed: 0,
     bytes_total: 1048576,
@@ -77,10 +85,22 @@ function job(id: number, origin: Record<string, unknown> | null = null) {
   };
 }
 
-function listJobs(offset: number, anchor: number) {
-  const start = anchor > 0 ? anchor - offset : TOTAL_JOBS - offset;
-  const count = Math.max(0, Math.min(50, start));
-  return Array.from({ length: count }, (_, index) => job(start - index));
+function matchingJobs(status: string, kind: string) {
+  return Array.from({ length: TOTAL_JOBS }, (_, index) => TOTAL_JOBS - index)
+    .map((id) => ({
+      id,
+      status: id === 4242 ? "done" : MOCK_STATUSES[id % MOCK_STATUSES.length],
+      kind: id === 4242 ? "upload" : MOCK_KINDS[id % MOCK_KINDS.length],
+    }))
+    .filter((row) => (!status || row.status === status) && (!kind || row.kind === kind));
+}
+
+function listJobs(offset: number, anchor: number, status: string, kind: string) {
+  const all = matchingJobs(status, kind);
+  const start = anchor > 0 ? Math.max(0, all.findIndex((row) => row.id <= anchor)) : 0;
+  return all.slice(start + offset, start + offset + 50).map((row) =>
+    job(row.id, null, row.status, row.kind),
+  );
 }
 
 async function json(route: Route, body: unknown, status = 200) {
@@ -131,9 +151,12 @@ async function installApi(page: Page) {
       state.jobsRequests.push(url.searchParams);
       const offset = Number(url.searchParams.get("offset") ?? "0");
       const anchor = Number(url.searchParams.get("anchor_id") ?? "0");
+      const status = url.searchParams.get("status") ?? "";
+      const kind = url.searchParams.get("kind") ?? "";
+      const items = listJobs(offset, anchor, status, kind);
       return json(route, {
-        items: listJobs(offset, anchor),
-        total: TOTAL_JOBS,
+        items,
+        total: matchingJobs(status, kind).length,
         limit: 50,
         offset,
       });
@@ -193,6 +216,32 @@ test("job pagination keeps a frozen anchor and reports the total", async ({ page
   expect(pageTwo?.get("offset")).toBe("50");
   expect(pageTwo?.get("anchor_id")).toBe("137");
   await expect(page.getByText("87", { exact: false }).first()).toBeVisible();
+});
+
+test("job status and kind filters are URL state and clear back to the full list", async ({ page }, testInfo) => {
+  await page.goto("/library?status=done&kind=upload");
+  await expect(page.getByRole("heading", { name: "媒体库" })).toBeVisible();
+  await page.getByRole("tab", { name: /任务/ }).click();
+  await expect(page.getByText(/筛选后 11 个/)).toBeVisible();
+  await expect(page.getByText(/筛选后共 11 个任务.*第 1\/1 页/)).toBeVisible();
+  expect(state.jobsRequests.at(-1)?.get("status")).toBe("done");
+  expect(state.jobsRequests.at(-1)?.get("kind")).toBe("upload");
+
+  await page.getByLabel("状态筛选").selectOption("failed");
+  await expect(page.getByText(/筛选后 12 个/)).toBeVisible();
+  expect(state.jobsRequests.at(-1)?.get("status")).toBe("failed");
+  expect(state.jobsRequests.at(-1)?.get("kind")).toBe("upload");
+
+  await page.getByRole("button", { name: "清除筛选" }).click();
+  await expect(page.getByText(/共 137 个任务.*第 1\/3 页/)).toBeVisible();
+  await page.screenshot({ path: testInfo.outputPath("filters-1440.png"), fullPage: true });
+});
+
+test("deep link remains visible when filters exclude it", async ({ page }) => {
+  await page.goto("/library?job=4242&status=failed&kind=upload");
+  await expect(page.getByText("已定位任务 #4242")).toBeVisible();
+  await expect(page.getByText("它不在当前筛选结果中")).toBeVisible();
+  await expect(page.getByText(/筛选后共 12 个任务/)).toBeVisible();
 });
 
 test("deep link opens a task outside page one and shows bounded qB origin", async ({ page }, testInfo) => {

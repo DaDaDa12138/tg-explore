@@ -105,19 +105,23 @@ def main() -> None:
             )
             session.add(source)
             await session.flush()
+            statuses = ("done", "failed", "cancelled")
+            kinds = ("upload", "verify", "cleanup", "import")
             for job_id in range(1, 138):
                 file_count = 24 if job_id == 42 else 1
+                status = "done" if job_id == 42 else statuses[job_id % len(statuses)]
+                kind = "upload" if job_id == 42 else kinds[job_id % len(kinds)]
                 job = LibraryJob(
                     id=job_id,
                     library_id=library.id,
-                    kind="upload",
+                    kind=kind,
                     root=str(fixture_root),
                     paths_json=[],
                     options_json={"ephemeral": True, "source": "fixture", "source_id": 3},
-                    status=LIB_JOB_DONE,
+                    status=status,
                     total=file_count,
-                    done=file_count,
-                    manifest_state="sent",
+                    done=file_count if status == "done" else 0,
+                    manifest_state="sent" if status == "done" else "none",
                     manifest_message_id=900000 + job_id,
                     finished_at=stamp,
                     created_at=stamp,

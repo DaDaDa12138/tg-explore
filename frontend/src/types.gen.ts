@@ -7772,6 +7772,8 @@ export interface operations {
                 limit?: number;
                 offset?: number;
                 anchor_id?: number | null;
+                status?: ("queued" | "scanning" | "running" | "paused" | "cancelled" | "done" | "failed") | null;
+                kind?: ("upload" | "reindex" | "verify" | "cleanup" | "import") | null;
             };
             header?: never;
             path?: never;
