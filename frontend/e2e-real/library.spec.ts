@@ -20,6 +20,7 @@ test("real backend: login, jobs pagination, deep link receipt and 404", async ({
   await expect(page.getByText(/#87/).first()).toBeVisible();
 
   await page.goto("/library?status=failed&kind=verify");
+  await page.getByRole("tab", { name: /任务/ }).click();
   await expect(page.getByText(/筛选后 12 个/)).toBeVisible();
   await expect(page.getByText(/筛选后共 12 个任务/)).toBeVisible();
   await page.getByLabel("状态筛选").selectOption("done");
