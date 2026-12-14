@@ -8,6 +8,7 @@ production database, Telegram sessions, or host media.
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -34,6 +35,13 @@ def main() -> None:
     watch_root.mkdir()
 
     import asyncio
+
+    # app.main creates a module-level app at import time; keep that import free of
+    # the project .env and production credentials even on a bare CI runner.
+    os.environ.setdefault("TELEGRAM_API_ID", "1000001")
+    os.environ.setdefault("TELEGRAM_API_HASH", "0123456789abcdef0123456789abcdef")
+    os.environ.setdefault("SECRET_KEY", "e2e-only-secret-not-for-production")
+    os.environ.setdefault("DATA_DIR", str(data_dir))
 
     import uvicorn
     from app.config import Settings
