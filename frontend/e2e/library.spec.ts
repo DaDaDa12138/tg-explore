@@ -221,6 +221,7 @@ test("job pagination keeps a frozen anchor and reports the total", async ({ page
 test("job status and kind filters are URL state and clear back to the full list", async ({ page }, testInfo) => {
   await page.goto("/library?status=done&kind=upload");
   await expect(page.getByRole("heading", { name: "媒体库" })).toBeVisible();
+  await page.getByRole("tab", { name: /任务/ }).click();
   await expect(page.getByText(/筛选后 11 个/)).toBeVisible();
   await expect(page.getByText(/筛选后共 11 个任务.*第 1\/1 页/)).toBeVisible();
   expect(state.jobsRequests.at(-1)?.get("status")).toBe("done");
