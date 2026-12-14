@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "TG Copy",
-    "version": "0.1.14"
+    "version": "0.1.15"
   },
   "paths": {
     "/healthz": {
@@ -4617,6 +4617,7 @@
           "library"
         ],
         "summary": "List Jobs",
+        "description": "Return one bounded page and the total for the same library.\n\n``id`` is the stable tie-breaker and the only sort key, so a page cannot\nrepeat or skip rows while new jobs are created. The total is intentionally\nscoped to ``library_id`` and comes from the same transaction snapshot as the\npage; it is not a global count.",
         "operationId": "list_jobs_api_library_jobs_get",
         "parameters": [
           {
@@ -4636,6 +4637,16 @@
               "type": "integer",
               "default": 50,
               "title": "Limit"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "title": "Offset"
             }
           }
         ],
@@ -8625,11 +8636,26 @@
             },
             "type": "array",
             "title": "Items"
+          },
+          "total": {
+            "type": "integer",
+            "title": "Total"
+          },
+          "limit": {
+            "type": "integer",
+            "title": "Limit"
+          },
+          "offset": {
+            "type": "integer",
+            "title": "Offset"
           }
         },
         "type": "object",
         "required": [
-          "items"
+          "items",
+          "total",
+          "limit",
+          "offset"
         ],
         "title": "LibraryJobsOut"
       },

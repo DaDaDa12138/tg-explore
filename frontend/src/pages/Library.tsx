@@ -1,5 +1,6 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link } from "react-router";
 import {
   ChevronDown,
   ChevronRight,
@@ -37,8 +38,10 @@ import { Tabs } from "../components/ui/tabs";
 import { toast } from "../components/ui/toast";
 import { useDestinations } from "../data/queries";
 import { cn } from "../lib/cn";
+import { clampJobOffset, parseJobId } from "../lib/library-jobs";
 import { fmtAgo, fmtBytes, fmtDate, fmtNumber } from "../lib/format";
 import { useAccount } from "../providers/account-provider";
+import { useUrlState } from "../lib/use-url-state";
 import type {
   Destination,
   LibraryBrowse,
@@ -306,6 +309,11 @@ export default function LibraryPage() {
   const client = useQueryClient();
   const [tab, setTab] = useState<TabKey>("upload");
   const [libraryId, setLibraryId] = useState<number | null>(null);
+  const [jobOffset, setJobOffset] = useState(0);
+  const [jobParam, setJobParam] = useUrlState("job");
+  const deepJobId = parseJobId(jobParam);
+  const invalidJobLink = Boolean(jobParam) && !deepJobId;
+  const appliedJobRef = useRef("");
   const [createOpen, setCreateOpen] = useState(false);
   const [token, setToken] = useState<{ token: string; url: string; username: string } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -329,13 +337,36 @@ export default function LibraryPage() {
     [rows, libraryId, selectedId],
   );
   const activeLibraryId = library?.id ?? null;
+  const deepJob = useQuery({
+    queryKey: ["library-job", deepJobId],
+    queryFn: ({ signal }) => api<LibraryJob>(`/api/library/jobs/${deepJobId}`, { signal }),
+    enabled: deepJobId > 0,
+    retry: false,
+  });
 
   useEffect(() => {
     setLibraryId(null);
     setToken(null);
     setDeleteOpen(false);
     setCreateOpen(false);
+    setJobOffset(0);
   }, [selectedId]);
+
+  useEffect(() => {
+    setJobOffset(0);
+  }, [activeLibraryId]);
+
+  useEffect(() => {
+    const job = deepJob.data;
+    if (!job) return;
+    const key = `${selectedId ?? 0}:${job.id}`;
+    if (appliedJobRef.current === key) return;
+    if (rows.some((row) => row.id === job.library_id && row.account_id === selectedId)) {
+      appliedJobRef.current = key;
+      setLibraryId(job.library_id);
+      setTab("jobs");
+    }
+  }, [deepJob.data, rows, selectedId]);
 
   useEffect(() => {
     if (rows.length === 0) {
@@ -346,17 +377,30 @@ export default function LibraryPage() {
   }, [rows, libraryId]);
 
   const jobs = useQuery({
-    queryKey: ["library-jobs", activeLibraryId],
+    queryKey: ["library-jobs", activeLibraryId, jobOffset],
     queryFn: ({ signal }) =>
-      api<{ items: LibraryJob[] }>("/api/library/jobs", {
-        query: { library_id: activeLibraryId ?? 0, limit: 50 },
+      api<{ items: LibraryJob[]; total?: number; limit?: number; offset?: number }>("/api/library/jobs", {
+        query: { library_id: activeLibraryId ?? 0, limit: 50, offset: jobOffset },
         signal,
       }),
     enabled: Boolean(activeLibraryId),
     refetchInterval: 3000,
   });
-  const latestJob = jobs.data?.items[0] ?? null;
-  const jobActive = latestJob ? ACTIVE_JOB.has(latestJob.status) : false;
+  const jobTotal = jobs.data?.total ?? jobs.data?.items.length ?? 0;
+  const jobPageSize = jobs.data?.limit ?? 50;
+  const jobActive = jobs.data?.items.some((job) => ACTIVE_JOB.has(job.status)) ?? false;
+
+  useEffect(() => {
+    if (!jobs.data) return;
+    const next = clampJobOffset(jobOffset, jobTotal, jobPageSize);
+    if (next !== jobOffset) setJobOffset(next);
+  }, [jobOffset, jobPageSize, jobTotal, jobs.data]);
+
+  const deepJobWrongLibrary = Boolean(
+    deepJob.data && !libraries.isLoading && !rows.some(
+      (row) => row.id === deepJob.data?.library_id && row.account_id === selectedId,
+    ),
+  );
 
   const stats = useQuery({
     queryKey: ["library-stats", activeLibraryId],
@@ -426,7 +470,7 @@ export default function LibraryPage() {
     { value: "upload", label: "上传", icon: Upload },
     { value: "content", label: "内容", icon: Database, count: stats.data?.files?.done ?? library?.files },
     { value: "access", label: "接入", icon: Link2 },
-    { value: "jobs", label: "任务", icon: ListChecks, count: jobs.data?.items.length },
+    { value: "jobs", label: "任务", icon: ListChecks, count: jobTotal },
   ];
 
   return (
@@ -439,7 +483,10 @@ export default function LibraryPage() {
             <LibraryPicker
               libraries={rows}
               value={libraryId}
-              onChange={setLibraryId}
+              onChange={(next) => {
+                setJobParam("");
+                setLibraryId(next);
+              }}
               onCreate={() => setCreateOpen(true)}
             />
             <Button
@@ -528,6 +575,22 @@ export default function LibraryPage() {
               sources={watchRows}
               loading={jobs.isLoading}
               onChanged={refreshLibrary}
+              focusId={deepJobId}
+              focusJob={deepJobWrongLibrary ? null : deepJob.data ?? null}
+              focusLoading={deepJob.isLoading}
+              focusError={
+                invalidJobLink
+                  ? "任务链接无效"
+                  : deepJobWrongLibrary
+                    ? "任务不属于当前账号或媒体库"
+                    : deepJob.error
+                      ? errorMessage(deepJob.error)
+                      : null
+              }
+              total={jobTotal}
+              pageSize={jobPageSize}
+              offset={jobOffset}
+              onPage={setJobOffset}
             />
           )}
         </>
@@ -1627,14 +1690,44 @@ function JobsTab({
   sources,
   loading,
   onChanged,
+  focusId,
+  focusJob,
+  focusLoading,
+  focusError,
+  total,
+  pageSize,
+  offset,
+  onPage,
 }: {
   jobs: LibraryJob[];
   sources: LibraryWatchSource[];
   loading: boolean;
   onChanged: () => Promise<void>;
+  focusId: number;
+  focusJob: LibraryJob | null;
+  focusLoading: boolean;
+  focusError: string | null;
+  total: number;
+  pageSize: number;
+  offset: number;
+  onPage: (offset: number) => void;
 }) {
   const [busy, setBusy] = useState<number | null>(null);
   const [expanded, setExpanded] = useState<number | null>(null);
+  const focusJobId = focusJob?.id ?? 0;
+
+  useEffect(() => {
+    if (focusJobId) setExpanded(focusJobId);
+    else if (focusId) setExpanded(focusId);
+  }, [focusId, focusJobId]);
+
+  const displayJobs = useMemo(() => {
+    if (!focusJob || jobs.some((job) => job.id === focusJob.id)) return jobs;
+    return [focusJob, ...jobs];
+  }, [focusJob, jobs]);
+  const focusOutsidePage = Boolean(focusJob && !jobs.some((job) => job.id === focusJob.id));
+  const pageCount = Math.max(1, Math.ceil(total / Math.max(1, pageSize)));
+  const page = Math.min(pageCount, Math.floor(offset / Math.max(1, pageSize)) + 1);
 
   async function act(job: LibraryJob, action: "pause" | "resume" | "cancel") {
     setBusy(job.id);
@@ -1651,8 +1744,24 @@ function JobsTab({
 
   return (
     <Card>
-      <CardHeader title="任务历史" description="上传、重建索引、校验和清理都在同一个队列里串行执行。" icon={ListChecks} />
+      <CardHeader title="任务历史" description="上传、重建索引、校验和清理都在同一个队列里串行执行；列表按任务 ID 稳定分页。" icon={ListChecks} />
       <CardBody className="p-0">
+        {focusLoading || focusError || focusOutsidePage ? (
+          <div className="border-b border-line px-4 py-2.5 text-xs">
+            {focusLoading ? (
+              <span className="text-fg-muted">正在读取任务 #{focusId}…</span>
+            ) : focusError ? (
+              <span className="text-danger">
+                {focusId ? `任务 #${focusId}：` : ""}
+                {focusError}
+              </span>
+            ) : (
+              <span className="text-fg-muted">
+                已定位任务 #{focusJob?.id}；它不在当前第 {page} 页，已临时显示在列表顶部。
+              </span>
+            )}
+          </div>
+        ) : null}
         {loading ? (
           <div className="p-4">
             <SkeletonList rows={4} />
@@ -1669,10 +1778,10 @@ function JobsTab({
               </tr>
             </thead>
             <tbody>
-              {jobs.length === 0 ? (
+              {displayJobs.length === 0 ? (
                 <TableEmpty colSpan={5}>还没有任务。</TableEmpty>
               ) : (
-                jobs.map((job) => (
+                displayJobs.map((job) => (
                   <Fragment key={job.id}>
                     <Tr>
                       <Td>
@@ -1690,7 +1799,17 @@ function JobsTab({
                             />
                           </Button>
                           <div className="min-w-0">
-                            <p className="text-sm text-fg">{JOB_LABEL[job.kind] ?? job.kind} #{job.id}</p>
+                            <p className="flex items-center gap-1 text-sm text-fg">
+                              <span>{JOB_LABEL[job.kind] ?? job.kind} #{job.id}</span>
+                              <Link
+                                to={`/library?job=${job.id}`}
+                                title="任务链接"
+                                aria-label={`任务 #${job.id} 的链接`}
+                                className="rounded p-0.5 text-fg-subtle hover:bg-surface-2 hover:text-fg"
+                              >
+                                <Link2 className="h-3.5 w-3.5" />
+                              </Link>
+                            </p>
                             <p className="truncate text-[11px] text-fg-subtle">
                               {job.paths.length ? job.paths.join("、") : "整个根目录"}
                             </p>
@@ -1799,6 +1918,30 @@ function JobsTab({
             </tbody>
           </Table>
         )}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line px-3 py-2 text-xs text-fg-muted">
+          <span>
+            共 {fmtNumber(total)} 个任务 · 第 {page}/{pageCount} 页
+            {offset > 0 ? ` · 从第 ${offset + 1} 条开始` : ""}
+          </span>
+          <div className="flex items-center gap-1.5">
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={offset <= 0}
+              onClick={() => onPage(Math.max(0, offset - pageSize))}
+            >
+              上一页
+            </Button>
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={offset + pageSize >= total}
+              onClick={() => onPage(offset + pageSize)}
+            >
+              下一页
+            </Button>
+          </div>
+        </div>
       </CardBody>
     </Card>
   );
