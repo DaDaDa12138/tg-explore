@@ -41,7 +41,7 @@ import { cn } from "../lib/cn";
 import { clampJobOffset, parseJobId } from "../lib/library-jobs";
 import { fmtAgo, fmtBytes, fmtDate, fmtNumber } from "../lib/format";
 import { useAccount } from "../providers/account-provider";
-import { useUrlState } from "../lib/use-url-state";
+import { useClearUrlState, useUrlState } from "../lib/use-url-state";
 import type {
   Destination,
   LibraryBrowse,
@@ -94,13 +94,32 @@ const JOB_LABEL: Record<string, string> = {
   import: "导入频道",
 };
 
+const JOB_STATUS_FILTERS = [
+  ["", "全部状态"],
+  ["queued", "排队"],
+  ["scanning", "扫描"],
+  ["running", "运行"],
+  ["paused", "暂停"],
+  ["cancelled", "已取消"],
+  ["done", "已完成"],
+  ["failed", "失败"],
+] as const;
+const JOB_KIND_FILTERS = [
+  ["", "全部类型"],
+  ["upload", "上传"],
+  ["reindex", "重建索引"],
+  ["verify", "校验"],
+  ["cleanup", "清理"],
+  ["import", "导入频道"],
+] as const;
+
 const CLEANUP_LABEL: Record<string, string> = {
   complete: "源已删除",
   waiting_verification: "等待校验或 manifest",
   waiting_cleanup: "等待清理",
   unknown: "来源未记录",
   no_source: "无源文件",
-  retained: "按策略保留",
+  retained: "当前策略保留（历史未证）",
   partial: "部分已清理",
   failed: "清理失败",
   empty: "无文件",
@@ -140,7 +159,7 @@ function cleanupLabel(job: LibraryJob): string {
   if (cleanup.waiting_cleanup) parts.push(`待清理 ${cleanup.waiting_cleanup}`);
   if (cleanup.unknown) parts.push(`来源未知 ${cleanup.unknown}`);
   if (cleanup.no_source) parts.push(`无来源 ${cleanup.no_source}`);
-  if (cleanup.retained) parts.push(`策略保留 ${cleanup.retained}`);
+  if (cleanup.retained) parts.push(`当前策略保留 ${cleanup.retained}`);
   parts.push(CLEANUP_LABEL[cleanup.state] ?? cleanup.state);
   return parts.join(" · ");
 }
@@ -339,6 +358,9 @@ export default function LibraryPage() {
   const [jobOffset, setJobOffset] = useState(0);
   const [jobAnchor, setJobAnchor] = useState(0);
   const [jobParam, setJobParam] = useUrlState("job");
+  const [jobStatus, setJobStatus] = useUrlState("status");
+  const [jobKind, setJobKind] = useUrlState("kind");
+  const clearJobFilters = useClearUrlState(["status", "kind"]);
   const deepJobId = parseJobId(jobParam);
   const invalidJobLink = Boolean(jobParam) && !deepJobId;
   const appliedJobRef = useRef("");
@@ -384,7 +406,7 @@ export default function LibraryPage() {
   useEffect(() => {
     setJobOffset(0);
     setJobAnchor(0);
-  }, [activeLibraryId]);
+  }, [activeLibraryId, jobStatus, jobKind]);
 
   useEffect(() => {
     if (jobParam) {
@@ -413,7 +435,7 @@ export default function LibraryPage() {
   }, [rows, libraryId]);
 
   const jobs = useQuery({
-    queryKey: ["library-jobs", activeLibraryId, jobOffset, jobAnchor],
+    queryKey: ["library-jobs", activeLibraryId, jobOffset, jobAnchor, jobStatus, jobKind],
     queryFn: ({ signal }) =>
       api<{ items: LibraryJob[]; total?: number; limit?: number; offset?: number }>("/api/library/jobs", {
         query: {
@@ -421,6 +443,8 @@ export default function LibraryPage() {
           limit: 50,
           offset: jobOffset,
           anchor_id: jobAnchor || undefined,
+          status: jobStatus || undefined,
+          kind: jobKind || undefined,
         },
         signal,
       }),
@@ -641,6 +665,13 @@ export default function LibraryPage() {
               pageSize={jobPageSize}
               offset={jobOffset}
               onPage={goJobPage}
+              statusFilter={jobStatus}
+              kindFilter={jobKind}
+              onStatusChange={setJobStatus}
+              onKindChange={setJobKind}
+              onClearFilters={clearJobFilters}
+              error={jobs.isError ? errorMessage(jobs.error) : null}
+              onRetry={() => void jobs.refetch()}
             />
           )}
         </>
@@ -1748,6 +1779,13 @@ function JobsTab({
   pageSize,
   offset,
   onPage,
+  statusFilter,
+  kindFilter,
+  onStatusChange,
+  onKindChange,
+  onClearFilters,
+  error,
+  onRetry,
 }: {
   jobs: LibraryJob[];
   sources: LibraryWatchSource[];
@@ -1761,6 +1799,13 @@ function JobsTab({
   pageSize: number;
   offset: number;
   onPage: (offset: number) => void;
+  statusFilter: string;
+  kindFilter: string;
+  onStatusChange: (value: string) => void;
+  onKindChange: (value: string) => void;
+  onClearFilters: () => void;
+  error: string | null;
+  onRetry: () => void;
 }) {
   const [busy, setBusy] = useState<number | null>(null);
   const [expanded, setExpanded] = useState<number | null>(null);
@@ -1776,6 +1821,7 @@ function JobsTab({
     return [focusJob, ...jobs];
   }, [focusJob, jobs]);
   const focusOutsidePage = Boolean(focusJob && !jobs.some((job) => job.id === focusJob.id));
+  const filterActive = Boolean(statusFilter || kindFilter);
   const pageCount = Math.max(1, Math.ceil(total / Math.max(1, pageSize)));
   const page = Math.min(pageCount, Math.floor(offset / Math.max(1, pageSize)) + 1);
 
@@ -1796,6 +1842,45 @@ function JobsTab({
     <Card>
       <CardHeader title="任务历史" description="上传、重建索引、校验和清理都在同一个队列里串行执行；列表按任务 ID 稳定分页。" icon={ListChecks} />
       <CardBody className="p-0">
+        <div className="flex flex-wrap items-center gap-2 border-b border-line px-3 py-2 text-xs text-fg-muted">
+          <label className="flex items-center gap-1.5">
+            <span className="text-fg-subtle">状态</span>
+            <Select
+              aria-label="状态筛选"
+              className="h-8 w-[7.5rem]"
+              value={statusFilter}
+              onChange={(event) => onStatusChange(event.target.value)}
+            >
+              {JOB_STATUS_FILTERS.map(([value, label]) => (
+                <option key={value || "all"} value={value}>{label}</option>
+              ))}
+            </Select>
+          </label>
+          <label className="flex items-center gap-1.5">
+            <span className="text-fg-subtle">类型</span>
+            <Select
+              aria-label="类型筛选"
+              className="h-8 w-[8.5rem]"
+              value={kindFilter}
+              onChange={(event) => onKindChange(event.target.value)}
+            >
+              {JOB_KIND_FILTERS.map(([value, label]) => (
+                <option key={value || "all"} value={value}>{label}</option>
+              ))}
+            </Select>
+          </label>
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={onClearFilters}
+            disabled={!filterActive}
+          >
+            清除筛选
+          </Button>
+          <span className="ml-auto whitespace-nowrap">
+            {filterActive ? `筛选后 ${fmtNumber(total)} 个` : `共 ${fmtNumber(total)} 个`}
+          </span>
+        </div>
         {focusLoading || focusError || focusOutsidePage ? (
           <div className="border-b border-line px-4 py-2.5 text-xs">
             {focusLoading ? (
@@ -1807,9 +1892,18 @@ function JobsTab({
               </span>
             ) : (
               <span className="text-fg-muted">
-                已定位任务 #{focusJob?.id}；它不在当前第 {page} 页，已临时显示在列表顶部。
+                已定位任务 #{focusJob?.id}；
+                {filterActive
+                  ? "它不在当前筛选结果中，已临时显示在列表顶部，不计入当前筛选总数。"
+                  : `它不在当前第 ${page} 页，已临时显示在列表顶部。`}
               </span>
             )}
+          </div>
+        ) : null}
+        {error ? (
+          <div className="flex flex-wrap items-center gap-2 border-b border-danger/30 bg-danger/5 px-3 py-2 text-xs text-danger">
+            <span>任务列表加载失败：{error}</span>
+            <Button size="sm" variant="secondary" onClick={onRetry}>重试</Button>
           </div>
         ) : null}
         {loading ? (
@@ -1829,7 +1923,9 @@ function JobsTab({
             </thead>
             <tbody>
               {displayJobs.length === 0 ? (
-                <TableEmpty colSpan={5}>还没有任务。</TableEmpty>
+                <TableEmpty colSpan={5}>
+                  {filterActive ? "没有符合当前筛选的任务。" : "还没有任务。"}
+                </TableEmpty>
               ) : (
                 displayJobs.map((job) => (
                   <Fragment key={job.id}>
@@ -1954,6 +2050,9 @@ function JobsTab({
                               </p>
                               <p className="mt-0.5 text-[11px] text-fg-subtle">
                                 计数来自服务端文件记录；不等于已确认的物理空间回收字节。
+                                {job.cleanup?.retained
+                                  ? " “当前策略保留”只反映当前 watch 策略，历史保留原因未记录。"
+                                  : ""}
                               </p>
                             </div>
                           </div>
@@ -1973,7 +2072,7 @@ function JobsTab({
         )}
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line px-3 py-2 text-xs text-fg-muted">
           <span>
-            共 {fmtNumber(total)} 个任务 · 第 {page}/{pageCount} 页
+            {filterActive ? "筛选后共" : "共"} {fmtNumber(total)} 个任务 · 第 {page}/{pageCount} 页
             {offset > 0 ? ` · 从第 ${offset + 1} 条开始` : ""}
           </span>
           <div className="flex items-center gap-1.5">

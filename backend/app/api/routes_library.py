@@ -13,7 +13,7 @@ import secrets
 from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 from sqlalchemy import and_, case, delete, func, or_, select
 from sqlalchemy.exc import IntegrityError
@@ -55,6 +55,8 @@ router = APIRouter(prefix="/api/library", tags=["library"])
 
 VERIFY_MODES = {"size", "sample", "full"}
 JOB_KINDS = {"upload", "reindex", "verify", "cleanup", "import"}
+JobStatusFilter = Literal["queued", "scanning", "running", "paused", "cancelled", "done", "failed"]
+JobKindFilter = Literal["upload", "reindex", "verify", "cleanup", "import"]
 ACTIVE_JOB_STATUSES = {LIB_JOB_QUEUED, LIB_JOB_SCANNING, LIB_JOB_RUNNING, LIB_JOB_PAUSED}
 
 
@@ -290,50 +292,42 @@ def _job_origin(row: LibraryJob) -> dict | None:
 
 
 def _cleanup_query(job_ids: list[int]):
+    """Count exactly one cleanup category per file.
+
+    A deleted or failed row can have no watch source/path left, so subtracting
+    those flags from ``tracked`` double-counted it in the old receipt.  The
+    CASE order below makes the categories mutually exclusive; ``untracked`` is
+    split into unknown/no_source later using the job's ephemeral policy.
+    """
+    failed = and_(
+        LibraryFile.source_deleted_at.is_(None),
+        func.trim(func.coalesce(LibraryFile.cleanup_error, "")) != "",
+    )
+    retained = and_(
+        LibraryFile.source_deleted_at.is_(None),
+        ~failed,
+        LibraryWatchSource.delete_after_upload.is_(False),
+    )
+    tracked = or_(
+        LibraryFile.watch_source_id.is_not(None),
+        func.trim(func.coalesce(LibraryFile.source_path, "")) != "",
+    )
+    category = case(
+        (LibraryFile.source_deleted_at.is_not(None), "deleted"),
+        (failed, "failed"),
+        (retained, "retained"),
+        (tracked, "waiting"),
+        else_="untracked",
+    )
     return (
         select(
             LibraryFile.job_id,
             func.count().label("total"),
-            func.sum(
-                case((LibraryFile.source_deleted_at.is_not(None), 1), else_=0)
-            ).label("deleted"),
-            func.sum(
-                case(
-                    (
-                        and_(
-                            LibraryFile.source_deleted_at.is_(None),
-                            LibraryFile.cleanup_error != "",
-                        ),
-                        1,
-                    ),
-                    else_=0,
-                )
-            ).label("failed"),
-            func.sum(
-                case(
-                    (
-                        and_(
-                            LibraryFile.source_deleted_at.is_(None),
-                            LibraryFile.cleanup_error == "",
-                            LibraryWatchSource.delete_after_upload.is_(False),
-                        ),
-                        1,
-                    ),
-                    else_=0,
-                )
-            ).label("retained"),
-            func.sum(
-                case(
-                    (
-                        or_(
-                            LibraryFile.watch_source_id.is_not(None),
-                            LibraryFile.source_path != "",
-                        ),
-                        1,
-                    ),
-                    else_=0,
-                )
-            ).label("tracked"),
+            func.sum(case((category == "deleted", 1), else_=0)).label("deleted"),
+            func.sum(case((category == "failed", 1), else_=0)).label("failed"),
+            func.sum(case((category == "retained", 1), else_=0)).label("retained"),
+            func.sum(case((category == "waiting", 1), else_=0)).label("waiting"),
+            func.sum(case((category == "untracked", 1), else_=0)).label("untracked"),
         )
         .select_from(LibraryFile)
         .outerjoin(
@@ -351,9 +345,8 @@ def _cleanup_receipt(row: LibraryJob, counts: dict | None) -> dict:
     deleted = int(counts.get("deleted") or 0)
     failed = int(counts.get("failed") or 0)
     retained = int(counts.get("retained") or 0)
-    tracked = int(counts.get("tracked") or 0)
-    untracked = max(0, total - tracked)
-    waiting = max(0, tracked - deleted - failed - retained)
+    waiting = int(counts.get("waiting") or 0)
+    untracked = int(counts.get("untracked") or 0)
     options = getattr(row, "options_json", None)
     ephemeral = isinstance(options, dict) and bool(options.get("ephemeral"))
     unknown = untracked if ephemeral else 0
@@ -1157,6 +1150,8 @@ async def list_jobs(
     limit: int = 50,
     offset: int = 0,
     anchor_id: int | None = None,
+    status_filter: JobStatusFilter | None = Query(None, alias="status"),
+    kind_filter: JobKindFilter | None = Query(None, alias="kind"),
     db: Database = Depends(get_db),
     _user=Depends(current_user),
 ):
@@ -1175,6 +1170,10 @@ async def list_jobs(
         # Freeze the set at the newest id seen on the first page. New jobs
         # inserted while the operator is paging must not shift later pages.
         where = where & (LibraryJob.id <= anchor_id)
+    if status_filter is not None:
+        where = where & (LibraryJob.status == status_filter)
+    if kind_filter is not None:
+        where = where & (LibraryJob.kind == kind_filter)
     async with db.read() as session:
         total = int(
             (await session.scalar(select(func.count()).select_from(LibraryJob).where(where)))

@@ -17,7 +17,16 @@ test("real backend: login, jobs pagination, deep link receipt and 404", async ({
 
   await page.getByRole("button", { name: "下一页" }).click();
   await expect(page.getByText(/共 137 个任务.*第 2\/3 页/)).toBeVisible();
-  await expect(page.getByText("上传 #87")).toBeVisible();
+  await expect(page.getByText(/#87/).first()).toBeVisible();
+
+  await page.goto("/library?status=failed&kind=verify");
+  await expect(page.getByText(/筛选后 12 个/)).toBeVisible();
+  await expect(page.getByText(/筛选后共 12 个任务/)).toBeVisible();
+  await page.getByLabel("状态筛选").selectOption("done");
+  await expect(page.getByText(/筛选后 11 个/)).toBeVisible();
+  await page.getByRole("button", { name: "清除筛选" }).click();
+  await expect(page.getByText(/共 137 个任务/)).toBeVisible();
+  await page.screenshot({ path: testInfo.outputPath("real-filters.png"), fullPage: true });
 
   await page.goto("/library?job=42");
   await expect(page.getByText("已定位任务 #42")).toBeVisible();
@@ -33,6 +42,28 @@ test("real backend: login, jobs pagination, deep link receipt and 404", async ({
     (text) => !text.includes("WebSocket connection") && !text.includes("404 (Not Found)"),
   );
   expect(unexpected).toEqual([]);
+});
+
+test("real backend: mobile filters and expanded cleanup receipt are operable", async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 390, height: 900 });
+  await page.goto("/library");
+  await page.getByRole("textbox", { name: "密码" }).fill("e2e-password");
+  await page.getByRole("button", { name: /^登录$/ }).click();
+  await expect(page.locator("#main").getByRole("heading", { name: "媒体库" })).toBeVisible({ timeout: 15_000 });
+  await page.goto("/library?status=failed&kind=verify");
+  await page.getByRole("button", { name: /任务/ }).first().click();
+  await expect(page.getByText(/筛选后 12 个/)).toBeVisible();
+
+  await page.locator('button[title="展开详情"]').first().click();
+  await expect(page.getByText(/清理记录/)).toBeVisible();
+  await expect(page.getByText(/计数来自服务端文件记录/)).toBeVisible();
+  await page.screenshot({ path: testInfo.outputPath("real-mobile-filter-receipt.png"), fullPage: true });
+
+  await page.getByRole("button", { name: "清除筛选" }).click();
+  await expect(page.getByText(/共 137 个任务/)).toBeVisible();
+  await page.getByRole("button", { name: "下一页" }).click();
+  await expect(page.getByText(/第 2\/3 页/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "上一页" })).toBeVisible();
 });
 
 test("real backend: jobs tab has no horizontal overflow at mobile widths", async ({ page }) => {

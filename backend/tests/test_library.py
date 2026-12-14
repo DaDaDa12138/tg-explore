@@ -882,6 +882,129 @@ def test_library_jobs_pagination_is_bounded_and_library_scoped(client, admin):
     assert empty.json() == {"items": [], "total": 0, "limit": 50, "offset": 0}
 
 
+def test_library_jobs_status_and_kind_filters(client, admin):
+    library_id = _seed(client)
+    statuses = ("done", "failed", "running", "queued", "paused", "cancelled")
+    kinds = ("upload", "reindex", "verify", "cleanup", "import")
+
+    async def seed_jobs():
+        async with client.app.state.db.write() as session:
+            stamp = jobs.now()
+            session.add_all(
+                [
+                    LibraryJob(
+                        library_id=library_id,
+                        kind=kinds[index % len(kinds)],
+                        root="/fixture",
+                        status=statuses[index % len(statuses)],
+                        total=1,
+                        done=1,
+                        created_at=stamp,
+                        updated_at=stamp,
+                    )
+                    for index in range(137)
+                ]
+            )
+            await session.flush()
+
+    client.portal.call(seed_jobs)
+
+    all_jobs = client.get(f"/api/library/jobs?library_id={library_id}&limit=1")
+    assert all_jobs.status_code == 200, all_jobs.text
+    assert all_jobs.json()["total"] == 137
+    assert set(all_jobs.json()) == {"items", "total", "limit", "offset"}
+
+    done_upload = client.get(
+        f"/api/library/jobs?library_id={library_id}&status=done&kind=upload&limit=200"
+    )
+    assert done_upload.status_code == 200, done_upload.text
+    body = done_upload.json()
+    assert body["total"] == 5
+    assert len(body["items"]) == 5
+    assert all(row["status"] == "done" and row["kind"] == "upload" for row in body["items"])
+
+    failed = client.get(f"/api/library/jobs?library_id={library_id}&status=failed&limit=200")
+    assert failed.status_code == 200, failed.text
+    assert failed.json()["total"] == 23
+    assert all(row["status"] == "failed" for row in failed.json()["items"])
+
+    verify = client.get(f"/api/library/jobs?library_id={library_id}&kind=verify&limit=200")
+    assert verify.status_code == 200, verify.text
+    assert verify.json()["total"] == 27
+    assert all(row["kind"] == "verify" for row in verify.json()["items"])
+
+    empty = client.get(
+        f"/api/library/jobs?library_id={library_id}&status=cancelled&kind=import&limit=200"
+    )
+    assert empty.status_code == 200, empty.text
+    assert empty.json()["total"] == 4
+    assert len(empty.json()["items"]) == 4
+
+    page = client.get(
+        f"/api/library/jobs?library_id={library_id}&status=done&kind=upload&limit=2&offset=2"
+    )
+    assert page.status_code == 200, page.text
+    assert page.json()["total"] == 5
+    assert len(page.json()["items"]) == 2
+
+    invalid_status = client.get(
+        f"/api/library/jobs?library_id={library_id}&status=not-a-status"
+    )
+    assert invalid_status.status_code == 422, invalid_status.text
+    invalid_kind = client.get(f"/api/library/jobs?library_id={library_id}&kind=not-a-kind")
+    assert invalid_kind.status_code == 422, invalid_kind.text
+
+    anchor = page.json()["items"][0]["id"]
+    first = client.get(
+        f"/api/library/jobs?library_id={library_id}&status=done&kind=upload&limit=2"
+    )
+    assert first.status_code == 200, first.text
+    anchor = first.json()["items"][0]["id"]
+
+    async def add_jobs():
+        async with client.app.state.db.write() as session:
+            stamp = jobs.now()
+            session.add_all(
+                [
+                    LibraryJob(
+                        library_id=library_id,
+                        kind="upload",
+                        root="/fixture",
+                        status="done",
+                        total=1,
+                        done=1,
+                        created_at=stamp,
+                        updated_at=stamp,
+                    ),
+                    LibraryJob(
+                        library_id=library_id,
+                        kind="verify",
+                        root="/fixture",
+                        status="failed",
+                        total=1,
+                        done=0,
+                        created_at=stamp,
+                        updated_at=stamp,
+                    ),
+                ]
+            )
+            await session.flush()
+
+    client.portal.call(add_jobs)
+    frozen = client.get(
+        f"/api/library/jobs?library_id={library_id}&status=done&kind=upload"
+        f"&limit=2&offset=2&anchor_id={anchor}"
+    )
+    assert frozen.status_code == 200, frozen.text
+    assert frozen.json()["total"] == 5
+    assert len(frozen.json()["items"]) == 2
+    assert all(row["id"] <= anchor for row in frozen.json()["items"])
+
+    after = client.get(f"/api/library/jobs?library_id={library_id}&limit=1")
+    assert after.status_code == 200, after.text
+    assert after.json()["total"] == 139
+
+
 def test_library_jobs_anchor_freezes_later_pages(client, admin):
     library_id = _seed(client)
 
@@ -1085,6 +1208,149 @@ def test_library_job_cleanup_receipt_is_read_only_and_bounded(client, admin, tmp
     assert stats.status_code == 200, stats.text
     assert stats.json()["last_job"]["id"] == mixed_id
     assert stats.json()["last_job"]["cleanup"] == receipt
+
+
+def test_library_job_cleanup_receipt_has_mutually_exclusive_categories(client, admin, tmp_path):
+    library_id = _seed(client)
+
+    async def seed_cross():
+        db = client.app.state.db
+        async with db.write() as session:
+            stamp = jobs.now()
+            delete_source = LibraryWatchSource(
+                library_id=library_id,
+                path=str(tmp_path / "delete"),
+                label="delete",
+                delete_after_upload=True,
+            )
+            keep_source = LibraryWatchSource(
+                library_id=library_id,
+                path=str(tmp_path / "keep"),
+                label="keep",
+                delete_after_upload=False,
+            )
+            session.add_all([delete_source, keep_source])
+            await session.flush()
+            cross = LibraryJob(
+                library_id=library_id,
+                kind="upload",
+                root=str(tmp_path),
+                status="running",
+                total=7,
+                done=2,
+                options_json={"ephemeral": True},
+                created_at=stamp,
+                updated_at=stamp,
+            )
+            settled = LibraryJob(
+                library_id=library_id,
+                kind="upload",
+                root=str(tmp_path),
+                status=LIB_JOB_DONE,
+                total=1,
+                done=1,
+                manifest_state="sent",
+                options_json={"ephemeral": True},
+                created_at=stamp,
+                updated_at=stamp,
+            )
+            session.add_all([cross, settled])
+            await session.flush()
+
+            def row(rel: str, **extra):
+                return LibraryFile(
+                    library_id=library_id,
+                    job_id=cross.id,
+                    rel_path=f"Movies/{rel}",
+                    name=rel,
+                    size=10,
+                    status=LIB_FILE_DONE,
+                    **extra,
+                )
+
+            session.add_all(
+                [
+                    # Deleted wins even when the watch/path fields are already gone.
+                    row("untracked-deleted.mkv", source_deleted_at=stamp),
+                    # Failed wins over untracked; no watch/path is required for the error.
+                    row("untracked-failed.mkv", cleanup_error="permission denied"),
+                    # Tracked and waiting: neither deleted nor failed.
+                    row(
+                        "tracked-waiting.mkv",
+                        watch_source_id=delete_source.id,
+                        source_path=str(tmp_path / "delete" / "tracked-waiting.mkv"),
+                    ),
+                    # Current policy is the only evidence for retained.
+                    row(
+                        "current-retained.mkv",
+                        watch_source_id=keep_source.id,
+                        source_path=str(tmp_path / "keep" / "current-retained.mkv"),
+                    ),
+                    # Deleted/failed remain single-category even with a watch source.
+                    row(
+                        "tracked-deleted.mkv",
+                        watch_source_id=delete_source.id,
+                        source_path=str(tmp_path / "delete" / "tracked-deleted.mkv"),
+                        source_deleted_at=stamp,
+                    ),
+                    row(
+                        "tracked-failed.mkv",
+                        watch_source_id=delete_source.id,
+                        source_path=str(tmp_path / "delete" / "tracked-failed.mkv"),
+                        cleanup_error="permission denied",
+                    ),
+                    # No watch and no path: split by the job's ephemeral policy.
+                    row("untracked-unknown.mkv"),
+                ]
+            )
+            session.add(
+                LibraryFile(
+                    library_id=library_id,
+                    job_id=settled.id,
+                    rel_path="Movies/settled-waiting.mkv",
+                    name="settled-waiting.mkv",
+                    size=10,
+                    status=LIB_FILE_DONE,
+                    watch_source_id=delete_source.id,
+                    source_path=str(tmp_path / "delete" / "settled-waiting.mkv"),
+                )
+            )
+            await session.flush()
+            return cross.id, settled.id
+
+    cross_id, settled_id = client.portal.call(seed_cross)
+    response = client.get(f"/api/library/jobs/{cross_id}")
+    assert response.status_code == 200, response.text
+    receipt = response.json()["cleanup"]
+    assert receipt == {
+        "total": 7,
+        "deleted": 2,
+        "waiting_verification": 1,
+        "waiting_cleanup": 0,
+        "unknown": 1,
+        "no_source": 0,
+        "retained": 1,
+        "failed": 2,
+        "state": "failed",
+    }
+    assert sum(
+        receipt[key]
+        for key in (
+            "deleted",
+            "waiting_verification",
+            "waiting_cleanup",
+            "unknown",
+            "no_source",
+            "retained",
+            "failed",
+        )
+    ) == receipt["total"]
+
+    settled = client.get(f"/api/library/jobs/{settled_id}")
+    assert settled.status_code == 200, settled.text
+    assert settled.json()["cleanup"]["waiting_cleanup"] == 1
+    assert settled.json()["cleanup"]["waiting_verification"] == 0
+    assert settled.json()["cleanup"]["state"] == "waiting_cleanup"
 
 
 def test_libraries_are_filtered_by_account(client, admin):
