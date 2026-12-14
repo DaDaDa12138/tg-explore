@@ -1,0 +1,52 @@
+import { expect, test } from "@playwright/test";
+
+test("real backend: login, jobs pagination, deep link receipt and 404", async ({ page }, testInfo) => {
+  const errors: string[] = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error") errors.push(msg.text());
+  });
+  page.on("pageerror", (err) => errors.push(String(err)));
+
+  await page.goto("/library");
+  await expect(page.getByRole("heading", { name: "登录控制台" })).toBeVisible();
+  await page.getByRole("textbox", { name: "密码" }).fill("e2e-password");
+  await page.getByRole("button", { name: /^登录$/ }).click();
+  await expect(page.locator("#main").getByRole("heading", { name: "媒体库" })).toBeVisible({ timeout: 15_000 });
+  await page.getByRole("button", { name: /任务/ }).first().click();
+  await expect(page.getByText(/共 137 个任务.*第 1\/3 页/)).toBeVisible();
+
+  await page.getByRole("button", { name: "下一页" }).click();
+  await expect(page.getByText(/共 137 个任务.*第 2\/3 页/)).toBeVisible();
+  await expect(page.getByText("上传 #87")).toBeVisible();
+
+  await page.goto("/library?job=42");
+  await expect(page.getByText("已定位任务 #42")).toBeVisible();
+  await expect(page.getByText("清理记录 24/24 · 源已删除")).toBeVisible();
+  await page.screenshot({ path: testInfo.outputPath("real-receipt.png"), fullPage: true });
+
+  await page.goto("/library?job=abc");
+  await expect(page.getByText("任务链接无效")).toBeVisible();
+  await page.goto("/library?job=9999");
+  await expect(page.getByText(/任务 #9999/)).toBeVisible();
+
+  const unexpected = errors.filter(
+    (text) => !text.includes("WebSocket connection") && !text.includes("404 (Not Found)"),
+  );
+  expect(unexpected).toEqual([]);
+});
+
+test("real backend: jobs tab has no horizontal overflow at mobile widths", async ({ page }) => {
+  await page.goto("/library");
+  await page.getByRole("textbox", { name: "密码" }).fill("e2e-password");
+  await page.getByRole("button", { name: /^登录$/ }).click();
+  await expect(page.locator("#main").getByRole("heading", { name: "媒体库" })).toBeVisible({ timeout: 15_000 });
+  await page.getByRole("button", { name: /任务/ }).first().click();
+
+  for (const width of [320, 390, 768, 1440]) {
+    await page.setViewportSize({ width, height: 900 });
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    );
+    expect(overflow, `width ${width}`).toBeLessThanOrEqual(1);
+  }
+});

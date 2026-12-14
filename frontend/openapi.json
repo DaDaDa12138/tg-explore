@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "TG Copy",
-    "version": "0.1.15"
+    "version": "0.1.16"
   },
   "paths": {
     "/healthz": {
@@ -8364,6 +8364,59 @@
         ],
         "title": "LibraryCreate"
       },
+      "LibraryJobCleanup": {
+        "properties": {
+          "total": {
+            "type": "integer",
+            "title": "Total"
+          },
+          "deleted": {
+            "type": "integer",
+            "title": "Deleted"
+          },
+          "waiting_verification": {
+            "type": "integer",
+            "title": "Waiting Verification"
+          },
+          "waiting_cleanup": {
+            "type": "integer",
+            "title": "Waiting Cleanup"
+          },
+          "unknown": {
+            "type": "integer",
+            "title": "Unknown"
+          },
+          "no_source": {
+            "type": "integer",
+            "title": "No Source"
+          },
+          "retained": {
+            "type": "integer",
+            "title": "Retained"
+          },
+          "failed": {
+            "type": "integer",
+            "title": "Failed"
+          },
+          "state": {
+            "type": "string",
+            "title": "State"
+          }
+        },
+        "type": "object",
+        "required": [
+          "total",
+          "deleted",
+          "waiting_verification",
+          "waiting_cleanup",
+          "unknown",
+          "no_source",
+          "retained",
+          "failed",
+          "state"
+        ],
+        "title": "LibraryJobCleanup"
+      },
       "LibraryJobOrigin": {
         "properties": {
           "kind": {
@@ -8606,6 +8659,9 @@
               }
             ]
           },
+          "cleanup": {
+            "$ref": "#/components/schemas/LibraryJobCleanup"
+          },
           "created_at": {
             "anyOf": [
               {
@@ -8640,6 +8696,7 @@
           "manifest_state",
           "manifest_state_effective",
           "manifest_attempts",
+          "cleanup",
           "created_at"
         ],
         "title": "LibraryJobOut"
