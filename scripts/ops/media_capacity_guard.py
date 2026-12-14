@@ -133,6 +133,19 @@ ACTIVE_STATES = {
 # oscillate (stop all -> need 0 -> resume -> stop all).
 ACTIVE_SLOTS = max(1, int(os.environ.get("CAPACITY_ACTIVE_SLOTS", "1")))
 
+# Legacy cold entries predate the ownership fields.  A near-complete one can
+# be adopted explicitly for one generation so the normal single-slot admission
+# can finish it; this is not a general bypass for unowned torrents.
+ADOPT_LEGACY_NEAR = os.environ.get(
+    "CAPACITY_ADOPT_LEGACY_NEAR_COMPLETE", "0"
+).strip().lower() in {"1", "true", "yes", "on"}
+ADOPT_LEGACY_MAX_LEFT = env_int(
+    "CAPACITY_ADOPT_LEGACY_MAX_LEFT", 512 * 1024 * 1024
+)
+ADOPT_LEGACY_MIN_PROGRESS = float(
+    os.environ.get("CAPACITY_ADOPT_LEGACY_MIN_PROGRESS", "0.999")
+)
+
 # When the staging area is already above MAX_STAGED_BYTES only torrents that are
 # nearly done may start: they shrink the staged total instead of growing it.
 FINISH_BYTES = env_int("CAPACITY_FINISH_BYTES", 1 * GiB)
@@ -498,6 +511,79 @@ def admission_gate(free: int, state: dict[str, Any]) -> str:
     if state.get("qb_paused") and free < RESUME_BYTES:
         return "wait"
     return "admit"
+
+
+def prune_legacy_adoptions(
+    existing: dict[str, Any],
+    by_hash: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Keep only adoptions that still describe the same live generation."""
+    kept: dict[str, dict[str, Any]] = {}
+    for hash_, record in existing.items():
+        if not isinstance(record, dict):
+            continue
+        torrent = by_hash.get(str(hash_))
+        if torrent is None:
+            continue
+        if str(torrent.get("state", "")) == "pausedDL":
+            continue
+        if amount_left(torrent) <= 0:
+            continue
+        current_added = int(float(torrent.get("added_on") or 0))
+        stored_added = int(record.get("added_on") or 0)
+        if current_added <= 0 or stored_added <= 0 or current_added != stored_added:
+            continue
+        kept[str(hash_)] = record
+    return kept
+
+
+def legacy_adoption_candidates(
+    torrents: list[dict[str, Any]],
+    cold: frozenset[str] | set[str],
+    blocked: frozenset[str] | set[str],
+    existing: dict[str, Any],
+    *,
+    now: float | None = None,
+    max_left: int = ADOPT_LEGACY_MAX_LEFT,
+    min_progress: float = ADOPT_LEGACY_MIN_PROGRESS,
+) -> dict[str, dict[str, Any]]:
+    """Adopt only cold, near-complete, unowned legacy generations.
+
+    This is deliberately narrower than ``owned``: it requires cold membership,
+    a positive generation anchor, at least 99.9% progress and a tiny remainder.
+    A user-paused torrent is never adopted.  The caller still passes the result
+    through the normal room/slot admission, so adoption does not start anything
+    by itself.
+    """
+    now = time.time() if now is None else now
+    adopted: dict[str, dict[str, Any]] = {
+        str(h): dict(v) for h, v in existing.items() if isinstance(v, dict)
+    }
+    for torrent in torrents:
+        hash_ = str(torrent.get("hash", ""))
+        if not hash_ or hash_ in blocked or hash_ not in cold:
+            continue
+        if hash_ in adopted:
+            continue
+        if str(torrent.get("state", "")) == "pausedDL":
+            continue
+        left = amount_left(torrent)
+        progress = float(torrent.get("progress") or 0.0)
+        added = int(float(torrent.get("added_on") or 0))
+        size = torrent_size(torrent)
+        if left <= 0 or left > max_left or progress < min_progress:
+            continue
+        if added <= 0 or size <= 0:
+            continue
+        adopted[hash_] = {
+            "added_on": added,
+            "size": size,
+            "progress": round(progress, 6),
+            "left": left,
+            "adopted_at": now,
+            "reason": "legacy-near-complete",
+        }
+    return adopted
 
 
 def plan_admission(
@@ -1183,6 +1269,24 @@ def run_once(*, dry_run: bool = False) -> dict[str, Any]:
             # over every paused torrent both deadlock once the partials on disk
             # exceed what the disk can reserve.
             now = time.time()
+            previous_adopted = state.get("legacy_adopted")
+            legacy_adopted = prune_legacy_adoptions(
+                previous_adopted if isinstance(previous_adopted, dict) else {},
+                by_hash,
+            )
+            if ADOPT_LEGACY_NEAR:
+                legacy_adopted = legacy_adoption_candidates(
+                    torrents,
+                    cold,
+                    set(blocked_hashes(state)),
+                    legacy_adopted,
+                    now=now,
+                )
+            state["legacy_adopted"] = legacy_adopted
+            for hash_ in sorted(set(legacy_adopted) - set(
+                previous_adopted if isinstance(previous_adopted, dict) else {}
+            )):
+                log(f"adopted legacy near-complete torrent {hash_[:8]}")
             queue_since = {
                 str(key): float(value)
                 for key, value in (state.get("queue_since") or {}).items()
@@ -1238,10 +1342,11 @@ def run_once(*, dry_run: bool = False) -> dict[str, Any]:
                 free,
                 cold,
                 blocked_hashes(state),
-                cold_due=cold_due,
+                cold_due=set(cold_due) | set(legacy_adopted),
                 resume=resume,
                 staged_over=staged_over,
-                owned=set(state.get("paused_hashes", [])),
+                owned=set(state.get("paused_hashes", []))
+                | set(legacy_adopted),
                 queue_since=queue_since,
                 admit_seq=admit_seq,
                 pending_retry=pending_retry,
@@ -1253,6 +1358,7 @@ def run_once(*, dry_run: bool = False) -> dict[str, Any]:
             status["qb"]["admit"] = len(plan.start)
             status["qb"]["park"] = len(plan.stop)
             status["qb"]["cold_due"] = len(cold_due)
+            status["qb"]["legacy_adopted"] = len(legacy_adopted)
             gate = admission_gate(free, state)
             if gate == "pause":
                 pause_qb(client, state)
