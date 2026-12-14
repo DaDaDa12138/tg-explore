@@ -1603,13 +1603,32 @@ def reconfirm(torrent: dict[str, Any]) -> bool:
     return True
 
 
+def _has_payload(torrent: dict[str, Any]) -> bool:
+    """Return true when a torrent can own bytes on disk.
+
+    Metadata-only magnets often report the download root as ``save_path`` or
+    even ``content_path``.  Treating that root as a shared tree blocks every
+    eviction below it, which is exactly the deadlock observed on 2026-12-14.
+    """
+    if str(torrent.get("state") or "") in {"metaDL", "forcedMetaDL"}:
+        return False
+    size = _as_int(torrent.get("size"), 0)
+    if size <= 0:
+        return False
+    downloaded = _as_int(torrent.get("downloaded"), 0)
+    progress = _as_float(torrent.get("progress"), 0.0)
+    return downloaded > 0 or progress > 0
+
+
 def exclusive_path(torrent: dict[str, Any], all_torrents: dict[str, dict[str, Any]]) -> bool:
-    """True only when no other torrent references the same download tree."""
+    """True only when no other torrent with payload references the same tree."""
     path = str(torrent.get("content_path") or torrent.get("save_path") or "").rstrip("/")
     if not path:
         return False
     for other_hash, other in all_torrents.items():
         if other_hash == str(torrent.get("hash") or ""):
+            continue
+        if not _has_payload(other):
             continue
         other_path = str(other.get("content_path") or other.get("save_path") or "").rstrip("/")
         if not other_path:
