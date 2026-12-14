@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "TG Copy",
-    "version": "0.1.14"
+    "version": "0.1.15"
   },
   "paths": {
     "/healthz": {
@@ -4617,6 +4617,7 @@
           "library"
         ],
         "summary": "List Jobs",
+        "description": "Return one bounded page and the total for the same library.\n\n``id`` is the only sort key. Callers that need stable later pages pass the\nnewest id from their first page as ``anchor_id``; the page set is then\nfrozen below that id while new jobs are created. The total is intentionally\nscoped to ``library_id`` (and to the anchor when present) and comes from the\nsame read transaction as the page; it is not a global count.",
         "operationId": "list_jobs_api_library_jobs_get",
         "parameters": [
           {
@@ -4636,6 +4637,32 @@
               "type": "integer",
               "default": 50,
               "title": "Limit"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "title": "Offset"
+            }
+          },
+          {
+            "name": "anchor_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Anchor Id"
             }
           }
         ],
@@ -8625,11 +8652,26 @@
             },
             "type": "array",
             "title": "Items"
+          },
+          "total": {
+            "type": "integer",
+            "title": "Total"
+          },
+          "limit": {
+            "type": "integer",
+            "title": "Limit"
+          },
+          "offset": {
+            "type": "integer",
+            "title": "Offset"
           }
         },
         "type": "object",
         "required": [
-          "items"
+          "items",
+          "total",
+          "limit",
+          "offset"
         ],
         "title": "LibraryJobsOut"
       },

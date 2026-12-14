@@ -98,6 +98,9 @@ class LibraryJobOut(BaseModel):
 
 class LibraryJobsOut(BaseModel):
     items: list[LibraryJobOut]
+    total: int
+    limit: int
+    offset: int
 
 
 class LibraryCreate(BaseModel):
@@ -1027,21 +1030,48 @@ async def create_job(
 async def list_jobs(
     library_id: int,
     limit: int = 50,
+    offset: int = 0,
+    anchor_id: int | None = None,
     db: Database = Depends(get_db),
     _user=Depends(current_user),
 ):
+    """Return one bounded page and the total for the same library.
+
+    ``id`` is the only sort key. Callers that need stable later pages pass the
+    newest id from their first page as ``anchor_id``; the page set is then
+    frozen below that id while new jobs are created. The total is intentionally
+    scoped to ``library_id`` (and to the anchor when present) and comes from the
+    same read transaction as the page; it is not a global count.
+    """
+    page_limit = max(1, min(int(limit), 200))
+    page_offset = max(0, int(offset))
+    where = LibraryJob.library_id == library_id
+    if anchor_id is not None:
+        # Freeze the set at the newest id seen on the first page. New jobs
+        # inserted while the operator is paging must not shift later pages.
+        where = where & (LibraryJob.id <= anchor_id)
     async with db.read() as session:
+        total = int(
+            (await session.scalar(select(func.count()).select_from(LibraryJob).where(where)))
+            or 0
+        )
         rows = list(
             (
                 await session.scalars(
                     select(LibraryJob)
-                    .where(LibraryJob.library_id == library_id)
+                    .where(where)
                     .order_by(LibraryJob.id.desc())
-                    .limit(max(1, min(limit, 200)))
+                    .offset(page_offset)
+                    .limit(page_limit)
                 )
             ).all()
         )
-    return {"items": [_job_out(row) for row in rows]}
+    return {
+        "items": [_job_out(row) for row in rows],
+        "total": total,
+        "limit": page_limit,
+        "offset": page_offset,
+    }
 
 
 @router.get("/jobs/{job_id}", response_model=LibraryJobOut)
