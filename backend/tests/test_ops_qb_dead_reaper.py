@@ -1582,3 +1582,47 @@ def test_fast_circuit_opens_after_three_failed_deletes_and_closes_on_success() -
     assert reaper.fast_circuit_open(state, AT + 30) is True
     reaper.note_fast_circuit(state, True, AT + 40)
     assert reaper.fast_circuit_open(state, AT + 50) is False
+
+
+def test_fast_turnover_rejects_an_incomplete_swarm() -> None:
+    item = fast_item(
+        size=16 * 1024**3,
+        amount_left=8 * 1024**3,
+        progress=0.5,
+        availability=0.5,
+    )
+    rec = fast_record()
+    for offset in range(0, 1201, 300):
+        current = fast_item(
+            size=16 * 1024**3,
+            amount_left=8 * 1024**3 - offset * 1024**3 // 300,
+            progress=0.5 + offset / 4800,
+            availability=0.5,
+        )
+        reaper.observe_fast_probe(rec, current, AT + offset)
+    assert reaper.fast_eviction_reason(item, rec, guard(), AT + 1200) == (
+        True,
+        "swarm-incomplete",
+    )
+
+
+def test_fast_turnover_rejects_a_task_with_too_long_eta() -> None:
+    item = fast_item(
+        size=16 * 1024**3,
+        amount_left=8 * 1024**3,
+        progress=0.5,
+        availability=1.0,
+    )
+    rec = fast_record()
+    for offset in range(0, 1801, 600):
+        current = fast_item(
+            size=16 * 1024**3,
+            amount_left=8 * 1024**3 - offset * 180 * 1024**2 // 600,
+            progress=0.5 + offset / 4800,
+            availability=1.0,
+        )
+        reaper.observe_fast_probe(rec, current, AT + offset)
+    assert reaper.fast_eviction_reason(item, rec, guard(), AT + 1800) == (
+        True,
+        "eta-too-long",
+    )

@@ -287,6 +287,12 @@ FAST_SLOW_SPEED_BYTES = int(
 FAST_SLOW_ETA_SECONDS = float(
     os.environ.get("QB_REAPER_FAST_SLOW_ETA_SECONDS", str(8 * 3600))
 )
+FAST_MAX_ETA_SECONDS = float(
+    os.environ.get("QB_REAPER_FAST_MAX_ETA_SECONDS", str(2 * 3600))
+)
+FAST_SWARM_MIN_AVAILABILITY = float(
+    os.environ.get("QB_REAPER_FAST_SWARM_MIN_AVAILABILITY", "0.999")
+)
 FAST_METADATA_SECONDS = float(
     os.environ.get("QB_REAPER_FAST_METADATA_SECONDS", "600")
 )
@@ -645,6 +651,8 @@ def observe_fast_probe(
         )
     else:
         record["fast_eta_windows"] = 0
+    record["fast_avg_speed"] = average
+    record["fast_eta_seconds"] = eta
     record["fast_speed_since"] = at
     record["fast_speed_left"] = left
 
@@ -697,6 +705,18 @@ def fast_eviction_reason(
         return True, "slow-probe"
     if _as_int(record.get("fast_eta_windows"), 0) >= 2:
         return True, "eta-probe"
+    if active >= FAST_PROBE_MIN_ACTIVE_SECONDS and samples >= FAST_MIN_SAMPLES:
+        availability = torrent.get("availability")
+        if availability is not None:
+            try:
+                availability_value = float(availability)
+            except (TypeError, ValueError):
+                availability_value = -1.0
+            if 0.0 <= availability_value < FAST_SWARM_MIN_AVAILABILITY:
+                return True, "swarm-incomplete"
+        eta = _as_float(record.get("fast_eta_seconds"), 0.0)
+        if eta > FAST_MAX_ETA_SECONDS:
+            return True, "eta-too-long"
     return False, "healthy-probe"
 
 
