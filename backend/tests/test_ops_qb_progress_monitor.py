@@ -108,3 +108,87 @@ def test_sample_is_bounded_and_read_only(tmp_path: Path, monkeypatch: Any) -> No
     text = json.dumps(row)
     assert "QB_PASS" not in text
     assert "magnet:" not in text
+
+
+def test_cohort_ledger_counts_completed_and_removed_without_attribution() -> None:
+    now = 1_000_000
+    info = [
+        {
+            "hash": "a" * 40,
+            "state": "downloading",
+            "progress": 0.5,
+            "amount_left": 500,
+            "size": 1000,
+            "added_on": now - 100,
+        },
+        {
+            "hash": "b" * 40,
+            "state": "stalledDL",
+            "progress": 0.999999,
+            "amount_left": 0,
+            "size": 1000,
+            "added_on": now - 100,
+        },
+        {
+            "hash": "c" * 40,
+            "state": "stoppedDL",
+            "progress": 0.1,
+            "amount_left": 900,
+            "size": 1000,
+            "added_on": now - 100,
+        },
+    ]
+    seen, summary = monitor.update_cohort({}, info, now)
+    assert summary["24h"] == {
+        "total": 3,
+        "completed": 1,
+        "removed_unattributed": 0,
+        "active": 2,
+        "completion_rate": 0.3333,
+    }
+    assert len(seen) == 3
+
+    later = [
+        {
+            "hash": "c" * 40,
+            "state": "downloading",
+            "progress": 0.2,
+            "amount_left": 800,
+            "size": 1000,
+            "added_on": now - 100,
+        },
+        {
+            "hash": "d" * 40,
+            "state": "uploading",
+            "progress": 1.0,
+            "amount_left": 0,
+            "size": 1000,
+            "added_on": now + 10,
+        },
+    ]
+    seen2, summary2 = monitor.update_cohort({"seen": seen}, later, now + 100)
+    assert summary2["24h"]["total"] == 4
+    assert summary2["24h"]["completed"] == 2
+    assert summary2["24h"]["removed_unattributed"] == 1
+    assert summary2["24h"]["active"] == 1
+    assert summary2["24h"]["completion_rate"] == 0.5
+    assert seen2["a" * 40]["removed_at"] == now + 100
+    assert seen2["b" * 40]["completed_at"] == now
+
+
+def test_cohort_ledger_is_bounded() -> None:
+    now = 2_000_000
+    info = [
+        {
+            "hash": f"{index:040x}",
+            "state": "stoppedDL",
+            "progress": 0.0,
+            "amount_left": 100,
+            "size": 100,
+            "added_on": now,
+        }
+        for index in range(monitor.MAX_SEEN + 5)
+    ]
+    seen, summary = monitor.update_cohort({}, info, now)
+    assert len(seen) == monitor.MAX_SEEN
+    assert summary["24h"]["total"] == monitor.MAX_SEEN
