@@ -254,6 +254,70 @@ INCLUDE_STOPPED = os.environ.get("QB_REAPER_INCLUDE_STOPPED", "0").strip().lower
     "yes",
 }
 
+# --- FAST_TURNOVER (iteration-038) ---------------------------------------
+# The default remains the conservative legacy policy until the host env is
+# switched deliberately.  In FAST_TURNOVER every user-submitted torrent is
+# accepted by qB; only an actual, effective probe can make it a deletion
+# candidate.  Queue time, capacity blocks, pauses and shared failures are not
+# failure evidence.
+FAST_TURNOVER = os.environ.get("QB_REAPER_FAST_TURNOVER", "1").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+}
+FAST_WARMUP_SECONDS = float(
+    os.environ.get("QB_REAPER_FAST_WARMUP_SECONDS", "300")
+)
+FAST_NO_PROGRESS_SECONDS = float(
+    os.environ.get("QB_REAPER_FAST_NO_PROGRESS_SECONDS", "900")
+)
+FAST_PROBE_MIN_ACTIVE_SECONDS = float(
+    os.environ.get("QB_REAPER_FAST_PROBE_MIN_ACTIVE_SECONDS", "1200")
+)
+FAST_MIN_SAMPLES = int(os.environ.get("QB_REAPER_FAST_MIN_SAMPLES", "3"))
+FAST_SAMPLE_GAP_SECONDS = float(
+    os.environ.get("QB_REAPER_FAST_SAMPLE_GAP_SECONDS", "900")
+)
+FAST_SLOW_WINDOW_SECONDS = float(
+    os.environ.get("QB_REAPER_FAST_SLOW_WINDOW_SECONDS", "600")
+)
+FAST_SLOW_SPEED_BYTES = int(
+    os.environ.get("QB_REAPER_FAST_SLOW_SPEED_BYTES", str(256 * 1024))
+)
+FAST_SLOW_ETA_SECONDS = float(
+    os.environ.get("QB_REAPER_FAST_SLOW_ETA_SECONDS", str(8 * 3600))
+)
+FAST_METADATA_SECONDS = float(
+    os.environ.get("QB_REAPER_FAST_METADATA_SECONDS", "600")
+)
+FAST_NEAR_LEFT_BYTES = int(
+    os.environ.get("QB_REAPER_FAST_NEAR_LEFT_BYTES", str(512 * 1024**2))
+)
+FAST_NEAR_PROGRESS = float(
+    os.environ.get("QB_REAPER_FAST_NEAR_PROGRESS", "0.95")
+)
+FAST_NEAR_GRACE_SECONDS = float(
+    os.environ.get("QB_REAPER_FAST_NEAR_GRACE_SECONDS", "600")
+)
+FAST_MAX_DELETIONS_PER_RUN = int(
+    os.environ.get("QB_REAPER_FAST_MAX_DELETIONS_PER_RUN", "3")
+)
+FAST_MAX_DELETIONS_PER_DAY = int(
+    os.environ.get("QB_REAPER_FAST_MAX_DELETIONS_PER_DAY", "24")
+)
+FAST_MAX_BYTES_PER_DAY = int(
+    os.environ.get("QB_REAPER_FAST_MAX_BYTES_PER_DAY", str(10 * 1024**3))
+)
+FAST_TOMBSTONE_SECONDS = float(
+    os.environ.get("QB_REAPER_FAST_TOMBSTONE_SECONDS", str(7 * 86400))
+)
+FAST_CIRCUIT_FAILURES = int(
+    os.environ.get("QB_REAPER_FAST_CIRCUIT_FAILURES", "3")
+)
+FAST_CIRCUIT_SECONDS = float(
+    os.environ.get("QB_REAPER_FAST_CIRCUIT_SECONDS", "1800")
+)
+
 # States that are not actively trying to download.  queuedDL is deliberately
 # excluded: it has not been given a slot yet, so "no progress" says nothing
 # about whether the torrent is dead.
@@ -497,6 +561,195 @@ def observe_active(record: dict[str, Any], torrent: dict[str, Any], at: float) -
     record["active_window"] = False
     record["active_seen"] = at
     return 0.0
+
+
+def observe_fast_probe(
+    record: dict[str, Any],
+    torrent: dict[str, Any],
+    at: float,
+) -> None:
+    """Accumulate only real download/metadata opportunity for FAST_TURNOVER.
+
+    A stopped/queued torrent gets no credit: waiting for a slot is not evidence
+    that the swarm is dead.  A service gap longer than ``FAST_SAMPLE_GAP_SECONDS``
+    is also not credited, because the script cannot prove qB was running during
+    that gap.  The byte baseline uses ``amount_left`` so a tiny tail movement is
+    visible even when it is below the legacy 1 MiB progress threshold.
+    """
+    state = str(torrent.get("state") or "")
+    active = state in DOWNLOAD_ACTIVE_STATES or state in {"metaDL", "forcedMetaDL"}
+    if not active:
+        record["fast_probe_last_active"] = False
+        return
+    left = max(0, _as_int(torrent.get("amount_left"), 0))
+    started = _as_float(record.get("fast_probe_started"), 0.0)
+    if started <= 0:
+        record.update(
+            {
+                "fast_probe_started": at,
+                "fast_probe_last_sample": at,
+                "fast_probe_active_seconds": 0.0,
+                "fast_probe_samples": 1,
+                "fast_probe_left": left,
+                "fast_probe_last_gain": at,
+                "fast_probe_last_active": True,
+                "fast_speed_since": at,
+                "fast_speed_left": left,
+                "fast_slow_windows": 0,
+                "fast_eta_windows": 0,
+            }
+        )
+        return
+    previous_sample = _as_float(record.get("fast_probe_last_sample"), at)
+    gap = max(0.0, at - previous_sample)
+    if record.get("fast_probe_last_active") is True and gap <= FAST_SAMPLE_GAP_SECONDS:
+        record["fast_probe_active_seconds"] = min(
+            604800.0,
+            _as_float(record.get("fast_probe_active_seconds"), 0.0) + gap,
+        )
+    if gap >= 60:
+        record["fast_probe_samples"] = min(
+            10000, _as_int(record.get("fast_probe_samples"), 1) + 1
+        )
+    previous_left = _as_int(record.get("fast_probe_left"), left)
+    if left < previous_left:
+        record["fast_probe_last_gain"] = at
+    if left > previous_left:
+        # A selected-file/checking change is not progress; start a new speed
+        # window instead of treating the larger remaining amount as a stall.
+        record["fast_speed_since"] = at
+        record["fast_speed_left"] = left
+        record["fast_slow_windows"] = 0
+        record["fast_eta_windows"] = 0
+    record["fast_probe_left"] = left
+    record["fast_probe_last_sample"] = at
+    record["fast_probe_last_active"] = True
+
+    speed_since = _as_float(record.get("fast_speed_since"), at)
+    speed_left = _as_int(record.get("fast_speed_left"), left)
+    elapsed = at - speed_since
+    if elapsed < FAST_SLOW_WINDOW_SECONDS:
+        return
+    gained = speed_left - left
+    average = gained / elapsed if elapsed > 0 and gained >= 0 else 0.0
+    eta = left / average if average > 0 else float("inf")
+    if average < FAST_SLOW_SPEED_BYTES and eta > FAST_SLOW_ETA_SECONDS:
+        record["fast_slow_windows"] = min(
+            10000, _as_int(record.get("fast_slow_windows"), 0) + 1
+        )
+    else:
+        record["fast_slow_windows"] = 0
+    if eta > FAST_SLOW_ETA_SECONDS:
+        record["fast_eta_windows"] = min(
+            10000, _as_int(record.get("fast_eta_windows"), 0) + 1
+        )
+    else:
+        record["fast_eta_windows"] = 0
+    record["fast_speed_since"] = at
+    record["fast_speed_left"] = left
+
+
+def fast_eviction_reason(
+    torrent: dict[str, Any],
+    record: dict[str, Any],
+    guard: dict[str, Any],
+    at: float,
+    cold: dict[str, Any] | None = None,
+) -> tuple[bool, str]:
+    """Evidence gate for FAST_TURNOVER; pure so fake-clock tests can exercise it."""
+    protected = protected_reason(torrent, guard, at, cold)
+    if protected:
+        return False, protected
+    state = str(torrent.get("state") or "")
+    if state in COMPLETE_STATES:
+        return False, "complete-state"
+    size = _as_int(torrent.get("size"), 0)
+    if size > MAX_SINGLE_BYTES:
+        return False, "single-size-safety"
+    left = max(0, _as_int(torrent.get("amount_left"), 0))
+    progress = _as_float(torrent.get("progress"))
+    active = _as_float(record.get("fast_probe_active_seconds"), 0.0)
+    samples = _as_int(record.get("fast_probe_samples"), 0)
+    if state not in DOWNLOAD_ACTIVE_STATES and state not in {"metaDL", "forcedMetaDL"}:
+        return False, "waiting-for-slot"
+    if state in {"metaDL", "forcedMetaDL"}:
+        if active >= FAST_METADATA_SECONDS and samples >= FAST_MIN_SAMPLES:
+            return True, "metadata-probe-timeout"
+        return False, "metadata-probe-pending"
+    if active < FAST_WARMUP_SECONDS:
+        return False, "probe-warmup"
+    if samples < FAST_MIN_SAMPLES:
+        return False, "probe-sampling"
+    last_gain = _as_float(record.get("fast_probe_last_gain"), at)
+    no_progress = max(0.0, at - last_gain)
+    near = progress >= FAST_NEAR_PROGRESS or (0 < left <= FAST_NEAR_LEFT_BYTES)
+    if near and no_progress >= FAST_NO_PROGRESS_SECONDS:
+        extra_until = _as_float(record.get("fast_near_extra_until"), 0.0)
+        if not extra_until:
+            record["fast_near_extra_until"] = at + FAST_NEAR_GRACE_SECONDS
+            return False, "near-complete-grace"
+        if at < extra_until:
+            return False, "near-complete-grace"
+        return True, "near-complete-no-progress"
+    if no_progress >= FAST_NO_PROGRESS_SECONDS and active >= FAST_PROBE_MIN_ACTIVE_SECONDS:
+        return True, "no-progress-probe"
+    if _as_int(record.get("fast_slow_windows"), 0) >= 2:
+        return True, "slow-probe"
+    if _as_int(record.get("fast_eta_windows"), 0) >= 2:
+        return True, "eta-probe"
+    return False, "healthy-probe"
+
+
+def fast_circuit_open(state: dict[str, Any], at: float) -> bool:
+    circuit = state.get("fast_circuit")
+    if not isinstance(circuit, dict):
+        return False
+    return _as_float(circuit.get("until"), 0.0) > at
+
+
+def note_fast_circuit(state: dict[str, Any], ok: bool, at: float) -> None:
+    """Open after three consecutive real delete failures, not evidence misses."""
+    circuit = state.setdefault("fast_circuit", {})
+    if not isinstance(circuit, dict):
+        circuit = {}
+        state["fast_circuit"] = circuit
+    if ok:
+        circuit["failures"] = []
+        circuit.pop("until", None)
+        return
+    failures = circuit.get("failures")
+    if not isinstance(failures, list):
+        failures = []
+    failures.append(at)
+    failures = [value for value in failures if at - _as_float(value, at) <= FAST_CIRCUIT_SECONDS]
+    circuit["failures"] = failures[-FAST_CIRCUIT_FAILURES:]
+    if len(circuit["failures"]) >= FAST_CIRCUIT_FAILURES:
+        circuit["until"] = at + FAST_CIRCUIT_SECONDS
+        circuit["failures"] = []
+
+
+def record_fast_tombstone(
+    state: dict[str, Any],
+    torrent: dict[str, Any],
+    at: float,
+) -> None:
+    """Record a bounded history entry; it never blocks a user re-add."""
+    tombstones = state.setdefault("tombstones", {})
+    if not isinstance(tombstones, dict):
+        tombstones = {}
+        state["tombstones"] = tombstones
+    torrent_hash = str(torrent.get("hash") or "")
+    if not torrent_hash:
+        return
+    tombstones[torrent_hash] = {
+        "deleted_at": at,
+        "added_on": _as_int(torrent.get("added_on")),
+        "size": _as_int(torrent.get("size")),
+        "until": at + FAST_TOMBSTONE_SECONDS,
+    }
+    for key, value in list(tombstones.items()):
+        if not isinstance(value, dict) or _as_float(value.get("until"), 0) <= at:
+            tombstones.pop(key, None)
 
 
 def moved(record: dict[str, Any], torrent: dict[str, Any]) -> bool:
@@ -1411,9 +1664,11 @@ def budget_allows(
     at: float,
     candidate_bytes: int = 0,
     max_day: int | None = None,
+    max_bytes: int | None = None,
 ) -> bool:
     """Rolling 24h count/byte budget, including reserved pending intents."""
     max_day = MAX_DELETIONS_PER_DAY if max_day is None else max_day
+    max_bytes = MAX_BYTES_PER_DAY if max_bytes is None else max_bytes
     events = _rolling_events(state, at)
     if events or isinstance(state.get("budget_events"), list):
         recent = [e for e in events if at - _as_float(e.get("ts"), at) < 86400]
@@ -1421,7 +1676,7 @@ def budget_allows(
         return (
             len(recent) < max_day
             and used_bytes + _pending_bytes(state) + max(0, candidate_bytes)
-            <= MAX_BYTES_PER_DAY
+            <= max_bytes
         )
     # Legacy calendar-day state remains readable until the first new record.
     day = datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%d")
@@ -1430,7 +1685,7 @@ def budget_allows(
         return True
     return (
         _as_int(budget.get("count")) < max_day
-        and _as_int(budget.get("bytes")) + max(0, candidate_bytes) <= MAX_BYTES_PER_DAY
+        and _as_int(budget.get("bytes")) + max(0, candidate_bytes) <= max_bytes
     )
 
 
@@ -1534,6 +1789,8 @@ def complete_eviction(
         cooldowns = {}
         state["cooldowns"] = cooldowns
     cooldowns[str(torrent.get("hash") or "")] = at + EVICTION_COOLDOWN_SECONDS
+    if FAST_TURNOVER:
+        record_fast_tombstone(state, torrent, at)
     if archived:
         pending.pop(operation_id, None)
     save_state(state)
@@ -2090,8 +2347,12 @@ def run() -> int:
     at = now()
     guard = load_guard()
     pressure = bool(guard.get("pressure"))
-    max_run = PRESSURE_MAX_DELETIONS_PER_RUN if pressure else MAX_DELETIONS_PER_RUN
-    max_day = PRESSURE_MAX_DELETIONS_PER_DAY if pressure else MAX_DELETIONS_PER_DAY
+    if FAST_TURNOVER:
+        max_run = FAST_MAX_DELETIONS_PER_RUN
+        max_day = FAST_MAX_DELETIONS_PER_DAY
+    else:
+        max_run = PRESSURE_MAX_DELETIONS_PER_RUN if pressure else MAX_DELETIONS_PER_RUN
+        max_day = PRESSURE_MAX_DELETIONS_PER_DAY if pressure else MAX_DELETIONS_PER_DAY
 
     if guard_paused():
         # A guard pause is deliberate: do not delete anything while qB is
@@ -2150,11 +2411,23 @@ def run() -> int:
             if retry_at > at or not cold_owned(torrent, cold):
                 continue
 
+        added_on = _as_int(torrent.get("added_on"), 0)
         record = records.get(torrent_hash)
+        if (
+            isinstance(record, dict)
+            and added_on
+            and _as_int(record.get("added_on"), 0)
+            and _as_int(record.get("added_on"), 0) != added_on
+        ):
+            # A manual re-add is a new generation.  Never let the previous
+            # generation's probe clock or tombstone make it look stale.
+            records.pop(torrent_hash, None)
+            record = None
         if not isinstance(record, dict):
             left = _as_int(torrent.get("amount_left"))
             record = {
                 "name": torrent.get("name") or "",
+                "added_on": added_on,
                 "amount_left": left,
                 "progress": progress,
                 "since": at,
@@ -2195,7 +2468,9 @@ def run() -> int:
         else:
             record["seedless_windows"] = 0
 
-        if (
+        if FAST_TURNOVER:
+            observe_fast_probe(record, torrent, at)
+        elif (
             str(torrent.get("state") or "") in {"downloading", "forcedDL", "stalledDL"}
             and torrent_hash not in guard.get("blocked", set())
         ):
@@ -2207,9 +2482,14 @@ def run() -> int:
             ):
                 continue
 
-        remove, reason = eviction_reason(
-            torrent, record, guard, at, state, pressure=pressure, cold=cold
-        )
+        if FAST_TURNOVER:
+            remove, reason = fast_eviction_reason(
+                torrent, record, guard, at, cold
+            )
+        else:
+            remove, reason = eviction_reason(
+                torrent, record, guard, at, state, pressure=pressure, cold=cold
+            )
         if not remove:
             record.update(
                 {
@@ -2222,8 +2502,21 @@ def run() -> int:
 
         if deleted_this_run >= max_run:
             break
+        if FAST_TURNOVER and fast_circuit_open(state, at):
+            log_event(
+                {
+                    "ts": iso(at),
+                    "action": "fast-circuit-open",
+                    "reason": "three consecutive delete failures",
+                }
+            )
+            break
         if not budget_allows(
-            state, at, downloaded_bytes(torrent), max_day=max_day
+            state,
+            at,
+            downloaded_bytes(torrent),
+            max_day=max_day,
+            max_bytes=FAST_MAX_BYTES_PER_DAY if FAST_TURNOVER else None,
         ):
             log_event(
                 {
@@ -2267,6 +2560,8 @@ def run() -> int:
         operation_id = begin_eviction(state, torrent, reason, at, True)
         mark_eviction_requested(state, operation_id)
         if not delete_torrent(torrent_hash, torrent, reason, delete_files=True):
+            if FAST_TURNOVER:
+                note_fast_circuit(state, False, at)
             log_event(
                 {
                     "ts": iso(at),
@@ -2296,6 +2591,8 @@ def run() -> int:
             )
             break
         if still_there is not None:
+            if FAST_TURNOVER:
+                note_fast_circuit(state, False, at)
             pending = state.get("pending_evictions") or {}
             if isinstance(pending.get(operation_id), dict):
                 pending[operation_id]["status"] = "DELETE_UNVERIFIED"
@@ -2311,6 +2608,8 @@ def run() -> int:
             )
             break
         if not complete_eviction(state, operation_id, torrent, reason, at):
+            if FAST_TURNOVER:
+                note_fast_circuit(state, False, at)
             log_event(
                 {
                     "ts": iso(at),
@@ -2323,6 +2622,8 @@ def run() -> int:
             break
         records.pop(torrent_hash, None)
         cold.pop(torrent_hash, None)
+        if FAST_TURNOVER:
+            note_fast_circuit(state, True, at)
         deleted_this_run += 1
         if deleted_this_run >= max_run:
             break
@@ -2341,6 +2642,7 @@ def run() -> int:
             "ts": iso(at),
             "action": "run-complete",
             "deleted": deleted_this_run,
+            "mode": "fast-turnover" if FAST_TURNOVER else "legacy",
             "budget": state.get("budget", {}),
         }
     )

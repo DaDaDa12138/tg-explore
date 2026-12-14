@@ -82,3 +82,15 @@ test("real backend: jobs tab has no horizontal overflow at mobile widths", async
     expect(overflow, `width ${width}`).toBeLessThanOrEqual(1);
   }
 });
+
+test("real backend: dashboard next action comes from the synthetic account", async ({ page }, testInfo) => {
+  await page.goto("/library");
+  await page.getByRole("textbox", { name: "密码" }).fill("e2e-password");
+  await page.getByRole("button", { name: /^登录$/ }).click();
+  await expect(page.locator("#main").getByRole("heading", { name: "媒体库" })).toBeVisible({ timeout: 15_000 });
+
+  await page.goto("/");
+  await expect(page.getByTestId("next-actions")).toContainText("账号已暂停");
+  await expect(page.getByRole("link", { name: /查看账号/ })).toHaveAttribute("href", "/accounts");
+  await page.screenshot({ path: testInfo.outputPath("real-dashboard-next-actions.png"), fullPage: true });
+});

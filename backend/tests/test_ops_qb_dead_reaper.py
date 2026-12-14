@@ -1404,3 +1404,153 @@ def test_dry_run_expired_cold_does_not_mutate_state(monkeypatch) -> None:
     }
     assert reaper.cold_park("c" * 40, item, "expired", cold, AT) == "deleted"
     assert "c" * 40 in cold
+
+
+# --- FAST_TURNOVER (iteration-038) ---------------------------------------
+
+
+def fast_item(**overrides: object) -> dict[str, object]:
+    value = torrent(
+        state="downloading",
+        progress=0.5,
+        size=8 * 1024**3,
+        amount_left=4 * 1024**3,
+        tags="suk",
+        content_path="/downloads/TEST-001",
+        save_path="/downloads",
+        added_on=1234,
+    )
+    value.update(overrides)
+    return value
+
+
+def fast_record() -> dict[str, object]:
+    return {}
+
+
+def test_fast_turnover_needs_effective_time_not_queue_age() -> None:
+    item = fast_item()
+    rec = fast_record()
+    reaper.observe_fast_probe(rec, item, AT)
+    assert reaper.fast_eviction_reason(item, rec, guard(), AT) == (
+        False,
+        "probe-warmup",
+    )
+    reaper.observe_fast_probe(rec, item, AT + 300)
+    assert reaper.fast_eviction_reason(item, rec, guard(), AT + 300) == (
+        False,
+        "probe-sampling",
+    )
+    # No byte moved for 20 minutes of real active time.
+    for offset in (600, 900, 1200):
+        reaper.observe_fast_probe(rec, item, AT + offset)
+    assert reaper.fast_eviction_reason(item, rec, guard(), AT + 1200) == (
+        True,
+        "no-progress-probe",
+    )
+
+
+def test_fast_turnover_does_not_delete_a_queued_task() -> None:
+    item = fast_item(state="queuedDL")
+    rec = fast_record()
+    reaper.observe_fast_probe(rec, item, AT)
+    assert reaper.fast_eviction_reason(item, rec, guard(), AT + 86400) == (
+        False,
+        "waiting-for-slot",
+    )
+
+
+def test_fast_turnover_keeps_a_task_with_real_byte_progress() -> None:
+    item = fast_item()
+    rec = fast_record()
+    for offset in range(0, 1801, 300):
+        current = fast_item(amount_left=4 * 1024**3 - offset * 512 * 1024)
+        reaper.observe_fast_probe(rec, current, AT + offset)
+    assert reaper.fast_eviction_reason(item, rec, guard(), AT + 1800) == (
+        False,
+        "healthy-probe",
+    )
+
+
+def test_fast_turnover_metadata_timeout_uses_metadata_time() -> None:
+    item = fast_item(
+        state="metaDL",
+        size=0,
+        amount_left=0,
+        progress=0.0,
+        has_metadata=False,
+        content_path="",
+    )
+    rec = fast_record()
+    for offset in (0, 300, 600):
+        reaper.observe_fast_probe(rec, item, AT + offset)
+    assert reaper.fast_eviction_reason(item, rec, guard(), AT + 600) == (
+        True,
+        "metadata-probe-timeout",
+    )
+
+
+def test_fast_turnover_near_complete_gets_one_extra_window() -> None:
+    item = fast_item(
+        progress=0.97,
+        amount_left=100 * 1024**2,
+        content_path="/downloads/TEST-001",
+    )
+    rec = fast_record()
+    for offset in range(0, 1201, 300):
+        reaper.observe_fast_probe(rec, item, AT + offset)
+    assert reaper.fast_eviction_reason(item, rec, guard(), AT + 1200) == (
+        False,
+        "near-complete-grace",
+    )
+    reaper.observe_fast_probe(rec, item, AT + 1500)
+    assert reaper.fast_eviction_reason(item, rec, guard(), AT + 1500) == (
+        False,
+        "near-complete-grace",
+    )
+    reaper.observe_fast_probe(rec, item, AT + 1800)
+    assert reaper.fast_eviction_reason(item, rec, guard(), AT + 1800) == (
+        True,
+        "near-complete-no-progress",
+    )
+
+
+def test_fast_turnover_slow_windows_are_evidence() -> None:
+    item = fast_item(amount_left=8 * 1024**3, size=16 * 1024**3, progress=0.5)
+    rec = fast_record()
+    left = 8 * 1024**3
+    for offset in range(0, 1801, 600):
+        current = fast_item(amount_left=left - 1024**2, size=16 * 1024**3)
+        reaper.observe_fast_probe(rec, current, AT + offset)
+        left -= 1024**2
+    assert reaper.fast_eviction_reason(item, rec, guard(), AT + 1800) == (
+        True,
+        "slow-probe",
+    )
+
+
+def test_fast_tombstone_is_history_only() -> None:
+    state: dict[str, object] = {}
+    item = fast_item()
+    reaper.record_fast_tombstone(state, item, AT)
+    tombstones = state["tombstones"]
+    assert isinstance(tombstones, dict)
+    assert str(item["hash"]) in tombstones
+    # A manual re-add is represented by a new added_on.  Nothing in the fast
+    # gate consults the tombstone, so the new generation can be probed again.
+    readded = fast_item(added_on=9999)
+    rec = fast_record()
+    reaper.observe_fast_probe(rec, readded, AT + 100)
+    assert reaper.fast_eviction_reason(readded, rec, guard(), AT + 100) == (
+        False,
+        "probe-warmup",
+    )
+
+
+def test_fast_circuit_opens_after_three_failed_deletes_and_closes_on_success() -> None:
+    state: dict[str, object] = {}
+    for offset in (0, 10, 20):
+        reaper.note_fast_circuit(state, False, AT + offset)
+    assert reaper.fast_circuit_open(state, AT + 30) is True
+    reaper.note_fast_circuit(state, True, AT + 40)
+    assert reaper.fast_circuit_open(state, AT + 50) is False

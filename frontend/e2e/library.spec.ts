@@ -34,8 +34,18 @@ const ACCOUNT = {
   flood_until: null,
 };
 
-type MockState = { authenticated: boolean; jobsRequests: URLSearchParams[] };
-const state: MockState = { authenticated: true, jobsRequests: [] };
+type MockState = {
+  authenticated: boolean;
+  jobsRequests: URLSearchParams[];
+  failed24h: number;
+  accountStatus: string;
+};
+const state: MockState = {
+  authenticated: true,
+  jobsRequests: [],
+  failed24h: 0,
+  accountStatus: "online",
+};
 
 const MOCK_STATUSES = ["done", "failed", "cancelled"] as const;
 const MOCK_KINDS = ["upload", "verify", "cleanup", "import"] as const;
@@ -133,12 +143,30 @@ async function installApi(page: Page) {
     if (!state.authenticated) {
       return json(route, { detail: "unauthorized" }, 401);
     }
-    if (path === "/api/accounts") return json(route, [ACCOUNT]);
+    if (path === "/api/accounts") {
+      return json(route, [
+        {
+          ...ACCOUNT,
+          status: state.accountStatus,
+          paused: false,
+          last_error: null,
+          unreadable_sources: 0,
+        },
+      ]);
+    }
     if (path === "/api/stats") {
       return json(route, {
-        queue: { pending: 0, running: 0, paused: 0 },
+        queue: { pending: 3, sending: 0, sent: 0, failed: 0, skipped: 0 },
         queue_median_seconds: null,
-        failed_24h: 0,
+        failed_24h: state.failed24h,
+        sent_24h: 0,
+        success_rate_24h: null,
+        series: [],
+        sources: 0,
+        routes: 0,
+        destinations: 0,
+        per_destination: [],
+        recent: [],
       });
     }
     if (path === "/api/library/libraries") return json(route, { items: [LIBRARY] });
@@ -191,6 +219,8 @@ async function installApi(page: Page) {
 test.beforeEach(async ({ page }) => {
   state.authenticated = true;
   state.jobsRequests = [];
+  state.failed24h = 0;
+  state.accountStatus = "online";
   await installApi(page);
 });
 
@@ -275,4 +305,18 @@ test("library stays inside the viewport at four widths", async ({ page }, testIn
     expect(overflow, `horizontal overflow at ${width}px`).toBeLessThanOrEqual(1);
     await page.screenshot({ path: testInfo.outputPath(`library-jobs-${width}.png`), fullPage: true });
   }
+});
+
+
+test("dashboard shows a verified next action and links to failed deliveries", async ({ page }, testInfo) => {
+  state.failed24h = 2;
+  state.accountStatus = "offline";
+  await page.goto("/");
+  await expect(page.getByTestId("next-actions")).toContainText("账号未在线");
+  await expect(page.getByTestId("next-actions")).toContainText("24 小时有 2 条投递失败");
+  await expect(page.getByRole("link", { name: /查看失败/ })).toHaveAttribute(
+    "href",
+    "/deliveries?status=failed",
+  );
+  await page.screenshot({ path: testInfo.outputPath("dashboard-next-actions.png"), fullPage: true });
 });

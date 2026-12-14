@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: OCI version label
-        required: true
-        default: 0.1.0-rc.4
+        description: Optional OCI version; empty derives from pyproject.toml
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -16,9 +16,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Resolve and validate version
+        id: version
+        run: |
+          python3 scripts/ci/release_version.py \
+            --input "${{ inputs.version }}" \
+            --ref-type "${{ github.ref_type }}" \
+            --ref-name "${{ github.ref_name }}" \
+            --github-output "$GITHUB_OUTPUT"
       - name: Build candidate image
         env:
-          VERSION: ${{ inputs.version }}
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           short="$(git rev-parse --short=12 HEAD)"
           docker build \
@@ -29,6 +39,8 @@ jobs:
             -t "tg-copy:candidate-${short}" .
           docker save "tg-copy:candidate-${short}" | gzip -1 > image.tar.gz
           docker image inspect "tg-copy:candidate-${short}" --format '{{.Id}} {{index .Config.Labels "org.opencontainers.image.revision"}}'
+          test "$(docker image inspect "tg-copy:candidate-${short}" --format '{{index .Config.Labels "org.opencontainers.image.version"}}')" = "${VERSION}"
+          test "$(docker image inspect "tg-copy:candidate-${short}" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$(git rev-parse HEAD)"
       - uses: actions/upload-artifact@v4
         with:
           name: tg-copy-image

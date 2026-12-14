@@ -156,6 +156,34 @@ export default function Dashboard() {
   }
 
   const queue = data?.queue;
+  const selectedAccount = accounts.find((item) => item.id === selectedId) ?? accounts[0];
+  const nextActions: Array<{ key: string; title: string; detail: string; to: string; cta: string }> = [];
+  if (selectedAccount && (selectedAccount.paused || selectedAccount.status !== "online")) {
+    nextActions.push({
+      key: "account",
+      title: selectedAccount.paused ? "账号已暂停" : `账号${selectedAccount.status === "flood" ? "被限流" : "未在线"}`,
+      detail: selectedAccount.last_error?.trim() || "检查登录状态或重新连接后再继续投递。",
+      to: "/accounts",
+      cta: "查看账号",
+    });
+  }
+  if ((data?.failed_24h ?? 0) > 0) {
+    nextActions.push({
+      key: "failed",
+      title: `24 小时有 ${fmtNumber(data?.failed_24h ?? 0)} 条投递失败`,
+      detail: "打开失败记录查看原因，确认后可重试；这里不会自动重发。",
+      to: "/deliveries?status=failed",
+      cta: "查看失败",
+    });
+  } else if ((queue?.pending ?? 0) > 0) {
+    nextActions.push({
+      key: "pending",
+      title: `当前有 ${fmtNumber(queue?.pending ?? 0)} 条待投递`,
+      detail: "队列正在按规则处理；打开投递记录可查看排队与重试状态。",
+      to: "/deliveries?status=pending",
+      cta: "查看队列",
+    });
+  }
 
   return (
     <div className="space-y-4">
@@ -176,6 +204,29 @@ export default function Dashboard() {
           </>
         }
       />
+
+      {nextActions.length ? (
+        <Card data-testid="next-actions">
+          <CardHeader
+            icon={TriangleAlert}
+            title="需要处理"
+            description="只显示当前数据里可核实的下一步，不会自动执行"
+          />
+          <CardBody className="divide-y divide-line/60 p-0">
+            {nextActions.slice(0, 2).map((item) => (
+              <div key={item.key} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-3 text-sm">
+                <div className="min-w-0 flex-1">
+                  <p className="font-medium text-fg">{item.title}</p>
+                  <p className="mt-0.5 line-clamp-2 text-xs text-fg-muted">{item.detail}</p>
+                </div>
+                <Link to={item.to} className="shrink-0 text-primary hover:underline">
+                  {item.cta} <ArrowUpRight className="inline h-3.5 w-3.5" aria-hidden />
+                </Link>
+              </div>
+            ))}
+          </CardBody>
+        </Card>
+      ) : null}
 
       {traffic.data?.quota && traffic.data.quota.bytes > 0 && traffic.data.quota.ratio >= 0.9 ? (
         <div
