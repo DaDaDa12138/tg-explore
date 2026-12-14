@@ -310,6 +310,7 @@ export default function LibraryPage() {
   const [tab, setTab] = useState<TabKey>("upload");
   const [libraryId, setLibraryId] = useState<number | null>(null);
   const [jobOffset, setJobOffset] = useState(0);
+  const [jobAnchor, setJobAnchor] = useState(0);
   const [jobParam, setJobParam] = useUrlState("job");
   const deepJobId = parseJobId(jobParam);
   const invalidJobLink = Boolean(jobParam) && !deepJobId;
@@ -350,10 +351,12 @@ export default function LibraryPage() {
     setDeleteOpen(false);
     setCreateOpen(false);
     setJobOffset(0);
+    setJobAnchor(0);
   }, [selectedId]);
 
   useEffect(() => {
     setJobOffset(0);
+    setJobAnchor(0);
   }, [activeLibraryId]);
 
   useEffect(() => {
@@ -377,10 +380,15 @@ export default function LibraryPage() {
   }, [rows, libraryId]);
 
   const jobs = useQuery({
-    queryKey: ["library-jobs", activeLibraryId, jobOffset],
+    queryKey: ["library-jobs", activeLibraryId, jobOffset, jobAnchor],
     queryFn: ({ signal }) =>
       api<{ items: LibraryJob[]; total?: number; limit?: number; offset?: number }>("/api/library/jobs", {
-        query: { library_id: activeLibraryId ?? 0, limit: 50, offset: jobOffset },
+        query: {
+          library_id: activeLibraryId ?? 0,
+          limit: 50,
+          offset: jobOffset,
+          anchor_id: jobAnchor || undefined,
+        },
         signal,
       }),
     enabled: Boolean(activeLibraryId),
@@ -401,6 +409,15 @@ export default function LibraryPage() {
       (row) => row.id === deepJob.data?.library_id && row.account_id === selectedId,
     ),
   );
+
+  function goJobPage(nextOffset: number) {
+    if (nextOffset > 0 && jobOffset === 0) {
+      const first = jobs.data?.items[0]?.id;
+      if (first) setJobAnchor(first);
+    }
+    if (nextOffset <= 0) setJobAnchor(0);
+    setJobOffset(Math.max(0, nextOffset));
+  }
 
   const stats = useQuery({
     queryKey: ["library-stats", activeLibraryId],
@@ -590,7 +607,7 @@ export default function LibraryPage() {
               total={jobTotal}
               pageSize={jobPageSize}
               offset={jobOffset}
-              onPage={setJobOffset}
+              onPage={goJobPage}
             />
           )}
         </>

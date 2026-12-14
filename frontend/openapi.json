@@ -4617,7 +4617,7 @@
           "library"
         ],
         "summary": "List Jobs",
-        "description": "Return one bounded page and the total for the same library.\n\n``id`` is the stable tie-breaker and the only sort key, so a page cannot\nrepeat or skip rows while new jobs are created. The total is intentionally\nscoped to ``library_id`` and comes from the same transaction snapshot as the\npage; it is not a global count.",
+        "description": "Return one bounded page and the total for the same library.\n\n``id`` is the only sort key. Callers that need stable later pages pass the\nnewest id from their first page as ``anchor_id``; the page set is then\nfrozen below that id while new jobs are created. The total is intentionally\nscoped to ``library_id`` (and to the anchor when present) and comes from the\nsame read transaction as the page; it is not a global count.",
         "operationId": "list_jobs_api_library_jobs_get",
         "parameters": [
           {
@@ -4647,6 +4647,22 @@
               "type": "integer",
               "default": 0,
               "title": "Offset"
+            }
+          },
+          {
+            "name": "anchor_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Anchor Id"
             }
           }
         ],

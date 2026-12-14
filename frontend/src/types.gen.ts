@@ -1735,10 +1735,11 @@ export interface paths {
          * List Jobs
          * @description Return one bounded page and the total for the same library.
          *
-         *     ``id`` is the stable tie-breaker and the only sort key, so a page cannot
-         *     repeat or skip rows while new jobs are created. The total is intentionally
-         *     scoped to ``library_id`` and comes from the same transaction snapshot as the
-         *     page; it is not a global count.
+         *     ``id`` is the only sort key. Callers that need stable later pages pass the
+         *     newest id from their first page as ``anchor_id``; the page set is then
+         *     frozen below that id while new jobs are created. The total is intentionally
+         *     scoped to ``library_id`` (and to the anchor when present) and comes from the
+         *     same read transaction as the page; it is not a global count.
          */
         get: operations["list_jobs_api_library_jobs_get"];
         put?: never;
@@ -7748,6 +7749,7 @@ export interface operations {
                 library_id: number;
                 limit?: number;
                 offset?: number;
+                anchor_id?: number | null;
             };
             header?: never;
             path?: never;

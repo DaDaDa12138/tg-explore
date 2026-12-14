@@ -1031,19 +1031,25 @@ async def list_jobs(
     library_id: int,
     limit: int = 50,
     offset: int = 0,
+    anchor_id: int | None = None,
     db: Database = Depends(get_db),
     _user=Depends(current_user),
 ):
     """Return one bounded page and the total for the same library.
 
-    ``id`` is the stable tie-breaker and the only sort key, so a page cannot
-    repeat or skip rows while new jobs are created. The total is intentionally
-    scoped to ``library_id`` and comes from the same transaction snapshot as the
-    page; it is not a global count.
+    ``id`` is the only sort key. Callers that need stable later pages pass the
+    newest id from their first page as ``anchor_id``; the page set is then
+    frozen below that id while new jobs are created. The total is intentionally
+    scoped to ``library_id`` (and to the anchor when present) and comes from the
+    same read transaction as the page; it is not a global count.
     """
     page_limit = max(1, min(int(limit), 200))
     page_offset = max(0, int(offset))
     where = LibraryJob.library_id == library_id
+    if anchor_id is not None:
+        # Freeze the set at the newest id seen on the first page. New jobs
+        # inserted while the operator is paging must not shift later pages.
+        where = where & (LibraryJob.id <= anchor_id)
     async with db.read() as session:
         total = int(
             (await session.scalar(select(func.count()).select_from(LibraryJob).where(where)))

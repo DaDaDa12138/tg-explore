@@ -12,6 +12,7 @@ import pytest
 from app.api import routes_library
 from app.db.models import (
     LIB_FILE_DONE,
+    LIB_JOB_DONE,
     LIB_JOB_QUEUED,
     Account,
     Destination,
@@ -451,8 +452,22 @@ def test_watch_tick_cleans_recreated_source_after_prior_delete(
     async def mark_done():
         async with client.app.state.db.write() as session:
             row = (await session.execute(select(LibraryFile))).scalars().one()
+            stamp = jobs.now()
+            job = LibraryJob(
+                library_id=row.library_id,
+                kind="upload",
+                root=str(inbox),
+                status=LIB_JOB_DONE,
+                total=1,
+                done=1,
+                manifest_state="sent",
+                created_at=stamp,
+                updated_at=stamp,
+            )
+            session.add(job)
+            await session.flush()
             row.status = LIB_FILE_DONE
-            row.job_id = None
+            row.job_id = job.id
             row.source_deleted_at = jobs.now()
             return row.size, row.mtime_ns
 
@@ -864,6 +879,43 @@ def test_library_jobs_pagination_is_bounded_and_library_scoped(client, admin):
     empty = client.get("/api/library/jobs?library_id=999999")
     assert empty.status_code == 200, empty.text
     assert empty.json() == {"items": [], "total": 0, "limit": 50, "offset": 0}
+
+
+def test_library_jobs_anchor_freezes_later_pages(client, admin):
+    library_id = _seed(client)
+
+    async def add_job():
+        async with client.app.state.db.write() as session:
+            stamp = jobs.now()
+            row = LibraryJob(
+                library_id=library_id,
+                kind="upload",
+                root="/tmp/library",
+                status="done",
+                total=1,
+                done=1,
+                created_at=stamp,
+                updated_at=stamp,
+            )
+            session.add(row)
+            await session.flush()
+            return row.id
+
+    ids = [client.portal.call(add_job) for _ in range(3)]
+    first = client.get(f"/api/library/jobs?library_id={library_id}&limit=2")
+    assert first.status_code == 200, first.text
+    anchor = first.json()["items"][0]["id"]
+    assert anchor == max(ids)
+
+    newest = client.portal.call(add_job)
+    second = client.get(
+        f"/api/library/jobs?library_id={library_id}&limit=2&offset=2&anchor_id={anchor}"
+    )
+    assert second.status_code == 200, second.text
+    body = second.json()
+    assert body["total"] == 3
+    assert [row["id"] for row in body["items"]] == [min(ids)]
+    assert newest not in [row["id"] for row in body["items"]]
 
 
 def test_library_job_by_id_and_not_found(client, admin):
