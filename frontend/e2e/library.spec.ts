@@ -228,7 +228,7 @@ test("job status and kind filters are URL state and clear back to the full list"
   expect(state.jobsRequests.at(-1)?.get("kind")).toBe("upload");
 
   await page.getByLabel("状态筛选").selectOption("failed");
-  await expect(page.getByText(/筛选后 46 个/)).toBeVisible();
+  await expect(page.getByText(/筛选后 12 个/)).toBeVisible();
   expect(state.jobsRequests.at(-1)?.get("status")).toBe("failed");
   expect(state.jobsRequests.at(-1)?.get("kind")).toBe("upload");
 
