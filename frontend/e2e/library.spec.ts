@@ -164,7 +164,7 @@ test("login form reaches the synthetic library", async ({ page }, testInfo) => {
   state.authenticated = false;
   await page.goto("/library");
   await expect(page.getByRole("heading", { name: "登录控制台" })).toBeVisible();
-  await page.getByLabel("密码").fill("correct-horse-battery");
+  await page.getByRole("textbox", { name: "密码" }).fill("correct-horse-battery");
   await page.getByRole("button", { name: /^登录$/ }).click();
   await expect(page.getByRole("heading", { name: "媒体库" })).toBeVisible({ timeout: 15_000 });
   await page.screenshot({ path: testInfo.outputPath("login-to-library.png"), fullPage: true });
