@@ -12,7 +12,7 @@ test("real backend: login, jobs pagination, deep link receipt and 404", async ({
   await page.getByRole("textbox", { name: "密码" }).fill("e2e-password");
   await page.getByRole("button", { name: /^登录$/ }).click();
   await expect(page.locator("#main").getByRole("heading", { name: "媒体库" })).toBeVisible({ timeout: 15_000 });
-  await page.getByRole("button", { name: /任务/ }).first().click();
+  await page.getByRole("tab", { name: /任务/ }).click();
   await expect(page.getByText(/共 137 个任务.*第 1\/3 页/)).toBeVisible();
 
   await page.getByRole("button", { name: "下一页" }).click();
@@ -51,7 +51,7 @@ test("real backend: mobile filters and expanded cleanup receipt are operable", a
   await page.getByRole("button", { name: /^登录$/ }).click();
   await expect(page.locator("#main").getByRole("heading", { name: "媒体库" })).toBeVisible({ timeout: 15_000 });
   await page.goto("/library?status=failed&kind=verify");
-  await page.getByRole("button", { name: /任务/ }).first().click();
+  await page.getByRole("tab", { name: /任务/ }).click();
   await expect(page.getByText(/筛选后 12 个/)).toBeVisible();
 
   await page.locator('button[title="展开详情"]').first().click();
@@ -71,7 +71,7 @@ test("real backend: jobs tab has no horizontal overflow at mobile widths", async
   await page.getByRole("textbox", { name: "密码" }).fill("e2e-password");
   await page.getByRole("button", { name: /^登录$/ }).click();
   await expect(page.locator("#main").getByRole("heading", { name: "媒体库" })).toBeVisible({ timeout: 15_000 });
-  await page.getByRole("button", { name: /任务/ }).first().click();
+  await page.getByRole("tab", { name: /任务/ }).click();
 
   for (const width of [320, 390, 768, 1440]) {
     await page.setViewportSize({ width, height: 900 });
