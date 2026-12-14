@@ -29,3 +29,7 @@ frontend/dist/
 # Private audit reports and snapshots stay local
 reports/
 snapshots/
+
+# synthetic browser artifacts
+frontend/test-results/
+frontend/playwright-report/

@@ -57,6 +57,24 @@ jobs:
       - name: make ci
         run: make ci
 
+      - name: Install Playwright Chromium
+        working-directory: frontend
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Synthetic browser tests
+        working-directory: frontend
+        run: pnpm test:e2e
+
+      - name: Upload browser evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-e2e
+          path: |
+            frontend/test-results
+            frontend/playwright-report
+          retention-days: 3
+
       - name: Upload frontend dist
         uses: actions/upload-artifact@v4
         with:
