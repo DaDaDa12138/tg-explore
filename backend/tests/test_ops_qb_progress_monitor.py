@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -192,3 +193,27 @@ def test_cohort_ledger_is_bounded() -> None:
     seen, summary = monitor.update_cohort({}, info, now)
     assert len(seen) == monitor.MAX_SEEN
     assert summary["24h"]["total"] == monitor.MAX_SEEN
+
+
+
+def test_pipeline_summary_is_read_only_and_counts_sent_jobs(tmp_path: Path, monkeypatch: Any) -> None:
+    db = tmp_path / "jobs.db"
+    with sqlite3.connect(db) as con:
+        con.execute(
+            "CREATE TABLE library_jobs ("
+            "status TEXT, manifest_state TEXT, created_at TEXT)"
+        )
+        con.executemany(
+            "INSERT INTO library_jobs VALUES (?, ?, datetime('now', ?))",
+            [
+                ("done", "sent", "-1 hour"),
+                ("done", "sent", "-2 hours"),
+                ("running", "none", "-3 hours"),
+                ("failed", "none", "-4 hours"),
+                ("done", "sent", "-2 days"),
+            ],
+        )
+    monkeypatch.setattr(monitor, "PIPELINE_DB", db)
+    row = monitor.pipeline_summary()
+    assert row == {"jobs_24h": 4, "sent_24h": 2, "failed_24h": 1}
+    assert monitor.pipeline_summary() is not None
