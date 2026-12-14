@@ -995,3 +995,93 @@ def test_status_is_read_only(tmp_path: Path, monkeypatch: Any, capsys: Any) -> N
     assert not state.exists()
     assert not status.exists()
     assert '"state"' in capsys.readouterr().out
+
+
+def test_legacy_adoption_only_takes_near_complete_cold_generations() -> None:
+    torrents = [
+        {
+            "hash": "near",
+            "state": "stoppedDL",
+            "progress": 0.9995,
+            "amount_left": 1024 * 1024,
+            "size": 6 * guard.GiB,
+            "added_on": 123,
+        },
+        {
+            "hash": "not-cold",
+            "state": "stoppedDL",
+            "progress": 0.9995,
+            "amount_left": 1024 * 1024,
+            "size": 6 * guard.GiB,
+            "added_on": 123,
+        },
+        {
+            "hash": "too-far",
+            "state": "stoppedDL",
+            "progress": 0.80,
+            "amount_left": 1024 * 1024,
+            "size": 6 * guard.GiB,
+            "added_on": 123,
+        },
+        {
+            "hash": "too-big-left",
+            "state": "stoppedDL",
+            "progress": 0.9995,
+            "amount_left": 2 * guard.GiB,
+            "size": 6 * guard.GiB,
+            "added_on": 123,
+        },
+        {
+            "hash": "user-paused",
+            "state": "pausedDL",
+            "progress": 0.9995,
+            "amount_left": 1024 * 1024,
+            "size": 6 * guard.GiB,
+            "added_on": 123,
+        },
+    ]
+    adopted = guard.legacy_adoption_candidates(
+        torrents, {"near", "too-far", "too-big-left", "user-paused"}, set(), {}
+    )
+    assert set(adopted) == {"near"}
+    assert adopted["near"]["added_on"] == 123
+    assert adopted["near"]["reason"] == "legacy-near-complete"
+
+
+def test_legacy_adoption_is_pruned_when_generation_or_state_changes() -> None:
+    existing = {
+        "same": {"added_on": 1},
+        "changed": {"added_on": 2},
+        "complete": {"added_on": 3},
+        "paused": {"added_on": 4},
+        "gone": {"added_on": 5},
+    }
+    by_hash = {
+        "same": {"hash": "same", "added_on": 1, "amount_left": 1, "state": "stoppedDL"},
+        "changed": {"hash": "changed", "added_on": 99, "amount_left": 1, "state": "stoppedDL"},
+        "complete": {"hash": "complete", "added_on": 3, "amount_left": 0, "state": "stoppedDL"},
+        "paused": {"hash": "paused", "added_on": 4, "amount_left": 1, "state": "pausedDL"},
+    }
+    kept = guard.prune_legacy_adoptions(existing, by_hash)
+    assert set(kept) == {"same"}
+
+
+def test_plan_admission_accepts_an_adopted_legacy_near_complete_torrent() -> None:
+    torrents = [
+        {
+            "hash": "near",
+            "state": "stoppedDL",
+            "progress": 0.9995,
+            "amount_left": 1024 * 1024,
+            "size": 6 * guard.GiB,
+            "added_on": 123,
+        }
+    ]
+    plan = guard.plan_admission(
+        torrents,
+        guard.RESERVE_BYTES + 2 * guard.GiB,
+        cold={"near"},
+        cold_due={"near"},
+        owned={"near"},
+    )
+    assert plan.start == ["near"]

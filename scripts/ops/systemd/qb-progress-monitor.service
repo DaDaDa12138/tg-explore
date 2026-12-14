@@ -1,0 +1,11 @@
+[Unit]
+Description=Read-only qBittorrent progress sampler
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/qbittorrent/qb_progress_monitor.py
+Nice=10
+NoNewPrivileges=true
+PrivateTmp=true
