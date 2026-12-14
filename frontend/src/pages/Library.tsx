@@ -360,6 +360,12 @@ export default function LibraryPage() {
   }, [activeLibraryId]);
 
   useEffect(() => {
+    if (jobParam) {
+      setTab("jobs");
+    }
+  }, [jobParam]);
+
+  useEffect(() => {
     const job = deepJob.data;
     if (!job) return;
     const key = `${selectedId ?? 0}:${job.id}`;
