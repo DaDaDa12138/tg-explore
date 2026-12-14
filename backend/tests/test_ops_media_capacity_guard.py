@@ -892,6 +892,43 @@ def test_plan_admission_always_finishes_near_complete_first(
     assert plan.start == ["near"]
 
 
+def test_plan_admission_prefers_high_progress_over_low_availability_new_seed(
+    monkeypatch: Any,
+) -> None:
+    now = 1_000_000.0
+    monkeypatch.setattr(guard.time, "time", lambda: now)
+    torrents = [
+        {
+            "hash": "near",
+            "state": "stoppedDL",
+            "amount_left": 621_756_416,
+            "progress": 0.893736,
+            "added_on": now - 10 * 86400,
+            "has_metadata": True,
+            "num_complete": 4,
+            "availability": 0.889,
+        },
+        {
+            "hash": "new",
+            "state": "stoppedDL",
+            "amount_left": 7_833_976_832,
+            "progress": 0.0004,
+            "added_on": now - 3600,
+            "has_metadata": True,
+            "num_complete": 4,
+            "availability": 0.005,
+        },
+    ]
+    plan = guard.plan_admission(
+        torrents,
+        guard.RESERVE_BYTES + 10 * guard.GiB,
+        cold_due={"near"},
+        queue_since={"near": now - 2 * 86400, "new": now - 3600},
+        admit_seq=0,
+    )
+    assert plan.start == ["near"]
+
+
 def test_admission_gate_pauses_at_warning_and_resumes_at_health(
     monkeypatch: Any,
 ) -> None:

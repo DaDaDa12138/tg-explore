@@ -149,6 +149,8 @@ ADOPT_LEGACY_MIN_PROGRESS = float(
 # When the staging area is already above MAX_STAGED_BYTES only torrents that are
 # nearly done may start: they shrink the staged total instead of growing it.
 FINISH_BYTES = env_int("CAPACITY_FINISH_BYTES", 1 * GiB)
+NEAR_PROGRESS = 0.85
+NEAR_LEFT_BYTES = 512 * 1024 * 1024
 
 STOPPABLE_STATES = ACTIVE_STATES | {
     "queuedDL",
@@ -489,6 +491,21 @@ def amount_left(torrent: dict[str, Any]) -> int:
     return max(0, int(size * (1.0 - min(1.0, max(0.0, progress)))))
 
 
+def is_near_complete(torrent: dict[str, Any]) -> bool:
+    """Near-complete means high progress, not merely a small remainder.
+
+    A 700 MiB remainder at 87% is a completion candidate; a 1 GiB remainder
+    at 0% is not.  Keeping this in one helper stops the priority and
+    fourth-slot fairness branches from drifting apart.
+    """
+    try:
+        progress = float(torrent.get("progress") or 0.0)
+    except (TypeError, ValueError):
+        progress = 0.0
+    left = amount_left(torrent)
+    return progress >= NEAR_PROGRESS or (0 < left <= NEAR_LEFT_BYTES)
+
+
 class Admission(NamedTuple):
     """What the guard lets run this cycle: start these, park those."""
 
@@ -680,8 +697,7 @@ def plan_admission(
         def priority(torrent: dict[str, Any]) -> tuple[float, float, int]:
             hash_ = hash_of(torrent)
             left = amount_left(torrent)
-            progress = float(torrent.get("progress") or 0.0)
-            near = progress >= 0.95 or (0 < left <= 512 * 1024 * 1024)
+            near = is_near_complete(torrent)
             waited = now_ts - queue_since.get(hash_, now_ts)
             added = float(torrent.get("added_on") or 0.0)
             new_seed = (
@@ -702,10 +718,7 @@ def plan_admission(
 
         if admit_seq % 4 == 3:
             pool.sort(key=lambda torrent: (
-                0 if (
-                    float(torrent.get("progress") or 0.0) >= 0.95
-                    or 0 < amount_left(torrent) <= 512 * 1024 * 1024
-                ) else 1,
+                0 if is_near_complete(torrent) else 1,
                 queue_since.get(hash_of(torrent), now_ts),
                 amount_left(torrent),
             ))
