@@ -506,10 +506,17 @@ class LibraryWorker:
                 (
                     await session.execute(
                         select(LibraryFile)
+                        .join(LibraryJob, LibraryJob.id == LibraryFile.job_id)
                         .where(
                             LibraryFile.watch_source_id == source.id,
                             LibraryFile.status == LIB_FILE_DONE,
                             LibraryFile.source_deleted_at.is_(None),
+                            # A verified file is not enough: the job's manifest
+                            # must already be on Telegram. The watch loop runs
+                            # while an upload is still active and must not
+                            # remove the only recovery copy before that point.
+                            LibraryJob.status == LIB_JOB_DONE,
+                            LibraryJob.manifest_state == "sent",
                         )
                         .limit(max(1, int(self.settings.library_watch_batch)))
                     )

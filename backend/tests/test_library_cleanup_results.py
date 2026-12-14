@@ -8,6 +8,7 @@ from pathlib import Path
 
 from app.db.models import (
     LIB_FILE_DONE,
+    LIB_JOB_DONE,
     LIB_JOB_QUEUED,
     Account,
     Destination,
@@ -85,6 +86,7 @@ async def _add_file(
     *,
     delete_after_upload=True,
     completion_mode="settle",
+    job_id=None,
 ):
     async def add():
         async with client.app.state.db.write() as session:
@@ -115,6 +117,7 @@ async def _add_file(
                 size=int(stat.st_size),
                 mtime_ns=int(stat.st_mtime_ns),
                 status=LIB_FILE_DONE,
+                job_id=job_id,
                 part_count=1,
                 message_ids=[123],
                 parts_json=[],
@@ -131,6 +134,53 @@ async def _add_file(
 async def _load(client, row_id: int):
     async with client.app.state.db.read() as session:
         return await session.get(LibraryFile, row_id)
+
+
+async def test_cleanup_source_waits_for_a_sent_manifest(client, tmp_path):
+    library_id = _seed_library(client)
+    source_root = tmp_path / "watch"
+    source_root.mkdir()
+    target = source_root / "movie.mkv"
+    target.write_bytes(b"payload")
+
+    async def add_job():
+        async with client.app.state.db.write() as session:
+            stamp = jobs.now()
+            job = LibraryJob(
+                library_id=library_id,
+                kind="upload",
+                root=str(source_root),
+                status=LIB_JOB_QUEUED,
+                total=1,
+                created_at=stamp,
+                updated_at=stamp,
+            )
+            session.add(job)
+            await session.flush()
+            return job.id
+
+    job_id = client.portal.call(add_job)
+    row_id, source_id = await _add_file(
+        client, library_id, source_root, "movie.mkv", job_id=job_id
+    )
+    _claim(target)
+    worker = _worker(client)
+    async with client.app.state.db.read() as session:
+        source = await session.get(LibraryWatchSource, source_id)
+    await worker._cleanup_source(source)
+    assert target.exists(), "cleanup must wait for the job manifest"
+
+    async def mark_sent():
+        async with client.app.state.db.write() as session:
+            job = await session.get(LibraryJob, job_id)
+            job.status = LIB_JOB_DONE
+            job.manifest_state = "sent"
+
+    client.portal.call(mark_sent)
+    await worker._cleanup_source(source)
+    assert not target.exists(), "sent manifest releases the retry cleanup"
+    row = await _load(client, row_id)
+    assert row.source_deleted_at is not None
 
 
 async def test_cleanup_reports_changed_source_and_keeps_it(client, tmp_path):
