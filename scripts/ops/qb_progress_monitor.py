@@ -12,6 +12,7 @@ from __future__ import annotations
 import http.cookiejar
 import json
 import os
+import sqlite3
 import time
 import urllib.parse
 import urllib.request
@@ -23,6 +24,7 @@ ENV_PATH = Path(os.environ.get("QB_MONITOR_ENV", "/opt/qbittorrent/reaper.env"))
 OUT_PATH = Path(os.environ.get("QB_MONITOR_OUT", "/opt/qbittorrent/monitor/qb-progress.jsonl"))
 STATE_PATH = Path(os.environ.get("QB_MONITOR_STATE", "/opt/qbittorrent/monitor/qb-progress.state.json"))
 GUARD_STATUS = Path(os.environ.get("QB_MONITOR_GUARD", "/run/media-capacity/status.json"))
+PIPELINE_DB = Path(os.environ.get("QB_MONITOR_DB", "/opt/tg-copy/data/tgcopy.db"))
 MAX_LINES = int(os.environ.get("QB_MONITOR_MAX_LINES", "20000"))
 MAX_SEEN = int(os.environ.get("QB_MONITOR_MAX_SEEN", "2000"))
 COHORT_SECONDS = 7 * 86400
@@ -221,6 +223,42 @@ def update_cohort(
     return kept, {"24h": window(86400), "72h": window(3 * 86400)}
 
 
+
+def pipeline_summary() -> dict[str, Any] | None:
+    """Read-only library job counts for the last 24h.
+
+    qB removes a torrent as soon as handoff moves it, so the qB-only cohort
+    cannot see most completions.  These counts are the stable completion
+    ledger: a job is complete only when it is done and its manifest was sent.
+    """
+    if not PIPELINE_DB.exists():
+        return None
+    try:
+        uri = f"file:{PIPELINE_DB}?mode=ro"
+        with sqlite3.connect(uri, uri=True, timeout=3) as con:
+            con.execute("PRAGMA query_only=ON")
+            row = con.execute(
+                """
+                SELECT
+                    COUNT(*),
+                    COALESCE(SUM(CASE WHEN status = 'done'
+                        AND manifest_state = 'sent' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0)
+                FROM library_jobs
+                WHERE julianday(created_at) >= julianday('now', '-1 day')
+                """
+            ).fetchone()
+    except sqlite3.Error:
+        return None
+    if not row:
+        return None
+    return {
+        "jobs_24h": int(row[0] or 0),
+        "sent_24h": int(row[1] or 0),
+        "failed_24h": int(row[2] or 0),
+    }
+
+
 def sample() -> dict[str, Any]:
     env = read_env(ENV_PATH)
     base = env.get("QB_URL", "http://127.0.0.1:8080")
@@ -297,6 +335,7 @@ def sample() -> dict[str, Any]:
         "elapsed_seconds": elapsed,
         "guard": guard,
         "cohort": cohort_summary,
+        "pipeline": pipeline_summary(),
         "top": top_rows,
     }
     write_json(
