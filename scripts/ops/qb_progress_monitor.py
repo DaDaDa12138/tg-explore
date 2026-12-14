@@ -24,6 +24,8 @@ OUT_PATH = Path(os.environ.get("QB_MONITOR_OUT", "/opt/qbittorrent/monitor/qb-pr
 STATE_PATH = Path(os.environ.get("QB_MONITOR_STATE", "/opt/qbittorrent/monitor/qb-progress.state.json"))
 GUARD_STATUS = Path(os.environ.get("QB_MONITOR_GUARD", "/run/media-capacity/status.json"))
 MAX_LINES = int(os.environ.get("QB_MONITOR_MAX_LINES", "20000"))
+MAX_SEEN = int(os.environ.get("QB_MONITOR_MAX_SEEN", "2000"))
+COHORT_SECONDS = 7 * 86400
 ACTIVE_CONTENT = {"downloading", "forcedDL", "stalledDL"}
 ACTIVE_META = {"metaDL", "forcedMetaDL"}
 PAUSED = {"stoppedDL", "pausedDL", "queuedDL"}
@@ -136,6 +138,89 @@ def rotate(path: Path) -> None:
         return
 
 
+def update_cohort(
+    previous: dict[str, Any], info: list[dict[str, Any]], now: int
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Bounded first-seen/completed/removed ledger for cohort rates.
+
+    qB only exposes current torrents; a completed or evicted task disappears.
+    Keeping a small local ledger lets the monitor say how many tasks first seen
+    in a window completed, were removed (attribution unknown), or are still
+    present.  It never claims a removed task was a successful completion.
+    """
+    raw_seen = previous.get("seen")
+    seen = raw_seen if isinstance(raw_seen, dict) else {}
+    current: dict[str, dict[str, Any]] = {}
+    for torrent in info:
+        hash_ = str(torrent.get("hash") or "")
+        if not hash_:
+            continue
+        old = seen.get(hash_)
+        record = dict(old) if isinstance(old, dict) else {}
+        record.setdefault("first_seen", now)
+        record["last_seen"] = now
+        record["added_on"] = int_value(torrent.get("added_on")) or int_value(
+            record.get("added_on")
+        )
+        record["size"] = int_value(torrent.get("size")) or int_value(
+            record.get("size")
+        )
+        record["progress"] = round(float(torrent.get("progress") or 0.0), 6)
+        record["left"] = int_value(torrent.get("amount_left"))
+        record["state"] = str(torrent.get("state") or "")
+        if record["progress"] >= 0.999999 and not record.get("completed_at"):
+            record["completed_at"] = now
+        current[hash_] = record
+    for hash_, old in seen.items():
+        if hash_ in current or not isinstance(old, dict):
+            continue
+        record = dict(old)
+        record.setdefault("removed_at", now)
+        current[hash_] = record
+    kept = {
+        hash_: record
+        for hash_, record in current.items()
+        if max(
+            int_value(record.get("last_seen")),
+            int_value(record.get("removed_at")),
+            int_value(record.get("completed_at")),
+        )
+        >= now - COHORT_SECONDS
+    }
+    if len(kept) > MAX_SEEN:
+        ordered = sorted(
+            kept.items(),
+            key=lambda item: int_value(item[1].get("last_seen")),
+            reverse=True,
+        )
+        kept = dict(ordered[:MAX_SEEN])
+
+    def window(seconds: int) -> dict[str, int]:
+        start = now - seconds
+        rows = [
+            record
+            for record in kept.values()
+            if int_value(record.get("added_on") or record.get("first_seen")) >= start
+        ]
+        completed = sum(1 for record in rows if record.get("completed_at"))
+        removed = sum(
+            1
+            for record in rows
+            if record.get("removed_at") and not record.get("completed_at")
+        )
+        active = len(rows) - completed - removed
+        total = completed + removed + active
+        return {
+            "total": total,
+            "completed": completed,
+            "removed_unattributed": removed,
+            "active": active,
+            "completion_rate": round(completed / total, 4) if total else 0.0,
+        }
+
+    return kept, {"24h": window(86400), "72h": window(3 * 86400)}
+
+
 def sample() -> dict[str, Any]:
     env = read_env(ENV_PATH)
     base = env.get("QB_URL", "http://127.0.0.1:8080")
@@ -188,6 +273,8 @@ def sample() -> dict[str, Any]:
         for t in top
     ]
     guard = guard_summary()
+    previous_seen = previous.get("seen") if isinstance(previous.get("seen"), dict) else {}
+    cohort, cohort_summary = update_cohort(previous_seen, info, now)
     row = {
         "ts": now,
         "iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
@@ -209,6 +296,7 @@ def sample() -> dict[str, Any]:
         "delta_completed": delta_completed,
         "elapsed_seconds": elapsed,
         "guard": guard,
+        "cohort": cohort_summary,
         "top": top_rows,
     }
     write_json(
@@ -218,6 +306,7 @@ def sample() -> dict[str, Any]:
             "downloaded": downloaded,
             "completed": completed,
             "count": len(info),
+            "seen": cohort,
         },
     )
     return row
