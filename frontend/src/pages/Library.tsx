@@ -94,6 +94,19 @@ const JOB_LABEL: Record<string, string> = {
   import: "导入频道",
 };
 
+const CLEANUP_LABEL: Record<string, string> = {
+  complete: "源已删除",
+  waiting_verification: "等待校验或 manifest",
+  waiting_cleanup: "等待清理",
+  unknown: "来源未记录",
+  no_source: "无源文件",
+  retained: "按策略保留",
+  partial: "部分已清理",
+  failed: "清理失败",
+  empty: "无文件",
+  mixed: "状态混合",
+};
+
 const MANIFEST_LABEL: Record<string, string> = {
   none: "未发送",
   pending: "待发送",
@@ -116,6 +129,20 @@ function originLabel(job: LibraryJob): string {
   const hash = origin.torrent_hash_short ? `qB ${origin.torrent_hash_short}` : "qB 交接";
   const name = origin.torrent_name ? ` · ${origin.torrent_name}` : "";
   return `${hash}${name}`;
+}
+
+function cleanupLabel(job: LibraryJob): string {
+  const cleanup = job.cleanup;
+  if (!cleanup || cleanup.total === 0) return "清理记录 0/0 · 无文件";
+  const parts = [`清理记录 ${cleanup.deleted}/${cleanup.total}`];
+  if (cleanup.failed) parts.push(`失败 ${cleanup.failed}`);
+  if (cleanup.waiting_verification) parts.push(`待校验 ${cleanup.waiting_verification}`);
+  if (cleanup.waiting_cleanup) parts.push(`待清理 ${cleanup.waiting_cleanup}`);
+  if (cleanup.unknown) parts.push(`来源未知 ${cleanup.unknown}`);
+  if (cleanup.no_source) parts.push(`无来源 ${cleanup.no_source}`);
+  if (cleanup.retained) parts.push(`策略保留 ${cleanup.retained}`);
+  parts.push(CLEANUP_LABEL[cleanup.state] ?? cleanup.state);
+  return parts.join(" · ");
 }
 
 function jobSourceLabel(job: LibraryJob, sources: LibraryWatchSource[]): string {
@@ -1923,7 +1950,10 @@ function JobsTab({
                             <div className="min-w-0">
                               <p className="text-fg-subtle">清理 / 完成证据</p>
                               <p className="mt-0.5 leading-relaxed text-fg-muted">
-                                以 manifest 状态和服务端文件记录为准；当前接口没有独立的清理回执字段。
+                                {cleanupLabel(job)}
+                              </p>
+                              <p className="mt-0.5 text-[11px] text-fg-subtle">
+                                计数来自服务端文件记录；不等于已确认的物理空间回收字节。
                               </p>
                             </div>
                           </div>

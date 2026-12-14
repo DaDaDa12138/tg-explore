@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Serve tg-copy with a disposable SQLite fixture for browser integration tests.
+
+This is a CI/test-only server. It uses a temporary data directory, a synthetic
+local admin, and synthetic library rows. It never reads the project .env, the
+production database, Telegram sessions, or host media.
+"""
+from __future__ import annotations
+
+import argparse
+import shutil
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "backend"))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--port", type=int, default=8001)
+    parser.add_argument("--data-dir", default=".tmp/e2e-data")
+    parser.add_argument("--static-dir", default="frontend/dist")
+    args = parser.parse_args()
+
+    data_dir = (ROOT / args.data_dir).resolve()
+    static_dir = (ROOT / args.static_dir).resolve()
+    if data_dir.exists():
+        shutil.rmtree(data_dir)
+    data_dir.mkdir(parents=True)
+    fixture_root = data_dir / "library"
+    watch_root = data_dir / "watch"
+    fixture_root.mkdir()
+    watch_root.mkdir()
+
+    import asyncio
+
+    import uvicorn
+    from app.config import Settings
+    from app.db.models import (
+        LIB_FILE_DONE,
+        LIB_JOB_DONE,
+        Account,
+        AdminUser,
+        Library,
+        LibraryFile,
+        LibraryJob,
+        LibraryWatchSource,
+    )
+    from app.db.session import Database
+    from app.main import create_app
+    from app.security.auth import AuthService
+    from app.utils import now
+
+    settings = Settings(
+        _env_file=None,
+        data_dir=data_dir,
+        static_dir=static_dir,
+        database_url=f"sqlite+aiosqlite:///{(data_dir / 'tgcopy.db').as_posix()}",
+        secret_key="e2e-only-secret-not-for-production",
+        telegram_api_id=1000001,
+        telegram_api_hash="0123456789abcdef0123456789abcdef",
+        library_import_roots=str(fixture_root),
+        library_watch_roots=str(watch_root),
+        admin_username="admin",
+        cookie_secure=False,
+    )
+
+    async def seed() -> None:
+        db = Database(settings.db_url)
+        await db.migrate()
+        auth = AuthService(settings.secret_key or "")
+        stamp = now()
+        async with db.write() as session:
+            admin = AdminUser(username="admin", password_hash=auth.hash_password("e2e-password"))
+            account = Account(phone="+10000000001", username="synthetic", first_name="Synthetic", status="offline", paused=True)
+            session.add_all([admin, account])
+            await session.flush()
+            library = Library(
+                name="测试媒体库",
+                account_id=account.id,
+                channel_id=9001,
+                channel_access_hash=1,
+                channel_title="测试频道",
+                root=str(fixture_root),
+                enabled=True,
+                dav_enabled=False,
+            )
+            session.add(library)
+            await session.flush()
+            source = LibraryWatchSource(
+                library_id=library.id,
+                path=str(watch_root),
+                label="fixture",
+                delete_after_upload=True,
+                enabled=False,
+            )
+            session.add(source)
+            await session.flush()
+            for job_id in range(1, 138):
+                file_count = 24 if job_id == 42 else 1
+                job = LibraryJob(
+                    id=job_id,
+                    library_id=library.id,
+                    kind="upload",
+                    root=str(fixture_root),
+                    paths_json=[],
+                    options_json={"ephemeral": True, "source": "fixture", "source_id": 3},
+                    status=LIB_JOB_DONE,
+                    total=file_count,
+                    done=file_count,
+                    manifest_state="sent",
+                    manifest_message_id=900000 + job_id,
+                    finished_at=stamp,
+                    created_at=stamp,
+                    updated_at=stamp,
+                )
+                session.add(job)
+                await session.flush()
+                for index in range(file_count):
+                    session.add(
+                        LibraryFile(
+                            library_id=library.id,
+                            job_id=job_id,
+                            rel_path=f"Shows/TASK-{job_id}/video-{index}.mkv",
+                            name=f"video-{index}.mkv",
+                            size=1048576,
+                            status=LIB_FILE_DONE,
+                            watch_source_id=source.id,
+                            source_path=str(watch_root / f"job-{job_id}-{index}.mkv"),
+                            source_deleted_at=stamp,
+                        )
+                    )
+        await db.close()
+
+    asyncio.run(seed())
+
+    app = create_app(settings)
+    uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning")
+
+
+if __name__ == "__main__":
+    main()

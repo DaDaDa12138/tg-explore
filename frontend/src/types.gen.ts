@@ -3125,6 +3125,27 @@ export interface components {
              */
             verify_mode: string;
         };
+        /** LibraryJobCleanup */
+        LibraryJobCleanup: {
+            /** Total */
+            total: number;
+            /** Deleted */
+            deleted: number;
+            /** Waiting Verification */
+            waiting_verification: number;
+            /** Waiting Cleanup */
+            waiting_cleanup: number;
+            /** Unknown */
+            unknown: number;
+            /** No Source */
+            no_source: number;
+            /** Retained */
+            retained: number;
+            /** Failed */
+            failed: number;
+            /** State */
+            state: string;
+        };
         /** LibraryJobOrigin */
         LibraryJobOrigin: {
             /** Kind */
@@ -3191,6 +3212,7 @@ export interface components {
             /** Watch Source Id */
             watch_source_id?: number | null;
             origin?: components["schemas"]["LibraryJobOrigin"] | null;
+            cleanup: components["schemas"]["LibraryJobCleanup"];
             /** Created At */
             created_at: string | null;
         };

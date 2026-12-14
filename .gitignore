@@ -33,3 +33,5 @@ snapshots/
 # synthetic browser artifacts
 frontend/test-results/
 frontend/playwright-report/
+frontend/test-results-real
+frontend/playwright-report-real

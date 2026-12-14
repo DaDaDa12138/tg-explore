@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import struct
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -26,7 +27,7 @@ from app.db.models import (
 from app.library import importer, jobs, scanner, uploader
 from app.library.cache import ChunkCache
 from app.library.runtime import AccountMismatch, library_runtime
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select, text
 
 
 def test_clean_rel_rejects_escapes():
@@ -948,6 +949,144 @@ def test_library_job_by_id_and_not_found(client, admin):
     assert missing.json()["detail"] == "job not found"
 
 
+def test_library_job_cleanup_receipt_is_read_only_and_bounded(client, admin, tmp_path):
+    library_id = _seed(client)
+
+    async def seed_jobs():
+        db = client.app.state.db
+        async with db.write() as session:
+            stamp = jobs.now()
+            source = LibraryWatchSource(
+                library_id=library_id,
+                path=str(tmp_path / "watch"),
+                label="fixture",
+                delete_after_upload=True,
+            )
+            session.add(source)
+            await session.flush()
+            complete = LibraryJob(
+                library_id=library_id,
+                kind="upload",
+                root=str(tmp_path),
+                status=LIB_JOB_DONE,
+                total=2,
+                done=2,
+                manifest_state="sent",
+                options_json={"ephemeral": True},
+                created_at=stamp,
+                updated_at=stamp,
+            )
+            mixed = LibraryJob(
+                library_id=library_id,
+                kind="upload",
+                root=str(tmp_path),
+                status="running",
+                total=4,
+                done=1,
+                options_json={"ephemeral": True},
+                created_at=stamp,
+                updated_at=stamp,
+            )
+            session.add_all([complete, mixed])
+            await session.flush()
+            for index in range(2):
+                session.add(
+                    LibraryFile(
+                        library_id=library_id,
+                        job_id=complete.id,
+                        rel_path=f"Movies/complete-{index}.mkv",
+                        name=f"complete-{index}.mkv",
+                        size=10,
+                        status=LIB_FILE_DONE,
+                        watch_source_id=source.id,
+                        source_path=str(tmp_path / "watch" / f"complete-{index}.mkv"),
+                        source_deleted_at=stamp,
+                    )
+                )
+            session.add_all(
+                [
+                    LibraryFile(
+                        library_id=library_id,
+                        job_id=mixed.id,
+                        rel_path="Movies/deleted.mkv",
+                        name="deleted.mkv",
+                        size=10,
+                        status=LIB_FILE_DONE,
+                        watch_source_id=source.id,
+                        source_path=str(tmp_path / "watch" / "deleted.mkv"),
+                        source_deleted_at=stamp,
+                    ),
+                    LibraryFile(
+                        library_id=library_id,
+                        job_id=mixed.id,
+                        rel_path="Movies/waiting.mkv",
+                        name="waiting.mkv",
+                        size=10,
+                        status=LIB_FILE_DONE,
+                        watch_source_id=source.id,
+                        source_path=str(tmp_path / "watch" / "waiting.mkv"),
+                    ),
+                    LibraryFile(
+                        library_id=library_id,
+                        job_id=mixed.id,
+                        rel_path="Movies/failed.mkv",
+                        name="failed.mkv",
+                        size=10,
+                        status=LIB_FILE_DONE,
+                        watch_source_id=source.id,
+                        source_path=str(tmp_path / "watch" / "failed.mkv"),
+                        cleanup_error="permission denied",
+                    ),
+                    LibraryFile(
+                        library_id=library_id,
+                        job_id=mixed.id,
+                        rel_path="Movies/unknown.mkv",
+                        name="unknown.mkv",
+                        size=10,
+                        status=LIB_FILE_DONE,
+                    ),
+                ]
+            )
+            await session.flush()
+            return complete.id, mixed.id
+
+    complete_id, mixed_id = client.portal.call(seed_jobs)
+    complete = client.get(f"/api/library/jobs/{complete_id}")
+    assert complete.status_code == 200, complete.text
+    assert complete.json()["cleanup"] == {
+        "total": 2,
+        "deleted": 2,
+        "waiting_verification": 0,
+        "waiting_cleanup": 0,
+        "unknown": 0,
+        "no_source": 0,
+        "retained": 0,
+        "failed": 0,
+        "state": "complete",
+    }
+
+    mixed = client.get(f"/api/library/jobs/{mixed_id}")
+    assert mixed.status_code == 200, mixed.text
+    receipt = mixed.json()["cleanup"]
+    assert receipt["total"] == 4
+    assert receipt["deleted"] == 1
+    assert receipt["failed"] == 1
+    assert receipt["waiting_verification"] == 1
+    assert receipt["unknown"] == 1
+    assert receipt["state"] == "failed"
+
+    listed = client.get(f"/api/library/jobs?library_id={library_id}&limit=10")
+    assert listed.status_code == 200, listed.text
+    by_id = {row["id"]: row for row in listed.json()["items"]}
+    assert by_id[mixed_id]["cleanup"]["total"] == 4
+    assert "source_path" not in by_id[mixed_id]["cleanup"]
+
+    stats = client.get(f"/api/library/libraries/{library_id}/stats")
+    assert stats.status_code == 200, stats.text
+    assert stats.json()["last_job"]["id"] == mixed_id
+    assert stats.json()["last_job"]["cleanup"] == receipt
+
+
 def test_libraries_are_filtered_by_account(client, admin):
     first_id = _seed(client)
 
@@ -1759,3 +1898,94 @@ def test_completion_marker_rejects_a_stale_claim(client, tmp_path):
             return len(list((await session.execute(select(LibraryJob))).scalars().all()))
 
     assert client.portal.call(jobs_count) == 0
+
+
+def test_library_jobs_page_scale_1200(client, admin):
+    """PRODUCT-007 guardrail: one page stays bounded with 1,200 jobs."""
+    library_id = _seed(client)
+
+    async def seed_many():
+        db = client.app.state.db
+        async with db.write() as session:
+            stamp = jobs.now()
+            rows = [
+                LibraryJob(
+                    library_id=library_id,
+                    kind="upload",
+                    root="/fixture",
+                    status=LIB_JOB_DONE,
+                    total=1,
+                    done=1,
+                    manifest_state="sent",
+                    created_at=stamp,
+                    updated_at=stamp,
+                )
+                for _ in range(1200)
+            ]
+            session.add_all(rows)
+            await session.flush()
+            session.add_all(
+                [
+                    LibraryFile(
+                        library_id=library_id,
+                        job_id=row.id,
+                        rel_path=f"Shows/{row.id}.mkv",
+                        name=f"{row.id}.mkv",
+                        size=1,
+                        status=LIB_FILE_DONE,
+                        source_deleted_at=stamp,
+                    )
+                    for row in rows
+                ]
+            )
+
+    client.portal.call(seed_many)
+    db = client.app.state.db
+    statements: list[str] = []
+
+    def count_statement(_conn, _cursor, statement, _parameters, _context, _executemany):
+        statements.append(statement)
+
+    event.listen(db.engine.sync_engine, "before_cursor_execute", count_statement)
+    latencies: list[float] = []
+    payload = None
+    response_bytes = 0
+    try:
+        for _ in range(12):
+            statements.clear()
+            started = time.perf_counter()
+            response = client.get(f"/api/library/jobs?library_id={library_id}&limit=50")
+            latencies.append(time.perf_counter() - started)
+            response_bytes = len(response.content)
+            assert response.status_code == 200, response.text
+            payload = response.json()
+    finally:
+        event.remove(db.engine.sync_engine, "before_cursor_execute", count_statement)
+    assert payload is not None
+    assert payload["total"] == 1200
+    assert len(payload["items"]) == 50
+    assert [row["id"] for row in payload["items"]] == sorted(
+        (row["id"] for row in payload["items"]), reverse=True
+    )
+    ordered = sorted(latencies)
+    p50 = ordered[len(ordered) // 2]
+    p95 = ordered[min(len(ordered) - 1, int(len(ordered) * 0.95))]
+    assert p95 < 2.0, f"p50={p50:.3f}s p95={p95:.3f}s"
+
+    async def plan():
+        async with db.read() as session:
+            result = await session.execute(
+                text(
+                    "EXPLAIN QUERY PLAN SELECT * FROM library_jobs "
+                    "WHERE library_id = :library_id ORDER BY id DESC LIMIT 50"
+                ),
+                {"library_id": library_id},
+            )
+            return [str(row[-1]) for row in result]
+
+    plan_rows = client.portal.call(plan)
+    assert len(statements) <= 4, statements
+    print(
+        f"PRODUCT-007 p50={p50 * 1000:.1f}ms p95={p95 * 1000:.1f}ms "
+        f"bytes={response_bytes} queries={len(statements)} plan={plan_rows}"
+    )

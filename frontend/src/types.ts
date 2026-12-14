@@ -362,7 +362,20 @@ export interface LibraryJob {
   source_id: number | null;
   watch_source_id: number | null;
   origin?: LibraryJobOrigin | null;
+  cleanup: LibraryJobCleanup;
   created_at: string | null;
+}
+
+export interface LibraryJobCleanup {
+  total: number;
+  deleted: number;
+  waiting_verification: number;
+  waiting_cleanup: number;
+  unknown: number;
+  no_source: number;
+  retained: number;
+  failed: number;
+  state: string;
 }
 
 export interface LibraryJobOrigin {

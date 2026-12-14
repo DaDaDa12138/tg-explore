@@ -15,7 +15,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import and_, case, delete, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from telethon import errors
 from telethon.tl import functions, types
@@ -58,6 +58,18 @@ JOB_KINDS = {"upload", "reindex", "verify", "cleanup", "import"}
 ACTIVE_JOB_STATUSES = {LIB_JOB_QUEUED, LIB_JOB_SCANNING, LIB_JOB_RUNNING, LIB_JOB_PAUSED}
 
 
+class LibraryJobCleanup(BaseModel):
+    total: int
+    deleted: int
+    waiting_verification: int
+    waiting_cleanup: int
+    unknown: int
+    no_source: int
+    retained: int
+    failed: int
+    state: str
+
+
 class LibraryJobOrigin(BaseModel):
     kind: str
     torrent_hash_short: str | None = None
@@ -93,6 +105,7 @@ class LibraryJobOut(BaseModel):
     source_id: int | None = None
     watch_source_id: int | None = None
     origin: LibraryJobOrigin | None = None
+    cleanup: LibraryJobCleanup
     created_at: str | None
 
 
@@ -276,6 +289,114 @@ def _job_origin(row: LibraryJob) -> dict | None:
     }
 
 
+def _cleanup_query(job_ids: list[int]):
+    return (
+        select(
+            LibraryFile.job_id,
+            func.count().label("total"),
+            func.sum(
+                case((LibraryFile.source_deleted_at.is_not(None), 1), else_=0)
+            ).label("deleted"),
+            func.sum(
+                case(
+                    (
+                        and_(
+                            LibraryFile.source_deleted_at.is_(None),
+                            LibraryFile.cleanup_error != "",
+                        ),
+                        1,
+                    ),
+                    else_=0,
+                )
+            ).label("failed"),
+            func.sum(
+                case(
+                    (
+                        and_(
+                            LibraryFile.source_deleted_at.is_(None),
+                            LibraryFile.cleanup_error == "",
+                            LibraryWatchSource.delete_after_upload.is_(False),
+                        ),
+                        1,
+                    ),
+                    else_=0,
+                )
+            ).label("retained"),
+            func.sum(
+                case(
+                    (
+                        or_(
+                            LibraryFile.watch_source_id.is_not(None),
+                            LibraryFile.source_path != "",
+                        ),
+                        1,
+                    ),
+                    else_=0,
+                )
+            ).label("tracked"),
+        )
+        .select_from(LibraryFile)
+        .outerjoin(
+            LibraryWatchSource,
+            LibraryWatchSource.id == LibraryFile.watch_source_id,
+        )
+        .where(LibraryFile.job_id.in_(job_ids))
+        .group_by(LibraryFile.job_id)
+    )
+
+
+def _cleanup_receipt(row: LibraryJob, counts: dict | None) -> dict:
+    counts = counts or {}
+    total = int(counts.get("total") or 0)
+    deleted = int(counts.get("deleted") or 0)
+    failed = int(counts.get("failed") or 0)
+    retained = int(counts.get("retained") or 0)
+    tracked = int(counts.get("tracked") or 0)
+    untracked = max(0, total - tracked)
+    waiting = max(0, tracked - deleted - failed - retained)
+    options = getattr(row, "options_json", None)
+    ephemeral = isinstance(options, dict) and bool(options.get("ephemeral"))
+    unknown = untracked if ephemeral else 0
+    no_source = untracked - unknown
+    job_settled = (
+        str(getattr(row, "status", "")) == LIB_JOB_DONE
+        and str(getattr(row, "manifest_state", "")) == "sent"
+    )
+    waiting_verification = 0 if job_settled else waiting
+    waiting_cleanup = waiting if job_settled else 0
+    if total == 0:
+        state = "empty"
+    elif failed:
+        state = "failed"
+    elif waiting_verification:
+        state = "waiting_verification"
+    elif waiting_cleanup:
+        state = "waiting_cleanup"
+    elif deleted == total:
+        state = "complete"
+    elif deleted:
+        state = "partial"
+    elif retained:
+        state = "retained"
+    elif unknown:
+        state = "unknown"
+    elif no_source:
+        state = "no_source"
+    else:
+        state = "mixed"
+    return {
+        "total": total,
+        "deleted": deleted,
+        "waiting_verification": waiting_verification,
+        "waiting_cleanup": waiting_cleanup,
+        "unknown": unknown,
+        "no_source": no_source,
+        "retained": retained,
+        "failed": failed,
+        "state": state,
+    }
+
+
 def _job_out(row: LibraryJob) -> dict:
     return {
         "id": row.id,
@@ -301,6 +422,7 @@ def _job_out(row: LibraryJob) -> dict:
         "source_id": _job_option_int(row, "source_id"),
         "watch_source_id": _job_option_int(row, "watch_source_id"),
         "origin": _job_origin(row),
+        "cleanup": _cleanup_receipt(row, getattr(row, "_cleanup_counts", None)),
         "created_at": utc_iso(row.created_at),
     }
 
@@ -971,6 +1093,9 @@ async def library_stats(
                 .limit(1)
             )
         ).scalars().first()
+        if last_job is not None:
+            raw = (await session.execute(_cleanup_query([last_job.id]))).mappings().first()
+            last_job._cleanup_counts = dict(raw) if raw is not None else {}
     cache = getattr(request.app.state, "library_cache", None)
     return {
         "files": counts,
@@ -1066,6 +1191,13 @@ async def list_jobs(
                 )
             ).all()
         )
+        job_ids = [int(row.id) for row in rows]
+        cleanup_counts: dict[int, dict] = {}
+        if job_ids:
+            for raw in (await session.execute(_cleanup_query(job_ids))).mappings():
+                cleanup_counts[int(raw["job_id"])] = dict(raw)
+        for row in rows:
+            row._cleanup_counts = cleanup_counts.get(int(row.id), {})
     return {
         "items": [_job_out(row) for row in rows],
         "total": total,
@@ -1078,6 +1210,9 @@ async def list_jobs(
 async def get_job(job_id: int, db: Database = Depends(get_db), _user=Depends(current_user)):
     async with db.read() as session:
         row = await session.get(LibraryJob, job_id)
+        if row is not None:
+            raw = (await session.execute(_cleanup_query([job_id]))).mappings().first()
+            row._cleanup_counts = dict(raw) if raw is not None else {}
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "job not found")
     return _job_out(row)

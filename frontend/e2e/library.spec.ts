@@ -1,35 +1,35 @@
 import { expect, test, type Page, type Route } from "@playwright/test";
 
-const TOTAL_JOBS = 1200;
+const TOTAL_JOBS = 137;
 const LIBRARY = {
   id: 1,
-  name: "合成媒体库",
+  name: "测试媒体库",
   account_id: 1,
   destination_id: 10,
-  channel_id: 1001,
-  channel_title: "合成频道",
-  root: "/srv/media",
+  channel_id: 9001,
+  channel_title: "测试频道",
+  root: "/fixture/library",
   writable: true,
-  watch_dir: "/mnt/gx/complete/finish",
+  watch_dir: "/fixture/watch",
   watch_enabled: true,
   part_bytes: 1_900_000_000,
   verify_mode: "sample",
   enabled: true,
   dav_enabled: false,
   dav_token_hint: null,
-  dav_folder: "library",
+  dav_folder: "fixture-library",
   created_at: "2026-12-01T00:00:00Z",
   updated_at: "2026-12-14T00:00:00Z",
-  last_upload_at: "2026-12-13T15:47:15Z",
-  files: 15078,
+  last_upload_at: "2026-01-02T03:04:05Z",
+  files: 42,
   failed: 0,
-  bytes: 5129169422,
+  bytes: 1048576,
 };
 
 const ACCOUNT = {
   id: 1,
   display_name: "合成账号",
-  phone: "+10000000000",
+  phone: "+10000000001",
   connected: true,
   flood_until: null,
 };
@@ -42,27 +42,38 @@ function job(id: number, origin: Record<string, unknown> | null = null) {
     id,
     library_id: 1,
     kind: "upload",
-    root: "/srv/media",
-    paths: [`/srv/media/Movies/2026/TASK-${id}/video.mkv`],
+    root: "/fixture/library",
+    paths: [`/fixture/library/Shows/TASK-${id}/video.mkv`],
     status: "done",
     total: 24,
     done: 24,
     skipped: 0,
     failed: 0,
-    bytes_total: 5129169422,
-    bytes_done: 5129169422,
+    bytes_total: 1048576,
+    bytes_done: 1048576,
     error: null,
-    started_at: "2026-12-13T15:37:47Z",
-    finished_at: "2026-12-13T15:47:15Z",
+    started_at: "2026-01-02T03:00:00Z",
+    finished_at: "2026-01-02T03:04:05Z",
     next_run_at: null,
-    manifest_message_id: 15816,
+    manifest_message_id: 900001,
     manifest_state: "sent",
     manifest_state_effective: "sent",
     manifest_attempts: 1,
     source_id: 3,
     watch_source_id: 3,
     origin,
-    created_at: "2026-12-13T15:37:45Z",
+    cleanup: {
+      total: 24,
+      deleted: 24,
+      waiting_verification: 0,
+      waiting_cleanup: 0,
+      unknown: 0,
+      no_source: 0,
+      retained: 0,
+      failed: 0,
+      state: "complete",
+    },
+    created_at: "2026-01-02T03:00:00Z",
   };
 }
 
@@ -112,7 +123,7 @@ async function installApi(page: Page) {
     }
     if (path === "/api/library/libraries") return json(route, { items: [LIBRARY] });
     if (path === "/api/library/libraries/1/stats") {
-      return json(route, { files: { done: 15078, failed: 0 }, bytes: 5129169422, last_job: null, cache: {} });
+      return json(route, { files: { done: 42, failed: 0 }, bytes: 1048576, last_job: null, cache: {} });
     }
     if (path === "/api/library/libraries/1/watch-sources") return json(route, { items: [] });
 
@@ -131,22 +142,22 @@ async function installApi(page: Page) {
     const jobMatch = path.match(/^\/api\/library\/jobs\/(\d+)$/);
     if (jobMatch) {
       const id = Number(jobMatch[1]);
-      if (id === 777) {
+      if (id === 4242) {
         return json(
           route,
-          job(777, {
+          job(4242, {
             kind: "qb-handoff",
-            torrent_hash_short: "8ea6e79edd10",
-            torrent_name: "VRNC-118",
-            torrent_size: 4026633577,
-            added_on: 1797153498,
-            completed_at: 1797158455,
-            handoff_at: 1797158455,
+            torrent_hash_short: "0123456789ab",
+            torrent_name: "SYNTH-001",
+            torrent_size: 1048576,
+            added_on: 1700000000,
+            completed_at: 1700003600,
+            handoff_at: 1700003600,
             count: null,
           }),
         );
       }
-      if (id === 1200) return json(route, job(1200));
+      if (id === 137) return json(route, job(137));
       return json(route, { detail: "job not found" }, 404);
     }
 
@@ -174,21 +185,22 @@ test("job pagination keeps a frozen anchor and reports the total", async ({ page
   await page.goto("/library");
   await expect(page.getByRole("heading", { name: "媒体库" })).toBeVisible();
   await page.getByRole("tab", { name: /任务/ }).click();
-  await expect(page.getByText(/共 1,200 个任务.*第 1\/24 页/)).toBeVisible();
+  await expect(page.getByText(/共 137 个任务.*第 1\/3 页/)).toBeVisible();
   await page.getByRole("button", { name: "下一页" }).click();
-  await expect(page.getByText(/共 1,200 个任务.*第 2\/24 页/)).toBeVisible();
+  await expect(page.getByText(/共 137 个任务.*第 2\/3 页/)).toBeVisible();
 
   const pageTwo = state.jobsRequests.at(-1);
   expect(pageTwo?.get("offset")).toBe("50");
-  expect(pageTwo?.get("anchor_id")).toBe("1200");
-  await expect(page.getByText("1150", { exact: false }).first()).toBeVisible();
+  expect(pageTwo?.get("anchor_id")).toBe("137");
+  await expect(page.getByText("87", { exact: false }).first()).toBeVisible();
 });
 
 test("deep link opens a task outside page one and shows bounded qB origin", async ({ page }, testInfo) => {
-  await page.goto("/library?job=777");
-  await expect(page.getByText("已定位任务 #777")).toBeVisible();
-  await expect(page.getByText("qB 8ea6e79edd10 · VRNC-118")).toBeVisible();
+  await page.goto("/library?job=4242");
+  await expect(page.getByText("已定位任务 #4242")).toBeVisible();
+  await expect(page.getByText("qB 0123456789ab · SYNTH-001")).toBeVisible();
   await expect(page.getByText("下载完成")).toBeVisible();
+  await expect(page.getByText("清理记录 24/24 · 源已删除")).toBeVisible();
   await page.screenshot({ path: testInfo.outputPath("deep-link-origin.png"), fullPage: true });
 });
 
@@ -206,10 +218,12 @@ test("library stays inside the viewport at four widths", async ({ page }, testIn
     await page.setViewportSize({ width, height: 900 });
     await page.goto("/library");
     await expect(page.getByRole("heading", { name: "媒体库" })).toBeVisible();
+    await page.getByRole("tab", { name: /任务/ }).click();
+    await expect(page.getByText(/共 137 个任务/)).toBeVisible();
     const overflow = await page.evaluate(
       () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
     );
     expect(overflow, `horizontal overflow at ${width}px`).toBeLessThanOrEqual(1);
-    await page.screenshot({ path: testInfo.outputPath(`library-${width}.png`), fullPage: true });
+    await page.screenshot({ path: testInfo.outputPath(`library-jobs-${width}.png`), fullPage: true });
   }
 });
