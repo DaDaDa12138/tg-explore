@@ -293,6 +293,12 @@ FAST_MAX_ETA_SECONDS = float(
 FAST_SWARM_MIN_AVAILABILITY = float(
     os.environ.get("QB_REAPER_FAST_SWARM_MIN_AVAILABILITY", "0.999")
 )
+FAST_STOPPED_DEAD_SECONDS = float(
+    os.environ.get("QB_REAPER_FAST_STOPPED_DEAD_SECONDS", "3600")
+)
+FAST_QUEUE_METADATA_SECONDS = float(
+    os.environ.get("QB_REAPER_FAST_QUEUE_METADATA_SECONDS", "21600")
+)
 FAST_METADATA_SECONDS = float(
     os.environ.get("QB_REAPER_FAST_METADATA_SECONDS", "600")
 )
@@ -678,6 +684,32 @@ def fast_eviction_reason(
     progress = _as_float(torrent.get("progress"))
     active = _as_float(record.get("fast_probe_active_seconds"), 0.0)
     samples = _as_int(record.get("fast_probe_samples"), 0)
+    added_on = _as_int(torrent.get("added_on"), 0)
+    age = max(0.0, at - added_on) if added_on else max(
+        0.0, at - _as_float(record.get("since"), at)
+    )
+    if state in SYSTEM_STOPPED_STATES:
+        # These are Guard-owned system stops, not a person's pause.  Once an
+        # old stopped task has no complete swarm, keeping it only grows the
+        # queue; it will never be selected while the one slot is busy.
+        availability_value = _as_float(torrent.get("availability"), 1.0)
+        if (
+            age >= FAST_STOPPED_DEAD_SECONDS
+            and 0.0 <= availability_value < FAST_SWARM_MIN_AVAILABILITY
+        ):
+            return True, "stopped-dead-swarm"
+        return False, "waiting-for-slot"
+    if state in {"queuedDL", "queuedUP"}:
+        # A metadata-less queued task has never had a download opportunity.
+        # After the starvation window it is not useful work; remove it so the
+        # queue cannot grow without bound behind the single active slot.
+        if (
+            progress <= 0.0
+            and left == 0
+            and age >= FAST_QUEUE_METADATA_SECONDS
+        ):
+            return True, "queued-metadata-timeout"
+        return False, "waiting-for-slot"
     if state not in DOWNLOAD_ACTIVE_STATES and state not in {"metaDL", "forcedMetaDL"}:
         return False, "waiting-for-slot"
     if state in {"metaDL", "forcedMetaDL"}:
