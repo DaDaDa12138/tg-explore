@@ -713,10 +713,10 @@ def fast_eviction_reason(
     if state not in DOWNLOAD_ACTIVE_STATES and state not in {"metaDL", "forcedMetaDL"}:
         return False, "waiting-for-slot"
     if state in {"metaDL", "forcedMetaDL"}:
-        if size <= 0 and age >= FAST_QUEUE_METADATA_SECONDS:
-            return True, "metadata-stale"
         if active >= FAST_METADATA_SECONDS and samples >= FAST_MIN_SAMPLES:
             return True, "metadata-probe-timeout"
+        if size <= 0 and age >= FAST_QUEUE_METADATA_SECONDS:
+            return True, "metadata-stale"
         return False, "metadata-probe-pending"
     if active < FAST_WARMUP_SECONDS:
         return False, "probe-warmup"
