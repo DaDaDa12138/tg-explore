@@ -1626,3 +1626,55 @@ def test_fast_turnover_rejects_a_task_with_too_long_eta() -> None:
         True,
         "eta-too-long",
     )
+
+
+def test_fast_turnover_deletes_stale_queued_metadata() -> None:
+    item = fast_item(
+        state="queuedDL",
+        progress=0.0,
+        amount_left=0,
+        size=0,
+        added_on=AT - 7 * 3600,
+    )
+    assert reaper.fast_eviction_reason(item, fast_record(), guard(), AT) == (
+        True,
+        "queued-metadata-timeout",
+    )
+    recent = fast_item(
+        state="queuedDL",
+        progress=0.0,
+        amount_left=0,
+        size=0,
+        added_on=AT - 60,
+    )
+    assert reaper.fast_eviction_reason(recent, fast_record(), guard(), AT) == (
+        False,
+        "waiting-for-slot",
+    )
+
+
+def test_fast_turnover_deletes_stale_stopped_incomplete_swarm(monkeypatch) -> None:
+    monkeypatch.setattr(reaper, "INCLUDE_STOPPED", True)
+    item = fast_item(
+        state="stoppedDL",
+        progress=0.01,
+        amount_left=1000,
+        availability=0.0,
+        added_on=AT - 7200,
+    )
+    owned = guard(paused={"a" * 40})
+    assert reaper.fast_eviction_reason(item, fast_record(), owned, AT) == (
+        True,
+        "stopped-dead-swarm",
+    )
+    healthy = fast_item(
+        state="stoppedDL",
+        progress=0.01,
+        amount_left=1000,
+        availability=2.0,
+        added_on=AT - 7200,
+    )
+    assert reaper.fast_eviction_reason(healthy, fast_record(), owned, AT) == (
+        False,
+        "waiting-for-slot",
+    )
