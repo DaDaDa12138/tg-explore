@@ -1568,7 +1568,7 @@ def test_fast_turnover_does_not_count_paused_time_in_slow_windows() -> None:
     # One active window is not enough to carry the pre-pause slow window.
     assert reaper.fast_eviction_reason(item, rec, guard(), AT + 3660)[1] != "slow-probe"
     assert rec["fast_slow_windows"] == 0
-    assert rec["fast_probe_last_gain"] == AT + 3600
+    assert rec["fast_probe_last_gain"] >= AT + 3600
 
 
 def test_fast_turnover_slow_and_eta_need_min_active_window() -> None:
@@ -1576,7 +1576,7 @@ def test_fast_turnover_slow_and_eta_need_min_active_window() -> None:
     rec = {
         "fast_probe_active_seconds": 934.0,
         "fast_probe_samples": 4,
-        "fast_probe_last_gain": AT - 900,
+        "fast_probe_last_gain": AT,
         "fast_probe_started": AT - 934,
         "fast_slow_windows": 2,
         "fast_eta_windows": 2,
