@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { Link, useNavigate, useParams } from "react-router";
+import { Link, useLocation, useNavigate, useParams } from "react-router";
 import {
   ArrowLeft,
   ArrowRight,
@@ -83,6 +83,12 @@ function SourceRow({ source }: { source: RouteSourceHealth }) {
 export default function RouteDetailPage() {
   const { id } = useParams();
   const navigate = useNavigate();
+  const location = useLocation();
+  const returnTo = (location.state as { from?: string } | null)?.from;
+  const safeReturn =
+    returnTo && (returnTo === "/deliveries" || returnTo.startsWith("/deliveries?")) ? returnTo : null;
+  const returnLabel = safeReturn ? "返回投递" : "返回规则列表";
+  const returnPath = safeReturn ?? "/routes";
   const routeId = Number(id);
   const { data, isLoading, error } = useRouteDetail(Number.isFinite(routeId) ? routeId : undefined);
   const { accounts } = useAccount();
@@ -113,8 +119,8 @@ export default function RouteDetailPage() {
   if (error || !data || !route) {
     return (
       <div className="space-y-4">
-        <Button variant="ghost" size="sm" icon={ArrowLeft} onClick={() => navigate("/routes")}>
-          返回规则列表
+        <Button variant="ghost" size="sm" icon={ArrowLeft} onClick={() => navigate(returnPath)}>
+          {returnLabel}
         </Button>
         <ErrorState message="读不到这条规则：它可能已被删除，或账号无权访问。" />
       </div>
@@ -163,8 +169,8 @@ export default function RouteDetailPage() {
                 清空队列（{pending}）
               </Button>
             ) : null}
-            <Button variant="ghost" size="sm" icon={ArrowLeft} onClick={() => navigate("/routes")}>
-              返回规则列表
+            <Button variant="ghost" size="sm" icon={ArrowLeft} onClick={() => navigate(returnPath)}>
+              {returnLabel}
             </Button>
           </div>
         }

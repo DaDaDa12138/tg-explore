@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Link } from "react-router";
+import { Link, useLocation } from "react-router";
 import {
   ArrowUpRight,
   Clock,
@@ -71,6 +71,7 @@ function Row({ label, children }: { label: string; children: React.ReactNode }) 
  * room for the status, so the drawer carries the rest.
  */
 export function DeliveryDetail({ row }: { row: Delivery }) {
+  const location = useLocation();
   const [thumbOk, setThumbOk] = useState(true);
   useEffect(() => setThumbOk(true), [row.id]);
 
@@ -187,7 +188,11 @@ export function DeliveryDetail({ row }: { row: Delivery }) {
           )}
         </Row>
         <Row label="规则">
-          <Link className="text-primary hover:underline" to={`/routes/${row.route_id}`}>
+          <Link
+              className="text-primary hover:underline"
+              to={`/routes/${row.route_id}`}
+              state={{ from: `${location.pathname}${location.search}` }}
+            >
             查看规则 #{row.route_id}
           </Link>
         </Row>

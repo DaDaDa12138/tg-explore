@@ -7,8 +7,10 @@ import time
 from typing import Any
 
 from telethon import TelegramClient
-from telethon.network import ConnectionTcpMTProxyRandomizedIntermediate
+from telethon.network import ConnectionTcpMTProxyRandomizedIntermediate, MTProtoSender
 from telethon.sessions import StringSession
+from telethon.tl import functions
+from telethon.tl.alltlobjects import LAYER
 from telethon.tl.functions.messages import (
     GetDiscussionMessageRequest,
     GetHistoryRequest,
@@ -104,6 +106,44 @@ class PacedClient(TelegramClient):
             # above logs the message: 2026-11-02 16:05 the catch-up line read
             # "网络错误: " with nothing after the colon, which says nothing at all.
             raise TimeoutError(f"no answer from Telegram in {self.request_deadline:.0f}s") from None
+
+    async def _create_exported_sender(self, dc_id: int):
+        """Create a media-DC sender and close it when authorization fails.
+
+        Telethon 1.x connects the borrowed sender before exporting auth.  If
+        ExportAuthorizationRequest raises (Telegram's transient
+        RpcCallFailError is common), the half-built sender is never stored and
+        its send/recv loops are destroyed while still pending.  That was the
+        F038-09 warning.  Keep Telethon's normal path, but always disconnect on
+        any failure so the borrowed connection has one owner and one cleanup.
+        """
+        dc = await self._get_dc(dc_id)
+        sender = MTProtoSender(None, loggers=self._log)
+        try:
+            await sender.connect(
+                self._connection(
+                    dc.ip_address,
+                    dc.port,
+                    dc.id,
+                    loggers=self._log,
+                    proxy=self._proxy,
+                    local_addr=self._local_addr,
+                )
+            )
+            self._log[__name__].info("Exporting auth for new borrowed sender in %s", dc)
+            auth = await self(functions.auth.ExportAuthorizationRequest(dc_id))
+            self._init_request.query = functions.auth.ImportAuthorizationRequest(
+                id=auth.id, bytes=auth.bytes
+            )
+            request = functions.InvokeWithLayerRequest(LAYER, self._init_request)
+            await sender.send(request)
+            return sender
+        except BaseException:
+            try:
+                await sender.disconnect()
+            except Exception:
+                log.debug("borrowed sender disconnect after failed export failed", exc_info=True)
+            raise
 
     def _rebuild(self, sender, request: Any) -> None:
         """Ask for a new session, once, however many requests timed out together."""

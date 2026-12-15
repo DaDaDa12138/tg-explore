@@ -93,6 +93,9 @@ def test_sample_is_bounded_and_read_only(tmp_path: Path, monkeypatch: Any) -> No
     monkeypatch.setattr(monitor, "ENV_PATH", env)
     monkeypatch.setattr(monitor, "STATE_PATH", state)
     monkeypatch.setattr(monitor, "GUARD_STATUS", guard)
+    monkeypatch.setattr(monitor, "PIPELINE_DB", tmp_path / "missing.db")
+    monkeypatch.setattr(monitor, "HANDOFF_EVENTS", tmp_path / "handoff.jsonl")
+    monkeypatch.setattr(monitor, "EVICTION_LOG", tmp_path / "evictions.jsonl")
     monkeypatch.setattr(monitor, "QB", FakeQB)
     row = monitor.sample()
     assert row["count"] == 3
@@ -104,6 +107,7 @@ def test_sample_is_bounded_and_read_only(tmp_path: Path, monkeypatch: Any) -> No
     assert row["downloaded"] == 1490
     assert row["guard"]["room"] == 50
     assert row["top"][0]["hash"] == "b" * 12
+    assert row["event_ledger"]["24h"]["accepted"] == 3
     assert state.exists()
     # No name, magnet, path or credential is present in the bounded sample.
     text = json.dumps(row)
@@ -217,3 +221,101 @@ def test_pipeline_summary_is_read_only_and_counts_sent_jobs(tmp_path: Path, monk
     row = monitor.pipeline_summary()
     assert row == {"jobs_24h": 4, "sent_24h": 2, "failed_24h": 1}
     assert monitor.pipeline_summary() is not None
+
+
+def test_event_ledger_links_same_generation_handoff_job_and_cleanup() -> None:
+    now = 5_000_000
+    hash_ = "a" * 40
+    info = [
+        {
+            "hash": hash_,
+            "state": "downloading",
+            "progress": 0.5,
+            "amount_left": 500,
+            "size": 1000,
+            "added_on": now - 500,
+        }
+    ]
+    handoffs = [
+        {"ts": now - 100, "event": "handoff_committed", "hash": hash_, "added_on": now - 500}
+    ]
+    jobs = [
+        {
+            "torrent_hash": hash_,
+            "added_on": now - 500,
+            "completed_at": now - 120,
+            "created_at": "1970-01-01T00:00:00+00:00",
+            "status": "done",
+            "manifest_state": "sent",
+            "files": 2,
+            "files_deleted": 2,
+        }
+    ]
+    ledger, summary = monitor.update_event_ledger({}, info, handoffs, jobs, [], now)
+    assert summary["24h"]["accepted"] == 1
+    assert summary["24h"]["completed"] == 1
+    assert summary["24h"]["handoff_committed"] == 1
+    assert summary["24h"]["job_created"] == 1
+    assert summary["24h"]["manifest_sent"] == 1
+    assert summary["24h"]["source_cleanup"] == 1
+    assert summary["24h"]["completion_rate"] == 1.0
+    assert ledger[hash_]["stages"]["handoff_committed"] == now - 100
+
+
+def test_event_ledger_keeps_handoff_completion_between_samples() -> None:
+    now = 5_100_000
+    hash_ = "b" * 40
+    handoffs = [{"ts": now - 30, "hash": hash_, "added_on": now - 600}]
+    jobs = [
+        {
+            "torrent_hash": hash_,
+            "added_on": now - 600,
+            "created_at": "1970-01-01T00:00:00+00:00",
+            "status": "done",
+            "manifest_state": "sent",
+            "files": 1,
+            "files_deleted": 1,
+        }
+    ]
+    _, summary = monitor.update_event_ledger({}, [], handoffs, jobs, [], now)
+    assert summary["24h"]["accepted"] == 1
+    assert summary["24h"]["handoff_committed"] == 1
+    assert summary["24h"]["manifest_sent"] == 1
+
+
+def test_event_ledger_does_not_count_invalid_eviction_as_real_failure() -> None:
+    now = 5_200_000
+    a, b = "c" * 40, "d" * 40
+    info = [
+        {"hash": a, "state": "downloading", "progress": 0.2, "amount_left": 800, "size": 1000, "added_on": now - 100},
+        {"hash": b, "state": "downloading", "progress": 0.2, "amount_left": 800, "size": 1000, "added_on": now - 100},
+    ]
+    evictions = [
+        {"ts": now - 20, "hash": a, "added_on": now - 100, "status": "CONFIRMED", "reason": "stopped-dead-swarm"},
+    ]
+    ledger, summary = monitor.update_event_ledger({}, info, [], [], evictions, now)
+    assert summary["24h"]["failed_evicted"] == 0
+    assert summary["24h"]["invalid_eviction"] == 1
+    assert "unknown_removed" not in ledger[a]["stages"]
+    # A later snapshot removes b without any handoff/job evidence.
+    _, later = monitor.update_event_ledger(ledger, [info[0]], [], [], [], now + 10)
+    assert later["24h"]["unknown_removed"] == 1
+
+
+def test_event_ledger_resets_on_new_generation() -> None:
+    now = 5_300_000
+    hash_ = "e" * 40
+    old = {
+        hash_: {
+            "generation": 100,
+            "first_seen": now - 1000,
+            "last_seen": now - 900,
+            "stages": {"manifest_sent": now - 800},
+        }
+    }
+    info = [{"hash": hash_, "state": "downloading", "progress": 0.1, "amount_left": 900, "size": 1000, "added_on": 200}]
+    ledger, summary = monitor.update_event_ledger(old, info, [], [], [], now)
+    assert summary["24h"]["accepted"] == 1
+    assert summary["24h"]["manifest_sent"] == 0
+    assert ledger[hash_]["generation"] == 200
+    assert "manifest_sent" not in ledger[hash_]["stages"]

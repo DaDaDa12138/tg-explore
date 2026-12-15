@@ -165,3 +165,42 @@ async def test_a_channel_difference_sleeps_through_flood_wait(monkeypatch):
     assert await client._call(sender, request) == "ok"
     assert seen == [60]
     assert sender.rebuilds == []
+
+
+async def test_exported_sender_is_disconnected_when_export_auth_fails(monkeypatch):
+    """F038-09: a failed ExportAuthorization must not leak pending sender loops."""
+    from app.telegram import client as client_module
+
+    made = []
+
+    class FakeSender:
+        def __init__(self, *args, **kwargs):
+            self.disconnected = False
+            made.append(self)
+
+        async def connect(self, connection):
+            return None
+
+        async def send(self, request):
+            return None
+
+        async def disconnect(self):
+            self.disconnected = True
+
+    class FailingClient(PacedClient):
+        async def _get_dc(self, dc_id):
+            return SimpleNamespace(ip_address="127.0.0.1", port=443, id=dc_id)
+
+        def _connection(self, *args, **kwargs):
+            return object()
+
+        async def __call__(self, request, *args, **kwargs):
+            raise RuntimeError("ExportAuthorizationRequest failed")
+
+    monkeypatch.setattr(client_module, "MTProtoSender", FakeSender)
+    client = FailingClient(StringSession(), 1, "hash")
+
+    with pytest.raises(RuntimeError, match="ExportAuthorizationRequest failed"):
+        await client._create_exported_sender(2)
+
+    assert made and made[0].disconnected, "the half-built sender must be closed"

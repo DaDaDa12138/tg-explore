@@ -2166,6 +2166,66 @@ def test_completion_marker_rejects_a_stale_claim(client, tmp_path):
     assert client.portal.call(jobs_count) == 0
 
 
+def test_cleanup_missing_bundle_removes_consumed_marker(client, tmp_path):
+    import json
+
+    inbox = tmp_path / "Inbox"
+    bundle = inbox / "FC2-5022782"
+    bundle.mkdir(parents=True)
+    video = bundle / "video.mp4"
+    (bundle / ".tgcopy-done").write_text(
+        json.dumps(
+            {
+                "kind": "qb-handoff",
+                "files": [{"path": "video.mp4", "size": 4, "mtime_ns": 123}],
+            }
+        )
+    )
+    worker = _watch_worker(client, tmp_path, source_path=inbox)
+
+    assert client.portal.call(
+        worker._cleanup_consumed_missing_claim, inbox, video, 4, 123
+    )
+    assert not (bundle / ".tgcopy-done").exists()
+    assert not bundle.exists()
+
+
+def test_cleanup_missing_single_file_removes_only_marker(client, tmp_path):
+    import json
+
+    inbox = tmp_path / "Inbox"
+    inbox.mkdir()
+    video = inbox / "movie.mkv"
+    (inbox / "movie.mkv.tgcopy-done").write_text(
+        json.dumps({"size": 4, "mtime_ns": 123})
+    )
+    (inbox / "keep.txt").write_text("keep")
+    worker = _watch_worker(client, tmp_path, source_path=inbox)
+
+    assert client.portal.call(
+        worker._cleanup_consumed_missing_claim, inbox, video, 4, 123
+    )
+    assert not (inbox / "movie.mkv.tgcopy-done").exists()
+    assert (inbox / "keep.txt").read_text() == "keep"
+    assert inbox.exists()
+
+
+def test_cleanup_missing_marker_rejects_stale_claim(client, tmp_path):
+    import json
+
+    inbox = tmp_path / "Inbox"
+    inbox.mkdir()
+    video = inbox / "movie.mkv"
+    marker = inbox / "movie.mkv.tgcopy-done"
+    marker.write_text(json.dumps({"size": 999, "mtime_ns": 123}))
+    worker = _watch_worker(client, tmp_path, source_path=inbox)
+
+    assert not client.portal.call(
+        worker._cleanup_consumed_missing_claim, inbox, video, 4, 123
+    )
+    assert marker.exists()
+
+
 def test_library_jobs_page_scale_1200(client, admin):
     """PRODUCT-007 guardrail: one page stays bounded with 1,200 jobs."""
     library_id = _seed(client)
