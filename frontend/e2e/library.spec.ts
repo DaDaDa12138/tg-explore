@@ -121,6 +121,70 @@ async function json(route: Route, body: unknown, status = 200) {
   });
 }
 
+const DELIVERY = {
+  id: 77,
+  route_id: 7,
+  account_id: 1,
+  source_title: "测试来源",
+  destination_title: "测试频道",
+  destination_username: null,
+  status: "failed",
+  strategy: "forward",
+  origin: "filter",
+  attempts: 1,
+  error: "SYNTHETIC failure",
+  preview: "测试投递",
+  next_attempt_at: null,
+  sent_at: null,
+  received_at: "2026-12-15T00:00:00Z",
+  thread: false,
+  recheck: 0,
+  src_channel_id: 100,
+  src_msg_id: 200,
+  dst_channel_id: 9001,
+  dst_msg_ids: [],
+  media: "video",
+  thread_progress: null,
+  down_bytes: 0,
+  up_bytes: 0,
+  first_claim_at: null,
+  started_at: null,
+  busy_ms: 0,
+};
+
+const ROUTE_DETAIL = {
+  route: {
+    id: 7,
+    account_id: 1,
+    folder: null,
+    source: { id: 3, title: "测试来源" },
+    destination: {
+      id: 10,
+      channel_id: 9001,
+      title: "测试频道",
+      username: null,
+      slowmode_seconds: 0,
+    },
+    mode: "forward",
+    enabled: true,
+    auto_reupload: false,
+    attribution: true,
+    dedupe: true,
+    include_comments: false,
+    stats: { sent_24h: 0, failed_24h: 1, pending: 0, last_sent_at: null },
+    filter_json: {},
+    transform_json: {},
+    paused_reason: null,
+    last_delivery_at: null,
+  },
+  sources: [],
+  series: [],
+  strategies: { forward: 1, copy: 0, reupload: 0 },
+  recent: [],
+  errors: [],
+  threads: { pending: 0, sending: 0 },
+};
+
 async function installApi(page: Page) {
   await page.route("**/api/**", async (route) => {
     const request = route.request();
@@ -188,6 +252,33 @@ async function installApi(page: Page) {
         limit: 50,
         offset,
       });
+    }
+
+    if (path === "/api/deliveries") {
+      return json(route, { items: [DELIVERY], has_more: false });
+    }
+    if (path === "/api/deliveries/reasons") {
+      return json(route, { days: 7, total: 0, items: [] });
+    }
+    if (path === "/api/destinations") {
+      return json(route, [
+        {
+          id: 10,
+          channel_id: 9001,
+          title: "测试频道",
+          username: null,
+          can_post: true,
+          slowmode_seconds: 0,
+          last_synced_at: null,
+          last_error: null,
+          last_audit_at: null,
+          audit: null,
+          stats: null,
+        },
+      ]);
+    }
+    if (path === "/api/routes/7") {
+      return json(route, ROUTE_DETAIL);
     }
 
     const jobMatch = path.match(/^\/api\/library\/jobs\/(\d+)$/);
@@ -319,4 +410,18 @@ test("dashboard shows a verified next action and links to failed deliveries", as
     "/deliveries?status=failed",
   );
   await page.screenshot({ path: testInfo.outputPath("dashboard-next-actions.png"), fullPage: true });
+});
+test("delivery detail opens its rule and returns with filters", async ({ page }, testInfo) => {
+  await page.goto("/deliveries?status=failed&q=SYNTH");
+  await expect(page.getByRole("heading", { name: "投递记录" })).toBeVisible();
+  await expect(page.getByText("测试投递")).toBeVisible();
+  await page.getByText("测试投递").first().click();
+  await expect(page.getByRole("link", { name: "查看规则 #7" })).toBeVisible();
+  await page.getByRole("link", { name: "查看规则 #7" }).click();
+  await expect(page).toHaveURL(/\/routes\/7$/);
+  await expect(page.getByRole("heading", { name: "测试频道" })).toBeVisible();
+  await page.getByRole("button", { name: "返回投递" }).click();
+  await expect(page).toHaveURL(/\/deliveries\?status=failed&q=SYNTH$/);
+  await expect(page.getByRole("heading", { name: "投递记录" })).toBeVisible();
+  await page.screenshot({ path: testInfo.outputPath("rule-return-delivery.png"), fullPage: true });
 });
