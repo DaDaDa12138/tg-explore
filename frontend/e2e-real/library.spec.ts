@@ -117,6 +117,7 @@ test("real backend: delivery drawer rule link returns to the filtered delivery",
   await expect(page.getByRole("tab", { name: "失败" })).toHaveAttribute("aria-selected", "true");
   await expect(page.getByPlaceholder("按频道名或正文搜索")).toHaveValue("SYNTH");
   await expect(page.getByText("Synthetic failed delivery SYNTH").first()).toBeVisible();
+  await page.screenshot({ path: testInfo.outputPath("real-delivery-return.png"), fullPage: true });
 
   await page.goto("/routes/9999");
   await expect(page.getByText("读不到这条规则：它可能已被删除，或账号无权访问。")).toBeVisible();
