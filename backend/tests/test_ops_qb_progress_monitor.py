@@ -264,6 +264,23 @@ def test_event_ledger_links_same_generation_handoff_job_and_cleanup() -> None:
     assert ledger[hash_]["stages"]["handoff_committed"] == now - 100
 
 
+def test_event_ledger_migrates_pre_coverage_accepted_to_baseline() -> None:
+    now = 5_400_000
+    hash_ = "f" * 40
+    old = {
+        hash_: {
+            "generation": 100,
+            "first_seen": now - 100,
+            "last_seen": now - 50,
+            "stages": {"accepted": now - 100, "first_effective_probe": now - 90},
+        }
+    }
+    _, summary = monitor.update_event_ledger(old, [], [], [], [], now, baseline=True)
+    assert summary["24h"]["accepted"] == 0
+    assert summary["24h"]["baseline_observed"] == 1
+    assert summary["24h"]["first_effective_probe"] == 1
+
+
 def test_event_ledger_baseline_then_new_add() -> None:
     now = 5_000_000
     a, b, c = "1" * 40, "2" * 40, "3" * 40
