@@ -107,7 +107,9 @@ def test_sample_is_bounded_and_read_only(tmp_path: Path, monkeypatch: Any) -> No
     assert row["downloaded"] == 1490
     assert row["guard"]["room"] == 50
     assert row["top"][0]["hash"] == "b" * 12
-    assert row["event_ledger"]["24h"]["accepted"] == 3
+    assert row["event_ledger"]["24h"]["accepted"] == 0
+    assert row["event_ledger"]["24h"]["baseline_observed"] == 3
+    assert row["event_ledger"]["coverage_start"] > 0
     assert state.exists()
     # No name, magnet, path or credential is present in the bounded sample.
     text = json.dumps(row)
@@ -260,6 +262,51 @@ def test_event_ledger_links_same_generation_handoff_job_and_cleanup() -> None:
     assert summary["24h"]["source_cleanup"] == 1
     assert summary["24h"]["completion_rate"] == 1.0
     assert ledger[hash_]["stages"]["handoff_committed"] == now - 100
+
+
+def test_event_ledger_baseline_then_new_add() -> None:
+    now = 5_000_000
+    a, b, c = "1" * 40, "2" * 40, "3" * 40
+    info = [
+        {
+            "hash": a,
+            "state": "downloading",
+            "progress": 0.1,
+            "amount_left": 900,
+            "size": 1000,
+            "added_on": now - 100,
+            "dlspeed": 1024,
+        },
+        {
+            "hash": b,
+            "state": "stalledDL",
+            "progress": 0.1,
+            "amount_left": 900,
+            "size": 1000,
+            "added_on": now - 100,
+            "dlspeed": 0,
+        },
+    ]
+    ledger, baseline = monitor.update_event_ledger({}, info, [], [], [], now, baseline=True)
+    assert baseline["24h"]["accepted"] == 0
+    assert baseline["24h"]["baseline_observed"] == 2
+    assert baseline["24h"]["first_effective_probe"] == 1
+    assert ledger[a]["stages"]["first_effective_probe"] == now
+    assert "first_effective_probe" not in ledger[b]["stages"]
+
+    info.append(
+        {
+            "hash": c,
+            "state": "metaDL",
+            "progress": 0.0,
+            "amount_left": 0,
+            "size": 0,
+            "added_on": now + 60,
+        }
+    )
+    _, later = monitor.update_event_ledger(ledger, info, [], [], [], now + 60)
+    assert later["24h"]["accepted"] == 1
+    assert later["24h"]["baseline_observed"] == 2
 
 
 def test_event_ledger_keeps_handoff_completion_between_samples() -> None:

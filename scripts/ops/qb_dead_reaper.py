@@ -2459,6 +2459,7 @@ def run() -> int:
     )
     seen: set[str] = set()
     deleted_this_run = 0
+    budget_blocked = False
     for torrent in torrents:
         if not isinstance(torrent, dict):
             continue
@@ -2588,14 +2589,20 @@ def run() -> int:
             max_day=max_day,
             max_bytes=FAST_MAX_BYTES_PER_DAY if FAST_TURNOVER else None,
         ):
-            log_event(
-                {
-                    "ts": iso(at),
-                    "action": "budget-stop",
-                    "reason": "daily limit reached",
-                }
-            )
-            break
+            # Keep observing every remaining torrent for this run.  A budget
+            # stop forbids deletion, not evidence collection: otherwise the
+            # first mature candidate would hide all later probes until the
+            # rolling window clears.
+            if not budget_blocked:
+                log_event(
+                    {
+                        "ts": iso(at),
+                        "action": "budget-stop",
+                        "reason": "daily limit reached",
+                    }
+                )
+            budget_blocked = True
+            continue
         if not reconfirm(torrent):
             log_event(
                 {
@@ -2714,6 +2721,7 @@ def run() -> int:
             "deleted": deleted_this_run,
             "mode": "fast-turnover" if FAST_TURNOVER else "legacy",
             "budget": state.get("budget", {}),
+            "budget_blocked": budget_blocked,
         }
     )
     return 0

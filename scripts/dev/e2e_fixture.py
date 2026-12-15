@@ -47,13 +47,16 @@ def main() -> None:
     from app.config import Settings
     from app.db.models import (
         LIB_FILE_DONE,
-        LIB_JOB_DONE,
         Account,
         AdminUser,
+        Delivery,
+        Destination,
         Library,
         LibraryFile,
         LibraryJob,
         LibraryWatchSource,
+        Route,
+        Source,
     )
     from app.db.session import Database
     from app.main import create_app
@@ -105,6 +108,51 @@ def main() -> None:
             )
             session.add(source)
             await session.flush()
+            # PRODUCT-005 real-backend fixture: one failed delivery whose rule
+            # exists, so the delivery drawer -> rule -> back path is exercised
+            # against real API/SQLite rather than only the mock server.
+            tg_source = Source(
+                account_id=account.id,
+                channel_id=9101,
+                title="Synthetic source",
+                enabled=True,
+            )
+            destination = Destination(
+                account_id=account.id,
+                channel_id=9201,
+                title="Synthetic destination",
+                can_post=True,
+            )
+            session.add_all([tg_source, destination])
+            await session.flush()
+            route = Route(
+                id=7,
+                account_id=account.id,
+                source_id=tg_source.id,
+                destination_id=destination.id,
+                mode="forward",
+                enabled=True,
+            )
+            session.add(route)
+            await session.flush()
+            session.add(
+                Delivery(
+                    id=1,
+                    route_id=route.id,
+                    source_id=tg_source.id,
+                    src_channel_id=tg_source.channel_id,
+                    src_msg_id=1001,
+                    strategy="forward",
+                    status="failed",
+                    origin="live",
+                    attempts=2,
+                    next_attempt_at=stamp,
+                    dst_channel_id=destination.channel_id,
+                    preview="Synthetic failed delivery SYNTH",
+                    error="synthetic delivery failure",
+                    received_at=stamp,
+                )
+            )
             statuses = ("done", "failed", "cancelled")
             kinds = ("upload", "verify", "cleanup", "import")
             for job_id in range(1, 138):

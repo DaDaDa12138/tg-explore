@@ -50,6 +50,9 @@ STATE_PATH = Path(
 HANDOFF_EVENTS = Path(
     os.environ.get("QB_HANDOFF_EVENTS_PATH", "/opt/qbittorrent/handoff_events.jsonl")
 )
+HANDOFF_PENDING = Path(
+    os.environ.get("QB_HANDOFF_PENDING_PATH", "/opt/qbittorrent/handoff_pending.jsonl")
+)
 ALERT_LOG = Path(os.environ.get("CAPACITY_ALERT_LOG", "/opt/media-capacity/alerts.log"))
 
 POLL_SECONDS = max(3, env_int("QB_HANDOFF_POLL_SECONDS", 10))
@@ -422,33 +425,94 @@ def write_completion_marker(
         return False
 
 
-def append_handoff_event(
+def handoff_event_payload(
     *, torrent_hash: str, added_on: int, size: int, completed_at: int, marker: Path
-) -> bool:
-    """Append a private, bounded handoff-commit event after marker persistence.
-
-    The monitor uses this together with the library job origin to distinguish a
-    real completion from an unknown removal.  The event is written only after
-    the atomic move and completion marker are durable; failure is logged and
-    left as an unknown for the monitor rather than blocking the transfer.
-    """
-    payload = {
+) -> dict[str, Any]:
+    """Build the private, bounded event identity for one handoff generation."""
+    return {
         "ts": int(time.time()),
         "event": "handoff_committed",
+        "event_id": f"{torrent_hash}:{int(added_on or 0)}:handoff_committed",
         "hash": str(torrent_hash),
         "added_on": int(added_on or 0),
         "size": int(size or 0),
         "completed_at": int(completed_at or 0),
         "marker": str(marker),
     }
+
+
+def _append_event(payload: dict[str, Any]) -> bool:
     try:
         HANDOFF_EVENTS.parent.mkdir(parents=True, exist_ok=True)
         with HANDOFF_EVENTS.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
         return True
     except OSError as exc:
-        log(f"failed to append handoff event for {torrent_hash[:12]}: {exc}")
+        log(f"failed to append handoff event for {str(payload.get('hash') or '')[:12]}: {exc}")
         return False
+
+
+def append_handoff_event(
+    *, torrent_hash: str, added_on: int, size: int, completed_at: int, marker: Path
+) -> bool:
+    """Append a private, bounded handoff-commit event after marker persistence."""
+    return _append_event(
+        handoff_event_payload(
+            torrent_hash=torrent_hash,
+            added_on=added_on,
+            size=size,
+            completed_at=completed_at,
+            marker=marker,
+        )
+    )
+
+
+def queue_handoff_event(payload: dict[str, Any]) -> bool:
+    """Persist an event before the state transition; replay after a crash."""
+    try:
+        HANDOFF_PENDING.parent.mkdir(parents=True, exist_ok=True)
+        with HANDOFF_PENDING.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        return True
+    except OSError as exc:
+        log(f"failed to queue handoff event for {str(payload.get('hash') or '')[:12]}: {exc}")
+        return False
+
+
+def flush_handoff_pending() -> int:
+    """Replay pending events; at-least-once delivery is idempotent downstream."""
+    if not HANDOFF_PENDING.exists():
+        return 0
+    try:
+        rows = [
+            json.loads(line)
+            for line in HANDOFF_PENDING.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+    except (OSError, ValueError) as exc:
+        log(f"failed to read pending handoff events: {exc}")
+        return 0
+    delivered = 0
+    remaining: list[dict[str, Any]] = []
+    for row in rows:
+        if isinstance(row, dict) and _append_event(row):
+            delivered += 1
+        elif isinstance(row, dict):
+            remaining.append(row)
+    try:
+        tmp = HANDOFF_PENDING.with_name(HANDOFF_PENDING.name + ".tmp")
+        tmp.write_text(
+            "".join(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n" for row in remaining),
+            encoding="utf-8",
+        )
+        os.replace(tmp, HANDOFF_PENDING)
+    except OSError as exc:
+        log(f"failed to rewrite pending handoff events: {exc}")
+    return delivered
 
 
 def remove_orphan_partials(active_hashes: set[str]) -> int:
@@ -714,6 +778,7 @@ def run_once(*, dry_run: bool = False) -> dict[str, Any]:
     if docker_status(QB_CONTAINER) != "running":
         result["action"] = "qB not running"
         return result
+    flush_handoff_pending()
     if ready_has_entry():
         result["action"] = "ready slot occupied"
         return result
@@ -851,19 +916,25 @@ def run_once(*, dry_run: bool = False) -> dict[str, Any]:
             added_on=int(torrent.get("added_on") or 0),
             completed_at=int(torrent.get("completion_on") or 0),
         )
+        payload = handoff_event_payload(
+            torrent_hash=hash_,
+            added_on=int(torrent.get("added_on") or 0),
+            size=int(torrent.get("size") or 0),
+            completed_at=int(torrent.get("completion_on") or 0),
+            marker=dest / ".tgcopy-done"
+            if dest.is_dir()
+            else dest.with_name(dest.name + ".tgcopy-done"),
+        )
+        # Persist the event before mutating state.  A crash after this point
+        # leaves a replayable event; a crash before it leaves the moved item
+        # and marker for the next iteration, not a fabricated success.
+        if marker_ok:
+            queue_handoff_event(payload)
         removed = remove_unselected(dest, files)
         state.pop(hash_, None)
         write_json(STATE_PATH, state)
         if marker_ok:
-            append_handoff_event(
-                torrent_hash=hash_,
-                added_on=int(torrent.get("added_on") or 0),
-                size=int(torrent.get("size") or 0),
-                completed_at=int(torrent.get("completion_on") or 0),
-                marker=dest / ".tgcopy-done"
-                if dest.is_dir()
-                else dest.with_name(dest.name + ".tgcopy-done"),
-            )
+            _append_event(payload)
         client.delete(hash_)
         log(
             f"handoff moved {source} -> {dest}; "

@@ -94,3 +94,32 @@ test("real backend: dashboard next action comes from the synthetic account", asy
   await expect(page.getByRole("link", { name: /查看账号/ })).toHaveAttribute("href", "/accounts");
   await page.screenshot({ path: testInfo.outputPath("real-dashboard-next-actions.png"), fullPage: true });
 });
+
+test("real backend: delivery drawer rule link returns to the filtered delivery", async ({ page }, testInfo) => {
+  await page.goto("/library");
+  await page.getByRole("textbox", { name: "密码" }).fill("e2e-password");
+  await page.getByRole("button", { name: /^登录$/ }).click();
+  await expect(page.locator("#main").getByRole("heading", { name: "媒体库" })).toBeVisible({ timeout: 15_000 });
+  await page.goto("/deliveries?status=failed&q=SYNTH");
+  await expect(page.getByRole("heading", { name: "投递记录" })).toBeVisible();
+  await expect(page.getByText("Synthetic failed delivery SYNTH").first()).toBeVisible();
+  await expect(page.getByRole("tab", { name: "失败" })).toHaveAttribute("aria-selected", "true");
+
+  await page.getByText("Synthetic failed delivery SYNTH").first().click();
+  await expect(page.getByText("投递 #1")).toBeVisible();
+  await page.getByRole("link", { name: "查看规则 #7" }).click();
+  await expect(page).toHaveURL(/\/routes\/7$/);
+  await expect(page.getByRole("heading", { name: "Synthetic destination" })).toBeVisible();
+  await page.screenshot({ path: testInfo.outputPath("real-delivery-rule.png"), fullPage: true });
+
+  await page.getByRole("button", { name: "返回投递" }).click();
+  await expect(page).toHaveURL(/\/deliveries\?status=failed&q=SYNTH/);
+  await expect(page.getByRole("tab", { name: "失败" })).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByPlaceholder("按频道名或正文搜索")).toHaveValue("SYNTH");
+  await expect(page.getByText("Synthetic failed delivery SYNTH").first()).toBeVisible();
+
+  await page.goto("/routes/9999");
+  await expect(page.getByText("读不到这条规则：它可能已被删除，或账号无权访问。")).toBeVisible();
+  await page.getByRole("button", { name: "返回规则列表" }).click();
+  await expect(page).toHaveURL(/\/routes$/);
+});

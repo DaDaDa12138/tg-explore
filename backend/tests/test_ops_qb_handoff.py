@@ -306,3 +306,27 @@ def test_handoff_event_is_private_and_durable(tmp_path: Path, monkeypatch) -> No
     assert row["ts"] > 0
     assert "magnet" not in row
     assert "QB_PASS" not in events.read_text()
+
+
+def test_handoff_pending_event_replays_after_crash(tmp_path: Path, monkeypatch) -> None:
+    events = tmp_path / "handoff_events.jsonl"
+    pending = tmp_path / "handoff_pending.jsonl"
+    monkeypatch.setattr(qb_handoff, "HANDOFF_EVENTS", events)
+    monkeypatch.setattr(qb_handoff, "HANDOFF_PENDING", pending)
+    payload = qb_handoff.handoff_event_payload(
+        torrent_hash="c" * 40,
+        added_on=1797000000,
+        size=456,
+        completed_at=1797000100,
+        marker=tmp_path / ".tgcopy-done",
+    )
+    assert qb_handoff.queue_handoff_event(payload)
+    assert pending.exists()
+    assert not events.exists()
+    assert qb_handoff.flush_handoff_pending() == 1
+    rows = [json.loads(line) for line in events.read_text().splitlines()]
+    assert rows[0]["event_id"] == payload["event_id"]
+    assert rows[0]["hash"] == "c" * 40
+    assert pending.read_text() == ""
+    # Replaying an already delivered event is safe: monitor uses setdefault.
+    assert qb_handoff.flush_handoff_pending() == 0
