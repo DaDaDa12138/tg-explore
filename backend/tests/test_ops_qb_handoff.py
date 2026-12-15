@@ -330,3 +330,24 @@ def test_handoff_pending_event_replays_after_crash(tmp_path: Path, monkeypatch) 
     assert pending.read_text() == ""
     # Replaying an already delivered event is safe: monitor uses setdefault.
     assert qb_handoff.flush_handoff_pending() == 0
+
+
+def test_handoff_pending_event_is_acked_after_append(tmp_path: Path, monkeypatch) -> None:
+    events = tmp_path / "handoff_events.jsonl"
+    pending = tmp_path / "handoff_pending.jsonl"
+    monkeypatch.setattr(qb_handoff, "HANDOFF_EVENTS", events)
+    monkeypatch.setattr(qb_handoff, "HANDOFF_PENDING", pending)
+    payload = qb_handoff.handoff_event_payload(
+        torrent_hash="d" * 40,
+        added_on=1797000000,
+        size=789,
+        completed_at=1797000100,
+        marker=tmp_path / ".tgcopy-done",
+    )
+    assert qb_handoff.queue_handoff_event(payload)
+    assert qb_handoff._append_event(payload)
+    assert qb_handoff.ack_handoff_pending(payload)
+    assert qb_handoff.flush_handoff_pending() == 0
+    rows = [json.loads(line) for line in events.read_text().splitlines()]
+    assert len(rows) == 1
+    assert pending.read_text() == ""

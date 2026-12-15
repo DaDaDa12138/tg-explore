@@ -483,6 +483,32 @@ def queue_handoff_event(payload: dict[str, Any]) -> bool:
         return False
 
 
+def ack_handoff_pending(payload: dict[str, Any]) -> bool:
+    """Remove a delivered event from the pending outbox by event_id."""
+    if not HANDOFF_PENDING.exists():
+        return True
+    event_id = str(payload.get("event_id") or "")
+    if not event_id:
+        return False
+    try:
+        rows = [
+            json.loads(line)
+            for line in HANDOFF_PENDING.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        remaining = [row for row in rows if not (isinstance(row, dict) and row.get("event_id") == event_id)]
+        tmp = HANDOFF_PENDING.with_name(HANDOFF_PENDING.name + ".tmp")
+        tmp.write_text(
+            "".join(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n" for row in remaining),
+            encoding="utf-8",
+        )
+        os.replace(tmp, HANDOFF_PENDING)
+        return True
+    except (OSError, ValueError) as exc:
+        log(f"failed to acknowledge pending handoff event: {exc}")
+        return False
+
+
 def flush_handoff_pending() -> int:
     """Replay pending events; at-least-once delivery is idempotent downstream."""
     if not HANDOFF_PENDING.exists():
@@ -934,7 +960,8 @@ def run_once(*, dry_run: bool = False) -> dict[str, Any]:
         state.pop(hash_, None)
         write_json(STATE_PATH, state)
         if marker_ok:
-            _append_event(payload)
+            if _append_event(payload):
+                ack_handoff_pending(payload)
         client.delete(hash_)
         log(
             f"handoff moved {source} -> {dest}; "
