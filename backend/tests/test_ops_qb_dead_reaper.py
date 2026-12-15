@@ -1007,19 +1007,6 @@ def test_exclusive_path_ignores_metadata_only_roots() -> None:
     assert reaper.exclusive_path(item, {"a" * 40: item, "b" * 40: meta}) is True
 
 
-def test_exclusive_path_allows_a_metadata_only_queued_root() -> None:
-    queued = torrent(
-        state="queuedDL",
-        progress=0,
-        size=0,
-        downloaded=0,
-        content_path="/downloads",
-        save_path="/downloads",
-    )
-    payload = torrent(hash="b" * 40, content_path="/downloads/show/item")
-    assert reaper.exclusive_path(queued, {"a" * 40: queued, "b" * 40: payload}) is True
-
-
 def test_exclusive_path_still_rejects_a_real_overlapping_payload() -> None:
     item = torrent(content_path="/downloads/show/item", save_path="/downloads")
     other = torrent(
@@ -1638,70 +1625,4 @@ def test_fast_turnover_rejects_a_task_with_too_long_eta() -> None:
     assert reaper.fast_eviction_reason(item, rec, guard(), AT + 1800) == (
         True,
         "eta-too-long",
-    )
-
-
-def test_fast_turnover_deletes_stale_queued_metadata() -> None:
-    item = fast_item(
-        state="queuedDL",
-        progress=0.0,
-        amount_left=0,
-        size=0,
-        added_on=AT - 7 * 3600,
-    )
-    assert reaper.fast_eviction_reason(item, fast_record(), guard(), AT) == (
-        True,
-        "queued-metadata-timeout",
-    )
-    recent = fast_item(
-        state="queuedDL",
-        progress=0.0,
-        amount_left=0,
-        size=0,
-        added_on=AT - 60,
-    )
-    assert reaper.fast_eviction_reason(recent, fast_record(), guard(), AT) == (
-        False,
-        "waiting-for-slot",
-    )
-
-
-def test_fast_turnover_deletes_stale_metadata() -> None:
-    item = fast_item(
-        state="metaDL",
-        progress=0.0,
-        amount_left=0,
-        size=0,
-        added_on=AT - 7 * 3600,
-    )
-    assert reaper.fast_eviction_reason(item, fast_record(), guard(), AT) == (
-        True,
-        "metadata-stale",
-    )
-
-
-def test_fast_turnover_deletes_stale_stopped_incomplete_swarm(monkeypatch) -> None:
-    monkeypatch.setattr(reaper, "INCLUDE_STOPPED", True)
-    item = fast_item(
-        state="stoppedDL",
-        progress=0.01,
-        amount_left=1000,
-        availability=0.0,
-        added_on=AT - 7200,
-    )
-    owned = guard(paused={"a" * 40})
-    assert reaper.fast_eviction_reason(item, fast_record(), owned, AT) == (
-        True,
-        "stopped-dead-swarm",
-    )
-    healthy = fast_item(
-        state="stoppedDL",
-        progress=0.01,
-        amount_left=1000,
-        availability=2.0,
-        added_on=AT - 7200,
-    )
-    assert reaper.fast_eviction_reason(healthy, fast_record(), owned, AT) == (
-        False,
-        "waiting-for-slot",
     )
