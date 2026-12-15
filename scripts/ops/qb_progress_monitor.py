@@ -35,6 +35,7 @@ EVICTION_LOG = Path(
 MAX_LINES = int(os.environ.get("QB_MONITOR_MAX_LINES", "20000"))
 MAX_SEEN = int(os.environ.get("QB_MONITOR_MAX_SEEN", "2000"))
 MAX_LEDGER = int(os.environ.get("QB_MONITOR_MAX_LEDGER", "2000"))
+LEDGER_VERSION = 2
 COHORT_SECONDS = 7 * 86400
 REAL_EVICTION_REASONS = {
     "no-progress-probe",
@@ -362,6 +363,14 @@ def update_event_ledger(
         for hash_, record in (previous or {}).items()
         if isinstance(record, dict)
     }
+    if baseline:
+        # Migrate a pre-coverage ledger: records manufactured by the first
+        # sample were only baseline observations, not user adds.
+        for record in ledger.values():
+            stages = record.setdefault("stages", {})
+            if stages.get("accepted"):
+                stages["baseline_observed"] = stages.pop("accepted")
+            stages.setdefault("baseline_observed", int_value(record.get("first_seen")) or now)
     for torrent in info:
         hash_ = str(torrent.get("hash") or "")
         if not hash_:
@@ -609,8 +618,8 @@ def sample() -> dict[str, Any]:
     cohort, cohort_summary = update_cohort(previous_seen, info, now)
     previous_ledger = previous.get("ledger") if isinstance(previous.get("ledger"), dict) else {}
     coverage_start = previous.get("ledger_coverage_start")
-    baseline = not isinstance(coverage_start, int) or coverage_start <= 0
-    if baseline:
+    baseline = previous.get("ledger_version") != LEDGER_VERSION
+    if not isinstance(coverage_start, int) or coverage_start <= 0:
         coverage_start = now
     handoffs = read_event_tail(HANDOFF_EVENTS)
     evictions = read_event_tail(EVICTION_LOG)
@@ -655,6 +664,7 @@ def sample() -> dict[str, Any]:
             "seen": cohort,
             "ledger": ledger,
             "ledger_coverage_start": coverage_start,
+            "ledger_version": LEDGER_VERSION,
         },
     )
     return row
