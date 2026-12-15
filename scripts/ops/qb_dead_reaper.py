@@ -713,6 +713,8 @@ def fast_eviction_reason(
     if state not in DOWNLOAD_ACTIVE_STATES and state not in {"metaDL", "forcedMetaDL"}:
         return False, "waiting-for-slot"
     if state in {"metaDL", "forcedMetaDL"}:
+        if size <= 0 and age >= FAST_QUEUE_METADATA_SECONDS:
+            return True, "metadata-stale"
         if active >= FAST_METADATA_SECONDS and samples >= FAST_MIN_SAMPLES:
             return True, "metadata-probe-timeout"
         return False, "metadata-probe-pending"
@@ -1674,6 +1676,11 @@ def _has_payload(torrent: dict[str, Any]) -> bool:
 
 def exclusive_path(torrent: dict[str, Any], all_torrents: dict[str, dict[str, Any]]) -> bool:
     """True only when no other torrent with payload references the same tree."""
+    if not _has_payload(torrent):
+        # Metadata-only queued tasks often report the download root as their
+        # path.  They own no bytes, so removing them cannot delete a shared
+        # payload tree.
+        return True
     path = str(torrent.get("content_path") or torrent.get("save_path") or "").rstrip("/")
     if not path:
         return False
