@@ -413,15 +413,15 @@ test("dashboard shows a verified next action and links to failed deliveries", as
 });
 test("delivery detail opens its rule and returns with filters", async ({ page }, testInfo) => {
   await page.goto("/deliveries?status=failed&q=SYNTH");
-  await expect(page.getByRole("heading", { name: "投递记录" })).toBeVisible();
-  await expect(page.getByText("测试投递")).toBeVisible();
+  await expect(page.locator("#main").getByRole("heading", { name: "投递记录" })).toBeVisible();
+  await expect(page.getByText("测试投递").first()).toBeVisible();
   await page.getByText("测试投递").first().click();
   await expect(page.getByRole("link", { name: "查看规则 #7" })).toBeVisible();
   await page.getByRole("link", { name: "查看规则 #7" }).click();
   await expect(page).toHaveURL(/\/routes\/7$/);
-  await expect(page.getByRole("heading", { name: "测试频道" })).toBeVisible();
+  await expect(page.locator("#main").getByRole("heading", { name: "测试频道" })).toBeVisible();
   await page.getByRole("button", { name: "返回投递" }).click();
   await expect(page).toHaveURL(/\/deliveries\?status=failed&q=SYNTH$/);
-  await expect(page.getByRole("heading", { name: "投递记录" })).toBeVisible();
+  await expect(page.locator("#main").getByRole("heading", { name: "投递记录" })).toBeVisible();
   await page.screenshot({ path: testInfo.outputPath("rule-return-delivery.png"), fullPage: true });
 });
