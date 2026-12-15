@@ -585,7 +585,17 @@ def observe_fast_probe(
     state = str(torrent.get("state") or "")
     active = state in DOWNLOAD_ACTIVE_STATES or state in {"metaDL", "forcedMetaDL"}
     if not active:
+        # A queue/stop/pause is not download evidence.  Reset the speed
+        # windows so wall-clock time spent outside an active slot can never
+        # mature into a slow/ETA eviction when the task is admitted again.
         record["fast_probe_last_active"] = False
+        record["fast_speed_since"] = at
+        record["fast_speed_left"] = max(0, _as_int(torrent.get("amount_left"), 0))
+        record["fast_slow_windows"] = 0
+        record["fast_eta_windows"] = 0
+        # Waiting for a slot is not no-progress evidence either: restart the
+        # no-progress clock when the task is active again.
+        record["fast_probe_last_gain"] = at
         return
     left = max(0, _as_int(torrent.get("amount_left"), 0))
     started = _as_float(record.get("fast_probe_started"), 0.0)
@@ -613,6 +623,14 @@ def observe_fast_probe(
             604800.0,
             _as_float(record.get("fast_probe_active_seconds"), 0.0) + gap,
         )
+    elif gap > FAST_SAMPLE_GAP_SECONDS:
+        # The service was not observing this task for the whole gap.  Do not
+        # carry an old speed window across an outage or restart.
+        record["fast_speed_since"] = at
+        record["fast_speed_left"] = left
+        record["fast_slow_windows"] = 0
+        record["fast_eta_windows"] = 0
+        record["fast_probe_last_gain"] = at
     if gap >= 60:
         record["fast_probe_samples"] = min(
             10000, _as_int(record.get("fast_probe_samples"), 1) + 1
@@ -699,21 +717,34 @@ def fast_eviction_reason(
         if at < extra_until:
             return False, "near-complete-grace"
         return True, "near-complete-no-progress"
+    availability = torrent.get("availability")
+    availability_value = None
+    if availability is not None:
+        try:
+            availability_value = float(availability)
+        except (TypeError, ValueError):
+            availability_value = None
+    if (
+        active >= FAST_PROBE_MIN_ACTIVE_SECONDS
+        and no_progress >= FAST_NO_PROGRESS_SECONDS
+        and availability_value is not None
+        and 0.0 <= availability_value < FAST_SWARM_MIN_AVAILABILITY
+    ):
+        # Availability is only a risk signal.  Delete only after a real
+        # no-progress window; a healthy task can finish from partial peers
+        # without ever reporting one complete seed.
+        return True, "swarm-incomplete"
     if no_progress >= FAST_NO_PROGRESS_SECONDS and active >= FAST_PROBE_MIN_ACTIVE_SECONDS:
         return True, "no-progress-probe"
-    if _as_int(record.get("fast_slow_windows"), 0) >= 2:
-        return True, "slow-probe"
-    if _as_int(record.get("fast_eta_windows"), 0) >= 2:
-        return True, "eta-probe"
+    # Slow/ETA windows are evidence only after the same minimum active
+    # window as no-progress/swarm decisions.  Two 10-minute windows normally
+    # reach this, but a short/paused/outage record must not bypass it.
+    if active >= FAST_PROBE_MIN_ACTIVE_SECONDS:
+        if _as_int(record.get("fast_slow_windows"), 0) >= 2:
+            return True, "slow-probe"
+        if _as_int(record.get("fast_eta_windows"), 0) >= 2:
+            return True, "eta-probe"
     if active >= FAST_PROBE_MIN_ACTIVE_SECONDS and samples >= FAST_MIN_SAMPLES:
-        availability = torrent.get("availability")
-        if availability is not None:
-            try:
-                availability_value = float(availability)
-            except (TypeError, ValueError):
-                availability_value = -1.0
-            if 0.0 <= availability_value < FAST_SWARM_MIN_AVAILABILITY:
-                return True, "swarm-incomplete"
         eta = _as_float(record.get("fast_eta_seconds"), 0.0)
         if eta > FAST_MAX_ETA_SECONDS:
             return True, "eta-too-long"

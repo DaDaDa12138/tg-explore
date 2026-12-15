@@ -141,6 +141,45 @@ def test_quarantine_uses_largest_file_not_total_size(
     assert len(list(stale.iterdir())) == 1
 
 
+def test_marker_only_ready_gets_longer_grace_and_unknown_hidden_is_protected(
+    tmp_path: Path, monkeypatch
+) -> None:
+    ready = tmp_path / "ready"
+    stale = tmp_path / "ready-stale"
+    bundle = ready / "FC2-5022782"
+    bundle.mkdir(parents=True)
+    marker = bundle / ".tgcopy-done"
+    marker.write_text(json.dumps({"kind": "qb-handoff", "hash": "a" * 40}))
+    os.utime(marker, (1_000_000, 1_000_000))
+    os.utime(bundle, (1_000_000, 1_000_000))
+    unknown = ready / "UNKNOWN-HIDDEN"
+    unknown.mkdir()
+    hidden = unknown / ".partial"
+    hidden.write_bytes(b"x")
+    os.utime(hidden, (1_000_000, 1_000_000))
+    os.utime(unknown, (1_000_000, 1_000_000))
+
+    monkeypatch.setattr(qb_handoff, "READY_ROOT", ready)
+    monkeypatch.setattr(qb_handoff, "READY_STALE_ROOT", stale)
+    monkeypatch.setattr(qb_handoff, "READY_STALE_SECONDS", 60)
+    monkeypatch.setattr(qb_handoff, "READY_MARKER_GRACE_SECONDS", 900)
+    monkeypatch.setattr(qb_handoff, "alert", lambda *args, **kwargs: None)
+    monkeypatch.setattr(qb_handoff.time, "time", lambda: 1_000_000 + 120)
+
+    qb_handoff.quarantine_stale_ready()
+
+    assert bundle.exists()
+    assert unknown.exists()
+    assert not stale.exists() or not any(stale.iterdir())
+
+    monkeypatch.setattr(qb_handoff.time, "time", lambda: 1_000_000 + 1000)
+    qb_handoff.quarantine_stale_ready()
+
+    assert not bundle.exists()
+    assert unknown.exists()
+    assert any(item.name.startswith("FC2-5022782.") for item in stale.iterdir())
+
+
 def test_probe_selected_media_rejects_missing_video_stream(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -246,3 +285,24 @@ def test_completion_marker_records_bounded_qb_origin(tmp_path: Path) -> None:
     assert claim["added_on"] == 1797000000
     assert claim["completed_at"] == 1797000100
     assert claim["at"] > 0
+
+
+def test_handoff_event_is_private_and_durable(tmp_path: Path, monkeypatch) -> None:
+    events = tmp_path / "handoff_events.jsonl"
+    monkeypatch.setattr(qb_handoff, "HANDOFF_EVENTS", events)
+    marker = tmp_path / ".tgcopy-done"
+    assert qb_handoff.append_handoff_event(
+        torrent_hash="b" * 40,
+        added_on=1797000000,
+        size=123,
+        completed_at=1797000100,
+        marker=marker,
+    )
+    row = json.loads(events.read_text().splitlines()[0])
+    assert row["event"] == "handoff_committed"
+    assert row["hash"] == "b" * 40
+    assert row["added_on"] == 1797000000
+    assert row["size"] == 123
+    assert row["ts"] > 0
+    assert "magnet" not in row
+    assert "QB_PASS" not in events.read_text()

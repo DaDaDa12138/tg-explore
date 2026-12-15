@@ -1557,6 +1557,52 @@ def test_fast_turnover_slow_windows_are_evidence() -> None:
     )
 
 
+def test_fast_turnover_does_not_count_paused_time_in_slow_windows() -> None:
+    item = fast_item(amount_left=8 * 1024**3, size=16 * 1024**3, progress=0.5)
+    rec = fast_record()
+    reaper.observe_fast_probe(rec, item, AT)
+    reaper.observe_fast_probe(rec, fast_item(amount_left=8 * 1024**3, size=16 * 1024**3), AT + 600)
+    # The task is queued/stopped for a long wall-clock interval, then resumes.
+    reaper.observe_fast_probe(rec, fast_item(state="stoppedDL", amount_left=8 * 1024**3, size=16 * 1024**3), AT + 3600)
+    reaper.observe_fast_probe(rec, item, AT + 3660)
+    # One active window is not enough to carry the pre-pause slow window.
+    assert reaper.fast_eviction_reason(item, rec, guard(), AT + 3660)[1] != "slow-probe"
+    assert rec["fast_slow_windows"] == 0
+    assert rec["fast_probe_last_gain"] >= AT + 3600
+
+
+def test_fast_turnover_slow_and_eta_need_min_active_window() -> None:
+    item = fast_item(amount_left=8 * 1024**3, size=16 * 1024**3, progress=0.5)
+    rec = {
+        "fast_probe_active_seconds": 934.0,
+        "fast_probe_samples": 4,
+        "fast_probe_last_gain": AT,
+        "fast_probe_started": AT - 934,
+        "fast_slow_windows": 2,
+        "fast_eta_windows": 2,
+    }
+    assert reaper.fast_eviction_reason(item, rec, guard(), AT) == (
+        False,
+        "healthy-probe",
+    )
+    rec["fast_probe_active_seconds"] = 1200.0
+    assert reaper.fast_eviction_reason(item, rec, guard(), AT) == (
+        True,
+        "slow-probe",
+    )
+
+
+def test_fast_turnover_gap_resets_speed_windows() -> None:
+    item = fast_item(amount_left=8 * 1024**3, size=16 * 1024**3, progress=0.5)
+    rec = fast_record()
+    reaper.observe_fast_probe(rec, item, AT)
+    reaper.observe_fast_probe(rec, item, AT + 600)
+    reaper.observe_fast_probe(rec, item, AT + 600 + 3600)
+    assert rec["fast_slow_windows"] == 0
+    assert rec["fast_eta_windows"] == 0
+    assert rec["fast_probe_active_seconds"] == 600.0
+
+
 def test_fast_tombstone_is_history_only() -> None:
     state: dict[str, object] = {}
     item = fast_item()
@@ -1595,14 +1641,36 @@ def test_fast_turnover_rejects_an_incomplete_swarm() -> None:
     for offset in range(0, 1201, 300):
         current = fast_item(
             size=16 * 1024**3,
-            amount_left=8 * 1024**3 - offset * 1024**3 // 300,
-            progress=0.5 + offset / 4800,
+            amount_left=8 * 1024**3,
+            progress=0.5,
             availability=0.5,
         )
         reaper.observe_fast_probe(rec, current, AT + offset)
     assert reaper.fast_eviction_reason(item, rec, guard(), AT + 1200) == (
         True,
         "swarm-incomplete",
+    )
+
+
+def test_fast_turnover_keeps_a_healthy_partial_swarm() -> None:
+    item = fast_item(
+        size=16 * 1024**3,
+        amount_left=8 * 1024**3,
+        progress=0.5,
+        availability=0.5,
+    )
+    rec = fast_record()
+    for offset in range(0, 1201, 300):
+        current = fast_item(
+            size=16 * 1024**3,
+            amount_left=8 * 1024**3 - offset * 1024**3 // 300,
+            progress=0.5 + offset / 4800,
+            availability=0.5,
+        )
+        reaper.observe_fast_probe(rec, current, AT + offset)
+    assert reaper.fast_eviction_reason(item, rec, guard(), AT + 1200) == (
+        False,
+        "healthy-probe",
     )
 
 

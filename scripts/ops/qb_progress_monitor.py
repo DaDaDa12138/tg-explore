@@ -17,6 +17,7 @@ import time
 import urllib.parse
 import urllib.request
 from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -25,9 +26,25 @@ OUT_PATH = Path(os.environ.get("QB_MONITOR_OUT", "/opt/qbittorrent/monitor/qb-pr
 STATE_PATH = Path(os.environ.get("QB_MONITOR_STATE", "/opt/qbittorrent/monitor/qb-progress.state.json"))
 GUARD_STATUS = Path(os.environ.get("QB_MONITOR_GUARD", "/run/media-capacity/status.json"))
 PIPELINE_DB = Path(os.environ.get("QB_MONITOR_DB", "/opt/tg-copy/data/tgcopy.db"))
+HANDOFF_EVENTS = Path(
+    os.environ.get("QB_MONITOR_HANDOFF_EVENTS", "/opt/qbittorrent/handoff_events.jsonl")
+)
+EVICTION_LOG = Path(
+    os.environ.get("QB_MONITOR_EVICTIONS", "/opt/qbittorrent/evictions.jsonl")
+)
 MAX_LINES = int(os.environ.get("QB_MONITOR_MAX_LINES", "20000"))
 MAX_SEEN = int(os.environ.get("QB_MONITOR_MAX_SEEN", "2000"))
+MAX_LEDGER = int(os.environ.get("QB_MONITOR_MAX_LEDGER", "2000"))
 COHORT_SECONDS = 7 * 86400
+REAL_EVICTION_REASONS = {
+    "no-progress-probe",
+    "slow-probe",
+    "eta-probe",
+    "swarm-incomplete",
+    "eta-too-long",
+    "near-complete-no-progress",
+    "metadata-probe-timeout",
+}
 ACTIVE_CONTENT = {"downloading", "forcedDL", "stalledDL"}
 ACTIVE_META = {"metaDL", "forcedMetaDL"}
 PAUSED = {"stoppedDL", "pausedDL", "queuedDL"}
@@ -90,6 +107,23 @@ def int_value(value: Any) -> int:
         return int(value or 0)
     except (TypeError, ValueError):
         return 0
+
+
+def event_time(value: Any, fallback: int) -> int:
+    """Normalise Reaper ISO timestamps and monitor epoch timestamps."""
+    if isinstance(value, (int, float)) and value > 0:
+        return int(value)
+    if isinstance(value, str) and value:
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            stamp = int(parsed.timestamp())
+            # Epoch zero/negative is a placeholder, not a real event time.
+            return stamp if stamp > 0 else fallback
+        except ValueError:
+            pass
+    return fallback
 
 
 def read_json(path: Path) -> dict[str, Any]:
@@ -224,6 +258,254 @@ def update_cohort(
 
 
 
+def read_event_tail(path: Path, limit: int = 2000) -> list[dict[str, Any]]:
+    """Read a bounded tail of an append-only operational event file."""
+    try:
+        with path.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - 2 * 1024 * 1024))
+            lines = handle.read().decode("utf-8", "replace").splitlines()[-limit:]
+    except OSError:
+        return []
+    rows: list[dict[str, Any]] = []
+    for line in lines:
+        try:
+            value = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(value, dict):
+            rows.append(value)
+    return rows
+
+
+def pipeline_origins(limit: int = 5000) -> list[dict[str, Any]]:
+    """Recent qB-origin jobs, read-only and bounded.
+
+    This is the durable job side of the event chain: origin options are the
+    producer's full hash/generation, never a short-hash guess.  A missing DB or
+    old schema yields an empty list (unknown), not a zero completion claim.
+    """
+    if not PIPELINE_DB.exists():
+        return []
+    try:
+        uri = f"file:{PIPELINE_DB}?mode=ro"
+        with sqlite3.connect(uri, uri=True, timeout=3) as con:
+            con.execute("PRAGMA query_only=ON")
+            rows = con.execute(
+                """
+                SELECT j.id, j.status, j.manifest_state, j.created_at, j.options_json,
+                       COUNT(f.id),
+                       COALESCE(SUM(CASE WHEN f.source_deleted_at IS NOT NULL THEN 1 ELSE 0 END), 0)
+                FROM library_jobs j
+                LEFT JOIN library_files f ON f.job_id = j.id
+                WHERE julianday(j.created_at) >= julianday('now', '-7 day')
+                GROUP BY j.id
+                ORDER BY j.id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+    except sqlite3.Error:
+        return []
+    result: list[dict[str, Any]] = []
+    for job_id, status, manifest, created_at, options_raw, files, deleted in rows:
+        try:
+            options = json.loads(options_raw or "{}")
+        except (TypeError, ValueError):
+            continue
+        origin = options.get("origin") if isinstance(options, dict) else None
+        if not isinstance(origin, dict):
+            continue
+        hash_ = str(origin.get("torrent_hash") or "")
+        added_on = int_value(origin.get("added_on"))
+        if len(hash_) < 16 or not added_on:
+            continue
+        result.append(
+            {
+                "job_id": int(job_id or 0),
+                "torrent_hash": hash_,
+                "added_on": added_on,
+                "completed_at": int_value(origin.get("completed_at")),
+                "status": str(status or ""),
+                "manifest_state": str(manifest or ""),
+                "created_at": str(created_at or ""),
+                "files": int(files or 0),
+                "files_deleted": int(deleted or 0),
+            }
+        )
+    return result
+
+
+def update_event_ledger(
+    previous: dict[str, Any],
+    info: list[dict[str, Any]],
+    handoffs: list[dict[str, Any]],
+    jobs: list[dict[str, Any]],
+    evictions: list[dict[str, Any]],
+    now: int,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Same-generation event chain: accepted -> probe -> handoff -> job -> sent.
+
+    Full hashes live only in the private state ledger.  A task removed by qB is
+    not a completion unless handoff/job evidence exists; an invalid historical
+    eviction is never counted as a healthy fast-turnover failure.
+    """
+    ledger: dict[str, dict[str, Any]] = {
+        str(hash_): dict(record)
+        for hash_, record in (previous or {}).items()
+        if isinstance(record, dict)
+    }
+    for torrent in info:
+        hash_ = str(torrent.get("hash") or "")
+        if not hash_:
+            continue
+        generation = int_value(torrent.get("added_on"))
+        record = ledger.get(hash_)
+        if not isinstance(record, dict) or int_value(record.get("generation")) != generation:
+            record = {"generation": generation, "first_seen": now, "stages": {}}
+        record["last_seen"] = now
+        record["size"] = int_value(torrent.get("size")) or int_value(record.get("size"))
+        record["state"] = str(torrent.get("state") or "")
+        record["progress"] = round(float(torrent.get("progress") or 0.0), 6)
+        record["left"] = int_value(torrent.get("amount_left"))
+        stages = record.setdefault("stages", {})
+        stages["accepted"] = int_value(stages.get("accepted")) or now
+        active = record["state"] in ACTIVE_CONTENT | ACTIVE_META
+        if active and record["left"] > 0 and not stages.get("first_effective_probe"):
+            stages["first_effective_probe"] = now
+        if record["progress"] >= 0.999999 and not stages.get("completed"):
+            stages["completed"] = now
+        ledger[hash_] = record
+
+    def match(hash_: Any, added_on: Any) -> dict[str, Any] | None:
+        record = ledger.get(str(hash_ or ""))
+        if record is None:
+            return None
+        if int_value(added_on) and int_value(added_on) != int_value(record.get("generation")):
+            return None
+        return record
+
+    for event in handoffs:
+        event_at = event_time(event.get("ts"), now)
+        record = match(event.get("hash"), event.get("added_on"))
+        if record is None and event_at >= now - COHORT_SECONDS:
+            hash_ = str(event.get("hash") or "")
+            if hash_:
+                record = {
+                    "generation": int_value(event.get("added_on")),
+                    "first_seen": event_at,
+                    "last_seen": event_at,
+                    "size": int_value(event.get("size")),
+                    "state": "handoff_committed",
+                    "stages": {},
+                }
+                ledger[hash_] = record
+        if record is None:
+            continue
+        stages = record.setdefault("stages", {})
+        stages.setdefault("completed", event_at)
+        stages.setdefault("handoff_committed", event_at)
+
+    for job in jobs:
+        job_at = event_time(job.get("created_at"), now)
+        record = match(job.get("torrent_hash"), job.get("added_on"))
+        if record is None and job_at >= now - COHORT_SECONDS:
+            hash_ = str(job.get("torrent_hash") or "")
+            if hash_:
+                record = {
+                    "generation": int_value(job.get("added_on")),
+                    "first_seen": job_at,
+                    "last_seen": job_at,
+                    "size": 0,
+                    "state": "job_created",
+                    "stages": {},
+                }
+                ledger[hash_] = record
+        if record is None:
+            continue
+        stages = record.setdefault("stages", {})
+        if int_value(job.get("completed_at")) > 0:
+            stages.setdefault("completed", event_time(job.get("completed_at"), job_at))
+        stages.setdefault("job_created", job_at)
+        if job.get("status") == "done" and job.get("manifest_state") == "sent":
+            stages.setdefault("manifest_sent", job_at)
+        if job.get("files", 0) > 0 and job.get("files_deleted") == job.get("files"):
+            stages.setdefault("source_cleanup", now)
+
+    for event in evictions:
+        record = match(event.get("hash"), event.get("added_on"))
+        if record is None:
+            continue
+        stages = record.setdefault("stages", {})
+        reason = str(event.get("reason") or "")
+        if str(event.get("status") or "").upper() == "CONFIRMED" and reason in REAL_EVICTION_REASONS:
+            stages.setdefault("failed_evicted", event_time(event.get("ts"), now))
+        else:
+            stages.setdefault("invalid_eviction", event_time(event.get("ts"), now))
+
+    for hash_, record in list(ledger.items()):
+        stages = record.setdefault("stages", {})
+        terminal = any(
+            stages.get(key)
+            for key in ("handoff_committed", "job_created", "manifest_sent", "failed_evicted", "invalid_eviction")
+        )
+        if not terminal and hash_ not in {str(t.get("hash") or "") for t in info}:
+            stages.setdefault("unknown_removed", now)
+
+    kept = {
+        hash_: record
+        for hash_, record in ledger.items()
+        if int_value(record.get("last_seen")) >= now - COHORT_SECONDS
+    }
+    if len(kept) > MAX_LEDGER:
+        ordered = sorted(
+            kept.items(), key=lambda item: int_value(item[1].get("last_seen")), reverse=True
+        )
+        kept = dict(ordered[:MAX_LEDGER])
+
+    def window(seconds: int) -> dict[str, Any]:
+        start = now - seconds
+        rows = [
+            record
+            for record in kept.values()
+            if int_value(record.get("first_seen")) >= start
+        ]
+        stages = [record.get("stages") or {} for record in rows]
+        count = lambda key: sum(1 for stage in stages if stage.get(key))
+        active = sum(
+            1
+            for record, stage in zip(rows, stages, strict=False)
+            if record.get("state") in ACTIVE_CONTENT | ACTIVE_META
+            and not any(stage.get(k) for k in ("manifest_sent", "failed_evicted", "invalid_eviction", "unknown_removed"))
+        )
+        waiting = sum(
+            1
+            for record, stage in zip(rows, stages, strict=False)
+            if record.get("state") in PAUSED
+            and not any(stage.get(k) for k in ("manifest_sent", "failed_evicted", "invalid_eviction", "unknown_removed"))
+        )
+        accepted = len(rows)
+        sent = count("manifest_sent")
+        return {
+            "accepted": accepted,
+            "completed": count("completed"),
+            "first_effective_probe": count("first_effective_probe"),
+            "handoff_committed": count("handoff_committed"),
+            "job_created": count("job_created"),
+            "manifest_sent": sent,
+            "source_cleanup": count("source_cleanup"),
+            "failed_evicted": count("failed_evicted"),
+            "invalid_eviction": count("invalid_eviction"),
+            "unknown_removed": count("unknown_removed"),
+            "active": active,
+            "waiting": waiting,
+            "completion_rate": round(sent / accepted, 4) if accepted else 0.0,
+        }
+
+    return kept, {"24h": window(86400), "72h": window(3 * 86400)}
+
+
 def pipeline_summary() -> dict[str, Any] | None:
     """Read-only library job counts for the last 24h.
 
@@ -313,6 +595,13 @@ def sample() -> dict[str, Any]:
     guard = guard_summary()
     previous_seen = previous.get("seen") if isinstance(previous.get("seen"), dict) else {}
     cohort, cohort_summary = update_cohort(previous_seen, info, now)
+    previous_ledger = previous.get("ledger") if isinstance(previous.get("ledger"), dict) else {}
+    handoffs = read_event_tail(HANDOFF_EVENTS)
+    evictions = read_event_tail(EVICTION_LOG)
+    jobs = pipeline_origins()
+    ledger, event_summary = update_event_ledger(
+        previous_ledger, info, handoffs, jobs, evictions, now
+    )
     row = {
         "ts": now,
         "iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
@@ -335,6 +624,7 @@ def sample() -> dict[str, Any]:
         "elapsed_seconds": elapsed,
         "guard": guard,
         "cohort": cohort_summary,
+        "event_ledger": event_summary,
         "pipeline": pipeline_summary(),
         "top": top_rows,
     }
@@ -346,6 +636,7 @@ def sample() -> dict[str, Any]:
             "completed": completed,
             "count": len(info),
             "seen": cohort,
+            "ledger": ledger,
         },
     )
     return row

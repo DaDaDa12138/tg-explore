@@ -47,6 +47,9 @@ STATUS_PATH = Path(
 STATE_PATH = Path(
     os.environ.get("QB_HANDOFF_STATE_PATH", "/opt/qbittorrent/handoff_state.json")
 )
+HANDOFF_EVENTS = Path(
+    os.environ.get("QB_HANDOFF_EVENTS_PATH", "/opt/qbittorrent/handoff_events.jsonl")
+)
 ALERT_LOG = Path(os.environ.get("CAPACITY_ALERT_LOG", "/opt/media-capacity/alerts.log"))
 
 POLL_SECONDS = max(3, env_int("QB_HANDOFF_POLL_SECONDS", 10))
@@ -56,6 +59,7 @@ RESERVE_BYTES = env_int("CAPACITY_RESERVE_BYTES", 15 * GiB)
 MIN_MEDIA_BYTES = env_int("QB_HANDOFF_MIN_MEDIA_BYTES", 8 * 1024**2)
 READY_STALE_MIN_BYTES = env_int("QB_HANDOFF_READY_MIN_BYTES", 50 * 1024**2)
 READY_STALE_SECONDS = max(60, env_int("QB_HANDOFF_READY_STALE_SECONDS", 900))
+READY_MARKER_GRACE_SECONDS = max(60, env_int("QB_HANDOFF_READY_MARKER_GRACE_SECONDS", 900))
 READY_STALE_ROOT = Path(
     os.environ.get("QB_READY_STALE_ROOT", str(READY_ROOT.parent / "ready-stale"))
 )
@@ -382,7 +386,7 @@ def write_completion_marker(
     torrent_size: int = 0,
     added_on: int = 0,
     completed_at: int = 0,
-) -> None:
+) -> bool:
     """Claim that ``path`` is fully written and ready for tg-copy.
 
     The watcher only honours this in ``LIBRARY_WATCH_COMPLETION=marker`` mode.
@@ -412,8 +416,39 @@ def write_completion_marker(
         tmp = marker.with_name(marker.name + ".tmp")
         tmp.write_text(json.dumps(payload, sort_keys=True))
         os.replace(tmp, marker)
+        return True
     except OSError as exc:
         log(f"failed to write completion marker for {path}: {exc}")
+        return False
+
+
+def append_handoff_event(
+    *, torrent_hash: str, added_on: int, size: int, completed_at: int, marker: Path
+) -> bool:
+    """Append a private, bounded handoff-commit event after marker persistence.
+
+    The monitor uses this together with the library job origin to distinguish a
+    real completion from an unknown removal.  The event is written only after
+    the atomic move and completion marker are durable; failure is logged and
+    left as an unknown for the monitor rather than blocking the transfer.
+    """
+    payload = {
+        "ts": int(time.time()),
+        "event": "handoff_committed",
+        "hash": str(torrent_hash),
+        "added_on": int(added_on or 0),
+        "size": int(size or 0),
+        "completed_at": int(completed_at or 0),
+        "marker": str(marker),
+    }
+    try:
+        HANDOFF_EVENTS.parent.mkdir(parents=True, exist_ok=True)
+        with HANDOFF_EVENTS.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n")
+        return True
+    except OSError as exc:
+        log(f"failed to append handoff event for {torrent_hash[:12]}: {exc}")
+        return False
 
 
 def remove_orphan_partials(active_hashes: set[str]) -> int:
@@ -570,6 +605,29 @@ def ready_entries() -> list[Path]:
         return []
 
 
+def marker_only_ready(entry: Path) -> bool:
+    """Return whether a ready bundle contains only a trusted qB marker.
+
+    A marker-only directory is the residue after Amane moved the payload.  It
+    is still kept for a longer grace period and moved (not deleted) to the
+    existing quarantine, so a slow downstream consumer or a crash during its
+    own marker write never loses the provenance record.
+    """
+    if not entry.is_dir():
+        return False
+    try:
+        names = [child.name for child in entry.iterdir()]
+    except OSError:
+        return False
+    if names != [".tgcopy-done"]:
+        return False
+    try:
+        claim = json.loads((entry / ".tgcopy-done").read_text(errors="replace"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(claim, dict) and claim.get("kind") == "qb-handoff"
+
+
 def quarantine_stale_ready() -> None:
     """Move old placeholder-only ready entries out of the single slot.
 
@@ -583,6 +641,7 @@ def quarantine_stale_ready() -> None:
     """
     now = time.time()
     for entry in ready_entries():
+        marker_only = marker_only_ready(entry)
         size, newest = tree_size(entry)
         # Use the largest single file, not total bytes.  An ad pack can contain
         # hundreds of small PNG/MP4 files totalling gigabytes yet no file large
@@ -590,8 +649,18 @@ def quarantine_stale_ready() -> None:
         # upload and would otherwise occupy the ready slot forever.
         if largest_file_size(entry) >= READY_STALE_MIN_BYTES:
             continue
+        if entry.is_dir() and not marker_only:
+            try:
+                names = [child.name for child in entry.iterdir()]
+            except OSError:
+                continue
+            # Empty or all-hidden residue is not proven to be an ad pack;
+            # protect it rather than quarantining an unknown marker state.
+            if not names or all(name.startswith(".") for name in names):
+                continue
         mtime = newest / 1_000_000_000 if newest else now
-        if now - mtime < READY_STALE_SECONDS:
+        grace = max(READY_STALE_SECONDS, READY_MARKER_GRACE_SECONDS) if marker_only else READY_STALE_SECONDS
+        if now - mtime < grace:
             continue
         try:
             READY_STALE_ROOT.mkdir(parents=True, exist_ok=True)
@@ -774,7 +843,7 @@ def run_once(*, dry_run: bool = False) -> dict[str, Any]:
             os.utime(dest, None)
         except OSError as exc:
             log(f"failed to refresh handoff mtime for {dest}: {exc}")
-        write_completion_marker(
+        marker_ok = write_completion_marker(
             dest,
             torrent_hash=hash_,
             torrent_name=str(torrent.get("name") or dest.name),
@@ -785,6 +854,16 @@ def run_once(*, dry_run: bool = False) -> dict[str, Any]:
         removed = remove_unselected(dest, files)
         state.pop(hash_, None)
         write_json(STATE_PATH, state)
+        if marker_ok:
+            append_handoff_event(
+                torrent_hash=hash_,
+                added_on=int(torrent.get("added_on") or 0),
+                size=int(torrent.get("size") or 0),
+                completed_at=int(torrent.get("completion_on") or 0),
+                marker=dest / ".tgcopy-done"
+                if dest.is_dir()
+                else dest.with_name(dest.name + ".tgcopy-done"),
+            )
         client.delete(hash_)
         log(
             f"handoff moved {source} -> {dest}; "

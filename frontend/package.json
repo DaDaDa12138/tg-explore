@@ -1,7 +1,7 @@
 {
   "name": "tg-copy-frontend",
   "private": true,
-  "version": "0.1.18",
+  "version": "0.1.19",
   "type": "module",
   "packageManager": "pnpm@11.7.0",
   "scripts": {

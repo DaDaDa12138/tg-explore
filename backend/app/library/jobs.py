@@ -434,6 +434,66 @@ class LibraryWorker:
             return False
         return True
 
+    def _cleanup_consumed_missing_claim(
+        self, source_root: Path, path: Path, size: int, mtime_ns: int
+    ) -> bool:
+        """Remove a proven marker left after the producer moved the payload.
+
+        The normal delete path unlinks the marker together with the file.  A
+        handoff producer can move the file first, leaving only the marker and
+        an empty bundle directory.  That is not an unproven source: the
+        marker must still match the recorded size/mtime and the directory must
+        contain nothing else.  Never remove media, and never remove a marker
+        for a replacement file.
+        """
+        marker = path.with_name(path.name + ".tgcopy-done")
+        if not marker.is_file():
+            for parent in path.parents:
+                candidate = parent / ".tgcopy-done"
+                if candidate.is_file():
+                    marker = candidate
+                    break
+                if parent == source_root:
+                    break
+        if not marker.is_file():
+            return False
+        try:
+            claim = json.loads(marker.read_text(errors="replace"))
+        except (OSError, ValueError):
+            return False
+        if not isinstance(claim, dict):
+            return False
+        if not self._completion_claim(source_root, path, size, mtime_ns):
+            return False
+        parent = marker.parent
+        if parent not in path.parents:
+            return False
+        if marker.name == path.name + ".tgcopy-done":
+            # Single-file handoff: the marker is beside the missing payload.
+            try:
+                marker.unlink()
+            except OSError:
+                return False
+        elif marker.name == ".tgcopy-done":
+            # Bundle handoff: only remove the marker when nothing else remains
+            # in the bundle; otherwise the remaining files still need it.
+            try:
+                if any(entry.name != ".tgcopy-done" for entry in parent.iterdir()):
+                    return False
+                marker.unlink()
+            except OSError:
+                return False
+        else:
+            return False
+        current = parent
+        while current != source_root and current.is_relative_to(source_root):
+            try:
+                current.rmdir()
+            except OSError:
+                break
+            current = current.parent
+        return True
+
     def _completion_origin(
         self, source_root: Path, path: Path
     ) -> dict[str, object] | None:
@@ -551,6 +611,13 @@ class LibraryWorker:
             )
             return "changed"
         if not await asyncio.to_thread(path.exists):
+            await asyncio.to_thread(
+                self._cleanup_consumed_missing_claim,
+                source_root,
+                path,
+                expected_size,
+                expected_mtime,
+            )
             return "already_missing"
         if await asyncio.to_thread(open_for_write, path):
             await self._set_file(
@@ -597,6 +664,13 @@ class LibraryWorker:
         except FileNotFoundError:
             # source_matches() treats a missing path as a match, so a repeated
             # cleanup lands here; report it as already gone, not as a failure.
+            await asyncio.to_thread(
+                self._cleanup_consumed_missing_claim,
+                source_root,
+                path,
+                expected_size,
+                expected_mtime,
+            )
             return "already_missing"
         except OSError as exc:
             await self._set_file(file_row.id, cleanup_error=str(exc))
