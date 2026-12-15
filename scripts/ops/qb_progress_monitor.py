@@ -344,12 +344,18 @@ def update_event_ledger(
     jobs: list[dict[str, Any]],
     evictions: list[dict[str, Any]],
     now: int,
+    *,
+    baseline: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Same-generation event chain: accepted -> probe -> handoff -> job -> sent.
 
     Full hashes live only in the private state ledger.  A task removed by qB is
     not a completion unless handoff/job evidence exists; an invalid historical
     eviction is never counted as a healthy fast-turnover failure.
+
+    The first sample after the monitor starts is a baseline observation, not a
+    new user add.  ``baseline=True`` records those tasks as ``baseline_observed``
+    and deliberately does not manufacture an ``accepted`` event for them.
     """
     ledger: dict[str, dict[str, Any]] = {
         str(hash_): dict(record)
@@ -364,15 +370,19 @@ def update_event_ledger(
         record = ledger.get(hash_)
         if not isinstance(record, dict) or int_value(record.get("generation")) != generation:
             record = {"generation": generation, "first_seen": now, "stages": {}}
+            if baseline:
+                record["stages"]["baseline_observed"] = now
         record["last_seen"] = now
         record["size"] = int_value(torrent.get("size")) or int_value(record.get("size"))
         record["state"] = str(torrent.get("state") or "")
         record["progress"] = round(float(torrent.get("progress") or 0.0), 6)
         record["left"] = int_value(torrent.get("amount_left"))
         stages = record.setdefault("stages", {})
-        stages["accepted"] = int_value(stages.get("accepted")) or now
+        if not baseline and not stages.get("baseline_observed"):
+            stages["accepted"] = int_value(stages.get("accepted")) or now
         active = record["state"] in ACTIVE_CONTENT | ACTIVE_META
-        if active and record["left"] > 0 and not stages.get("first_effective_probe"):
+        moving = record["state"] in {"downloading", "forcedDL"} or int_value(torrent.get("dlspeed")) > 0
+        if active and moving and record["left"] > 0 and not stages.get("first_effective_probe"):
             stages["first_effective_probe"] = now
         if record["progress"] >= 0.999999 and not stages.get("completed"):
             stages["completed"] = now
@@ -398,7 +408,7 @@ def update_event_ledger(
                     "last_seen": event_at,
                     "size": int_value(event.get("size")),
                     "state": "handoff_committed",
-                    "stages": {},
+                    "stages": {"accepted": event_at},
                 }
                 ledger[hash_] = record
         if record is None:
@@ -419,7 +429,7 @@ def update_event_ledger(
                     "last_seen": job_at,
                     "size": 0,
                     "state": "job_created",
-                    "stages": {},
+                    "stages": {"accepted": job_at},
                 }
                 ledger[hash_] = record
         if record is None:
@@ -485,10 +495,12 @@ def update_event_ledger(
             if record.get("state") in PAUSED
             and not any(stage.get(k) for k in ("manifest_sent", "failed_evicted", "invalid_eviction", "unknown_removed"))
         )
-        accepted = len(rows)
+        accepted = count("accepted")
         sent = count("manifest_sent")
         return {
             "accepted": accepted,
+            "baseline_observed": count("baseline_observed"),
+            "observed": len(rows),
             "completed": count("completed"),
             "first_effective_probe": count("first_effective_probe"),
             "handoff_committed": count("handoff_committed"),
@@ -596,12 +608,17 @@ def sample() -> dict[str, Any]:
     previous_seen = previous.get("seen") if isinstance(previous.get("seen"), dict) else {}
     cohort, cohort_summary = update_cohort(previous_seen, info, now)
     previous_ledger = previous.get("ledger") if isinstance(previous.get("ledger"), dict) else {}
+    coverage_start = previous.get("ledger_coverage_start")
+    baseline = not isinstance(coverage_start, int) or coverage_start <= 0
+    if baseline:
+        coverage_start = now
     handoffs = read_event_tail(HANDOFF_EVENTS)
     evictions = read_event_tail(EVICTION_LOG)
     jobs = pipeline_origins()
     ledger, event_summary = update_event_ledger(
-        previous_ledger, info, handoffs, jobs, evictions, now
+        previous_ledger, info, handoffs, jobs, evictions, now, baseline=baseline
     )
+    event_summary["coverage_start"] = coverage_start
     row = {
         "ts": now,
         "iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
@@ -637,6 +654,7 @@ def sample() -> dict[str, Any]:
             "count": len(info),
             "seen": cohort,
             "ledger": ledger,
+            "ledger_coverage_start": coverage_start,
         },
     )
     return row
