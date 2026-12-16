@@ -309,7 +309,7 @@ export function RuntimeFlowCard() {
               <Metric
                 label="qB 任务总数"
                 value={countText(data.qb?.count)}
-                hint={`无可用来源 ${countText(data.qb?.availability_zero)}`}
+                hint={`可用度为 0 ${countText(data.qb?.availability_zero)} · 未知 ${countText(data.qb?.availability_unknown)}`}
               />
               <Metric
                 label="守卫可用空间"
