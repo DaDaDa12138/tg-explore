@@ -124,3 +124,26 @@ test("real backend: delivery drawer rule link returns to the filtered delivery",
   await page.getByRole("button", { name: "返回规则列表" }).click();
   await expect(page).toHaveURL(/\/routes$/);
 });
+
+test("real backend: dashboard runtime summary comes from the host snapshot", async ({ page }, testInfo) => {
+  await page.goto("/library");
+  await page.getByRole("textbox", { name: "密码" }).fill("e2e-password");
+  await page.getByRole("button", { name: /^登录$/ }).click();
+  await expect(page.locator("#main").getByRole("heading", { name: "媒体库" })).toBeVisible({ timeout: 15_000 });
+
+  await page.goto("/");
+  const card = page.getByTestId("runtime-flow");
+  await expect(card).toContainText("采样正常");
+  await expect(card).toContainText("正在下载 1 个内容任务");
+  await expect(card).toContainText("18/18");
+  await expect(card).toContainText("最近采样平均速度");
+  await page.screenshot({ path: testInfo.outputPath("real-download-flow-1440.png"), fullPage: true });
+
+  await page.setViewportSize({ width: 390, height: 900 });
+  await expect(card).toContainText("内容下载槽");
+  const overflow = await page.evaluate(
+    () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+  );
+  expect(overflow).toBeLessThanOrEqual(1);
+  await page.screenshot({ path: testInfo.outputPath("real-download-flow-390.png"), fullPage: true });
+});

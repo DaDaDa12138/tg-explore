@@ -32,9 +32,18 @@ HANDOFF_EVENTS = Path(
 EVICTION_LOG = Path(
     os.environ.get("QB_MONITOR_EVICTIONS", "/opt/qbittorrent/evictions.jsonl")
 )
+REAPER_STATE = Path(
+    os.environ.get("QB_MONITOR_REAPER_STATE", "/opt/qbittorrent/reaper_state.json")
+)
+RUNTIME_SUMMARY = Path(
+    os.environ.get("QB_MONITOR_RUNTIME_SUMMARY", "/opt/tg-copy/data/runtime/summary.json")
+)
+RUNTIME_SCHEMA_VERSION = 1
+RUNTIME_MAX_BYTES = 64 * 1024
 MAX_LINES = int(os.environ.get("QB_MONITOR_MAX_LINES", "20000"))
 MAX_SEEN = int(os.environ.get("QB_MONITOR_MAX_SEEN", "2000"))
 MAX_LEDGER = int(os.environ.get("QB_MONITOR_MAX_LEDGER", "2000"))
+RUNTIME_GID = int(os.environ.get("QB_MONITOR_RUNTIME_GID", "10001"))
 LEDGER_VERSION = 2
 COHORT_SECONDS = 7 * 86400
 REAL_EVICTION_REASONS = {
@@ -160,6 +169,124 @@ def guard_summary() -> dict[str, Any]:
         "pressure": bool(raw.get("pressure")),
         "emergency": bool(raw.get("emergency")),
     }
+
+
+def reaper_budget(env: dict[str, str], now: int) -> dict[str, Any]:
+    """Read the private Reaper ledger and expose only aggregate budget numbers."""
+    raw = read_json(REAPER_STATE)
+    events = raw.get("budget_events") if isinstance(raw.get("budget_events"), list) else []
+    recent = [
+        item
+        for item in events
+        if isinstance(item, dict)
+        and int_value(item.get("ts")) >= now - 86400
+        and int_value(item.get("ts")) > 0
+    ]
+    used_bytes = sum(max(0, int_value(item.get("bytes"))) for item in recent)
+    pending = raw.get("pending_evictions") if isinstance(raw.get("pending_evictions"), dict) else {}
+    pending_bytes = sum(
+        max(0, int_value(item.get("bytes")))
+        for item in pending.values()
+        if isinstance(item, dict)
+        and item.get("status") not in {"CONFIRMED", "CANCELLED", "CANCELLED_PRE_REQUEST"}
+    )
+    max_day = max(1, int(env.get("QB_REAPER_FAST_MAX_DELETIONS_PER_DAY", "24") or 24))
+    max_bytes = max(
+        1,
+        int(env.get("QB_REAPER_FAST_MAX_BYTES_PER_DAY", str(10 * 1024**3)) or 10 * 1024**3),
+    )
+    enabled = env.get("QB_REAPER_FAST_TURNOVER", "1") != "0"
+    blocked = enabled and (len(recent) >= max_day or used_bytes + pending_bytes >= max_bytes)
+    reason = None
+    if blocked:
+        reason = "daily-count" if len(recent) >= max_day else "daily-bytes"
+    return {
+        "enabled": enabled,
+        "max_day": max_day,
+        "used_count": len(recent),
+        "max_bytes": max_bytes,
+        "used_bytes": used_bytes,
+        "pending_bytes": pending_bytes,
+        "blocked": blocked,
+        "reason": reason,
+    }
+
+
+def runtime_summary(row: dict[str, Any], env: dict[str, str], now: int) -> dict[str, Any]:
+    """Safe aggregate snapshot for the authenticated dashboard card.
+
+    No torrent names, hashes, magnets, paths or raw errors cross this boundary.
+    """
+    states = row.get("states") if isinstance(row.get("states"), dict) else {}
+    guard = row.get("guard") if isinstance(row.get("guard"), dict) else {}
+    pipeline = row.get("pipeline") if isinstance(row.get("pipeline"), dict) else {}
+    ledger = row.get("event_ledger") if isinstance(row.get("event_ledger"), dict) else {}
+    window = ledger.get("24h") if isinstance(ledger.get("24h"), dict) else {}
+    return {
+        "schema_version": RUNTIME_SCHEMA_VERSION,
+        "generated_at": int(now),
+        "source": "qb-progress-monitor",
+        "qb": {
+            "count": int_value(row.get("count")),
+            "active_content": int_value(row.get("active_content")),
+            "stalled": int_value(states.get("stalledDL")),
+            "active_meta": int_value(row.get("active_meta")),
+            "waiting": int_value(row.get("paused")),
+            "zero_progress": int_value(row.get("zero_progress")),
+            "availability_zero": int_value(row.get("availability_zero")),
+            "downloaded_bytes": int_value(row.get("downloaded")),
+            "delta_downloaded_bytes": int_value(row.get("delta_downloaded")),
+            "speed_bytes": int_value(row.get("delta_downloaded"))
+            // max(1, int_value(row.get("elapsed_seconds")))
+            if int_value(row.get("elapsed_seconds")) > 0
+            else None,
+            "total_size_bytes": int_value(row.get("total_size")),
+        },
+        "guard": {
+            "free_bytes": int_value(guard.get("free")),
+            "room_bytes": int_value(guard.get("room")),
+            "reserve_bytes": int_value(guard.get("reserve")),
+            "staged_bytes": int_value(guard.get("staged")),
+            "active": int_value(guard.get("active")),
+            "waiting": int_value(guard.get("paused")),
+            "blocked": int_value(guard.get("blocked")),
+            "torrents": int_value(guard.get("torrents")),
+        },
+        "budget": reaper_budget(env, now),
+        "pipeline": {
+            "jobs_24h": int_value(pipeline.get("jobs_24h")),
+            "sent_24h": int_value(pipeline.get("sent_24h")),
+            "failed_24h": int_value(pipeline.get("failed_24h")),
+        },
+        "event_ledger": {
+            "handoff_committed_24h": int_value(window.get("handoff_committed")),
+            "coverage_start": int_value(ledger.get("coverage_start")),
+        },
+    }
+
+
+def write_runtime_summary(payload: dict[str, Any], path: Path = RUNTIME_SUMMARY) -> None:
+    """Atomically replace a bounded, read-only summary with fixed permissions."""
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n"
+    if len(encoded.encode("utf-8")) > RUNTIME_MAX_BYTES:
+        raise ValueError("runtime summary exceeds size limit")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path.parent, 0o750)
+        os.chown(path.parent, -1, RUNTIME_GID)
+    except (AttributeError, PermissionError):
+        pass
+    tmp = path.with_name(path.name + ".tmp")
+    with tmp.open("w", encoding="utf-8") as handle:
+        handle.write(encoded)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.chmod(tmp, 0o640)
+    try:
+        os.chown(tmp, -1, RUNTIME_GID)
+    except (AttributeError, PermissionError):
+        pass
+    os.replace(tmp, path)
 
 
 def rotate(path: Path) -> None:
@@ -676,6 +803,7 @@ def main() -> int:
     row = sample()
     with OUT_PATH.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
+    write_runtime_summary(runtime_summary(row, read_env(ENV_PATH), int(row["ts"])))
     return 0
 
 

@@ -24,6 +24,7 @@ import { PageHeader } from "../components/ui/page-header";
 import { ProgressBar } from "../components/ui/progress";
 import { StatCard } from "../components/ui/stat";
 import { Table, Td, Th, Tr } from "../components/ui/table";
+import { RuntimeFlowCard } from "../components/runtime-flow-card";
 import { AreaChart } from "../components/charts/area-chart";
 import { CHART_COLORS } from "../components/charts/colors";
 import { Donut } from "../components/charts/donut";
@@ -227,6 +228,8 @@ export default function Dashboard() {
           </CardBody>
         </Card>
       ) : null}
+
+      <RuntimeFlowCard />
 
       {traffic.data?.quota && traffic.data.quota.bytes > 0 && traffic.data.quota.ratio >= 0.9 ? (
         <div

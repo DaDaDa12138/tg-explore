@@ -383,3 +383,70 @@ def test_event_ledger_resets_on_new_generation() -> None:
     assert summary["24h"]["manifest_sent"] == 0
     assert ledger[hash_]["generation"] == 200
     assert "manifest_sent" not in ledger[hash_]["stages"]
+
+
+def test_runtime_summary_is_bounded_and_omits_private_identifiers(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    now = 1_800_000_000
+    reaper = tmp_path / "reaper.json"
+    reaper.write_text(
+        json.dumps(
+            {
+                "budget_events": [{"ts": now - 60, "bytes": 2048}],
+                "pending_evictions": {"privatehash": {"bytes": 1024, "status": "PENDING"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(monitor, "REAPER_STATE", reaper)
+    row = {
+        "count": 4,
+        "active_content": 0,
+        "states": {"stalledDL": 2},
+        "active_meta": 1,
+        "paused": 3,
+        "zero_progress": 2,
+        "availability_zero": 3,
+        "downloaded": 4096,
+        "delta_downloaded": 4096,
+        "elapsed_seconds": 60,
+        "total_size": 8192,
+        "top": [{"hash": "privatehash", "name": "must-not-leak"}],
+        "guard": {
+            "free": 9000,
+            "room": 4000,
+            "reserve": 5000,
+            "staged": 3000,
+            "active": 0,
+            "paused": 3,
+            "blocked": 2,
+            "torrents": 4,
+        },
+        "pipeline": {"jobs_24h": 5, "sent_24h": 4, "failed_24h": 1},
+        "event_ledger": {"24h": {"handoff_committed": 2}, "coverage_start": now - 100},
+    }
+    env = {
+        "QB_REAPER_FAST_TURNOVER": "1",
+        "QB_REAPER_FAST_MAX_DELETIONS_PER_DAY": "24",
+        "QB_REAPER_FAST_MAX_BYTES_PER_DAY": "1000000",
+    }
+    summary = monitor.runtime_summary(row, env, now)
+    assert summary["qb"]["speed_bytes"] == 68
+    assert summary["qb"]["stalled"] == 2
+    assert summary["budget"]["used_count"] == 1
+    assert summary["budget"]["used_bytes"] == 2048
+    assert summary["budget"]["pending_bytes"] == 1024
+    assert summary["budget"]["blocked"] is False
+    assert summary["event_ledger"]["handoff_committed_24h"] == 2
+    text = json.dumps(summary)
+    assert "privatehash" not in text
+    assert "must-not-leak" not in text
+    assert "/mnt" not in text
+
+    target = tmp_path / "runtime" / "summary.json"
+    monitor.write_runtime_summary(summary, target)
+    assert target.exists()
+    assert target.stat().st_size < 64 * 1024
+    assert target.stat().st_mode & 0o777 == 0o640
+    assert json.loads(target.read_text(encoding="utf-8")) == summary

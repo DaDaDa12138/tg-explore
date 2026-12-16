@@ -37,6 +37,7 @@ tg-copy 自动上传
 
 ### 2026-12-15
 
+- **v0.1.20 下载与媒体流转运行摘要**：Dashboard 新增只读“下载与媒体流转”卡片，经 `GET /api/runtime-summary` 读取主机监控写入的有界快照，展示内容槽、采样速度、元数据、守卫空间、淘汰预算与 24 小时媒体上传；缺失、过期或版本不兼容显示为未知/过期，不伪装成 0。另修正元数据任务共享路径误拦与仅删除条目时的 `delete_files=false` 保护；无数据库迁移。
 - **v0.1.19 真实事件账本与 039 可靠性修复**：删除按排队/停止年龄淘汰的路径，恢复仅基于真实 active 探测的 FAST_TURNOVER；补齐暂停/中断期间的速度与无进展窗口重置、20 分钟最小 active 窗，以及“swarm 可用性 + 真实无进展”双证据。qB handoff 在 marker 持久化后写入私有事件，监控记录同代次 accepted→probe→handoff→job→manifest→cleanup 账本；marker-only ready 目录获得更长隔离宽限。Telethon 导出媒体 DC sender 失败时显式断开；Library 缺失源清理可安全移除已消费 marker。投递详情到规则详情的返回保留筛选条件。无数据库迁移。
 
 ### 2026-12-14

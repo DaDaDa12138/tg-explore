@@ -26,6 +26,7 @@ ENDPOINTS = [
     "/api/folders?account_id=1",
     "/api/sources?account_id=1",
     "/api/system/info",
+    "/api/runtime-summary",
     "/api/system/backups",
     "/api/deliveries",
     "/api/deliveries/reasons",
