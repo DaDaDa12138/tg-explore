@@ -975,9 +975,8 @@ def test_review_exact_entry_budget_is_complete(tmp_path: Path, monkeypatch: Any)
     assert review["logical_bytes"] == 3
 
 
-def test_review_rejects_symlinks_and_truncates_across_roots(tmp_path: Path, monkeypatch: Any) -> None:
+def test_review_rejects_symlinks(tmp_path: Path, monkeypatch: Any) -> None:
     fail = tmp_path / "fail"
-    needs = tmp_path / "needs"
     (fail / "REAL").mkdir(parents=True)
     (fail / "REAL" / "real.mp4").write_bytes(b"x" * 4)
     (fail / "LINKED").mkdir()
