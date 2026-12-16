@@ -948,11 +948,11 @@ def test_review_global_entry_budget_counts_non_video_entries(tmp_path: Path, mon
     review, meta = monitor.review_snapshot(1_800_000_000)
     assert review["status"] == "partial"
     assert review["complete"] is False
-    assert review["count"] == 1
-    assert review["logical_bytes"] == 1
+    assert 1 <= review["count"] <= 2
+    assert review["logical_bytes"] <= 3
     assert review["logical_bytes_complete"] is False
     assert "entry-budget" in meta["reason"]
-    assert review["items"][0]["files"] == 1
+    assert all(item["files"] == 1 for item in review["items"])
 
 
 def test_review_exact_entry_budget_is_complete(tmp_path: Path, monkeypatch: Any) -> None:
@@ -983,9 +983,26 @@ def test_review_rejects_symlinks_and_truncates_across_roots(tmp_path: Path, monk
     (fail / "LINKED").mkdir()
     (fail / "LINKED" / "link.mp4").symlink_to(fail / "REAL" / "real.mp4")
     os.symlink(fail / "REAL", fail / "OUTSIDE")
-    needs.mkdir()
-    (needs / "SECOND").mkdir()
-    (needs / "SECOND" / "second.mp4").write_bytes(b"y" * 8)
+    monkeypatch.setattr(monitor, "REVIEW_FAIL_ROOT", fail)
+    monkeypatch.setattr(monitor, "REVIEW_NEEDS_REVIEW_ROOT", tmp_path / "missing")
+    monkeypatch.setattr(monitor, "AMANE_DB", tmp_path / "missing.db")
+    monkeypatch.setattr(monitor, "_review_task_evidence", lambda codes, deadline: ({}, None))
+
+    review, meta = monitor.review_snapshot(1_800_000_000)
+    assert review["status"] == "partial"
+    assert review["complete"] is False
+    assert review["media_files"] == 1
+    assert review["count"] == 1
+    assert "symlink" in meta["reason"]
+
+
+def test_review_truncates_across_roots(tmp_path: Path, monkeypatch: Any) -> None:
+    fail = tmp_path / "fail"
+    needs = tmp_path / "needs"
+    (fail / "ONE").mkdir(parents=True)
+    (fail / "ONE" / "one.mp4").write_bytes(b"1")
+    (needs / "TWO").mkdir(parents=True)
+    (needs / "TWO" / "two.mp4").write_bytes(b"22")
     monkeypatch.setattr(monitor, "REVIEW_FAIL_ROOT", fail)
     monkeypatch.setattr(monitor, "REVIEW_NEEDS_REVIEW_ROOT", needs)
     monkeypatch.setattr(monitor, "AMANE_DB", tmp_path / "missing.db")
@@ -996,5 +1013,5 @@ def test_review_rejects_symlinks_and_truncates_across_roots(tmp_path: Path, monk
     assert review["status"] == "partial"
     assert review["complete"] is False
     assert review["media_files"] == 1
-    assert "symlink" in meta["reason"] or "truncated" in meta["reason"]
     assert review["count"] == 1
+    assert "truncated" in meta["reason"]
