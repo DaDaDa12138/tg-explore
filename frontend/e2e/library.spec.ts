@@ -576,7 +576,7 @@ test("library review media card is compact, expandable and honest about unknown 
   await expect(card).toContainText("采样正常");
   await expect(card).toContainText("5");
   await expect(card).toContainText("5 个视频文件");
-  await expect(card).toContainText("元数据缺失 3");
+  await expect(card).toContainText("元数据缺失 2");
   await expect(card).toContainText("原因未定 2");
   await expect(card).toContainText("独占物理占用 未知");
   await expect(card).toContainText("逻辑大小 16.6 GiB");

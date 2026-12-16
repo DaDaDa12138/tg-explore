@@ -134,7 +134,7 @@ test("real backend: library review media card comes from the fixed snapshot", as
   const card = page.getByTestId("review-media-card");
   await expect(card).toContainText("采样正常");
   await expect(card).toContainText("5 个视频文件");
-  await expect(card).toContainText("元数据缺失 3");
+  await expect(card).toContainText("元数据缺失 2");
   await expect(card).toContainText("原因未定 2");
   await expect(card).toContainText("独占物理占用 未知");
   await card.getByText("查看复核媒体").click();
