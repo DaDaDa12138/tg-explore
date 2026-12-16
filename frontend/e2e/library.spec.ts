@@ -39,7 +39,7 @@ type MockState = {
   jobsRequests: URLSearchParams[];
   failed24h: number;
   accountStatus: string;
-  runtimeMode: "fresh" | "blocked" | "stale" | "invalid" | "unavailable";
+  runtimeMode: "fresh" | "blocked" | "stale" | "invalid" | "unavailable" | "error";
 };
 const state: MockState = {
   authenticated: true,
@@ -357,7 +357,10 @@ async function installApi(page: Page) {
         recent: [],
       });
     }
-    if (path === "/api/runtime-summary") return json(route, runtimePayload(state.runtimeMode));
+    if (path === "/api/runtime-summary") {
+      if (state.runtimeMode === "error") return route.fulfill({ status: 503, json: { detail: "fixture refresh failure" } });
+      return json(route, runtimePayload(state.runtimeMode));
+    }
     if (path === "/api/library/libraries") return json(route, { items: [LIBRARY] });
     if (path === "/api/library/libraries/1/stats") {
       return json(route, { files: { done: 42, failed: 0 }, bytes: 1048576, last_job: null, cache: {} });
@@ -548,6 +551,11 @@ test("dashboard runtime summary distinguishes fresh, blocked, stale and unknown"
   await expect(card).toContainText("等待下载槽");
   await expect(card).toContainText("a1b2c3d4e5f6");
   await page.screenshot({ path: testInfo.outputPath("download-flow-fresh-1440.png"), fullPage: true });
+
+  state.runtimeMode = "error";
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(card).toContainText("刷新失败，显示上次成功采样");
+  await expect(card).toContainText("查看下载队列");
 
   state.runtimeMode = "blocked";
   await page.reload();

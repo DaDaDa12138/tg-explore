@@ -101,7 +101,7 @@ export function useRuntimeSummary() {
     queryKey: ["runtime-summary"],
     queryFn: ({ signal }) => api<RuntimeSummary>("/api/runtime-summary", { signal }),
     refetchInterval: 60000,
-    staleTime: 30000,
+    staleTime: 0,
   });
 }
 
