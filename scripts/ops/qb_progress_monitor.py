@@ -539,7 +539,7 @@ def runtime_summary(row: dict[str, Any], env: dict[str, str], now: int) -> dict[
         "qb": {
             "count": optional_int(row.get("count")),
             "active_content": optional_int(row.get("active_content")),
-            "stalled": optional_int(states.get("stalledDL")),
+            "stalled": optional_int(states.get("stalledDL", 0)),
             "active_meta": optional_int(row.get("active_meta")),
             "waiting": optional_int(row.get("paused")),
             "other": optional_int(row.get("other")),
