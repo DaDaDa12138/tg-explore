@@ -2572,6 +2572,16 @@ def run() -> int:
             remove, reason = eviction_reason(
                 torrent, record, guard, at, state, pressure=pressure, cold=cold
             )
+        if FAST_TURNOVER:
+            # Read-only monitor evidence: the current decision, without
+            # importing the control policy or exposing a name/path.
+            record["fast_decision"] = reason
+            record["fast_decision_at"] = at
+            record["fast_eligible"] = bool(remove)
+        else:
+            record.pop("fast_decision", None)
+            record.pop("fast_decision_at", None)
+            record.pop("fast_eligible", None)
         if not remove:
             record.update(
                 {

@@ -17,11 +17,16 @@ def _summary(now: int) -> dict:
             "stalled": 1,
             "active_meta": 1,
             "waiting": 8,
+            "other": 0,
             "zero_progress": 7,
+            "progress_unknown": 0,
             "availability_zero": 7,
+            "availability_unknown": 0,
             "downloaded_bytes": 123,
             "delta_downloaded_bytes": 0,
             "speed_bytes": 0,
+            "speed_coverage": 1.0,
+            "speed_elapsed_seconds": 60,
             "total_size_bytes": 456,
         },
         "guard": {
@@ -41,11 +46,51 @@ def _summary(now: int) -> dict:
             "max_bytes": 1000,
             "used_bytes": 300,
             "pending_bytes": 0,
+            "remaining_bytes": 700,
             "blocked": False,
             "reason": None,
         },
         "pipeline": {"jobs_24h": 3, "sent_24h": 2, "failed_24h": 0},
         "event_ledger": {"handoff_committed_24h": 1, "coverage_start": now - 100},
+        "sources": {
+            "qb": {"status": "fresh", "as_of": now, "age_seconds": 0, "reason": None},
+            "guard": {"status": "fresh", "as_of": now, "age_seconds": 0, "reason": None},
+            "budget": {"status": "fresh", "as_of": now, "age_seconds": 0, "reason": None},
+        },
+        "queue": {
+            "total": 2,
+            "shown": 2,
+            "items": [
+                {
+                    "id": "abcdef123456",
+                    "state": "stoppedDL",
+                    "phase": "waiting",
+                    "wait_reason": "slot-waiting",
+                    "progress": 0.25,
+                    "left_bytes": 300,
+                    "downloaded_bytes": 100,
+                    "speed_bytes": 0,
+                    "seeds": 2,
+                    "availability": 1.2,
+                    "probe_active_seconds": 900,
+                    "added_at": now - 3600,
+                },
+                {
+                    "id": "task-2",
+                    "state": "metaDL",
+                    "phase": "metadata",
+                    "wait_reason": "metadata",
+                    "progress": None,
+                    "left_bytes": 0,
+                    "downloaded_bytes": 0,
+                    "speed_bytes": 0,
+                    "seeds": 0,
+                    "availability": 0.0,
+                    "probe_active_seconds": 600,
+                    "added_at": now - 1800,
+                },
+            ],
+        },
     }
 
 
@@ -124,3 +169,35 @@ def test_runtime_summary_rejects_oversized_file(client, admin, settings):
     body = client.get("/api/runtime-summary").json()
     assert body["status"] == "invalid"
     assert body["data"] is None
+
+
+def test_runtime_summary_rejects_huge_time_and_bad_queue(client, admin, settings):
+    payload = _summary(10**18)
+    _write(settings, payload)
+    body = client.get("/api/runtime-summary").json()
+    assert body["status"] == "invalid"
+    assert body["generated_at"] is None
+
+    payload = _summary(int(time.time()))
+    payload["queue"]["items"][0]["id"] = "safe-id-1"
+    payload["queue"]["items"][0]["wait_reason"] = "raw /secret/path"
+    payload["queue"]["items"].append({"id": "../../private", "phase": "waiting"})
+    _write(settings, payload)
+    body = client.get("/api/runtime-summary").json()
+    assert body["data"]["queue"]["items"][0]["wait_reason"] == "other"
+    assert "raw /secret/path" not in json.dumps(body)
+    assert "../../private" not in json.dumps(body)
+
+
+def test_runtime_summary_source_degradation_is_not_fresh(client, admin, settings):
+    payload = _summary(int(time.time()))
+    payload["sources"]["guard"] = {
+        "status": "stale",
+        "as_of": int(time.time()) - 3600,
+        "age_seconds": 3600,
+        "reason": "stale",
+    }
+    _write(settings, payload)
+    body = client.get("/api/runtime-summary").json()
+    assert body["status"] == "stale"
+    assert "部分数据源" in (body["message"] or "")

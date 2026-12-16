@@ -4171,6 +4171,8 @@ export interface components {
             used_bytes?: number | null;
             /** Pending Bytes */
             pending_bytes?: number | null;
+            /** Remaining Bytes */
+            remaining_bytes?: number | null;
             /** Blocked */
             blocked?: boolean | null;
             /** Reason */
@@ -4226,18 +4228,78 @@ export interface components {
             active_meta?: number | null;
             /** Waiting */
             waiting?: number | null;
+            /** Other */
+            other?: number | null;
             /** Zero Progress */
             zero_progress?: number | null;
+            /** Progress Unknown */
+            progress_unknown?: number | null;
             /** Availability Zero */
             availability_zero?: number | null;
+            /** Availability Unknown */
+            availability_unknown?: number | null;
             /** Downloaded Bytes */
             downloaded_bytes?: number | null;
             /** Delta Downloaded Bytes */
             delta_downloaded_bytes?: number | null;
             /** Speed Bytes */
             speed_bytes?: number | null;
+            /** Speed Coverage */
+            speed_coverage?: number | null;
+            /** Speed Elapsed Seconds */
+            speed_elapsed_seconds?: number | null;
             /** Total Size Bytes */
             total_size_bytes?: number | null;
+        };
+        /** RuntimeQueueItemOut */
+        RuntimeQueueItemOut: {
+            /** Id */
+            id: string;
+            /** State */
+            state?: string | null;
+            /** Phase */
+            phase?: string | null;
+            /** Wait Reason */
+            wait_reason?: string | null;
+            /** Progress */
+            progress?: number | null;
+            /** Left Bytes */
+            left_bytes?: number | null;
+            /** Downloaded Bytes */
+            downloaded_bytes?: number | null;
+            /** Speed Bytes */
+            speed_bytes?: number | null;
+            /** Seeds */
+            seeds?: number | null;
+            /** Availability */
+            availability?: number | null;
+            /** Probe Active Seconds */
+            probe_active_seconds?: number | null;
+            /** Added At */
+            added_at?: number | null;
+        };
+        /** RuntimeQueueOut */
+        RuntimeQueueOut: {
+            /** Total */
+            total?: number | null;
+            /** Shown */
+            shown?: number | null;
+            /** Items */
+            items?: components["schemas"]["RuntimeQueueItemOut"][] | null;
+        };
+        /** RuntimeSourceOut */
+        RuntimeSourceOut: {
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "fresh" | "stale" | "unavailable" | "invalid";
+            /** As Of */
+            as_of?: number | null;
+            /** Age Seconds */
+            age_seconds?: number | null;
+            /** Reason */
+            reason?: string | null;
         };
         /** RuntimeSummaryDataOut */
         RuntimeSummaryDataOut: {
@@ -4246,6 +4308,11 @@ export interface components {
             budget?: components["schemas"]["RuntimeBudgetOut"] | null;
             pipeline?: components["schemas"]["RuntimePipelineOut"] | null;
             event_ledger?: components["schemas"]["RuntimeLedgerOut"] | null;
+            /** Sources */
+            sources?: {
+                [key: string]: components["schemas"]["RuntimeSourceOut"];
+            } | null;
+            queue?: components["schemas"]["RuntimeQueueOut"] | null;
         };
         /**
          * RuntimeSummaryOut
