@@ -40,6 +40,7 @@ type MockState = {
   failed24h: number;
   accountStatus: string;
   runtimeMode: "fresh" | "blocked" | "stale" | "invalid" | "unavailable" | "error";
+  reviewMode: "fresh" | "zero" | "partial";
 };
 const state: MockState = {
   authenticated: true,
@@ -47,6 +48,7 @@ const state: MockState = {
   failed24h: 0,
   accountStatus: "online",
   runtimeMode: "fresh",
+  reviewMode: "fresh",
 };
 
 function runtimePayload(mode: MockState["runtimeMode"]) {
@@ -62,6 +64,8 @@ function runtimePayload(mode: MockState["runtimeMode"]) {
   const now = Math.floor(Date.now() / 1000);
   const blocked = mode === "blocked";
   const stale = mode === "stale";
+  const reviewMode = state.reviewMode;
+  const reviewPartial = reviewMode === "partial";
   const sources = {
     qb: { status: "fresh", as_of: now, age_seconds: 0, reason: null },
     guard: { status: stale ? "stale" : "fresh", as_of: stale ? now - 1200 : now, age_seconds: stale ? 1200 : 0, reason: stale ? "stale" : null },
@@ -70,12 +74,50 @@ function runtimePayload(mode: MockState["runtimeMode"]) {
     pipeline: { status: "fresh", as_of: now, age_seconds: 0, reason: null },
     events: { status: "fresh", as_of: now, age_seconds: 0, reason: null },
     budget: { status: "fresh", as_of: now, age_seconds: 0, reason: null },
+    review: {
+      status: reviewPartial ? "partial" : "fresh",
+      as_of: now,
+      age_seconds: 0,
+      reason: reviewPartial ? "truncated" : null,
+    },
   };
+  const review =
+    reviewMode === "zero"
+      ? {
+          status: "fresh",
+          as_of: now,
+          count: 0,
+          shown: 0,
+          media_files: 0,
+          logical_bytes: 0,
+          exclusive_bytes: null,
+          physical_status: "unknown",
+          categories: { metadata_missing: 0, failed_other: 0, unknown: 0 },
+          oldest_wait_seconds: 0,
+          items: [],
+        }
+      : {
+          status: reviewPartial ? "partial" : "fresh",
+          as_of: now,
+          count: 5,
+          shown: 3,
+          media_files: 5,
+          logical_bytes: 17856098202,
+          exclusive_bytes: null,
+          physical_status: "unknown",
+          categories: reviewPartial ? null : { metadata_missing: 3, failed_other: 0, unknown: 2 },
+          oldest_wait_seconds: 172800,
+          items: [
+            { id: "r0a1b2c3d4e5f", category: "metadata_missing", files: 1, logical_bytes: 3410953761, wait_seconds: 172800 },
+            { id: "r1b2c3d4e5f6a", category: "unknown", files: 1, logical_bytes: 1827005487, wait_seconds: 86400 },
+            { id: "r2c3d4e5f6a7b", category: "failed_other", files: 1, logical_bytes: 2760333483, wait_seconds: 43200 },
+          ],
+        };
   return {
-    status: stale ? "stale" : "fresh",
+    status: stale || reviewPartial ? "stale" : "fresh",
     generated_at: new Date((now - (stale ? 20 * 60 : 20)) * 1000).toISOString(),
     age_seconds: stale ? 1200 : 20,
-    message: stale ? "部分数据源已过期或不可用" : null,
+    message: stale || reviewPartial ? "部分数据源已过期或不可用" : null,
     data: {
       qb: {
         count: blocked ? 11 : 5,
@@ -155,7 +197,7 @@ function runtimePayload(mode: MockState["runtimeMode"]) {
             id: "task-3",
             state: "stoppedDL",
             phase: "waiting",
-            wait_reason: "slot-waiting",
+            wait_reason: "guard-waiting",
             progress: 0.1,
             left_bytes: 1000000,
             downloaded_bytes: 100000,
@@ -167,6 +209,7 @@ function runtimePayload(mode: MockState["runtimeMode"]) {
           },
         ],
       },
+      review,
     },
   };
 }
@@ -441,7 +484,40 @@ test.beforeEach(async ({ page }) => {
   state.failed24h = 0;
   state.accountStatus = "online";
   state.runtimeMode = "fresh";
+  state.reviewMode = "fresh";
   await installApi(page);
+});
+
+test("library review media card is compact, expandable and honest about unknown occupancy", async ({ page }, testInfo) => {
+  await page.goto("/library");
+  const card = page.getByTestId("review-media-card");
+  await expect(card).toContainText("采样正常");
+  await expect(card).toContainText("5");
+  await expect(card).toContainText("5 个视频文件");
+  await expect(card).toContainText("元数据缺失 3");
+  await expect(card).toContainText("原因未定 2");
+  await expect(card).toContainText("独占物理占用 未知");
+  await expect(card).toContainText("逻辑大小 16.6 GiB");
+  await card.getByText("查看复核媒体").click();
+  await expect(card).toContainText("r0a1b2c3d4e5f");
+  await expect(card).toContainText("元数据缺失");
+  await page.setViewportSize({ width: 390, height: 900 });
+  const overflow = await page.evaluate(
+    () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+  );
+  expect(overflow).toBeLessThanOrEqual(1);
+  await page.screenshot({ path: testInfo.outputPath("review-media-390.png"), fullPage: true });
+
+  state.reviewMode = "zero";
+  await page.reload();
+  await expect(card).toContainText("0");
+  await expect(card).toContainText("当前没有可展示的复核媒体");
+
+  state.reviewMode = "partial";
+  await page.reload();
+  await expect(card).toContainText("部分可用");
+  await expect(card).toContainText("分类不可用");
+  await expect(card).toContainText("数据不完整");
 });
 
 test("login form reaches the synthetic library", async ({ page }, testInfo) => {
@@ -549,7 +625,7 @@ test("dashboard runtime summary distinguishes fresh, blocked, stale and unknown"
   await expect(card).toContainText("媒体上传 · 近24h创建");
   await expect(card).toContainText("18/18");
   await card.getByText("查看下载队列").click();
-  await expect(card).toContainText("等待下载槽");
+  await expect(card).toContainText("守卫等待");
   await expect(card).toContainText("a1b2c3d4e5f6");
   await page.screenshot({ path: testInfo.outputPath("download-flow-fresh-1440.png"), fullPage: true });
 

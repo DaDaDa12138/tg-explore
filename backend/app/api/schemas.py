@@ -1186,7 +1186,7 @@ class RuntimeBudgetOut(BaseModel):
 
 
 class RuntimeSourceOut(BaseModel):
-    status: Literal["fresh", "stale", "unavailable", "invalid"]
+    status: Literal["fresh", "stale", "unavailable", "invalid", "partial"]
     as_of: int | None = None
     age_seconds: int | None = None
     reason: str | None = None
@@ -1224,6 +1224,28 @@ class RuntimeLedgerOut(BaseModel):
     coverage_start: int | None = None
 
 
+class RuntimeReviewItemOut(BaseModel):
+    id: str
+    category: str | None = None
+    files: int | None = None
+    logical_bytes: int | None = None
+    wait_seconds: int | None = None
+
+
+class RuntimeReviewOut(BaseModel):
+    status: Literal["fresh", "partial", "unavailable"]
+    as_of: int | None = None
+    count: int | None = None
+    shown: int | None = None
+    media_files: int | None = None
+    logical_bytes: int | None = None
+    exclusive_bytes: int | None = None
+    physical_status: str | None = None
+    categories: dict[str, int] | None = None
+    oldest_wait_seconds: int | None = None
+    items: list[RuntimeReviewItemOut] | None = None
+
+
 class RuntimeSummaryDataOut(BaseModel):
     qb: RuntimeQbOut | None = None
     guard: RuntimeGuardOut | None = None
@@ -1232,6 +1254,7 @@ class RuntimeSummaryDataOut(BaseModel):
     event_ledger: RuntimeLedgerOut | None = None
     sources: dict[str, RuntimeSourceOut] | None = None
     queue: RuntimeQueueOut | None = None
+    review: RuntimeReviewOut | None = None
 
 
 class RuntimeSummaryOut(BaseModel):

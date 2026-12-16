@@ -32,6 +32,7 @@ import { EmptyState, ErrorState, SkeletonList } from "../components/ui/feedback"
 import { Field, Input, Select } from "../components/ui/input";
 import { PageHeader } from "../components/ui/page-header";
 import { ProgressBar } from "../components/ui/progress";
+import { ReviewMediaCard } from "../components/review-media-card";
 import { Switch } from "../components/ui/switch";
 import { Table, TableEmpty, Td, Th, Tr } from "../components/ui/table";
 import { Tabs } from "../components/ui/tabs";
@@ -620,6 +621,9 @@ export default function LibraryPage() {
               watchTotal={watchRows.length}
             />
           ) : null}
+          <div className="mb-4">
+            <ReviewMediaCard />
+          </div>
           <Tabs items={tabs} value={tab} onChange={(value) => setTab(value as TabKey)} className="mb-4" />
           {tab === "upload" ? (
             <UploadTab
