@@ -606,7 +606,7 @@ def test_queue_wait_reason_never_guesses_from_guard_counts() -> None:
 
 
 def test_queue_requires_trusted_same_generation_reaper_budget() -> None:
-    torrent = {"state": "downloading", "added_on": 100, "dlspeed": 0}
+    torrent = {"hash": "a" * 40, "state": "downloading", "added_on": 100, "dlspeed": 0}
     record = {
         "added_on": 100,
         "fast_decision": "swarm-incomplete",
@@ -713,6 +713,7 @@ def test_review_snapshot_counts_fixed_video_dirs_without_names(
     (fail / "UNKNOWN-002" / "nested" / "ignored.mp4").write_bytes(b"z")
     (needs / "OTHER-003").mkdir(parents=True)
     (needs / "OTHER-003" / "third.mp4").write_bytes(b"w" * 50)
+    os.utime(fail / "META-001", (1_800_000_000, 1_800_000_000))
     db = tmp_path / "amane.db"
     con = sqlite3.connect(db)
     con.execute(
@@ -734,7 +735,6 @@ def test_review_snapshot_counts_fixed_video_dirs_without_names(
     monkeypatch.setattr(monitor, "REVIEW_FAIL_ROOT", fail)
     monkeypatch.setattr(monitor, "REVIEW_NEEDS_REVIEW_ROOT", needs)
     monkeypatch.setattr(monitor, "AMANE_DB", db)
-    os.utime(fail / "META-001", (1_800_000_000, 1_800_000_000))
 
     review, meta = monitor.review_snapshot(1_800_000_000)
     assert review["status"] == "fresh"
