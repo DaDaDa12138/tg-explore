@@ -139,7 +139,10 @@ test("real backend: library review media card comes from the fixed snapshot", as
   await expect(card).toContainText("独占物理占用 未知");
   await card.getByText("查看复核媒体").click();
   await expect(card).toContainText("r0a1b2c3d4e5f");
-  await page.screenshot({ path: testInfo.outputPath("real-review-media-1440.png"), fullPage: true });
+  await card.locator("#review-item-r0a1b2c3d4e5f > summary").click();
+  await expect(card).toContainText("任务链已关联");
+  await expect(card).toContainText("需要补充可靠元数据来源");
+  await page.screenshot({ path: testInfo.outputPath("real-review-diagnostics-1440.png"), fullPage: true });
   await page.setViewportSize({ width: 390, height: 900 });
   const overflow = await page.evaluate(
     () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
@@ -161,7 +164,11 @@ test("real backend: library review media card comes from the fixed snapshot", as
     console.log("REVIEW_OVERFLOW", JSON.stringify({ overflow, clientWidth: await page.evaluate(() => document.documentElement.clientWidth), offenders }));
   }
   expect(overflow).toBeLessThanOrEqual(1);
-  await page.screenshot({ path: testInfo.outputPath("real-review-media-390.png"), fullPage: true });
+  await page.screenshot({ path: testInfo.outputPath("real-review-diagnostics-390.png"), fullPage: true });
+  await card.getByRole("button", { name: /原因未定 2/ }).click();
+  await expect(card.locator("#review-item-r1b2c3d4e5f6a > summary")).toBeVisible();
+  await expect(card.locator("#review-item-r0a1b2c3d4e5f")).toHaveCount(0);
+  await page.screenshot({ path: testInfo.outputPath("real-review-filter-390.png"), fullPage: true });
 });
 
 test("real backend: dashboard runtime summary comes from the host snapshot", async ({ page }, testInfo) => {

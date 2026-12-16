@@ -68,11 +68,46 @@ def _summary(now: int) -> dict:
             "complete": True,
             "exclusive_bytes": None,
             "physical_status": "unknown",
-            "categories": {"metadata_missing": 3, "failed_other": 0, "unknown": 2},
+            "categories": {
+                "metadata_missing": 3,
+                "organize_failed": 0,
+                "processing": 0,
+                "failed_other": 0,
+                "unknown": 2,
+            },
             "oldest_wait_seconds": 3600,
             "items": [
-                {"id": "review-1", "category": "metadata_missing", "files": 1, "logical_bytes": 600, "wait_seconds": 3600},
-                {"id": "review-2", "category": "unknown", "files": 1, "logical_bytes": 400, "wait_seconds": 1800},
+                {
+                    "id": "review-1",
+                    "category": "metadata_missing",
+                    "files": 1,
+                    "logical_bytes": 600,
+                    "wait_seconds": 3600,
+                    "identity_verified": False,
+                    "task_id": 48500,
+                    "task_type": "SCRAPE",
+                    "task_status": "FAILED",
+                    "task_finished_at": now - 3600,
+                    "task_root_id": 48498,
+                    "task_chain_state": "metadata_missing",
+                    "task_evidence": "task-chain",
+                    "recovery_available": False,
+                    "recovery_condition": "requires-metadata-source",
+                    "extra_write_bytes": None,
+                    "source_retained": True,
+                    "cleanup_confirmed": False,
+                    "receipt_stage": "diagnosis",
+                },
+                {
+                    "id": "review-2",
+                    "category": "unknown",
+                    "files": 1,
+                    "logical_bytes": 400,
+                    "wait_seconds": 1800,
+                    "task_evidence": "none",
+                    "task_chain_state": "none",
+                    "recovery_condition": "insufficient-evidence",
+                },
             ],
         },
         "capacity": {
@@ -161,6 +196,14 @@ def test_runtime_summary_fresh(client, admin, settings):
     assert body["data"]["review"]["physical_status"] == "unknown"
     assert body["data"]["review"]["complete"] is True
     assert body["data"]["review"]["logical_bytes_complete"] is True
+    item = body["data"]["review"]["items"][0]
+    assert item["task_id"] == 48500
+    assert item["task_chain_state"] == "metadata_missing"
+    assert item["task_evidence"] == "task-chain"
+    assert item["recovery_available"] is False
+    assert item["extra_write_bytes"] is None
+    assert item["source_retained"] is True
+    assert item["cleanup_confirmed"] is False
     assert body["data"]["capacity"]["capacity_fit_count"] == 1
     assert body["data"]["capacity"]["startable_count"] == 0
     assert body["data"]["capacity"]["blocked_reasons"]["capacity"] == 2
@@ -249,6 +292,9 @@ def test_runtime_summary_review_sanitizes_paths_and_partial_source(client, admin
     payload["review"]["items"][0]["id"] = "../../private"
     payload["review"]["items"][1]["category"] = "raw /secret/path"
     payload["review"]["items"][1]["logical_bytes"] = 10**30
+    payload["review"]["items"][1]["task_chain_state"] = "raw /secret/path"
+    payload["review"]["items"][1]["recovery_condition"] = "raw /secret/path"
+    payload["review"]["items"][1]["task_id"] = 10**30
     payload["review"]["exclusive_bytes"] = 10**30
     payload["review"]["categories"] = {"metadata_missing": 3, "raw": 1}
     payload["sources"]["review"] = {
@@ -265,6 +311,9 @@ def test_runtime_summary_review_sanitizes_paths_and_partial_source(client, admin
     assert body["data"]["review"]["categories"] == {"metadata_missing": 3}
     assert body["data"]["review"]["items"][0]["category"] == "unknown"
     assert body["data"]["review"]["items"][0]["logical_bytes"] is None
+    assert body["data"]["review"]["items"][0]["task_chain_state"] == "none"
+    assert body["data"]["review"]["items"][0]["recovery_condition"] == "insufficient-evidence"
+    assert body["data"]["review"]["items"][0]["task_id"] is None
     dumped = json.dumps(body)
     assert "../../private" not in dumped
     assert "raw /secret/path" not in dumped

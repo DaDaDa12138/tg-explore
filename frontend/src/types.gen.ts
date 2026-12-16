@@ -4333,6 +4333,34 @@ export interface components {
             logical_bytes?: number | null;
             /** Wait Seconds */
             wait_seconds?: number | null;
+            /** Identity Verified */
+            identity_verified?: boolean | null;
+            /** Task Id */
+            task_id?: number | null;
+            /** Task Type */
+            task_type?: string | null;
+            /** Task Status */
+            task_status?: string | null;
+            /** Task Finished At */
+            task_finished_at?: number | null;
+            /** Task Root Id */
+            task_root_id?: number | null;
+            /** Task Chain State */
+            task_chain_state?: string | null;
+            /** Task Evidence */
+            task_evidence?: string | null;
+            /** Recovery Available */
+            recovery_available?: boolean | null;
+            /** Recovery Condition */
+            recovery_condition?: string | null;
+            /** Extra Write Bytes */
+            extra_write_bytes?: number | null;
+            /** Source Retained */
+            source_retained?: boolean | null;
+            /** Cleanup Confirmed */
+            cleanup_confirmed?: boolean | null;
+            /** Receipt Stage */
+            receipt_stage?: string | null;
         };
         /** RuntimeReviewOut */
         RuntimeReviewOut: {

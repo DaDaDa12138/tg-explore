@@ -690,12 +690,12 @@ def test_queue_guard_decision_uses_generation() -> None:
             },
         }
     }
-    assert monitor._guard_decision("a" * 40, 200, guard_state, True) == "guard-slot"
-    assert monitor._guard_decision("a" * 40, 201, guard_state, True) is None
+    assert monitor._guard_decision("a" * 40, 200, guard_state, True, 300) == "guard-slot"
+    assert monitor._guard_decision("a" * 40, 201, guard_state, True, 300) is None
     guard_state["admission"]["decisions"]["a" * 40]["decision"] = "start"
     guard_state["admission"]["decisions"]["a" * 40]["reason"] = "selected"
-    assert monitor._guard_decision("a" * 40, 200, guard_state, True) == "guard-selected"
-    assert monitor._guard_decision("a" * 40, 200, guard_state, False) is None
+    assert monitor._guard_decision("a" * 40, 200, guard_state, True, 300) == "guard-selected"
+    assert monitor._guard_decision("a" * 40, 200, guard_state, False, 300) is None
 
 
 def test_review_snapshot_counts_fixed_video_dirs_without_names(
@@ -718,16 +718,23 @@ def test_review_snapshot_counts_fixed_video_dirs_without_names(
     con = sqlite3.connect(db)
     con.execute(
         "CREATE TABLE tasks (id INTEGER PRIMARY KEY, type TEXT, status TEXT, "
-        "payload TEXT, error TEXT, finished_at TEXT)"
+        "payload TEXT, error TEXT, finished_at TEXT, root_task_id INTEGER)"
     )
     con.execute(
-        "INSERT INTO tasks (type, status, payload, error, finished_at) VALUES (?, ?, ?, ?, ?)",
+        "CREATE TABLE task_links (id INTEGER PRIMARY KEY, parent_task_id INTEGER, "
+        "child_task_id INTEGER, key TEXT)"
+    )
+    con.execute(
+        "INSERT INTO tasks (id, type, status, payload, error, finished_at, root_task_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
         (
+            10,
             "SCRAPE",
             "FAILED",
             json.dumps({"number": "META-001"}),
             "未找到 META-001 的元数据",
             (fail / "META-001").stat().st_mtime,
+            10,
         ),
     )
     con.commit()
@@ -748,8 +755,26 @@ def test_review_snapshot_counts_fixed_video_dirs_without_names(
     assert review["complete"] is True
     assert review["exclusive_bytes"] is None
     assert review["physical_status"] == "unknown"
-    assert review["categories"] == {"metadata_missing": 1, "failed_other": 0, "unknown": 2}
+    assert review["categories"] == {
+        "metadata_missing": 1,
+        "organize_failed": 0,
+        "processing": 0,
+        "failed_other": 0,
+        "unknown": 2,
+    }
     assert len(review["items"]) == 3
+    known = next(item for item in review["items"] if item["category"] == "metadata_missing")
+    assert known["task_id"] == 10
+    assert known["task_chain_state"] == "metadata_missing"
+    assert known["task_evidence"] == "task-chain"
+    assert known["recovery_available"] is False
+    assert known["recovery_condition"] == "requires-metadata-source"
+    assert known["identity_verified"] is False
+    assert known["extra_write_bytes"] is None
+    assert known["source_retained"] is True
+    assert known["cleanup_confirmed"] is False
+    unknown = next(item for item in review["items"] if item["category"] == "unknown")
+    assert unknown["task_evidence"] == "none"
     dumped = json.dumps(review, ensure_ascii=False)
     assert "secret-name" not in dumped
     assert str(fail) not in dumped
@@ -778,3 +803,198 @@ def test_review_snapshot_distinguishes_missing_and_partial(tmp_path: Path, monke
     assert review["items"][0]["id"].startswith("r1")
     assert review["complete"] is False
     assert review["logical_bytes_complete"] is False
+
+
+def test_review_task_chain_uses_latest_generation_and_rejects_ambiguity(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    fail = tmp_path / "fail"
+    fail.mkdir()
+    names = ["AMBIG", "DONE-ONE", "ORG-FAIL", "PENDING-ONE", "SUPERSEDED", "OLD-EVIDENCE", "NO-LINK", "OTHER-FAIL"]
+    for name in names:
+        (fail / name).mkdir()
+        (fail / name / "video.mp4").write_bytes(b"x")
+        os.utime(fail / name, (1_800_000_000, 1_800_000_000))
+    db = tmp_path / "amane.db"
+    con = sqlite3.connect(db)
+    con.execute(
+        "CREATE TABLE tasks (id INTEGER PRIMARY KEY, type TEXT, status TEXT, "
+        "payload TEXT, error TEXT, finished_at INTEGER, root_task_id INTEGER)"
+    )
+    con.execute(
+        "CREATE TABLE task_links (id INTEGER PRIMARY KEY, parent_task_id INTEGER, "
+        "child_task_id INTEGER, key TEXT)"
+    )
+
+    def task(task_id: int, name: str, kind: str, status: str, root: int | None, error: str = "", finished: int = 1_800_000_000) -> None:
+        con.execute(
+            "INSERT INTO tasks (id, type, status, payload, error, finished_at, root_task_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (task_id, kind, status, json.dumps({"number": name}), error, finished, root),
+        )
+
+    def link(parent: int, child: int) -> None:
+        con.execute(
+            "INSERT INTO task_links (parent_task_id, child_task_id, key) VALUES (?, ?, ?)",
+            (parent, child, "organize:1"),
+        )
+
+    # Old failure and a newer DONE generation: multiple roots => ambiguous.
+    task(10, "AMBIG", "SCRAPE", "FAILED", 10, "未找到 AMBIG 的元数据")
+    task(11, "AMBIG", "SCRAPE", "DONE", 11)
+    task(12, "AMBIG", "ORGANIZE", "DONE", 11)
+    link(11, 12)
+    # A normal successful organize chain, not a metadata_missing item.
+    task(20, "DONE-ONE", "SCRAPE", "DONE", 20)
+    task(21, "DONE-ONE", "ORGANIZE", "DONE", 20)
+    link(20, 21)
+    # Latest terminal ORGANIZE failure wins over an earlier SCRAPE success.
+    task(30, "ORG-FAIL", "SCRAPE", "DONE", 30)
+    task(31, "ORG-FAIL", "ORGANIZE", "FAILED", 30, "boom")
+    link(30, 31)
+    # A newer non-terminal task is processing, even with an old failure.
+    task(40, "PENDING-ONE", "SCRAPE", "DONE", 40)
+    task(41, "PENDING-ONE", "ORGANIZE", "PENDING", 40)
+    link(40, 41)
+    # The old failure is superseded by a newer successful organize generation.
+    task(50, "SUPERSEDED", "SCRAPE", "FAILED", 50, "未找到 SUPERSEDED 的元数据")
+    task(51, "SUPERSEDED", "SCRAPE", "DONE", 50)
+    task(52, "SUPERSEDED", "ORGANIZE", "DONE", 50)
+    link(50, 51)
+    link(51, 52)
+    # Same code, but the directory mtime is far outside the evidence window.
+    task(60, "OLD-EVIDENCE", "SCRAPE", "FAILED", 60, "未找到 OLD-EVIDENCE 的元数据", 1_799_999_399)
+    # No parent edge for a non-root task => ambiguous.
+    task(80, "NO-LINK", "SCRAPE", "FAILED", 79, "未找到 NO-LINK 的元数据")
+    # A different failure is classified separately, never as metadata_missing.
+    task(90, "OTHER-FAIL", "SCRAPE", "FAILED", 90, "network timeout")
+    con.commit()
+    con.close()
+
+    monkeypatch.setattr(monitor, "REVIEW_FAIL_ROOT", fail)
+    monkeypatch.setattr(monitor, "REVIEW_NEEDS_REVIEW_ROOT", tmp_path / "missing-needs")
+    monkeypatch.setattr(monitor, "AMANE_DB", db)
+    review, _ = monitor.review_snapshot(1_800_000_000)
+    by_name = {}
+    for item in review["items"]:
+        # Recover the test name from the task id; no path/name crosses the boundary.
+        by_name[item["task_id"]] = item
+    assert review["status"] == "fresh"
+    assert review["complete"] is True
+    assert by_name[12]["task_chain_state"] == "ambiguous"
+    assert by_name[12]["task_evidence"] == "ambiguous"
+    assert by_name[12]["category"] == "unknown"
+    assert by_name[21]["task_chain_state"] == "organize_done"
+    assert by_name[21]["category"] == "unknown"
+    assert by_name[21]["recovery_condition"] == "verify-source-cleanup"
+    assert by_name[31]["task_chain_state"] == "organize_failed"
+    assert by_name[31]["category"] == "organize_failed"
+    assert by_name[31]["recovery_condition"] == "requires-organize-diagnosis"
+    assert by_name[41]["task_chain_state"] == "processing"
+    assert by_name[41]["category"] == "processing"
+    assert by_name[41]["recovery_condition"] == "wait-for-task"
+    assert by_name[52]["task_chain_state"] == "organize_done"
+    assert by_name[52]["category"] == "unknown"
+    assert by_name[60]["task_evidence"] == "code-only"
+    assert by_name[60]["category"] == "unknown"
+    assert by_name[80]["task_chain_state"] == "ambiguous"
+    assert by_name[90]["task_chain_state"] == "failed_other"
+    assert by_name[90]["category"] == "failed_other"
+    assert review["categories"]["organize_failed"] == 1
+    assert review["categories"]["processing"] == 1
+    assert review["categories"]["failed_other"] == 1
+    assert review["categories"]["metadata_missing"] == 0
+
+
+def test_admission_freshness_is_shared_by_queue_and_capacity(monkeypatch: Any) -> None:
+    now = 1_800_000_000
+    guard_state = {
+        "admission": {
+            "at": now - 901,
+            "free": 100,
+            "room": 50,
+            "reserve": 50,
+            "staged": 0,
+            "slots": 1,
+            "active": 0,
+            "candidate_count": 0,
+            "capacity_fit_count": 0,
+            "startable_count": 0,
+            "smallest_left_bytes": None,
+            "gap_bytes": None,
+            "reasons": {},
+            "decisions": {"a" * 40: {"decision": "start", "reason": "selected", "added_on": 10}},
+        }
+    }
+    assert monitor._guard_decision("a" * 40, 10, guard_state, True, now) is None
+    assert monitor.capacity_snapshot(guard_state, True, now) is None
+    guard_state["admission"]["at"] = now
+    assert monitor._guard_decision("a" * 40, 10, guard_state, True, now) == "guard-selected"
+    assert monitor.capacity_snapshot(guard_state, True, now) is not None
+
+
+def test_review_global_entry_budget_counts_non_video_entries(tmp_path: Path, monkeypatch: Any) -> None:
+    fail = tmp_path / "fail"
+    (fail / "ONE").mkdir(parents=True)
+    (fail / "TWO").mkdir()
+    (fail / "ONE" / "one.mp4").write_bytes(b"1")
+    (fail / "ONE" / "notes.txt").write_text("x", encoding="utf-8")
+    (fail / "TWO" / "two.mp4").write_bytes(b"22")
+    monkeypatch.setattr(monitor, "REVIEW_FAIL_ROOT", fail)
+    monkeypatch.setattr(monitor, "REVIEW_NEEDS_REVIEW_ROOT", tmp_path / "missing")
+    monkeypatch.setattr(monitor, "AMANE_DB", tmp_path / "missing.db")
+    monkeypatch.setattr(monitor, "REVIEW_MAX_ENTRIES", 4)
+
+    review, meta = monitor.review_snapshot(1_800_000_000)
+    assert review["status"] == "partial"
+    assert review["complete"] is False
+    assert review["count"] == 1
+    assert review["logical_bytes"] == 1
+    assert review["logical_bytes_complete"] is False
+    assert "entry-budget" in meta["reason"]
+    assert review["items"][0]["files"] == 1
+
+
+def test_review_exact_entry_budget_is_complete(tmp_path: Path, monkeypatch: Any) -> None:
+    fail = tmp_path / "fail"
+    (fail / "ONE").mkdir(parents=True)
+    (fail / "TWO").mkdir()
+    (fail / "ONE" / "one.mp4").write_bytes(b"1")
+    (fail / "TWO" / "two.mp4").write_bytes(b"22")
+    monkeypatch.setattr(monitor, "REVIEW_FAIL_ROOT", fail)
+    monkeypatch.setattr(monitor, "REVIEW_NEEDS_REVIEW_ROOT", tmp_path / "missing")
+    monkeypatch.setattr(monitor, "AMANE_DB", tmp_path / "missing.db")
+    monkeypatch.setattr(monitor, "REVIEW_MAX_ENTRIES", 4)
+    monkeypatch.setattr(monitor, "_review_task_evidence", lambda codes, deadline: ({}, None))
+
+    review, meta = monitor.review_snapshot(1_800_000_000)
+    assert review["status"] == "fresh"
+    assert review["complete"] is True
+    assert review["count"] == 2
+    assert review["media_files"] == 2
+    assert review["logical_bytes"] == 3
+
+
+def test_review_rejects_symlinks_and_truncates_across_roots(tmp_path: Path, monkeypatch: Any) -> None:
+    fail = tmp_path / "fail"
+    needs = tmp_path / "needs"
+    (fail / "REAL").mkdir(parents=True)
+    (fail / "REAL" / "real.mp4").write_bytes(b"x" * 4)
+    (fail / "LINKED").mkdir()
+    (fail / "LINKED" / "link.mp4").symlink_to(fail / "REAL" / "real.mp4")
+    os.symlink(fail / "REAL", fail / "OUTSIDE")
+    needs.mkdir()
+    (needs / "SECOND").mkdir()
+    (needs / "SECOND" / "second.mp4").write_bytes(b"y" * 8)
+    monkeypatch.setattr(monitor, "REVIEW_FAIL_ROOT", fail)
+    monkeypatch.setattr(monitor, "REVIEW_NEEDS_REVIEW_ROOT", needs)
+    monkeypatch.setattr(monitor, "AMANE_DB", tmp_path / "missing.db")
+    monkeypatch.setattr(monitor, "REVIEW_MAX_DIRS", 1)
+    monkeypatch.setattr(monitor, "_review_task_evidence", lambda codes, deadline: ({}, None))
+
+    review, meta = monitor.review_snapshot(1_800_000_000)
+    assert review["status"] == "partial"
+    assert review["complete"] is False
+    assert review["media_files"] == 1
+    assert "symlink" in meta["reason"] or "truncated" in meta["reason"]
+    assert review["count"] == 1

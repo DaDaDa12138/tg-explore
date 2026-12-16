@@ -15,6 +15,7 @@ import http.cookiejar
 import json
 import os
 import sqlite3
+import stat
 import time
 import urllib.parse
 import urllib.request
@@ -37,12 +38,22 @@ REVIEW_NEEDS_REVIEW_ROOT = Path(
 AMANE_DB = Path(os.environ.get("QB_MONITOR_AMANE_DB", "/opt/amane/data/amane.db"))
 REVIEW_MAX_DIRS = 32
 REVIEW_MAX_FILES = 64
+REVIEW_MAX_ENTRIES = 512
 REVIEW_ITEM_LIMIT = 16
 REVIEW_SCAN_SECONDS = 2.0
+REVIEW_TASK_LIMIT = 2000
+REVIEW_TASK_LINK_LIMIT = 2000
+REVIEW_TASK_PAYLOAD_BYTES = 2048
 REVIEW_VIDEO_SUFFIXES = {
     ".mp4", ".mkv", ".avi", ".mov", ".wmv", ".ts", ".m2ts", ".webm", ".flv", ".m4v",
 }
-REVIEW_CATEGORIES = {"metadata_missing", "failed_other", "unknown"}
+REVIEW_CATEGORIES = {
+    "metadata_missing",
+    "organize_failed",
+    "processing",
+    "failed_other",
+    "unknown",
+}
 PIPELINE_DB = Path(os.environ.get("QB_MONITOR_DB", "/opt/tg-copy/data/tgcopy.db"))
 HANDOFF_EVENTS = Path(
     os.environ.get("QB_MONITOR_HANDOFF_EVENTS", "/opt/qbittorrent/handoff_events.jsonl")
@@ -438,11 +449,28 @@ REAPER_FAILURE_REASONS = {
 }
 
 
+def _admission_at(
+    admission: dict[str, Any] | None, now: int
+) -> int | None:
+    """One freshness rule shared by every Guard admission consumer.
+
+    The outer Guard snapshot may be fresh while its embedded admission is old.
+    A timestamp is therefore checked here, not inferred from the outer status.
+    """
+    if not isinstance(admission, dict):
+        return None
+    at = optional_int(admission.get("at"))
+    if at is None or at <= 0 or at > now + 300 or now - at > 900:
+        return None
+    return at
+
+
 def _guard_decision(
     hash_: str,
     generation: int | None,
     guard_state: dict[str, Any] | None,
     trusted: bool,
+    now: int | None = None,
 ) -> str | None:
     """Return a same-generation Guard admission decision, never a guess.
 
@@ -452,7 +480,7 @@ def _guard_decision(
     if not trusted or not hash_ or generation is None or not isinstance(guard_state, dict):
         return None
     admission = guard_state.get("admission")
-    if not isinstance(admission, dict):
+    if _admission_at(admission, int(time.time()) if now is None else now) is None:
         return None
     decisions = admission.get("decisions")
     if not isinstance(decisions, dict):
@@ -605,7 +633,7 @@ def queue_snapshot(
         if isinstance(record, dict) and optional_int(record.get("added_on")) != generation:
             record = None
         guard_decision = _guard_decision(
-            hash_, generation, guard_state, guard_trusted and generation is not None
+            hash_, generation, guard_state, guard_trusted and generation is not None, now
         )
         phase, wait_reason = _wait_reason(
             torrent,
@@ -672,6 +700,7 @@ CAPACITY_REASONS = {
     "protected",
     "parked",
     "blocked",
+    "left-unknown",
 }
 
 
@@ -684,10 +713,8 @@ def capacity_snapshot(
     if not trusted or not isinstance(guard_state, dict):
         return None
     admission = guard_state.get("admission")
-    if not isinstance(admission, dict):
-        return None
-    at = optional_int(admission.get("at"))
-    if at is None or at <= 0 or at > now + 300 or now - at > 900:
+    at = _admission_at(admission, now)
+    if at is None:
         return None
     values = {
         key: optional_int(admission.get(key))
@@ -1297,31 +1324,107 @@ def _normalize_review_code(name: str) -> str:
     return name
 
 
-def _review_categories() -> tuple[dict[str, dict[str, Any]] | None, str | None]:
-    """Latest terminal task evidence per code, bounded and read-only.
+def _review_recovery_condition(category: str) -> str:
+    return {
+        "metadata_missing": "requires-metadata-source",
+        "failed_other": "requires-source-investigation",
+        "organize_failed": "requires-organize-diagnosis",
+        "processing": "wait-for-task",
+        "organize_done": "verify-source-cleanup",
+        "scrape_done_only": "verify-source-cleanup",
+        "unknown": "insufficient-evidence",
+    }.get(category, "insufficient-evidence")
 
-    Only the newest SCRAPE/ORGANIZE task for a code is used.  A later DONE
-    task therefore prevents an older FAILED task from labelling a new
-    directory.  No evidence remains ``unknown``.
+
+def _review_task_evidence(
+    codes: set[str], deadline: float
+) -> tuple[dict[str, dict[str, Any]] | None, str | None]:
+    """Bounded, read-only task-chain evidence for review directory codes.
+
+    The directory name is only a clue.  We require the latest SCRAPE/ORGANIZE
+    task for the normalized code, its root generation, and a real task_links
+    edge for non-root tasks.  Multiple root generations are marked ambiguous.
+    A later DONE task therefore supersedes an older FAILED task; SCRAPE DONE
+    alone is never promoted to organize success.
     """
     if not AMANE_DB.exists():
         return None, "missing"
+    if not codes:
+        return {}, None
     try:
         uri = f"file:{AMANE_DB}?mode=ro"
         con = sqlite3.connect(uri, uri=True, timeout=1)
         try:
             con.execute("PRAGMA query_only=ON")
+            con.set_progress_handler(
+                lambda: 1 if time.monotonic() > deadline else 0, 1000
+            )
+            task_columns = {
+                str(row[1]) for row in con.execute("PRAGMA table_info(tasks)").fetchall()
+            }
+            if not {"id", "type", "status", "payload"}.issubset(task_columns):
+                return None, "query-failed"
+            root_expr = "root_task_id" if "root_task_id" in task_columns else "NULL"
+            variants: set[str] = set()
+            for code in codes:
+                variants.add(code)
+                if code.startswith("FC2-"):
+                    variants.add("FC2-PPV-" + code[4:])
+            placeholders = ",".join("?" for _ in variants)
+            sql = (
+                "SELECT id, type, status, error, finished_at, "
+                f"{root_expr} AS root_task_id, substr(payload,1,?), length(payload) "
+                "FROM tasks WHERE type IN ('SCRAPE','ORGANIZE') "
+                "AND json_valid(payload) "
+                f"AND json_extract(payload,'$.number') IN ({placeholders}) "
+                "ORDER BY id DESC LIMIT ?"
+            )
             rows = con.execute(
-                "SELECT id, type, status, error, payload, finished_at FROM tasks "
-                "WHERE type IN ('SCRAPE','ORGANIZE') AND status IN ('FAILED','DONE') "
-                "ORDER BY id DESC LIMIT 500"
+                sql,
+                (REVIEW_TASK_PAYLOAD_BYTES, *sorted(variants), REVIEW_TASK_LIMIT),
             ).fetchall()
+            links: dict[int, set[int]] = {}
+            links_truncated = False
+            try:
+                has_links = bool(
+                    con.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_links'"
+                    ).fetchone()
+                )
+            except sqlite3.Error:
+                has_links = False
+            if has_links and rows:
+                ids = [int(row[0]) for row in rows]
+                for offset in range(0, len(ids), 300):
+                    remaining = REVIEW_TASK_LINK_LIMIT - sum(len(v) for v in links.values())
+                    if remaining <= 0:
+                        links_truncated = True
+                        break
+                    chunk = ids[offset : offset + 300]
+                    marks = ",".join("?" for _ in chunk)
+                    link_rows = con.execute(
+                        "SELECT child_task_id, parent_task_id FROM task_links "
+                        f"WHERE child_task_id IN ({marks}) LIMIT ?",
+                        (*chunk, remaining),
+                    ).fetchall()
+                    for child, parent in link_rows:
+                        links.setdefault(int(child), set()).add(int(parent))
+                    if len(link_rows) >= remaining:
+                        links_truncated = True
         finally:
             con.close()
-    except sqlite3.Error:
+    except sqlite3.Error as exc:
+        if "interrupted" in str(exc).lower():
+            return {}, "time-budget"
         return None, "query-failed"
-    categories: dict[str, dict[str, Any]] = {}
-    for task_id, task_type, status, error, payload, finished_at in rows:
+
+    truncated_rows = len(rows) >= REVIEW_TASK_LIMIT
+    payload_truncated = False
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for task_id, task_type, status, error, finished_at, root_id, payload, payload_len in rows:
+        if payload_len is not None and int(payload_len) > REVIEW_TASK_PAYLOAD_BYTES:
+            payload_truncated = True
+            continue
         try:
             value = json.loads(payload or "{}")
         except (TypeError, ValueError):
@@ -1330,47 +1433,119 @@ def _review_categories() -> tuple[dict[str, dict[str, Any]] | None, str | None]:
         if not isinstance(raw_code, str) or not raw_code:
             continue
         code = _normalize_review_code(raw_code)
-        if code in categories:
+        if code not in codes:
             continue
-        text = str(error or "")
-        category = "unknown"
-        if task_type == "SCRAPE" and status == "FAILED":
-            category = (
+        grouped.setdefault(code, []).append(
+            {
+                "id": int(task_id or 0),
+                "type": str(task_type or ""),
+                "status": str(status or ""),
+                "error": str(error or ""),
+                "finished_at": event_time(finished_at, 0),
+                "root_task_id": int(root_id) if root_id is not None else None,
+            }
+        )
+
+    evidence: dict[str, dict[str, Any]] = {}
+    for code in codes:
+        task_rows = grouped.get(code) or []
+        if not task_rows:
+            evidence[code] = {
+                "ambiguous": True,
+                "task_id": None,
+                "task_type": None,
+                "task_status": None,
+                "task_finished_at": None,
+                "task_root_id": None,
+                "task_chain_state": "none",
+                "category": "unknown",
+                "recovery_condition": "insufficient-evidence",
+            }
+            continue
+        task_rows.sort(key=lambda item: item["id"], reverse=True)
+        latest = task_rows[0]
+        roots = {
+            int(row["root_task_id"])
+            for row in task_rows
+            if row.get("root_task_id") is not None and int(row["root_task_id"]) > 0
+        }
+        rows_by_id = {row["id"]: row for row in task_rows}
+        parent_ids = links.get(latest["id"], set())
+        if latest["type"] == "SCRAPE" and latest.get("root_task_id") == latest["id"]:
+            linked = True
+        else:
+            linked = any(
+                parent in rows_by_id or parent == latest.get("root_task_id")
+                for parent in parent_ids
+            )
+        ambiguous = len(roots) > 1 or not linked
+        if latest["status"] not in {"DONE", "FAILED", "CANCELLED"}:
+            chain_state = "processing"
+        elif latest["type"] == "SCRAPE" and latest["status"] == "FAILED":
+            text = latest["error"]
+            chain_state = (
                 "metadata_missing"
                 if "未找到" in text and "元数据" in text
                 else "failed_other"
             )
-        categories[code] = {
+        elif latest["type"] == "ORGANIZE" and latest["status"] == "FAILED":
+            chain_state = "organize_failed"
+        elif latest["type"] == "ORGANIZE" and latest["status"] == "DONE":
+            chain_state = "organize_done"
+        elif latest["type"] == "SCRAPE" and latest["status"] == "DONE":
+            chain_state = "scrape_done_only"
+        else:
+            chain_state = "unknown"
+        if ambiguous:
+            chain_state = "ambiguous"
+        category = (
+            chain_state
+            if not ambiguous
+            and chain_state
+            in {"metadata_missing", "failed_other", "organize_failed", "processing"}
+            else "unknown"
+        )
+        evidence[code] = {
+            "ambiguous": ambiguous,
+            "task_id": latest["id"],
+            "task_type": latest["type"],
+            "task_status": latest["status"],
+            "task_finished_at": latest["finished_at"] or None,
+            "task_root_id": latest.get("root_task_id"),
+            "task_chain_state": chain_state,
             "category": category,
-            "finished_at": event_time(finished_at, 0),
-            "task_id": int(task_id or 0),
-            "type": str(task_type or ""),
-            "status": str(status or ""),
+            "recovery_condition": _review_recovery_condition(category),
         }
-    return categories, None
+
+    error: str | None = None
+    if payload_truncated:
+        error = "payload-truncated"
+    elif truncated_rows:
+        error = "truncated"
+    elif links_truncated:
+        error = "truncated"
+    return evidence, error
 
 
 def review_snapshot(now: int) -> tuple[dict[str, Any], dict[str, Any]]:
     """Bounded read-only summary of fixed Amane review directories.
 
-    Only counts, media sizes, coarse categories and wait seconds cross the
-    boundary. Names, paths, raw errors and arbitrary filesystem reads never do.
-    Global directory/file/time budgets are applied before a count is accepted;
-    symlinks are rejected and directory descriptors use O_NOFOLLOW.
+    Only counts, media sizes, coarse categories, redacted task evidence and
+    wait seconds cross the boundary. Names, paths, raw errors and arbitrary
+    filesystem reads never do.  The entry/time budget covers every directory
+    entry and the Amane query, not merely accepted videos.
     """
-    categories_map, category_error = _review_categories()
+    started = time.monotonic()
+    deadline = started + REVIEW_SCAN_SECONDS
     partial = False
     reasons: list[str] = []
     roots_present = 0
-    root_missing: list[str] = []
     entries: list[tuple[str, str, int, int]] = []
-    truncated = False
-    started = time.monotonic()
+    visited_entries = 0
     for root, namespace in ((REVIEW_FAIL_ROOT, "0"), (REVIEW_NEEDS_REVIEW_ROOT, "1")):
         try:
             root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         except FileNotFoundError:
-            root_missing.append(root.name)
             if root == REVIEW_FAIL_ROOT:
                 partial = True
                 reasons.append("missing-root")
@@ -1383,14 +1558,13 @@ def review_snapshot(now: int) -> tuple[dict[str, Any], dict[str, Any]]:
         try:
             with os.scandir(root_fd) as iterator:
                 for entry in iterator:
-                    if len(entries) >= REVIEW_MAX_DIRS:
+                    if visited_entries >= REVIEW_MAX_ENTRIES:
                         partial = True
-                        truncated = True
-                        reasons.append("truncated")
+                        reasons.append("entry-budget")
                         break
-                    if time.monotonic() - started > REVIEW_SCAN_SECONDS:
+                    visited_entries += 1
+                    if time.monotonic() > deadline:
                         partial = True
-                        truncated = True
                         reasons.append("time-budget")
                         break
                     try:
@@ -1400,6 +1574,10 @@ def review_snapshot(now: int) -> tuple[dict[str, Any], dict[str, Any]]:
                             continue
                         if not entry.is_dir(follow_symlinks=False):
                             continue
+                        if len(entries) >= REVIEW_MAX_DIRS:
+                            partial = True
+                            reasons.append("truncated")
+                            break
                         child_fd = os.open(
                             entry.name,
                             os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
@@ -1438,10 +1616,14 @@ def review_snapshot(now: int) -> tuple[dict[str, Any], dict[str, Any]]:
             "items": [],
         }, {"status": "unavailable", "as_of": now, "age_seconds": 0, "reason": "missing-root"}
 
+    codes = {_normalize_review_code(name) for _, name, _, _ in entries}
+    categories_map, category_error = _review_task_evidence(codes, deadline)
+    if category_error and category_error != "missing":
+        partial = True
+        reasons.append(category_error)
     items: list[dict[str, Any]] = []
     media_files = 0
     total_logical = 0
-    unknown_sizes = False
     total_for_scan = 0
     stop_scan = False
     for namespace, name, child_fd, mtime in entries:
@@ -1450,19 +1632,17 @@ def review_snapshot(now: int) -> tuple[dict[str, Any], dict[str, Any]]:
             continue
         files = 0
         size = 0
-        size_known = True
         try:
             with os.scandir(child_fd) as iterator:
                 for file_entry in iterator:
-                    if media_files >= REVIEW_MAX_FILES:
+                    if visited_entries >= REVIEW_MAX_ENTRIES:
                         partial = True
-                        truncated = True
-                        reasons.append("truncated")
+                        reasons.append("entry-budget")
                         stop_scan = True
                         break
-                    if time.monotonic() - started > REVIEW_SCAN_SECONDS:
+                    visited_entries += 1
+                    if time.monotonic() > deadline:
                         partial = True
-                        truncated = True
                         reasons.append("time-budget")
                         stop_scan = True
                         break
@@ -1475,7 +1655,24 @@ def review_snapshot(now: int) -> tuple[dict[str, Any], dict[str, Any]]:
                             continue
                         if Path(file_entry.name).suffix.lower() not in REVIEW_VIDEO_SUFFIXES:
                             continue
-                        info = file_entry.stat(follow_symlinks=False)
+                        if media_files >= REVIEW_MAX_FILES:
+                            partial = True
+                            reasons.append("truncated")
+                            stop_scan = True
+                            break
+                        file_fd = os.open(
+                            file_entry.name,
+                            os.O_RDONLY
+                            | getattr(os, "O_NOFOLLOW", 0)
+                            | getattr(os, "O_CLOEXEC", 0),
+                            dir_fd=child_fd,
+                        )
+                        try:
+                            info = os.fstat(file_fd)
+                        finally:
+                            os.close(file_fd)
+                        if not stat.S_ISREG(info.st_mode):
+                            continue
                     except OSError:
                         partial = True
                         reasons.append("unreadable-file")
@@ -1493,26 +1690,55 @@ def review_snapshot(now: int) -> tuple[dict[str, Any], dict[str, Any]]:
             continue
         total_for_scan += 1
         total_logical += size
+        meta = categories_map.get(_normalize_review_code(name)) if categories_map is not None else None
+        evidence = "none"
+        if isinstance(meta, dict):
+            if meta.get("task_id") is None:
+                evidence = "none"
+            elif meta.get("ambiguous"):
+                evidence = "ambiguous"
+            elif meta.get("task_finished_at") and mtime and 0 <= mtime - int(meta["task_finished_at"]) <= 600:
+                evidence = "task-chain"
+            else:
+                evidence = "code-only"
         category = "unknown"
-        evidence = categories_map.get(_normalize_review_code(name)) if categories_map is not None else None
+        if evidence == "task-chain" and isinstance(meta, dict):
+            candidate = str(meta.get("category") or "unknown")
+            if candidate in REVIEW_CATEGORIES:
+                category = candidate
+        recovery_key = category
         if (
-            isinstance(evidence, dict)
-            and evidence.get("category") in {"metadata_missing", "failed_other"}
-            and evidence.get("finished_at")
-            and mtime
-            and 0 <= mtime - int(evidence["finished_at"]) <= 600
+            evidence == "task-chain"
+            and isinstance(meta, dict)
+            and meta.get("task_chain_state") in {"organize_done", "scrape_done_only"}
         ):
-            category = str(evidence["category"])
+            recovery_key = str(meta["task_chain_state"])
+        recovery = _review_recovery_condition(recovery_key)
+        task = meta if isinstance(meta, dict) else {}
         items.append(
             {
                 "id": "r" + namespace + hashlib.sha256(name.encode("utf-8")).hexdigest()[:10],
                 "category": category,
                 "files": files,
-                "logical_bytes": size if size_known else None,
+                "logical_bytes": size,
                 "wait_seconds": max(0, now - mtime) if mtime else None,
+                "identity_verified": False,
+                "task_id": task.get("task_id"),
+                "task_type": task.get("task_type"),
+                "task_status": task.get("task_status"),
+                "task_finished_at": task.get("task_finished_at"),
+                "task_root_id": task.get("task_root_id"),
+                "task_chain_state": str(task.get("task_chain_state") or "none"),
+                "task_evidence": evidence,
+                "recovery_available": False,
+                "recovery_condition": recovery,
+                "extra_write_bytes": None,
+                "source_retained": True,
+                "cleanup_confirmed": False,
+                "receipt_stage": "diagnosis",
             }
         )
-    if categories_map is None and total_for_scan:
+    if categories_map is None and total_for_scan and not partial:
         partial = True
         reasons.append(category_error or "query-failed")
     all_items = sorted(
@@ -1526,7 +1752,6 @@ def review_snapshot(now: int) -> tuple[dict[str, Any], dict[str, Any]]:
     unique = all_items
     if len(unique) > REVIEW_ITEM_LIMIT:
         partial = True
-        truncated = True
         reasons.append("truncated")
         unique = unique[:REVIEW_ITEM_LIMIT]
     complete = not partial
@@ -1536,8 +1761,8 @@ def review_snapshot(now: int) -> tuple[dict[str, Any], dict[str, Any]]:
         "count": total_for_scan,
         "shown": len(unique),
         "media_files": media_files,
-        "logical_bytes": None if unknown_sizes else total_logical,
-        "logical_bytes_complete": complete and not unknown_sizes and not truncated,
+        "logical_bytes": total_logical,
+        "logical_bytes_complete": complete,
         "complete": complete,
         "exclusive_bytes": None,
         "physical_status": "unknown",
