@@ -63,8 +63,37 @@ _SOURCE_REASONS = {
     "truncated",
     "symlink",
     "time-budget",
+    "entry-budget",
+    "payload-truncated",
 }
-_REVIEW_CATEGORIES = {"metadata_missing", "failed_other", "unknown"}
+_REVIEW_CATEGORIES = {
+    "metadata_missing",
+    "failed_other",
+    "organize_failed",
+    "processing",
+    "unknown",
+}
+_REVIEW_TASK_STATES = {
+    "metadata_missing",
+    "failed_other",
+    "organize_failed",
+    "processing",
+    "organize_done",
+    "scrape_done_only",
+    "ambiguous",
+    "unknown",
+    "none",
+}
+_REVIEW_TASK_EVIDENCE = {"task-chain", "code-only", "ambiguous", "none"}
+_RECOVERY_CONDITIONS = {
+    "requires-metadata-source",
+    "requires-source-investigation",
+    "requires-organize-diagnosis",
+    "wait-for-task",
+    "insufficient-evidence",
+    "verify-source-cleanup",
+}
+_RECEIPT_STAGES = {"diagnosis"}
 _REVIEW_STATUSES = {"fresh", "partial", "unavailable"}
 _PHASES = {"downloading", "budget", "trial", "metadata", "waiting", "other"}
 _WAIT_REASONS = {
@@ -91,7 +120,10 @@ _WAIT_REASONS = {
     "guard-parked",
     "other",
 }
-_CAPACITY_REASONS = {"slot", "capacity", "staged", "cold", "retry", "protected", "parked", "blocked"}
+_CAPACITY_REASONS = {
+    "slot", "capacity", "staged", "cold", "retry", "protected", "parked", "blocked",
+    "left-unknown",
+}
 
 _QB_FIELDS = (
     "count",
@@ -280,6 +312,11 @@ def _queue(raw: Any) -> tuple[RuntimeQueueOut | None, bool]:
     return RuntimeQueueOut(total=total, shown=shown, items=items), missing
 
 
+def _flag(value: dict[str, Any], name: str) -> bool | None:
+    raw_value = value.get(name)
+    return raw_value if isinstance(raw_value, bool) else None
+
+
 def _review(raw: Any) -> tuple[RuntimeReviewOut | None, bool]:
     if not isinstance(raw, dict):
         return None, True
@@ -315,6 +352,21 @@ def _review(raw: Any) -> tuple[RuntimeReviewOut | None, bool]:
                 if not isinstance(ident, str) or not _SAFE_ID.fullmatch(ident):
                     missing = True
                     continue
+                chain_state = value.get("task_chain_state")
+                if chain_state not in _REVIEW_TASK_STATES:
+                    chain_state = None if chain_state is None else "none"
+                evidence = value.get("task_evidence")
+                if evidence not in _REVIEW_TASK_EVIDENCE:
+                    evidence = None if evidence is None else "none"
+                recovery_condition = value.get("recovery_condition")
+                if recovery_condition not in _RECOVERY_CONDITIONS:
+                    recovery_condition = None if recovery_condition is None else "insufficient-evidence"
+                receipt_stage = value.get("receipt_stage")
+                if receipt_stage not in _RECEIPT_STAGES:
+                    receipt_stage = None if receipt_stage is None else "diagnosis"
+                task_id = _integer(value.get("task_id"), allow_zero=False)
+                task_root_id = _integer(value.get("task_root_id"), allow_zero=False)
+                task_finished_at = _timestamp(value.get("task_finished_at"), allow_zero=False)
                 items.append(
                     RuntimeReviewItemOut(
                         id=ident,
@@ -322,6 +374,20 @@ def _review(raw: Any) -> tuple[RuntimeReviewOut | None, bool]:
                         files=_integer(value.get("files")),
                         logical_bytes=_integer(value.get("logical_bytes")),
                         wait_seconds=_integer(value.get("wait_seconds")),
+                        identity_verified=_flag(value, "identity_verified"),
+                        task_id=task_id,
+                        task_type=_text(value.get("task_type"), 24),
+                        task_status=_text(value.get("task_status"), 24),
+                        task_finished_at=task_finished_at,
+                        task_root_id=task_root_id,
+                        task_chain_state=chain_state,
+                        task_evidence=evidence,
+                        recovery_available=_flag(value, "recovery_available"),
+                        recovery_condition=recovery_condition,
+                        extra_write_bytes=_integer(value.get("extra_write_bytes")),
+                        source_retained=_flag(value, "source_retained"),
+                        cleanup_confirmed=_flag(value, "cleanup_confirmed"),
+                        receipt_stage=receipt_stage,
                     )
                 )
     count = _integer(raw.get("count"))

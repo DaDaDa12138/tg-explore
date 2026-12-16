@@ -109,12 +109,74 @@ function runtimePayload(mode: MockState["runtimeMode"]) {
           complete: !reviewPartial,
           exclusive_bytes: null,
           physical_status: "unknown",
-          categories: reviewPartial ? null : { metadata_missing: 3, failed_other: 0, unknown: 2 },
+          categories: reviewPartial
+            ? null
+            : { metadata_missing: 2, organize_failed: 0, processing: 0, failed_other: 1, unknown: 2 },
           oldest_wait_seconds: 172800,
           items: [
-            { id: "r0a1b2c3d4e5f", category: "metadata_missing", files: 1, logical_bytes: 3410953761, wait_seconds: 172800 },
-            { id: "r1b2c3d4e5f6a", category: "unknown", files: 1, logical_bytes: 1827005487, wait_seconds: 86400 },
-            { id: "r2c3d4e5f6a7b", category: "failed_other", files: 1, logical_bytes: 2760333483, wait_seconds: 43200 },
+            {
+              id: "r0a1b2c3d4e5f",
+              category: "metadata_missing",
+              files: 1,
+              logical_bytes: 3410953761,
+              wait_seconds: 172800,
+              identity_verified: false,
+              task_id: 48500,
+              task_type: "SCRAPE",
+              task_status: "FAILED",
+              task_finished_at: now - 172800,
+              task_root_id: 48498,
+              task_chain_state: "metadata_missing",
+              task_evidence: "task-chain",
+              recovery_available: false,
+              recovery_condition: "requires-metadata-source",
+              extra_write_bytes: null,
+              source_retained: true,
+              cleanup_confirmed: false,
+              receipt_stage: "diagnosis",
+            },
+            {
+              id: "r1b2c3d4e5f6a",
+              category: "unknown",
+              files: 1,
+              logical_bytes: 1827005487,
+              wait_seconds: 86400,
+              identity_verified: false,
+              task_id: 49286,
+              task_type: "ORGANIZE",
+              task_status: "DONE",
+              task_finished_at: now - 86400,
+              task_root_id: 49284,
+              task_chain_state: "ambiguous",
+              task_evidence: "ambiguous",
+              recovery_available: false,
+              recovery_condition: "insufficient-evidence",
+              extra_write_bytes: null,
+              source_retained: true,
+              cleanup_confirmed: false,
+              receipt_stage: "diagnosis",
+            },
+            {
+              id: "r2c3d4e5f6a7b",
+              category: "failed_other",
+              files: 1,
+              logical_bytes: 2760333483,
+              wait_seconds: 43200,
+              identity_verified: false,
+              task_id: 51229,
+              task_type: "SCRAPE",
+              task_status: "FAILED",
+              task_finished_at: now - 43200,
+              task_root_id: 51228,
+              task_chain_state: "failed_other",
+              task_evidence: "task-chain",
+              recovery_available: false,
+              recovery_condition: "requires-source-investigation",
+              extra_write_bytes: null,
+              source_retained: true,
+              cleanup_confirmed: false,
+              receipt_stage: "diagnosis",
+            },
           ],
         };
   return {
@@ -224,10 +286,10 @@ function runtimePayload(mode: MockState["runtimeMode"]) {
         active: blocked ? 0 : 1,
         candidate_count: 4,
         capacity_fit_count: 2,
-        startable_count: blocked ? 0 : 1,
+        startable_count: 0,
         smallest_left_bytes: 5242880,
         gap_bytes: 0,
-        blocked_reasons: blocked ? { capacity: 2, protected: 1 } : { slot: 3 },
+        blocked_reasons: blocked ? { capacity: 2, protected: 2 } : { slot: 2, capacity: 2 },
       },
     },
   };
@@ -514,23 +576,47 @@ test("library review media card is compact, expandable and honest about unknown 
   await expect(card).toContainText("采样正常");
   await expect(card).toContainText("5");
   await expect(card).toContainText("5 个视频文件");
-  await expect(card).toContainText("元数据缺失 3");
+  await expect(card).toContainText("元数据缺失 2");
   await expect(card).toContainText("原因未定 2");
   await expect(card).toContainText("独占物理占用 未知");
   await expect(card).toContainText("逻辑大小 16.6 GiB");
   await card.getByText("查看复核媒体").click();
   await expect(card).toContainText("r0a1b2c3d4e5f");
   await expect(card).toContainText("元数据缺失");
-  await page.screenshot({ path: testInfo.outputPath("review-media-1440.png"), fullPage: true });
+  await card.locator("#review-item-r0a1b2c3d4e5f > summary").click();
+  await expect(card).toContainText("脱敏目录 ID；未绑定可操作媒体身份");
+  await expect(card).toContainText("任务链已关联");
+  await expect(card).toContainText("需要补充可靠元数据来源");
+  await expect(card).toContainText("仅诊断 · 源文件保留 · 未确认清理");
+  await page.screenshot({ path: testInfo.outputPath("review-diagnostics-1440.png"), fullPage: true });
   await page.setViewportSize({ width: 390, height: 900 });
   const overflow = await page.evaluate(
     () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
   );
   expect(overflow).toBeLessThanOrEqual(1);
-  await page.screenshot({ path: testInfo.outputPath("review-media-390.png"), fullPage: true });
+  await page.screenshot({ path: testInfo.outputPath("review-diagnostics-390.png"), fullPage: true });
+
+  await page.setViewportSize({ width: 320, height: 900 });
+  const overflow320 = await page.evaluate(
+    () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+  );
+  expect(overflow320).toBeLessThanOrEqual(1);
+  await page.screenshot({ path: testInfo.outputPath("review-diagnostics-320.png"), fullPage: true });
+  await page.setViewportSize({ width: 390, height: 900 });
+
+  await card.getByRole("button", { name: /原因未定 2/ }).click();
+  await expect(card.locator("#review-item-r1b2c3d4e5f6a > summary")).toBeVisible();
+  await expect(card.locator("#review-item-r0a1b2c3d4e5f")).toHaveCount(0);
+  await page.screenshot({ path: testInfo.outputPath("review-filter-390.png"), fullPage: true });
+
+  await page.goto("/library?review=r0a1b2c3d4e5f");
+  const linkedCard = page.getByTestId("review-media-card");
+  await expect(linkedCard.locator("#review-item-r0a1b2c3d4e5f")).toHaveAttribute("open", "");
+  await expect(linkedCard).toContainText("需要补充可靠元数据来源");
+  await page.screenshot({ path: testInfo.outputPath("review-deeplink-390.png"), fullPage: true });
 
   state.reviewMode = "zero";
-  await page.reload();
+  await page.goto("/library");
   await expect(card).toContainText("0");
   await expect(card).toContainText("当前没有可展示的复核媒体");
 
@@ -656,7 +742,7 @@ test("dashboard runtime summary distinguishes fresh, blocked, stale and unknown"
   await expect(card).toContainText("下载卷实际空闲");
   await expect(card).toContainText("容量可容纳");
   await expect(card).toContainText("本次可启动");
-  await expect(card).toContainText("下载槽已占 3");
+  await expect(card).toContainText("下载槽已占 2");
   await card.getByText("查看下载队列").click();
   await expect(card).toContainText("守卫等待");
   await expect(card).toContainText("a1b2c3d4e5f6");

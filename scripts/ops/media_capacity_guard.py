@@ -475,20 +475,39 @@ def is_active(torrent: dict[str, Any]) -> bool:
     return str(torrent.get("state", "")) in ACTIVE_STATES
 
 
+def known_amount_left(torrent: dict[str, Any]) -> int | None:
+    """Bytes still owed, or None when qB did not provide enough evidence.
+
+    A missing/invalid amount_left must not silently become zero: that would
+    make an unknown task look complete, or make the smallest-candidate figure
+    claim a precision the sample does not have.
+    """
+    raw = torrent.get("amount_left")
+    if raw is not None and raw != "":
+        try:
+            left = int(raw)
+        except (TypeError, ValueError):
+            return None
+        if left >= 0:
+            return left
+        return None
+    size = torrent_size(torrent)
+    raw_progress = torrent.get("progress")
+    if size <= 0 or raw_progress is None or raw_progress == "":
+        return None
+    try:
+        progress = float(raw_progress)
+    except (TypeError, ValueError):
+        return None
+    if progress != progress:
+        return None
+    return max(0, int(size * (1.0 - min(1.0, max(0.0, progress)))))
+
+
 def amount_left(torrent: dict[str, Any]) -> int:
     """Bytes this torrent still owes, however old the qB version is."""
-    try:
-        left = int(torrent.get("amount_left") or 0)
-    except (TypeError, ValueError):
-        left = 0
-    if left > 0:
-        return left
-    size = torrent_size(torrent)
-    try:
-        progress = float(torrent.get("progress") or 0.0)
-    except (TypeError, ValueError):
-        progress = 0.0
-    return max(0, int(size * (1.0 - min(1.0, max(0.0, progress)))))
+    known = known_amount_left(torrent)
+    return 0 if known is None else known
 
 
 def is_near_complete(torrent: dict[str, Any]) -> bool:
@@ -668,7 +687,7 @@ def plan_admission(
                 "reason": reason,
                 "candidate": False,
                 "fit": False,
-                "left": amount_left(torrent),
+                "left": known_amount_left(torrent),
                 "size": torrent_size(torrent),
                 "added_on": int(float(torrent.get("added_on") or 0)),
             },
@@ -728,9 +747,17 @@ def plan_admission(
         hash_ = hash_of(torrent)
         if not hash_ or is_active(torrent) or hash_ in blocked:
             continue
-        left = amount_left(torrent)
+        left = known_amount_left(torrent)
         if hash_ in cold and hash_ not in cold_due:
             note(torrent, decision="skip", reason="cold")
+        elif left is None:
+            note(
+                torrent,
+                decision="skip",
+                reason="left-unknown",
+                candidate=True,
+                fit=False,
+            )
         elif left <= 0:
             note(torrent, decision="skip", reason="done")
         elif hash_ in pending_retry:
@@ -1486,7 +1513,11 @@ def run_once(*, dry_run: bool = False) -> dict[str, Any]:
             candidates = [
                 item for item in plan.decisions.values() if item.get("candidate")
             ]
-            smallest = min((int(item.get("left") or 0) for item in candidates), default=None)
+            candidate_lefts = [item.get("left") for item in candidates]
+            if any(left is None for left in candidate_lefts):
+                smallest = None
+            else:
+                smallest = min((int(left) for left in candidate_lefts), default=None)
             reasons: dict[str, int] = {}
             for item in plan.decisions.values():
                 if item.get("candidate") and item.get("decision") != "start":

@@ -1230,6 +1230,20 @@ class RuntimeReviewItemOut(BaseModel):
     files: int | None = None
     logical_bytes: int | None = None
     wait_seconds: int | None = None
+    identity_verified: bool | None = None
+    task_id: int | None = None
+    task_type: str | None = None
+    task_status: str | None = None
+    task_finished_at: int | None = None
+    task_root_id: int | None = None
+    task_chain_state: str | None = None
+    task_evidence: str | None = None
+    recovery_available: bool | None = None
+    recovery_condition: str | None = None
+    extra_write_bytes: int | None = None
+    source_retained: bool | None = None
+    cleanup_confirmed: bool | None = None
+    receipt_stage: str | None = None
 
 
 class RuntimeReviewOut(BaseModel):

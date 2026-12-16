@@ -1,3 +1,5 @@
+import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { Link, useSearchParams } from "react-router";
 import { ChevronRight, ShieldAlert } from "lucide-react";
 import { useRuntimeSummary } from "../data/queries";
 import { Badge, type Tone } from "./ui/badge";
@@ -6,6 +8,7 @@ import { fmtAgo, fmtBytes, fmtDate, fmtNumber } from "../lib/format";
 
 type RuntimeData = NonNullable<NonNullable<import("../types").RuntimeSummary["data"]>>;
 type Review = NonNullable<RuntimeData["review"]>;
+type ReviewItem = NonNullable<Review["items"]>[number];
 
 type ReviewBadgeStatus = Review["status"] | "stale" | "invalid" | "disconnected";
 
@@ -29,8 +32,40 @@ const REVIEW_FRESHNESS: Record<ReviewBadgeStatus, { label: string; tone: Tone }>
 
 const CATEGORY_LABEL: Record<string, string> = {
   metadata_missing: "元数据缺失",
+  organize_failed: "整理失败",
+  processing: "处理中",
   failed_other: "其他失败",
   unknown: "原因未定",
+};
+
+const CATEGORY_ORDER = ["metadata_missing", "organize_failed", "processing", "failed_other", "unknown"];
+
+const CHAIN_LABEL: Record<string, string> = {
+  metadata_missing: "元数据缺失",
+  organize_failed: "整理失败",
+  processing: "处理中",
+  failed_other: "其他失败",
+  organize_done: "整理已完成",
+  scrape_done_only: "仅抓取完成",
+  ambiguous: "任务链不唯一",
+  unknown: "状态未定",
+  none: "无任务证据",
+};
+
+const EVIDENCE_LABEL: Record<string, string> = {
+  "task-chain": "任务链已关联",
+  "code-only": "仅编号线索，未采用",
+  ambiguous: "任务链不唯一",
+  none: "无任务证据",
+};
+
+const RECOVERY_LABEL: Record<string, string> = {
+  "requires-metadata-source": "需要补充可靠元数据来源",
+  "requires-source-investigation": "需要先排查源任务失败原因",
+  "requires-organize-diagnosis": "需要先诊断整理失败",
+  "wait-for-task": "任务仍在处理，先等待",
+  "insufficient-evidence": "证据不足，保持未知",
+  "verify-source-cleanup": "先核对源文件与清理回执",
 };
 
 function duration(seconds?: number | null): string {
@@ -44,12 +79,135 @@ function duration(seconds?: number | null): string {
   return `${minutes} 分钟`;
 }
 
+function stamp(value?: number | null): string {
+  if (value === null || value === undefined) return "—";
+  const iso = new Date(value * 1000).toISOString();
+  return `${fmtDate(iso)} · ${fmtAgo(iso)}`;
+}
+
+function categoryTone(category?: string | null): Tone {
+  return category === "metadata_missing" || category === "organize_failed" || category === "processing"
+    ? "warn"
+    : "neutral";
+}
+
+function DiagnosticRow({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div className="grid min-w-0 grid-cols-1 gap-0.5 sm:grid-cols-[8rem_minmax(0,1fr)] sm:gap-x-3">
+      <dt className="text-fg-subtle">{label}</dt>
+      <dd className="min-w-0 break-words text-fg-muted">{children}</dd>
+    </div>
+  );
+}
+
+function ReviewItemDetails({ item, complete }: { item: ReviewItem; complete?: boolean | null }) {
+  const category = item.category ?? "unknown";
+  const taskLabel = item.task_id
+    ? `#${item.task_id} · ${item.task_type ?? "任务"} · ${item.task_status ?? "状态未知"}`
+    : "未关联任务";
+  const recovery = item.recovery_condition ?? "insufficient-evidence";
+  const retained =
+    item.source_retained === true
+      ? "源文件保留"
+      : item.source_retained === false
+        ? "源文件保留状态未知"
+        : "源文件保留未知";
+  const cleanup =
+    item.cleanup_confirmed === true
+      ? "已确认清理"
+      : item.cleanup_confirmed === false
+        ? "未确认清理"
+        : "清理状态未知";
+  return (
+    <div className="mt-2 border-t border-line/60 pt-2">
+      <dl className="space-y-1.5 text-[11px] leading-relaxed">
+        <DiagnosticRow label="可信身份">
+          <span className="font-mono">{item.id}</span>
+          {" · "}
+          {item.identity_verified === true ? "身份已核验" : "脱敏目录 ID；未绑定可操作媒体身份"}
+        </DiagnosticRow>
+        <DiagnosticRow label="来源任务">{taskLabel}</DiagnosticRow>
+        <DiagnosticRow label="最新状态">
+          {CHAIN_LABEL[item.task_chain_state ?? "none"] ?? "状态未定"}
+          {" · "}
+          {EVIDENCE_LABEL[item.task_evidence ?? "none"] ?? "无任务证据"}
+        </DiagnosticRow>
+        <DiagnosticRow label="完整性">
+          {complete === false ? "扫描不完整，数量与大小为下限" : "扫描完整"}
+        </DiagnosticRow>
+        <DiagnosticRow label="失败分类">{CATEGORY_LABEL[category] ?? "原因未定"}</DiagnosticRow>
+        <DiagnosticRow label="数据时间">
+          任务完成 {stamp(item.task_finished_at)} · 等待 {duration(item.wait_seconds)}
+        </DiagnosticRow>
+        <DiagnosticRow label="恢复条件">
+          {RECOVERY_LABEL[recovery] ?? "证据不足，保持未知"}
+          {" · "}
+          {item.recovery_available === true ? "需另行授权" : "只读诊断，不提供执行入口"}
+        </DiagnosticRow>
+        <DiagnosticRow label="预计额外写入">
+          {item.extra_write_bytes === null || item.extra_write_bytes === undefined
+            ? "未知"
+            : fmtBytes(item.extra_write_bytes)}
+        </DiagnosticRow>
+        <DiagnosticRow label="已有合法入口">
+          <Link className="underline decoration-line underline-offset-2 hover:text-fg" to={`/library?review=${item.id}#review-media`}>
+            复核项深链
+          </Link>
+        </DiagnosticRow>
+        <DiagnosticRow label="回执">
+          仅诊断 · {retained} · {cleanup}
+        </DiagnosticRow>
+      </dl>
+      <p className="mt-2 break-words text-[11px] text-fg-subtle">
+        当前仅展示只读诊断，不提供重试、移动、上传或删除按钮；恢复需要可靠接口与另行授权。
+      </p>
+    </div>
+  );
+}
+
 function ReviewDetails({ review }: { review: Review }) {
-  const items = review.items ?? [];
+  const [params] = useSearchParams();
+  const deepId = params.get("review");
+  const items = useMemo(() => review.items ?? [], [review.items]);
   const total = review.count;
   const shown = review.shown ?? items.length;
+  const [filter, setFilter] = useState("all");
+  const [expanded, setExpanded] = useState<string | null>(null);
+  const [detailsOpen, setDetailsOpen] = useState(false);
+
+  useEffect(() => {
+    if (!deepId) return;
+    setFilter("all");
+    setDetailsOpen(true);
+    setExpanded(deepId);
+    const timer = window.setTimeout(() => {
+      document.getElementById(`review-item-${deepId}`)?.scrollIntoView({ block: "start" });
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [deepId, items.length]);
+
+  const counts = useMemo(() => {
+    const result: Record<string, number> = {};
+    for (const item of items) {
+      const key = item.category ?? "unknown";
+      result[key] = (result[key] ?? 0) + 1;
+    }
+    return result;
+  }, [items]);
+
+  const filters = useMemo(() => {
+    const keys = CATEGORY_ORDER.filter((key) => (review.categories?.[key] ?? counts[key] ?? 0) > 0 || items.some((item) => (item.category ?? "unknown") === key));
+    return ["all", ...keys];
+  }, [counts, items, review.categories]);
+
+  const filtered = filter === "all" ? items : items.filter((item) => (item.category ?? "unknown") === filter);
+
   return (
-    <details className="group rounded-control border border-line/70 bg-surface-2/25">
+    <details
+      open={detailsOpen}
+      onToggle={(event) => setDetailsOpen(event.currentTarget.open)}
+      className="group rounded-control border border-line/70 bg-surface-2/25"
+    >
       <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-2.5 text-sm font-medium text-fg">
         <ChevronRight className="h-4 w-4 shrink-0 text-fg-muted transition-transform group-open:rotate-90" aria-hidden />
         查看复核媒体
@@ -63,26 +221,69 @@ function ReviewDetails({ review }: { review: Review }) {
           <p className="text-xs text-fg-muted">当前没有可展示的复核媒体。</p>
         ) : (
           <div className="space-y-2">
-            {items.map((item) => (
-              <div
-                key={item.id}
-                className="min-w-0 rounded-control border border-line/60 bg-surface px-2.5 py-2 text-xs"
-              >
-                <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                  <span className="font-mono text-[11px] text-fg-muted">{item.id}</span>
-                  <Badge tone={item.category === "metadata_missing" ? "warn" : "neutral"}>
-                    {CATEGORY_LABEL[item.category ?? "unknown"] ?? "原因未定"}
-                  </Badge>
-                  <span className="ml-auto text-fg-muted">等待 {duration(item.wait_seconds)}</span>
-                </div>
-                <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-fg-muted">
-                  <span>视频文件 {item.files === null || item.files === undefined ? "—" : fmtNumber(item.files)} 个</span>
-                  <span>
-                    逻辑大小 {item.logical_bytes === null || item.logical_bytes === undefined ? "—" : fmtBytes(item.logical_bytes)}
-                  </span>
-                </div>
+            {filters.length > 1 ? (
+              <div className="flex flex-wrap gap-1.5" aria-label="按失败分类筛选">
+                {filters.map((key) => {
+                  const count = key === "all" ? items.length : (review.categories?.[key] ?? counts[key] ?? 0);
+                  const active = filter === key;
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => setFilter(key)}
+                      className={`rounded-full border px-2.5 py-1 text-[11px] transition-colors ${
+                        active
+                          ? "border-fg/60 bg-fg text-bg"
+                          : "border-line/70 bg-surface text-fg-muted hover:text-fg"
+                      }`}
+                    >
+                      {key === "all" ? "全部" : CATEGORY_LABEL[key] ?? "原因未定"} {fmtNumber(count)}
+                    </button>
+                  );
+                })}
               </div>
-            ))}
+            ) : null}
+            {review.categories === null ? (
+              <p className="break-words text-[11px] text-fg-subtle">
+                分类汇总不完整，筛选仅作用于已显示的复核项。
+              </p>
+            ) : null}
+            {filtered.length === 0 ? (
+              <p className="text-xs text-fg-muted">当前筛选下没有复核项。</p>
+            ) : (
+              filtered.map((item) => (
+                <details
+                  key={item.id}
+                  id={`review-item-${item.id}`}
+                  open={expanded === item.id}
+                  onToggle={(event) => {
+                    const open = event.currentTarget.open;
+                    setExpanded((current) => (open ? item.id : current === item.id ? null : current));
+                  }}
+                  className="group min-w-0 scroll-mt-24 rounded-control border border-line/60 bg-surface px-2.5 py-2 text-xs"
+                >
+                  <summary className="flex cursor-pointer list-none flex-wrap items-center gap-x-2 gap-y-1">
+                    <ChevronRight className="h-3.5 w-3.5 shrink-0 text-fg-muted transition-transform group-open:rotate-90" aria-hidden />
+                    <span className="min-w-0 break-all font-mono text-[11px] text-fg-muted">{item.id}</span>
+                    <Badge tone={categoryTone(item.category)}>
+                      {CATEGORY_LABEL[item.category ?? "unknown"] ?? "原因未定"}
+                    </Badge>
+                    <span className="text-fg-muted">等待 {duration(item.wait_seconds)}</span>
+                    <span className="ml-auto text-fg-muted">
+                      视频 {item.files === null || item.files === undefined ? "—" : fmtNumber(item.files)} 个 · 逻辑大小{" "}
+                      {item.logical_bytes === null || item.logical_bytes === undefined ? "—" : fmtBytes(item.logical_bytes)}
+                    </span>
+                  </summary>
+                  <ReviewItemDetails item={item} complete={review.complete} />
+                </details>
+              ))
+            )}
+            {shown !== null && shown !== undefined && shown < (total ?? 0) ? (
+              <p className="break-words text-[11px] text-fg-subtle">
+                仅展示前 {fmtNumber(shown)} 项；其余未展示项不在此处推断分类。
+              </p>
+            ) : null}
           </div>
         )}
       </div>
@@ -119,7 +320,7 @@ export function ReviewMediaCard() {
       <CardHeader
         icon={ShieldAlert}
         title="待复核媒体"
-        description="Amane fail / needs_review 固定目录的只读汇总，不提供自动删除或批量重试。"
+        description="Amane fail / needs_review 固定目录的只读诊断；按分类筛选并查看任务链证据，不提供自动删除或批量重试。"
         actions={
           <span className="flex flex-wrap items-center gap-1.5">
             <Badge tone={REVIEW_INTEGRITY[integrity].tone}>
@@ -153,7 +354,7 @@ export function ReviewMediaCard() {
             <div className="flex flex-wrap items-center gap-1.5">
               {categories ? (
                 Object.entries(categories).map(([key, count]) => (
-                  <Badge key={key} tone={key === "metadata_missing" ? "warn" : "neutral"}>
+                  <Badge key={key} tone={categoryTone(key)}>
                     {CATEGORY_LABEL[key] ?? "原因未定"} {fmtNumber(count)}
                   </Badge>
                 ))

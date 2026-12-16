@@ -1141,3 +1141,19 @@ def test_plan_admission_exposes_identity_and_capacity_evidence() -> None:
     assert large["fit"] is False
     assert large["decision"] == "skip"
     assert large["reason"] == "capacity"
+
+
+def test_plan_admission_does_not_turn_unknown_left_into_zero() -> None:
+    torrents = [
+        {"hash": "unknown", "state": "stoppedDL", "size": 1000, "progress": None, "added_on": 1},
+        {"hash": "known", "state": "stoppedDL", "amount_left": 100, "size": 1000, "added_on": 2},
+    ]
+    assert guard.known_amount_left(torrents[0]) is None
+    plan = guard.plan_admission(torrents, guard.RESERVE_BYTES + 500, slots=2)
+    assert plan.start == ["known"]
+    unknown = plan.decisions["unknown"]
+    assert unknown["candidate"] is True
+    assert unknown["fit"] is False
+    assert unknown["reason"] == "left-unknown"
+    assert unknown["left"] is None
+    assert guard.known_amount_left({"amount_left": "not-a-number", "size": 1000, "progress": 0.5}) is None
