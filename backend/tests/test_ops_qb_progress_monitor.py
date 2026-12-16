@@ -662,7 +662,7 @@ def test_queue_requires_trusted_same_generation_reaper_budget() -> None:
 def test_queue_guard_decision_uses_generation() -> None:
     guard_state = {
         "blocked_hashes": {"a" * 40: 150},
-        "paused_hashes": ["a" * 40],
+        "paused_hashes": [],
         "queue_since": {"a" * 40: 250},
     }
     assert monitor._guard_decision("a" * 40, 200, guard_state, True) is None

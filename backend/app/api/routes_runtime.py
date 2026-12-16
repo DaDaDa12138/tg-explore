@@ -433,10 +433,12 @@ def _snapshot(settings: Settings) -> tuple[str, int | None, str | None, dict[str
     if sources is not None:
         if any(source.status == "invalid" for source in sources.values()):
             status = "invalid"
-            message = "部分数据源无效，已显示为未知"
+            source_message = "部分数据源无效，已显示为未知"
+            message = f"{message}；{source_message}" if message else source_message
         elif any(source.status != "fresh" for source in sources.values()) and status == "fresh":
             status = "stale"
-            message = message or "部分数据源已过期或不可用"
+            source_message = "部分数据源已过期或不可用"
+            message = f"{message}；{source_message}" if message else source_message
     return status, generated, message, data.model_dump()
 
 
