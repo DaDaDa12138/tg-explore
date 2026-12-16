@@ -1,4 +1,4 @@
-import { ArrowDownToLine, Clock3, HardDrive, RefreshCw, TriangleAlert } from "lucide-react";
+import { ArrowDownToLine, Clock3, RefreshCw, TriangleAlert } from "lucide-react";
 import { useRuntimeSummary } from "../data/queries";
 import { Badge, type Tone } from "./ui/badge";
 import { Card, CardBody, CardHeader } from "./ui/card";
