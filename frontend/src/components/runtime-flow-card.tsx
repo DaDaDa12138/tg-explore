@@ -170,7 +170,7 @@ export function RuntimeFlowCard() {
               />
               <Metric
                 label="媒体上传 · 24h"
-                value={data.pipeline?.jobs_24h == null ? "—" : `${text(data.pipeline.sent_24h)}/${text(data.pipeline.jobs_24h)}`}
+                value={data.pipeline && data.pipeline.jobs_24h != null ? `${text(data.pipeline.sent_24h)}/${text(data.pipeline.jobs_24h)}` : "—"}
                 hint={`失败 ${text(data.pipeline.failed_24h)} · 已发送/全部任务`}
               />
               <Metric
