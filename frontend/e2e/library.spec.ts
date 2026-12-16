@@ -90,6 +90,8 @@ function runtimePayload(mode: MockState["runtimeMode"]) {
           shown: 0,
           media_files: 0,
           logical_bytes: 0,
+          logical_bytes_complete: true,
+          complete: true,
           exclusive_bytes: null,
           physical_status: "unknown",
           categories: { metadata_missing: 0, failed_other: 0, unknown: 0 },
@@ -103,6 +105,8 @@ function runtimePayload(mode: MockState["runtimeMode"]) {
           shown: 3,
           media_files: 5,
           logical_bytes: 17856098202,
+          logical_bytes_complete: !reviewPartial,
+          complete: !reviewPartial,
           exclusive_bytes: null,
           physical_status: "unknown",
           categories: reviewPartial ? null : { metadata_missing: 3, failed_other: 0, unknown: 2 },
@@ -210,6 +214,21 @@ function runtimePayload(mode: MockState["runtimeMode"]) {
         ],
       },
       review,
+      capacity: {
+        as_of: now,
+        free_bytes: 32000000000,
+        room_bytes: 11000000000,
+        reserve_bytes: 20431323955,
+        staged_bytes: 14000000000,
+        slots: 1,
+        active: blocked ? 0 : 1,
+        candidate_count: 4,
+        capacity_fit_count: 2,
+        startable_count: blocked ? 0 : 1,
+        smallest_left_bytes: 5242880,
+        gap_bytes: 0,
+        blocked_reasons: blocked ? { capacity: 2, protected: 1 } : { slot: 3 },
+      },
     },
   };
 }
@@ -498,7 +517,7 @@ test("library review media card is compact, expandable and honest about unknown 
   await expect(card).toContainText("元数据缺失 3");
   await expect(card).toContainText("原因未定 2");
   await expect(card).toContainText("独占物理占用 未知");
-  await expect(card).toContainText("逻辑大小 16.6 GB");
+  await expect(card).toContainText("逻辑大小 16.6 GiB");
   await card.getByText("查看复核媒体").click();
   await expect(card).toContainText("r0a1b2c3d4e5f");
   await expect(card).toContainText("元数据缺失");
@@ -519,7 +538,7 @@ test("library review media card is compact, expandable and honest about unknown 
   await page.reload();
   await expect(card).toContainText("部分可用");
   await expect(card).toContainText("分类不可用");
-  await expect(card).toContainText("数据不完整");
+  await expect(card).toContainText("扫描不完整");
 
   state.reviewMode = "fresh";
   state.runtimeMode = "stale";
@@ -632,6 +651,11 @@ test("dashboard runtime summary distinguishes fresh, blocked, stale and unknown"
   await expect(card).toContainText("正在下载 1 个内容任务");
   await expect(card).toContainText("媒体上传 · 近24h创建");
   await expect(card).toContainText("18/18");
+  await card.getByText("查看容量与准入").click();
+  await expect(card).toContainText("下载卷实际空闲");
+  await expect(card).toContainText("容量可容纳");
+  await expect(card).toContainText("本次可启动");
+  await expect(card).toContainText("下载槽已占 3");
   await card.getByText("查看下载队列").click();
   await expect(card).toContainText("守卫等待");
   await expect(card).toContainText("a1b2c3d4e5f6");
@@ -647,6 +671,8 @@ test("dashboard runtime summary distinguishes fresh, blocked, stale and unknown"
   await expect(card).toContainText("淘汰受阻：删除预算已满");
   await expect(card).toContainText("145/24");
   await expect(card).toContainText("2 个内容任务停滞");
+  await card.getByText("查看容量与准入").click();
+  await expect(card).toContainText("剩余空间不足 2");
   await page.setViewportSize({ width: 390, height: 900 });
   await page.screenshot({ path: testInfo.outputPath("download-flow-blocked-390.png"), fullPage: true });
 

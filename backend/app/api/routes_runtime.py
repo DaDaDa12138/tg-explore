@@ -20,6 +20,7 @@ from fastapi import APIRouter, Depends
 from app.api.deps import current_user, get_app_config
 from app.api.schemas import (
     RuntimeBudgetOut,
+    RuntimeCapacityOut,
     RuntimeGuardOut,
     RuntimeLedgerOut,
     RuntimePipelineOut,
@@ -60,6 +61,8 @@ _SOURCE_REASONS = {
     "unreadable-file",
     "unreadable-directory",
     "truncated",
+    "symlink",
+    "time-budget",
 }
 _REVIEW_CATEGORIES = {"metadata_missing", "failed_other", "unknown"}
 _REVIEW_STATUSES = {"fresh", "partial", "unavailable"}
@@ -76,8 +79,19 @@ _WAIT_REASONS = {
     "guard-blocked",
     "speed-unknown",
     "waiting",
+    "start-pending",
+    "eviction-confirmed",
+    "eviction-eligible",
+    "guard-slot",
+    "guard-capacity",
+    "guard-staged",
+    "guard-cold",
+    "guard-retry",
+    "guard-protected",
+    "guard-parked",
     "other",
 }
+_CAPACITY_REASONS = {"slot", "capacity", "staged", "cold", "retry", "protected", "parked", "blocked"}
 
 _QB_FIELDS = (
     "count",
@@ -323,11 +337,62 @@ def _review(raw: Any) -> tuple[RuntimeReviewOut | None, bool]:
             shown=shown,
             media_files=_integer(raw.get("media_files")),
             logical_bytes=_integer(raw.get("logical_bytes")),
+            logical_bytes_complete=(
+                raw.get("logical_bytes_complete")
+                if isinstance(raw.get("logical_bytes_complete"), bool)
+                else None
+            ),
+            complete=raw.get("complete") if isinstance(raw.get("complete"), bool) else None,
             exclusive_bytes=_integer(raw.get("exclusive_bytes")),
             physical_status=physical_status if physical_status in {"unknown", "known"} else "unknown",
             categories=categories,
             oldest_wait_seconds=_integer(raw.get("oldest_wait_seconds")),
             items=items,
+        ),
+        missing,
+    )
+
+
+def _capacity(raw: Any) -> tuple[RuntimeCapacityOut | None, bool]:
+    if not isinstance(raw, dict):
+        return None, True
+    reasons: dict[str, int] | None = None
+    raw_reasons = raw.get("blocked_reasons")
+    missing = False
+    if raw_reasons is not None:
+        if not isinstance(raw_reasons, dict):
+            missing = True
+        else:
+            reasons = {}
+            for key, value in list(raw_reasons.items())[:16]:
+                count = _integer(value)
+                if key not in _CAPACITY_REASONS or count is None:
+                    missing = True
+                    continue
+                reasons[key] = count
+    values = {
+        key: _integer(raw.get(key))
+        for key in (
+            "free_bytes",
+            "room_bytes",
+            "reserve_bytes",
+            "staged_bytes",
+            "slots",
+            "active",
+            "candidate_count",
+            "capacity_fit_count",
+            "startable_count",
+            "smallest_left_bytes",
+            "gap_bytes",
+        )
+    }
+    if any(value is None for value in values.values()):
+        missing = True
+    return (
+        RuntimeCapacityOut(
+            as_of=_timestamp(raw.get("as_of"), allow_zero=False),
+            blocked_reasons=reasons,
+            **values,
         ),
         missing,
     )
@@ -393,7 +458,10 @@ def _snapshot(settings: Settings) -> tuple[str, int | None, str | None, dict[str
     sources, sources_missing = _sources(raw.get("sources"))
     queue, queue_missing = _queue(raw.get("queue"))
     review, review_missing = _review(raw.get("review"))
-    if not any(section is not None for section in (qb, guard, budget, pipeline, ledger, review)):
+    capacity, capacity_missing = _capacity(raw.get("capacity"))
+    if not any(
+        section is not None for section in (qb, guard, budget, pipeline, ledger, review, capacity)
+    ):
         return "invalid", generated, "运行摘要缺少有效数据", None
 
     data = RuntimeSummaryDataOut(
@@ -405,8 +473,9 @@ def _snapshot(settings: Settings) -> tuple[str, int | None, str | None, dict[str
         sources=sources,
         queue=queue,
         review=review,
+        capacity=capacity,
     )
-    missing = sources_missing or queue_missing or review_missing
+    missing = sources_missing or queue_missing or review_missing or capacity_missing
     missing = missing or any(
         value is None
         for section in (guard, pipeline, ledger)

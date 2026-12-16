@@ -1122,3 +1122,22 @@ def test_plan_admission_accepts_an_adopted_legacy_near_complete_torrent() -> Non
         owned={"near"},
     )
     assert plan.start == ["near"]
+
+
+def test_plan_admission_exposes_identity_and_capacity_evidence() -> None:
+    torrents = [
+        {"hash": "small", "state": "stoppedDL", "amount_left": 100, "size": 1000, "added_on": 123},
+        {"hash": "large", "state": "stoppedDL", "amount_left": 900, "size": 1000, "added_on": 124},
+    ]
+    plan = guard.plan_admission(torrents, guard.RESERVE_BYTES + 500, slots=2)
+    assert plan.start == ["small"]
+    small = plan.decisions["small"]
+    large = plan.decisions["large"]
+    assert small["candidate"] is True
+    assert small["fit"] is True
+    assert small["decision"] == "start"
+    assert small["added_on"] == 123
+    assert large["candidate"] is True
+    assert large["fit"] is False
+    assert large["decision"] == "skip"
+    assert large["reason"] == "capacity"

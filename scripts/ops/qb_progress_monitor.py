@@ -9,6 +9,7 @@ admission loop still leaves a trail of what the queue looked like.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import http.cookiejar
 import json
@@ -37,6 +38,7 @@ AMANE_DB = Path(os.environ.get("QB_MONITOR_AMANE_DB", "/opt/amane/data/amane.db"
 REVIEW_MAX_DIRS = 32
 REVIEW_MAX_FILES = 64
 REVIEW_ITEM_LIMIT = 16
+REVIEW_SCAN_SECONDS = 2.0
 REVIEW_VIDEO_SUFFIXES = {
     ".mp4", ".mkv", ".avi", ".mov", ".wmv", ".ts", ".m2ts", ".webm", ".flv", ".m4v",
 }
@@ -165,6 +167,12 @@ def event_time(value: Any, fallback: int) -> int:
     if isinstance(value, (int, float)) and value > 0:
         return int(value)
     if isinstance(value, str) and value:
+        try:
+            numeric = float(value)
+        except ValueError:
+            numeric = None
+        if numeric is not None and numeric > 0:
+            return int(numeric)
         try:
             parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
             if parsed.tzinfo is None:
@@ -436,21 +444,39 @@ def _guard_decision(
     guard_state: dict[str, Any] | None,
     trusted: bool,
 ) -> str | None:
-    """Return a same-generation Guard decision, never a guess from counts."""
+    """Return a same-generation Guard admission decision, never a guess.
+
+    Legacy Guard states have only blocked/paused stamps.  Those stamps are not
+    a generation identity, so they are deliberately not used here.
+    """
     if not trusted or not hash_ or generation is None or not isinstance(guard_state, dict):
         return None
-    blocked = guard_state.get("blocked_hashes")
-    if isinstance(blocked, dict):
-        stamp = optional_float(blocked.get(hash_))
-        if stamp is not None and stamp >= generation:
-            return "guard-blocked"
-    paused = guard_state.get("paused_hashes")
-    queue_since = guard_state.get("queue_since")
-    if isinstance(paused, list) and hash_ in {str(item) for item in paused}:
-        since = optional_float(queue_since.get(hash_)) if isinstance(queue_since, dict) else None
-        if since is not None and since >= generation:
-            return "guard-waiting"
-    return None
+    admission = guard_state.get("admission")
+    if not isinstance(admission, dict):
+        return None
+    decisions = admission.get("decisions")
+    if not isinstance(decisions, dict):
+        return None
+    item = decisions.get(hash_)
+    if not isinstance(item, dict):
+        return None
+    if optional_int(item.get("added_on")) != generation:
+        return None
+    reason = str(item.get("reason") or "")
+    decision = str(item.get("decision") or "")
+    if reason == "blocked":
+        return "guard-blocked"
+    if decision == "start":
+        return "guard-selected"
+    return {
+        "slot": "guard-slot",
+        "capacity": "guard-capacity",
+        "staged": "guard-staged",
+        "cold": "guard-cold",
+        "retry": "guard-retry",
+        "protected": "guard-protected",
+        "parked": "guard-parked",
+    }.get(reason)
 
 
 def _wait_reason(
@@ -459,12 +485,16 @@ def _wait_reason(
     budget: dict[str, Any],
     guard: dict[str, Any],
     *,
+    now: int | None = None,
+    pending_evictions: dict[str, Any] | None = None,
+    evicted: set[tuple[str, int]] | None = None,
     guard_decision: str | None = None,
     guard_trusted: bool = False,
     reaper_trusted: bool = False,
     budget_trusted: bool = False,
 ) -> tuple[str, str]:
     state = str(torrent.get("state") or "")
+    hash_ = str(torrent.get("hash") or "")
     generation = optional_int(torrent.get("added_on"))
     if not reaper_trusted or generation is None or not isinstance(record, dict):
         record = None
@@ -473,12 +503,48 @@ def _wait_reason(
     decision = str(record.get("fast_decision") or "") if isinstance(record, dict) else ""
     eligible = record.get("fast_eligible") if isinstance(record, dict) else None
     probe = optional_float(record.get("fast_probe_active_seconds")) if isinstance(record, dict) else None
-    if record is not None and decision in REAPER_FAILURE_REASONS and eligible is True:
+    decision_at = optional_float(record.get("fast_decision_at")) if isinstance(record, dict) else None
+    fresh_decision = (
+        now is not None
+        and decision_at is not None
+        and decision_at >= generation
+        and 0 <= now - decision_at <= 900
+    )
+    if (
+        record is not None
+        and decision in REAPER_FAILURE_REASONS
+        and eligible is True
+        and fresh_decision
+    ):
+        if evicted and (hash_, generation) in evicted:
+            return "budget", "eviction-confirmed"
+        pending = pending_evictions if isinstance(pending_evictions, dict) else {}
+        if any(
+            isinstance(item, dict)
+            and str(item.get("hash") or "") == hash_
+            and optional_int(item.get("added_on")) == generation
+            for item in pending.values()
+        ):
+            return "budget", "eviction-pending"
         if budget_trusted and budget.get("blocked") is True:
             return "budget", "budget-blocked"
         if budget_trusted and budget.get("blocked") is False:
-            return "budget", "eviction-pending"
+            return "budget", "eviction-eligible"
         return "waiting", "unknown"
+    if guard_decision:
+        if guard_decision in {
+            "guard-blocked",
+            "guard-slot",
+            "guard-capacity",
+            "guard-staged",
+            "guard-cold",
+            "guard-retry",
+            "guard-protected",
+            "guard-parked",
+        }:
+            return "waiting", guard_decision
+        if guard_decision == "guard-selected":
+            return "waiting", "start-pending"
     if state in ACTIVE_CONTENT:
         speed = optional_float(torrent.get("dlspeed"))
         if speed is None:
@@ -492,12 +558,8 @@ def _wait_reason(
     if state in ACTIVE_META:
         return "metadata", "metadata"
     if state in PAUSED:
-        if guard_decision in {"guard-blocked", "guard-waiting"}:
+        if guard_decision:
             return "waiting", guard_decision
-        if guard_trusted and (optional_int(guard.get("active")) or 0) == 0:
-            # The slot is empty, but without a per-hash Guard decision we
-            # cannot attribute this paused task to the slot itself.
-            return "waiting", "unknown"
         return "waiting", "unknown"
     return "other", "other"
 
@@ -514,10 +576,24 @@ def queue_snapshot(
     guard_trusted: bool = False,
     reaper_trusted: bool = False,
     budget_trusted: bool = False,
+    evictions: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Bounded, read-only current task summaries with safe short identifiers."""
     records = reaper_raw.get("torrents") if isinstance(reaper_raw, dict) else {}
     records = records if isinstance(records, dict) else {}
+    pending = (
+        reaper_raw.get("pending_evictions")
+        if isinstance(reaper_raw, dict) and isinstance(reaper_raw.get("pending_evictions"), dict)
+        else {}
+    )
+    evicted: set[tuple[str, int]] = set()
+    for event in evictions or []:
+        if not isinstance(event, dict) or event.get("status") != "CONFIRMED":
+            continue
+        hash_ = str(event.get("hash") or "")
+        added = optional_int(event.get("added_on"))
+        if hash_ and added is not None:
+            evicted.add((hash_, added))
     speeds = speeds or {}
     rows: list[dict[str, Any]] = []
     for torrent in info:
@@ -536,6 +612,9 @@ def queue_snapshot(
             record if isinstance(record, dict) else None,
             budget,
             guard,
+            now=now,
+            pending_evictions=pending,
+            evicted=evicted,
             guard_decision=guard_decision,
             guard_trusted=guard_trusted,
             reaper_trusted=reaper_trusted,
@@ -584,6 +663,73 @@ def queue_snapshot(
     return {"total": len(info), "shown": min(len(rows), QUEUE_LIMIT), "items": rows[:QUEUE_LIMIT]}
 
 
+CAPACITY_REASONS = {
+    "slot",
+    "capacity",
+    "staged",
+    "cold",
+    "retry",
+    "protected",
+    "parked",
+    "blocked",
+}
+
+
+def capacity_snapshot(
+    guard_state: dict[str, Any] | None,
+    trusted: bool,
+    now: int,
+) -> dict[str, Any] | None:
+    """Expose the Guard's own last admission decision, never a local scheduler."""
+    if not trusted or not isinstance(guard_state, dict):
+        return None
+    admission = guard_state.get("admission")
+    if not isinstance(admission, dict):
+        return None
+    at = optional_int(admission.get("at"))
+    if at is None or at <= 0 or at > now + 300 or now - at > 900:
+        return None
+    values = {
+        key: optional_int(admission.get(key))
+        for key in (
+            "free",
+            "room",
+            "reserve",
+            "staged",
+            "slots",
+            "active",
+            "candidate_count",
+            "capacity_fit_count",
+            "startable_count",
+            "smallest_left_bytes",
+            "gap_bytes",
+        )
+    }
+    reasons_raw = admission.get("reasons")
+    reasons: dict[str, int] | None = None
+    if isinstance(reasons_raw, dict):
+        reasons = {}
+        for key, value in reasons_raw.items():
+            count = optional_int(value)
+            if key in CAPACITY_REASONS and count is not None and count >= 0:
+                reasons[key] = count
+    return {
+        "as_of": at,
+        "free_bytes": values["free"],
+        "room_bytes": values["room"],
+        "reserve_bytes": values["reserve"],
+        "staged_bytes": values["staged"],
+        "slots": values["slots"],
+        "active": values["active"],
+        "candidate_count": values["candidate_count"],
+        "capacity_fit_count": values["capacity_fit_count"],
+        "startable_count": values["startable_count"],
+        "smallest_left_bytes": values["smallest_left_bytes"],
+        "gap_bytes": values["gap_bytes"],
+        "blocked_reasons": reasons,
+    }
+
+
 def runtime_summary(row: dict[str, Any], env: dict[str, str], now: int) -> dict[str, Any]:
     """Safe aggregate snapshot for the authenticated dashboard card.
 
@@ -598,6 +744,7 @@ def runtime_summary(row: dict[str, Any], env: dict[str, str], now: int) -> dict[
     budget = row.get("budget") if isinstance(row.get("budget"), dict) else reaper_budget(env, now)
     sources = row.get("sources") if isinstance(row.get("sources"), dict) else {}
     review = row.get("review") if isinstance(row.get("review"), dict) else None
+    capacity = row.get("capacity") if isinstance(row.get("capacity"), dict) else None
     queue = row.get("queue") if isinstance(row.get("queue"), dict) else {
         "total": optional_int(row.get("count")),
         "shown": 0,
@@ -648,6 +795,7 @@ def runtime_summary(row: dict[str, Any], env: dict[str, str], now: int) -> dict[
         },
         "queue": queue,
         "review": review,
+        "capacity": capacity,
     }
 
 
@@ -1143,8 +1291,19 @@ def event_source(now: int) -> dict[str, Any]:
     }
 
 
-def _review_categories() -> tuple[dict[str, str] | None, str | None]:
-    """Map fail-directory codes to a small, non-raw failure category."""
+def _normalize_review_code(name: str) -> str:
+    if name.startswith("FC2-PPV-"):
+        return "FC2-" + name[len("FC2-PPV-") :]
+    return name
+
+
+def _review_categories() -> tuple[dict[str, dict[str, Any]] | None, str | None]:
+    """Latest terminal task evidence per code, bounded and read-only.
+
+    Only the newest SCRAPE/ORGANIZE task for a code is used.  A later DONE
+    task therefore prevents an older FAILED task from labelling a new
+    directory.  No evidence remains ``unknown``.
+    """
     if not AMANE_DB.exists():
         return None, "missing"
     try:
@@ -1153,27 +1312,41 @@ def _review_categories() -> tuple[dict[str, str] | None, str | None]:
         try:
             con.execute("PRAGMA query_only=ON")
             rows = con.execute(
-                "SELECT error, payload FROM tasks "
-                "WHERE type='SCRAPE' AND status='FAILED' "
-                "ORDER BY id DESC LIMIT 200"
+                "SELECT id, type, status, error, payload, finished_at FROM tasks "
+                "WHERE type IN ('SCRAPE','ORGANIZE') AND status IN ('FAILED','DONE') "
+                "ORDER BY id DESC LIMIT 500"
             ).fetchall()
         finally:
             con.close()
     except sqlite3.Error:
         return None, "query-failed"
-    categories: dict[str, str] = {}
-    for error, payload in rows:
+    categories: dict[str, dict[str, Any]] = {}
+    for task_id, task_type, status, error, payload, finished_at in rows:
         try:
             value = json.loads(payload or "{}")
         except (TypeError, ValueError):
             continue
-        code = value.get("number") if isinstance(value, dict) else None
-        if not isinstance(code, str) or not code or code in categories:
+        raw_code = value.get("number") if isinstance(value, dict) else None
+        if not isinstance(raw_code, str) or not raw_code:
+            continue
+        code = _normalize_review_code(raw_code)
+        if code in categories:
             continue
         text = str(error or "")
-        categories[code] = (
-            "metadata_missing" if "未找到" in text and "元数据" in text else "failed_other"
-        )
+        category = "unknown"
+        if task_type == "SCRAPE" and status == "FAILED":
+            category = (
+                "metadata_missing"
+                if "未找到" in text and "元数据" in text
+                else "failed_other"
+            )
+        categories[code] = {
+            "category": category,
+            "finished_at": event_time(finished_at, 0),
+            "task_id": int(task_id or 0),
+            "type": str(task_type or ""),
+            "status": str(status or ""),
+        }
     return categories, None
 
 
@@ -1182,43 +1355,72 @@ def review_snapshot(now: int) -> tuple[dict[str, Any], dict[str, Any]]:
 
     Only counts, media sizes, coarse categories and wait seconds cross the
     boundary. Names, paths, raw errors and arbitrary filesystem reads never do.
+    Global directory/file/time budgets are applied before a count is accepted;
+    symlinks are rejected and directory descriptors use O_NOFOLLOW.
     """
     categories_map, category_error = _review_categories()
     partial = False
     reasons: list[str] = []
     roots_present = 0
     root_missing: list[str] = []
-    entries: list[tuple[str, Path]] = []
-    for root in (REVIEW_FAIL_ROOT, REVIEW_NEEDS_REVIEW_ROOT):
+    entries: list[tuple[str, str, int, int]] = []
+    truncated = False
+    started = time.monotonic()
+    for root, namespace in ((REVIEW_FAIL_ROOT, "0"), (REVIEW_NEEDS_REVIEW_ROOT, "1")):
         try:
-            root.stat()
+            root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         except FileNotFoundError:
             root_missing.append(root.name)
             if root == REVIEW_FAIL_ROOT:
                 partial = True
                 reasons.append("missing-root")
             continue
-        except OSError:
+        except OSError as exc:
             partial = True
-            reasons.append("unreadable-root")
+            reasons.append("symlink" if exc.errno == errno.ELOOP else "unreadable-root")
             continue
         roots_present += 1
         try:
-            with os.scandir(root) as iterator:
+            with os.scandir(root_fd) as iterator:
                 for entry in iterator:
                     if len(entries) >= REVIEW_MAX_DIRS:
                         partial = True
+                        truncated = True
                         reasons.append("truncated")
                         break
-                    try:
-                        if entry.is_dir(follow_symlinks=False):
-                            entries.append((entry.name, Path(entry.path)))
-                    except OSError:
+                    if time.monotonic() - started > REVIEW_SCAN_SECONDS:
                         partial = True
-                        reasons.append("unreadable-entry")
+                        truncated = True
+                        reasons.append("time-budget")
+                        break
+                    try:
+                        if entry.is_symlink():
+                            partial = True
+                            reasons.append("symlink")
+                            continue
+                        if not entry.is_dir(follow_symlinks=False):
+                            continue
+                        child_fd = os.open(
+                            entry.name,
+                            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                            dir_fd=root_fd,
+                        )
+                    except OSError as exc:
+                        partial = True
+                        reasons.append(
+                            "symlink" if exc.errno == errno.ELOOP else "unreadable-entry"
+                        )
+                        continue
+                    try:
+                        mtime = int(os.fstat(child_fd).st_mtime)
+                    except OSError:
+                        mtime = 0
+                    entries.append((namespace, entry.name, child_fd, mtime))
         except OSError:
             partial = True
             reasons.append("unreadable-root")
+        finally:
+            os.close(root_fd)
     if roots_present == 0:
         return {
             "status": "unavailable",
@@ -1227,6 +1429,8 @@ def review_snapshot(now: int) -> tuple[dict[str, Any], dict[str, Any]]:
             "shown": 0,
             "media_files": None,
             "logical_bytes": None,
+            "logical_bytes_complete": False,
+            "complete": False,
             "exclusive_bytes": None,
             "physical_status": "unknown",
             "categories": None,
@@ -1239,65 +1443,73 @@ def review_snapshot(now: int) -> tuple[dict[str, Any], dict[str, Any]]:
     total_logical = 0
     unknown_sizes = False
     total_for_scan = 0
-    for name, path in entries:
+    stop_scan = False
+    for namespace, name, child_fd, mtime in entries:
+        if stop_scan:
+            os.close(child_fd)
+            continue
         files = 0
         size = 0
         size_known = True
         try:
-            with os.scandir(path) as iterator:
+            with os.scandir(child_fd) as iterator:
                 for file_entry in iterator:
+                    if media_files >= REVIEW_MAX_FILES:
+                        partial = True
+                        truncated = True
+                        reasons.append("truncated")
+                        stop_scan = True
+                        break
+                    if time.monotonic() - started > REVIEW_SCAN_SECONDS:
+                        partial = True
+                        truncated = True
+                        reasons.append("time-budget")
+                        stop_scan = True
+                        break
                     try:
+                        if file_entry.is_symlink():
+                            partial = True
+                            reasons.append("symlink")
+                            continue
                         if not file_entry.is_file(follow_symlinks=False):
                             continue
                         if Path(file_entry.name).suffix.lower() not in REVIEW_VIDEO_SUFFIXES:
                             continue
+                        info = file_entry.stat(follow_symlinks=False)
                     except OSError:
                         partial = True
                         reasons.append("unreadable-file")
                         continue
                     files += 1
                     media_files += 1
-                    if media_files > REVIEW_MAX_FILES:
-                        partial = True
-                        reasons.append("truncated")
-                        break
-                    try:
-                        info = file_entry.stat(follow_symlinks=False)
-                        size += max(0, int(info.st_size))
-                    except OSError:
-                        size_known = False
-                        partial = True
-                        reasons.append("unreadable-file")
-                else:
-                    size_known = size_known
+                    size += max(0, int(info.st_size))
         except OSError:
             partial = True
             reasons.append("unreadable-directory")
+            os.close(child_fd)
             continue
+        os.close(child_fd)
         if files <= 0:
             continue
         total_for_scan += 1
-        if size_known:
-            total_logical += size
-        else:
-            unknown_sizes = True
-            size = None
-        try:
-            wait_seconds = max(0, now - int(path.stat().st_mtime))
-        except OSError:
-            wait_seconds = None
-        category = (
-            categories_map.get(name, "unknown")
-            if categories_map is not None
-            else "unknown"
-        )
+        total_logical += size
+        category = "unknown"
+        evidence = categories_map.get(_normalize_review_code(name)) if categories_map is not None else None
+        if (
+            isinstance(evidence, dict)
+            and evidence.get("category") in {"metadata_missing", "failed_other"}
+            and evidence.get("finished_at")
+            and mtime
+            and 0 <= mtime - int(evidence["finished_at"]) <= 600
+        ):
+            category = str(evidence["category"])
         items.append(
             {
-                "id": "r" + hashlib.sha256(name.encode("utf-8")).hexdigest()[:11],
+                "id": "r" + namespace + hashlib.sha256(name.encode("utf-8")).hexdigest()[:10],
                 "category": category,
                 "files": files,
                 "logical_bytes": size if size_known else None,
-                "wait_seconds": wait_seconds,
+                "wait_seconds": max(0, now - mtime) if mtime else None,
             }
         )
     if categories_map is None and total_for_scan:
@@ -1314,15 +1526,19 @@ def review_snapshot(now: int) -> tuple[dict[str, Any], dict[str, Any]]:
     unique = all_items
     if len(unique) > REVIEW_ITEM_LIMIT:
         partial = True
+        truncated = True
         reasons.append("truncated")
         unique = unique[:REVIEW_ITEM_LIMIT]
+    complete = not partial
     review = {
         "status": "partial" if partial else "fresh",
         "as_of": now,
         "count": total_for_scan,
         "shown": len(unique),
-        "media_files": media_files if not unknown_sizes else media_files,
+        "media_files": media_files,
         "logical_bytes": None if unknown_sizes else total_logical,
+        "logical_bytes_complete": complete and not unknown_sizes and not truncated,
+        "complete": complete,
         "exclusive_bytes": None,
         "physical_status": "unknown",
         "categories": None if categories_map is None else counts,
@@ -1477,6 +1693,9 @@ def sample() -> dict[str, Any]:
         "budget": budget_source,
         "review": review_meta,
     }
+    handoffs = read_event_tail(HANDOFF_EVENTS)
+    evictions = read_event_tail(EVICTION_LOG)
+    capacity = capacity_snapshot(guard_state_raw, guard_trusted, now)
     queue = queue_snapshot(
         info,
         now,
@@ -1488,6 +1707,7 @@ def sample() -> dict[str, Any]:
         guard_trusted=guard_trusted,
         reaper_trusted=reaper_meta.get("status") == "fresh",
         budget_trusted=budget_trusted,
+        evictions=evictions,
     )
     previous_seen = previous.get("seen") if isinstance(previous.get("seen"), dict) else {}
     cohort, cohort_summary = update_cohort(previous_seen, info, now)
@@ -1496,8 +1716,6 @@ def sample() -> dict[str, Any]:
     baseline = previous.get("ledger_version") != LEDGER_VERSION
     if not isinstance(coverage_start, int) or coverage_start <= 0:
         coverage_start = now
-    handoffs = read_event_tail(HANDOFF_EVENTS)
-    evictions = read_event_tail(EVICTION_LOG)
     jobs = pipeline_origins()
     ledger, event_summary = update_event_ledger(
         previous_ledger, info, handoffs, jobs, evictions, now, baseline=baseline
@@ -1533,6 +1751,7 @@ def sample() -> dict[str, Any]:
         "budget": budget,
         "queue": queue,
         "review": review,
+        "capacity": capacity,
         "cohort": cohort_summary,
         "event_ledger": event_summary,
         "pipeline": pipeline,

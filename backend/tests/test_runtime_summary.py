@@ -64,6 +64,8 @@ def _summary(now: int) -> dict:
             "shown": 2,
             "media_files": 5,
             "logical_bytes": 1000,
+            "logical_bytes_complete": True,
+            "complete": True,
             "exclusive_bytes": None,
             "physical_status": "unknown",
             "categories": {"metadata_missing": 3, "failed_other": 0, "unknown": 2},
@@ -72,6 +74,21 @@ def _summary(now: int) -> dict:
                 {"id": "review-1", "category": "metadata_missing", "files": 1, "logical_bytes": 600, "wait_seconds": 3600},
                 {"id": "review-2", "category": "unknown", "files": 1, "logical_bytes": 400, "wait_seconds": 1800},
             ],
+        },
+        "capacity": {
+            "as_of": now,
+            "free_bytes": 1000,
+            "room_bytes": 500,
+            "reserve_bytes": 200,
+            "staged_bytes": 300,
+            "slots": 1,
+            "active": 0,
+            "candidate_count": 3,
+            "capacity_fit_count": 1,
+            "startable_count": 0,
+            "smallest_left_bytes": 600,
+            "gap_bytes": 100,
+            "blocked_reasons": {"capacity": 2, "slot": 1},
         },
         "queue": {
             "total": 2,
@@ -142,6 +159,11 @@ def test_runtime_summary_fresh(client, admin, settings):
     assert body["data"]["review"]["count"] == 5
     assert body["data"]["review"]["exclusive_bytes"] is None
     assert body["data"]["review"]["physical_status"] == "unknown"
+    assert body["data"]["review"]["complete"] is True
+    assert body["data"]["review"]["logical_bytes_complete"] is True
+    assert body["data"]["capacity"]["capacity_fit_count"] == 1
+    assert body["data"]["capacity"]["startable_count"] == 0
+    assert body["data"]["capacity"]["blocked_reasons"]["capacity"] == 2
     assert body["message"] is None
 
 

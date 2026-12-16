@@ -4178,6 +4178,40 @@ export interface components {
             /** Reason */
             reason?: string | null;
         };
+        /**
+         * RuntimeCapacityOut
+         * @description Guard's own last admission decision; absent when the sample is untrusted.
+         */
+        RuntimeCapacityOut: {
+            /** As Of */
+            as_of?: number | null;
+            /** Free Bytes */
+            free_bytes?: number | null;
+            /** Room Bytes */
+            room_bytes?: number | null;
+            /** Reserve Bytes */
+            reserve_bytes?: number | null;
+            /** Staged Bytes */
+            staged_bytes?: number | null;
+            /** Slots */
+            slots?: number | null;
+            /** Active */
+            active?: number | null;
+            /** Candidate Count */
+            candidate_count?: number | null;
+            /** Capacity Fit Count */
+            capacity_fit_count?: number | null;
+            /** Startable Count */
+            startable_count?: number | null;
+            /** Smallest Left Bytes */
+            smallest_left_bytes?: number | null;
+            /** Gap Bytes */
+            gap_bytes?: number | null;
+            /** Blocked Reasons */
+            blocked_reasons?: {
+                [key: string]: number;
+            } | null;
+        };
         /** RuntimeGuardOut */
         RuntimeGuardOut: {
             /** Free Bytes */
@@ -4317,6 +4351,10 @@ export interface components {
             media_files?: number | null;
             /** Logical Bytes */
             logical_bytes?: number | null;
+            /** Logical Bytes Complete */
+            logical_bytes_complete?: boolean | null;
+            /** Complete */
+            complete?: boolean | null;
             /** Exclusive Bytes */
             exclusive_bytes?: number | null;
             /** Physical Status */
@@ -4357,6 +4395,7 @@ export interface components {
             } | null;
             queue?: components["schemas"]["RuntimeQueueOut"] | null;
             review?: components["schemas"]["RuntimeReviewOut"] | null;
+            capacity?: components["schemas"]["RuntimeCapacityOut"] | null;
         };
         /**
          * RuntimeSummaryOut

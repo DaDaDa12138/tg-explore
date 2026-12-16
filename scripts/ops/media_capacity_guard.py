@@ -512,6 +512,7 @@ class Admission(NamedTuple):
     start: list[str]
     stop: list[str]
     need: int
+    decisions: dict[str, dict[str, Any]]
 
 
 def prune_queue_since(
@@ -644,22 +645,62 @@ def plan_admission(
     start: list[str] = []
     stop: list[str] = []
     total = 0
+    decisions: dict[str, dict[str, Any]] = {}
 
     def hash_of(torrent: dict[str, Any]) -> str:
         return str(torrent.get("hash", ""))
 
+    def note(
+        torrent: dict[str, Any],
+        *,
+        decision: str | None = None,
+        reason: str,
+        candidate: bool | None = None,
+        fit: bool | None = None,
+    ) -> None:
+        hash_ = hash_of(torrent)
+        if not hash_:
+            return
+        entry = decisions.setdefault(
+            hash_,
+            {
+                "decision": decision or "skip",
+                "reason": reason,
+                "candidate": False,
+                "fit": False,
+                "left": amount_left(torrent),
+                "size": torrent_size(torrent),
+                "added_on": int(float(torrent.get("added_on") or 0)),
+            },
+        )
+        if decision is not None:
+            entry["decision"] = decision
+        entry["reason"] = reason
+        if candidate is not None:
+            entry["candidate"] = candidate
+        if fit is not None:
+            entry["fit"] = fit
+
     for torrent in torrents:
         hash_ = hash_of(torrent)
-        if not hash_ or hash_ in blocked or not is_active(torrent):
+        if not hash_:
+            continue
+        if hash_ in blocked:
+            note(torrent, decision="skip", reason="blocked")
+            continue
+        if not is_active(torrent):
             continue
         left = amount_left(torrent)
         if left <= 0:
+            note(torrent, decision="active", reason="done")
             continue
         if len(start) < slots and total + left <= room:
             start.append(hash_)
             total += left
+            note(torrent, decision="active", reason="active")
         else:
             stop.append(hash_)
+            note(torrent, decision="stop", reason="slot" if len(start) >= slots else "capacity")
 
     def eligible_stopped(torrent: dict[str, Any]) -> bool:
         hash_ = hash_of(torrent)
@@ -683,6 +724,28 @@ def plan_admission(
         )
 
     pool = [torrent for torrent in torrents if eligible_stopped(torrent)]
+    for torrent in torrents:
+        hash_ = hash_of(torrent)
+        if not hash_ or is_active(torrent) or hash_ in blocked:
+            continue
+        left = amount_left(torrent)
+        if hash_ in cold and hash_ not in cold_due:
+            note(torrent, decision="skip", reason="cold")
+        elif left <= 0:
+            note(torrent, decision="skip", reason="done")
+        elif hash_ in pending_retry:
+            note(torrent, decision="skip", reason="retry")
+        elif owned is not None and hash_ not in owned and hash_ not in resume and str(torrent.get("state", "")) not in {"queuedDL", "metaDL"}:
+            note(torrent, decision="skip", reason="protected")
+        else:
+            staged_block = staged_over and left > FINISH_BYTES and hash_ not in resume
+            note(
+                torrent,
+                decision="skip",
+                reason="candidate",
+                candidate=True,
+                fit=left <= room and not staged_block,
+            )
     if queue_since is None:
         queue_since = {}
     if not queue_since and not cold_due:
@@ -725,16 +788,20 @@ def plan_admission(
         else:
             pool.sort(key=priority)
     for torrent in pool:
-        if len(start) >= slots:
-            break
         hash_ = hash_of(torrent)
         left = amount_left(torrent)
+        if len(start) >= slots:
+            note(torrent, decision="skip", reason="slot", candidate=True)
+            continue
         if staged_over and left > FINISH_BYTES and hash_ not in resume:
+            note(torrent, decision="skip", reason="staged", candidate=True)
             continue
         if total + left > room:
+            note(torrent, decision="skip", reason="capacity", candidate=True)
             continue
-        start.append(hash_of(torrent))
+        start.append(hash_)
         total += left
+        note(torrent, decision="start", reason="selected", candidate=True)
 
     # Anything qB could start on its own but cannot finish inside the room is
     # parked before it begins writing.
@@ -747,8 +814,9 @@ def plan_admission(
         left = amount_left(torrent)
         if left > room and hash_ not in stop:
             stop.append(hash_)
+            note(torrent, decision="stop", reason="parked")
 
-    return Admission(start, stop, total)
+    return Admission(start, stop, total, decisions)
 
 
 def torrent_size(torrent: dict[str, Any]) -> int:
@@ -1415,6 +1483,33 @@ def run_once(*, dry_run: bool = False) -> dict[str, Any]:
                 state.get("paused_hashes", [])
             )
             status["qb"]["blocked_hashes"] = len(blocked_hashes(state))
+            candidates = [
+                item for item in plan.decisions.values() if item.get("candidate")
+            ]
+            smallest = min((int(item.get("left") or 0) for item in candidates), default=None)
+            reasons: dict[str, int] = {}
+            for item in plan.decisions.values():
+                if item.get("candidate") and item.get("decision") != "start":
+                    reason = str(item.get("reason") or "unknown")
+                    reasons[reason] = reasons.get(reason, 0) + 1
+            state["admission"] = {
+                "at": int(now),
+                "free": int(free),
+                "room": max(0, int(room)),
+                "reserve": int(RESERVE_BYTES),
+                "staged": int(staged),
+                "slots": int(ACTIVE_SLOTS),
+                "active": sum(1 for t in torrents if is_active(t)),
+                "candidate_count": len(candidates),
+                "capacity_fit_count": sum(1 for item in candidates if item.get("fit")),
+                "startable_count": sum(
+                    1 for item in plan.decisions.values() if item.get("decision") == "start"
+                ),
+                "smallest_left_bytes": smallest,
+                "gap_bytes": max(0, smallest - max(0, int(room))) if smallest is not None else None,
+                "reasons": dict(sorted(reasons.items())),
+                "decisions": plan.decisions,
+            }
 
     if not dry_run:
         state["last_run"] = int(time.time())
