@@ -168,6 +168,12 @@ def event_time(value: Any, fallback: int) -> int:
         return int(value)
     if isinstance(value, str) and value:
         try:
+            numeric = float(value)
+        except ValueError:
+            numeric = None
+        if numeric is not None and numeric > 0:
+            return int(numeric)
+        try:
             parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
             if parsed.tzinfo is None:
                 parsed = parsed.replace(tzinfo=timezone.utc)
