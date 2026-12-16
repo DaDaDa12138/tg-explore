@@ -142,6 +142,22 @@ test("real backend: library review media card comes from the fixed snapshot", as
   const overflow = await page.evaluate(
     () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
   );
+  if (overflow > 1) {
+    const offenders = await page.evaluate(() =>
+      Array.from(document.querySelectorAll<HTMLElement>("*"))
+        .map((el) => ({
+          tag: el.tagName,
+          cls: String(el.className).slice(0, 90),
+          right: Math.round(el.getBoundingClientRect().right),
+          width: Math.round(el.getBoundingClientRect().width),
+          sw: el.scrollWidth,
+          cw: el.clientWidth,
+        }))
+        .filter((x) => x.right > document.documentElement.clientWidth + 1)
+        .slice(0, 12),
+    );
+    console.log("REVIEW_OVERFLOW", JSON.stringify({ overflow, clientWidth: await page.evaluate(() => document.documentElement.clientWidth), offenders }));
+  }
   expect(overflow).toBeLessThanOrEqual(1);
   await page.screenshot({ path: testInfo.outputPath("real-review-media-390.png"), fullPage: true });
 });
