@@ -1,4 +1,4 @@
-const BYTE_UNITS = ["B", "KB", "MB", "GB", "TB"];
+const BYTE_UNITS = ["B", "KiB", "MiB", "GiB", "TiB"];
 
 export function fmtBytes(value?: number | null, digits = 1): string {
   if (value === null || value === undefined || Number.isNaN(value)) return "—";

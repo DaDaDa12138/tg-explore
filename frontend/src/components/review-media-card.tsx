@@ -9,9 +9,18 @@ type Review = NonNullable<RuntimeData["review"]>;
 
 type ReviewBadgeStatus = Review["status"] | "stale" | "invalid" | "disconnected";
 
-const REVIEW_STATUS: Record<ReviewBadgeStatus, { label: string; tone: Tone }> = {
-  fresh: { label: "采样正常", tone: "success" },
+const REVIEW_INTEGRITY: Record<ReviewBadgeStatus, { label: string; tone: Tone }> = {
+  fresh: { label: "完整", tone: "success" },
   partial: { label: "部分可用", tone: "warn" },
+  stale: { label: "完整", tone: "success" },
+  invalid: { label: "完整性未知", tone: "warn" },
+  unavailable: { label: "尚未生成", tone: "neutral" },
+  disconnected: { label: "完整性未知", tone: "warn" },
+};
+
+const REVIEW_FRESHNESS: Record<ReviewBadgeStatus, { label: string; tone: Tone }> = {
+  fresh: { label: "采样正常", tone: "success" },
+  partial: { label: "采样正常", tone: "success" },
   stale: { label: "数据已过期", tone: "warn" },
   invalid: { label: "快照不可用", tone: "warn" },
   unavailable: { label: "尚未生成", tone: "neutral" },
@@ -86,16 +95,20 @@ export function ReviewMediaCard() {
   const payload = query.data;
   const data = payload?.data;
   const review = data?.review ?? null;
-  const status: ReviewBadgeStatus = query.isError
+  const freshness: ReviewBadgeStatus = query.isError
     ? "disconnected"
-    : review?.status === "partial"
-      ? "partial"
-      : payload?.status === "invalid"
-        ? "invalid"
-        : payload?.status === "stale"
-          ? "stale"
-          : (review?.status ?? "unavailable");
-  const badge = REVIEW_STATUS[status];
+    : payload?.status === "invalid"
+      ? "invalid"
+      : payload?.status === "stale"
+        ? "stale"
+        : (review?.status ?? "unavailable");
+  const integrity: ReviewBadgeStatus = review
+    ? review.status
+    : freshness === "disconnected" || freshness === "invalid"
+      ? "invalid"
+      : "unavailable";
+  const countPrefix = review?.complete === false ? "≥ " : "";
+  const logicalPrefix = review?.logical_bytes_complete === false ? "≥ " : "";
   const categories = review?.categories ?? null;
   const physicalKnown =
     review?.physical_status === "known" &&
@@ -107,7 +120,16 @@ export function ReviewMediaCard() {
         icon={ShieldAlert}
         title="待复核媒体"
         description="Amane fail / needs_review 固定目录的只读汇总，不提供自动删除或批量重试。"
-        actions={<Badge tone={badge.tone}>{badge.label}</Badge>}
+        actions={
+          <span className="flex flex-wrap items-center gap-1.5">
+            <Badge tone={REVIEW_INTEGRITY[integrity].tone}>
+              {REVIEW_INTEGRITY[integrity].label}
+            </Badge>
+            <Badge tone={REVIEW_FRESHNESS[freshness].tone}>
+              {REVIEW_FRESHNESS[freshness].label}
+            </Badge>
+          </span>
+        }
       />
       <CardBody className="space-y-3">
         {!review ? (
@@ -120,7 +142,9 @@ export function ReviewMediaCard() {
           <>
             <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
               <span className="text-2xl font-semibold leading-none text-fg">
-                {review.count === null || review.count === undefined ? "—" : fmtNumber(review.count)}
+                {review.count === null || review.count === undefined
+                  ? "—"
+                  : `${countPrefix}${fmtNumber(review.count)}`}
               </span>
               <span className="text-xs text-fg-muted">
                 个待复核目录 · {review.media_files === null || review.media_files === undefined ? "—" : fmtNumber(review.media_files)} 个视频文件
@@ -144,7 +168,10 @@ export function ReviewMediaCard() {
                 {physicalKnown ? fmtBytes(review.exclusive_bytes) : "未知"}
               </span>
               <span>
-                逻辑大小 {review.logical_bytes === null || review.logical_bytes === undefined ? "—" : fmtBytes(review.logical_bytes)}
+                逻辑大小{" "}
+                {review.logical_bytes === null || review.logical_bytes === undefined
+                  ? "—"
+                  : `${logicalPrefix}${fmtBytes(review.logical_bytes)}`}
               </span>
             </div>
             <p className="break-words text-[11px] leading-relaxed text-fg-subtle">
@@ -157,7 +184,7 @@ export function ReviewMediaCard() {
               {review.as_of === null || review.as_of === undefined
                 ? "—"
                 : `${fmtDate(new Date(review.as_of * 1000).toISOString())} · ${fmtAgo(new Date(review.as_of * 1000).toISOString())}`}
-              {review.status === "partial" ? " · 数据不完整，部分结果已按未知处理" : ""}
+              {review.status === "partial" ? " · 扫描不完整，数量与逻辑大小为下限，未确认项按未知处理" : ""}
             </p>
             {review.status === "unavailable" ? (
               <p className="break-words text-xs text-fg-muted">尚未生成可用的复核汇总。</p>

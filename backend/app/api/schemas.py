@@ -1239,11 +1239,31 @@ class RuntimeReviewOut(BaseModel):
     shown: int | None = None
     media_files: int | None = None
     logical_bytes: int | None = None
+    logical_bytes_complete: bool | None = None
+    complete: bool | None = None
     exclusive_bytes: int | None = None
     physical_status: str | None = None
     categories: dict[str, int] | None = None
     oldest_wait_seconds: int | None = None
     items: list[RuntimeReviewItemOut] | None = None
+
+
+class RuntimeCapacityOut(BaseModel):
+    """Guard's own last admission decision; absent when the sample is untrusted."""
+
+    as_of: int | None = None
+    free_bytes: int | None = None
+    room_bytes: int | None = None
+    reserve_bytes: int | None = None
+    staged_bytes: int | None = None
+    slots: int | None = None
+    active: int | None = None
+    candidate_count: int | None = None
+    capacity_fit_count: int | None = None
+    startable_count: int | None = None
+    smallest_left_bytes: int | None = None
+    gap_bytes: int | None = None
+    blocked_reasons: dict[str, int] | None = None
 
 
 class RuntimeSummaryDataOut(BaseModel):
@@ -1255,6 +1275,7 @@ class RuntimeSummaryDataOut(BaseModel):
     sources: dict[str, RuntimeSourceOut] | None = None
     queue: RuntimeQueueOut | None = None
     review: RuntimeReviewOut | None = None
+    capacity: RuntimeCapacityOut | None = None
 
 
 class RuntimeSummaryOut(BaseModel):

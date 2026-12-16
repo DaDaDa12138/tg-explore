@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import sqlite3
 import time
 from pathlib import Path
@@ -591,9 +592,9 @@ def test_queue_wait_reason_never_guesses_from_guard_counts() -> None:
         None,
         budget,
         guard,
-        guard_decision="guard-waiting",
+        guard_decision="guard-slot",
         guard_trusted=True,
-    ) == ("waiting", "guard-waiting")
+    ) == ("waiting", "guard-slot")
     assert monitor._wait_reason(
         torrent,
         None,
@@ -610,12 +611,15 @@ def test_queue_requires_trusted_same_generation_reaper_budget() -> None:
         "added_on": 100,
         "fast_decision": "swarm-incomplete",
         "fast_eligible": True,
+        "fast_decision_at": 990,
     }
+    now = 1000
     assert monitor._wait_reason(
         torrent,
         record,
         {"blocked": True},
         {},
+        now=now,
         reaper_trusted=True,
         budget_trusted=True,
     ) == ("budget", "budget-blocked")
@@ -624,6 +628,17 @@ def test_queue_requires_trusted_same_generation_reaper_budget() -> None:
         record,
         {"blocked": False},
         {},
+        now=now,
+        reaper_trusted=True,
+        budget_trusted=True,
+    ) == ("budget", "eviction-eligible")
+    assert monitor._wait_reason(
+        torrent,
+        record,
+        {"blocked": False},
+        {},
+        now=now,
+        pending_evictions={"op": {"hash": "a" * 40, "added_on": 100}},
         reaper_trusted=True,
         budget_trusted=True,
     ) == ("budget", "eviction-pending")
@@ -632,6 +647,7 @@ def test_queue_requires_trusted_same_generation_reaper_budget() -> None:
         record,
         {"blocked": False},
         {},
+        now=now,
         reaper_trusted=True,
         budget_trusted=False,
     ) == ("waiting", "unknown")
@@ -640,6 +656,7 @@ def test_queue_requires_trusted_same_generation_reaper_budget() -> None:
         {**record, "fast_eligible": False},
         {"blocked": True},
         {},
+        now=now,
         reaper_trusted=True,
         budget_trusted=True,
     ) == ("trial", "active-no-progress")
@@ -648,6 +665,7 @@ def test_queue_requires_trusted_same_generation_reaper_budget() -> None:
         {"added_on": 99, "fast_decision": "swarm-incomplete", "fast_eligible": True},
         {"blocked": True},
         {},
+        now=now,
         reaper_trusted=True,
         budget_trusted=True,
     ) == ("trial", "active-no-progress")
@@ -661,17 +679,22 @@ def test_queue_requires_trusted_same_generation_reaper_budget() -> None:
 
 def test_queue_guard_decision_uses_generation() -> None:
     guard_state = {
-        "blocked_hashes": {"a" * 40: 150},
-        "paused_hashes": [],
-        "queue_since": {"a" * 40: 250},
+        "admission": {
+            "at": 300,
+            "decisions": {
+                "a" * 40: {
+                    "added_on": 200,
+                    "decision": "skip",
+                    "reason": "slot",
+                }
+            },
+        }
     }
-    assert monitor._guard_decision("a" * 40, 200, guard_state, True) is None
-    guard_state["paused_hashes"] = ["a" * 40]
-    assert monitor._guard_decision("a" * 40, 200, guard_state, True) == "guard-waiting"
-    guard_state["queue_since"]["a" * 40] = 100
-    assert monitor._guard_decision("a" * 40, 200, guard_state, True) is None
-    guard_state["blocked_hashes"]["a" * 40] = 220
-    assert monitor._guard_decision("a" * 40, 200, guard_state, True) == "guard-blocked"
+    assert monitor._guard_decision("a" * 40, 200, guard_state, True) == "guard-slot"
+    assert monitor._guard_decision("a" * 40, 201, guard_state, True) is None
+    guard_state["admission"]["decisions"]["a" * 40]["decision"] = "start"
+    guard_state["admission"]["decisions"]["a" * 40]["reason"] = "selected"
+    assert monitor._guard_decision("a" * 40, 200, guard_state, True) == "guard-selected"
     assert monitor._guard_decision("a" * 40, 200, guard_state, False) is None
 
 
@@ -692,23 +715,37 @@ def test_review_snapshot_counts_fixed_video_dirs_without_names(
     (needs / "OTHER-003" / "third.mp4").write_bytes(b"w" * 50)
     db = tmp_path / "amane.db"
     con = sqlite3.connect(db)
-    con.execute("CREATE TABLE tasks (id INTEGER PRIMARY KEY, type TEXT, status TEXT, payload TEXT, error TEXT)")
     con.execute(
-        "INSERT INTO tasks (type, status, payload, error) VALUES (?, ?, ?, ?)",
-        ("SCRAPE", "FAILED", json.dumps({"number": "META-001"}), "未找到 META-001 的元数据"),
+        "CREATE TABLE tasks (id INTEGER PRIMARY KEY, type TEXT, status TEXT, "
+        "payload TEXT, error TEXT, finished_at TEXT)"
+    )
+    con.execute(
+        "INSERT INTO tasks (type, status, payload, error, finished_at) VALUES (?, ?, ?, ?, ?)",
+        (
+            "SCRAPE",
+            "FAILED",
+            json.dumps({"number": "META-001"}),
+            "未找到 META-001 的元数据",
+            (fail / "META-001").stat().st_mtime,
+        ),
     )
     con.commit()
     con.close()
     monkeypatch.setattr(monitor, "REVIEW_FAIL_ROOT", fail)
     monkeypatch.setattr(monitor, "REVIEW_NEEDS_REVIEW_ROOT", needs)
     monkeypatch.setattr(monitor, "AMANE_DB", db)
+    os.utime(fail / "META-001", (1_800_000_000, 1_800_000_000))
 
     review, meta = monitor.review_snapshot(1_800_000_000)
     assert review["status"] == "fresh"
+    assert review["complete"] is True
+    assert review["logical_bytes_complete"] is True
     assert meta["status"] == "fresh"
     assert review["count"] == 3
     assert review["media_files"] == 3
     assert review["logical_bytes"] == 350
+    assert review["logical_bytes_complete"] is True
+    assert review["complete"] is True
     assert review["exclusive_bytes"] is None
     assert review["physical_status"] == "unknown"
     assert review["categories"] == {"metadata_missing": 1, "failed_other": 0, "unknown": 2}
@@ -738,3 +775,6 @@ def test_review_snapshot_distinguishes_missing_and_partial(tmp_path: Path, monke
     assert review["count"] == 1
     assert review["categories"] is None
     assert review["items"][0]["category"] == "unknown"
+    assert review["items"][0]["id"].startswith("r1")
+    assert review["complete"] is False
+    assert review["logical_bytes_complete"] is False

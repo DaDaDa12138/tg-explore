@@ -176,6 +176,10 @@ test("real backend: dashboard runtime summary comes from the host snapshot", asy
   await expect(card).toContainText("正在下载 1 个内容任务");
   await expect(card).toContainText("18/18");
   await expect(card).toContainText("最近采样平均速度");
+  await card.getByText("查看容量与准入").click();
+  await expect(card).toContainText("下载卷实际空闲");
+  await expect(card).toContainText("容量可容纳");
+  await expect(card).toContainText("本次可启动");
   await card.getByText("查看下载队列").click();
   await expect(card).toContainText("a1b2c3d4e5f6");
   await expect(card).toContainText("守卫等待");

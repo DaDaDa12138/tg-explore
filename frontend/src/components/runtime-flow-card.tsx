@@ -54,9 +54,30 @@ const WAIT_LABEL: Record<string, string> = {
   "slot-waiting": "等待下载槽",
   "guard-waiting": "守卫等待",
   "guard-blocked": "容量守卫阻塞",
+  "guard-slot": "守卫：下载槽已占",
+  "guard-capacity": "守卫：剩余空间不足",
+  "guard-staged": "守卫：暂存超过软上限",
+  "guard-cold": "守卫：冷却未到",
+  "guard-retry": "守卫：等待重试",
+  "guard-protected": "守卫：用户保留或归属未明",
+  "guard-parked": "守卫：已停靠",
+  "start-pending": "守卫已选中，等待启动确认",
+  "eviction-confirmed": "淘汰已确认",
+  "eviction-eligible": "满足淘汰条件，等待执行",
   "speed-unknown": "速度未知",
   waiting: "等待调度",
   other: "原因未知",
+};
+
+const CAPACITY_REASON: Record<string, string> = {
+  slot: "下载槽已占",
+  capacity: "剩余空间不足",
+  staged: "暂存超过软上限",
+  cold: "冷却未到",
+  retry: "等待重试",
+  protected: "用户保留或归属未明",
+  parked: "已停靠",
+  blocked: "共享保护或阻塞",
 };
 
 function text(value?: number | null, suffix = ""): string {
@@ -168,6 +189,65 @@ function SourceStatus({ data }: { data: RuntimeData }) {
         );
       })}
     </div>
+  );
+}
+
+function CapacityDetails({ data }: { data: RuntimeData }) {
+  const capacity = data.capacity;
+  const reasons = Object.entries(capacity?.blocked_reasons ?? {});
+  return (
+    <details className="group rounded-control border border-line/70 bg-surface-2/25">
+      <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-2.5 text-sm font-medium text-fg">
+        <ChevronRight className="h-4 w-4 shrink-0 text-fg-muted transition-transform group-open:rotate-90" aria-hidden />
+        查看容量与准入
+        <span className="ml-auto text-xs font-normal text-fg-muted">
+          {capacity
+            ? `可容纳 ${text(capacity.capacity_fit_count)} · 可启动 ${text(capacity.startable_count)}`
+            : "等待同窗容量证据"}
+        </span>
+      </summary>
+      <div className="border-t border-line/70 px-3 py-3">
+        {!capacity ? (
+          <p className="break-words text-xs text-fg-muted">
+            容量守卫尚未提供可信的同窗准入决策；未知不会按 0 处理，也不会据此推断下载槽空闲的原因。
+          </p>
+        ) : (
+          <div className="space-y-3">
+            <p className="break-words text-[11px] leading-relaxed text-fg-muted">
+              只读展示容量守卫最近一次准入判断，不启动、不停靠、不删除任何任务。实际可启动还取决于归属、用户保留、冷却、暂存、预留与下载槽。
+            </p>
+            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+              <Metric label="下载卷实际空闲" value={fmtBytes(capacity.free_bytes)} hint="守卫读取的下载文件系统" />
+              <Metric label="固定预留" value={fmtBytes(capacity.reserve_bytes)} hint="不用于新下载" />
+              <Metric label="准入可用空间" value={fmtBytes(capacity.room_bytes)} hint="空闲减去预留" />
+              <Metric label="最小剩余写入需求" value={fmtBytes(capacity.smallest_left_bytes)} hint={`差额 ${fmtBytes(capacity.gap_bytes)}`} />
+              <Metric label="候选任务" value={countText(capacity.candidate_count)} hint="已排除阻塞、冷却、重试与用户保留" />
+              <Metric label="容量可容纳" value={countText(capacity.capacity_fit_count)} hint="只看剩余空间与暂存软上限" />
+              <Metric label="本次可启动" value={countText(capacity.startable_count)} hint="守卫实际选中并准入的任务" />
+              <Metric label="下载槽" value={`${text(capacity.active)}/${text(capacity.slots)}`} hint={`暂存 ${fmtBytes(capacity.staged_bytes)}`} />
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] font-medium text-fg-muted">未启动原因</span>
+              {reasons.length === 0 ? (
+                <Badge tone="neutral">无未启动候选</Badge>
+              ) : (
+                reasons.map(([key, count]) => (
+                  <Badge key={key} tone={key === "capacity" || key === "slot" ? "warn" : "neutral"}>
+                    {CAPACITY_REASON[key] ?? "其他"} {fmtNumber(count)}
+                  </Badge>
+                ))
+              )}
+            </div>
+            <p className="break-words text-[11px] text-fg-subtle">
+              守卫判断时间 {capacity.as_of === null || capacity.as_of === undefined ? "—" : fmtDate(new Date(capacity.as_of * 1000).toISOString())}
+              {capacity.active === 0 && (capacity.startable_count ?? 0) === 0
+                ? " · 当前没有可启动任务；差额为最小候选剩余字节减去准入可用空间"
+                : ""}
+            </p>
+          </div>
+        )}
+      </div>
+    </details>
   );
 }
 
@@ -348,6 +428,7 @@ export function RuntimeFlowCard() {
               />
             </div>
 
+            <CapacityDetails data={data} />
             <QueueDetails data={data} />
           </>
         )}
