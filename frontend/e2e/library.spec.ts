@@ -489,6 +489,7 @@ test.beforeEach(async ({ page }) => {
 });
 
 test("library review media card is compact, expandable and honest about unknown occupancy", async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto("/library");
   const card = page.getByTestId("review-media-card");
   await expect(card).toContainText("采样正常");
@@ -501,6 +502,7 @@ test("library review media card is compact, expandable and honest about unknown 
   await card.getByText("查看复核媒体").click();
   await expect(card).toContainText("r0a1b2c3d4e5f");
   await expect(card).toContainText("元数据缺失");
+  await page.screenshot({ path: testInfo.outputPath("review-media-1440.png"), fullPage: true });
   await page.setViewportSize({ width: 390, height: 900 });
   const overflow = await page.evaluate(
     () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
@@ -518,6 +520,12 @@ test("library review media card is compact, expandable and honest about unknown 
   await expect(card).toContainText("部分可用");
   await expect(card).toContainText("分类不可用");
   await expect(card).toContainText("数据不完整");
+
+  state.reviewMode = "fresh";
+  state.runtimeMode = "stale";
+  await page.reload();
+  await expect(card).toContainText("数据已过期");
+  await page.screenshot({ path: testInfo.outputPath("review-media-stale-390.png"), fullPage: true });
 });
 
 test("login form reaches the synthetic library", async ({ page }, testInfo) => {

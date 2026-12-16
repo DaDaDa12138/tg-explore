@@ -126,6 +126,7 @@ test("real backend: delivery drawer rule link returns to the filtered delivery",
 });
 
 test("real backend: library review media card comes from the fixed snapshot", async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto("/library");
   await page.getByRole("textbox", { name: "密码" }).fill("e2e-password");
   await page.getByRole("button", { name: /^登录$/ }).click();
@@ -138,6 +139,7 @@ test("real backend: library review media card comes from the fixed snapshot", as
   await expect(card).toContainText("独占物理占用 未知");
   await card.getByText("查看复核媒体").click();
   await expect(card).toContainText("r0a1b2c3d4e5f");
+  await page.screenshot({ path: testInfo.outputPath("real-review-media-1440.png"), fullPage: true });
   await page.setViewportSize({ width: 390, height: 900 });
   const overflow = await page.evaluate(
     () => document.documentElement.scrollWidth - document.documentElement.clientWidth,

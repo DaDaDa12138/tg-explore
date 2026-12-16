@@ -1,6 +1,5 @@
 import { ChevronRight, ShieldAlert } from "lucide-react";
 import { useRuntimeSummary } from "../data/queries";
-import { runtimeViewStatus } from "../lib/runtime-status";
 import { Badge, type Tone } from "./ui/badge";
 import { Card, CardBody, CardHeader } from "./ui/card";
 import { fmtAgo, fmtBytes, fmtDate, fmtNumber } from "../lib/format";
@@ -8,10 +7,15 @@ import { fmtAgo, fmtBytes, fmtDate, fmtNumber } from "../lib/format";
 type RuntimeData = NonNullable<NonNullable<import("../types").RuntimeSummary["data"]>>;
 type Review = NonNullable<RuntimeData["review"]>;
 
-const REVIEW_STATUS: Record<Review["status"], { label: string; tone: Tone }> = {
+type ReviewBadgeStatus = Review["status"] | "stale" | "invalid" | "disconnected";
+
+const REVIEW_STATUS: Record<ReviewBadgeStatus, { label: string; tone: Tone }> = {
   fresh: { label: "采样正常", tone: "success" },
   partial: { label: "部分可用", tone: "warn" },
+  stale: { label: "数据已过期", tone: "warn" },
+  invalid: { label: "快照不可用", tone: "warn" },
   unavailable: { label: "尚未生成", tone: "neutral" },
+  disconnected: { label: "刷新失败", tone: "warn" },
 };
 
 const CATEGORY_LABEL: Record<string, string> = {
@@ -82,13 +86,16 @@ export function ReviewMediaCard() {
   const payload = query.data;
   const data = payload?.data;
   const review = data?.review ?? null;
-  const status = runtimeViewStatus(review?.status === "partial" ? "stale" : review?.status, query.isError);
-  const badge =
-    status === "disconnected"
-      ? { label: "刷新失败", tone: "warn" as Tone }
-      : review
-        ? REVIEW_STATUS[review.status]
-        : { label: "尚未生成", tone: "neutral" as Tone };
+  const status: ReviewBadgeStatus = query.isError
+    ? "disconnected"
+    : review?.status === "partial"
+      ? "partial"
+      : payload?.status === "invalid"
+        ? "invalid"
+        : payload?.status === "stale"
+          ? "stale"
+          : (review?.status ?? "unavailable");
+  const badge = REVIEW_STATUS[status];
   const categories = review?.categories ?? null;
   const physicalKnown =
     review?.physical_status === "known" &&
