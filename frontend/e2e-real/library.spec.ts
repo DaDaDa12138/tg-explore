@@ -125,6 +125,45 @@ test("real backend: delivery drawer rule link returns to the filtered delivery",
   await expect(page).toHaveURL(/\/routes$/);
 });
 
+test("real backend: library review media card comes from the fixed snapshot", async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/library");
+  await page.getByRole("textbox", { name: "密码" }).fill("e2e-password");
+  await page.getByRole("button", { name: /^登录$/ }).click();
+  await expect(page.locator("#main").getByRole("heading", { name: "媒体库" })).toBeVisible({ timeout: 15_000 });
+  const card = page.getByTestId("review-media-card");
+  await expect(card).toContainText("采样正常");
+  await expect(card).toContainText("5 个视频文件");
+  await expect(card).toContainText("元数据缺失 3");
+  await expect(card).toContainText("原因未定 2");
+  await expect(card).toContainText("独占物理占用 未知");
+  await card.getByText("查看复核媒体").click();
+  await expect(card).toContainText("r0a1b2c3d4e5f");
+  await page.screenshot({ path: testInfo.outputPath("real-review-media-1440.png"), fullPage: true });
+  await page.setViewportSize({ width: 390, height: 900 });
+  const overflow = await page.evaluate(
+    () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+  );
+  if (overflow > 1) {
+    const offenders = await page.evaluate(() =>
+      Array.from(document.querySelectorAll<HTMLElement>("*"))
+        .map((el) => ({
+          tag: el.tagName,
+          cls: String(el.className).slice(0, 90),
+          right: Math.round(el.getBoundingClientRect().right),
+          width: Math.round(el.getBoundingClientRect().width),
+          sw: el.scrollWidth,
+          cw: el.clientWidth,
+        }))
+        .filter((x) => x.right > document.documentElement.clientWidth + 1)
+        .slice(0, 12),
+    );
+    console.log("REVIEW_OVERFLOW", JSON.stringify({ overflow, clientWidth: await page.evaluate(() => document.documentElement.clientWidth), offenders }));
+  }
+  expect(overflow).toBeLessThanOrEqual(1);
+  await page.screenshot({ path: testInfo.outputPath("real-review-media-390.png"), fullPage: true });
+});
+
 test("real backend: dashboard runtime summary comes from the host snapshot", async ({ page }, testInfo) => {
   await page.goto("/library");
   await page.getByRole("textbox", { name: "密码" }).fill("e2e-password");
@@ -139,7 +178,7 @@ test("real backend: dashboard runtime summary comes from the host snapshot", asy
   await expect(card).toContainText("最近采样平均速度");
   await card.getByText("查看下载队列").click();
   await expect(card).toContainText("a1b2c3d4e5f6");
-  await expect(card).toContainText("等待下载槽");
+  await expect(card).toContainText("守卫等待");
   await page.screenshot({ path: testInfo.outputPath("real-download-flow-1440.png"), fullPage: true });
 
   await page.setViewportSize({ width: 390, height: 900 });

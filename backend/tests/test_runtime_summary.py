@@ -57,6 +57,22 @@ def _summary(now: int) -> dict:
             "guard": {"status": "fresh", "as_of": now, "age_seconds": 0, "reason": None},
             "budget": {"status": "fresh", "as_of": now, "age_seconds": 0, "reason": None},
         },
+        "review": {
+            "status": "fresh",
+            "as_of": now,
+            "count": 5,
+            "shown": 2,
+            "media_files": 5,
+            "logical_bytes": 1000,
+            "exclusive_bytes": None,
+            "physical_status": "unknown",
+            "categories": {"metadata_missing": 3, "failed_other": 0, "unknown": 2},
+            "oldest_wait_seconds": 3600,
+            "items": [
+                {"id": "review-1", "category": "metadata_missing", "files": 1, "logical_bytes": 600, "wait_seconds": 3600},
+                {"id": "review-2", "category": "unknown", "files": 1, "logical_bytes": 400, "wait_seconds": 1800},
+            ],
+        },
         "queue": {
             "total": 2,
             "shown": 2,
@@ -123,6 +139,9 @@ def test_runtime_summary_fresh(client, admin, settings):
     assert body["data"]["qb"]["count"] == 9
     assert body["data"]["budget"]["blocked"] is False
     assert body["data"]["pipeline"]["sent_24h"] == 2
+    assert body["data"]["review"]["count"] == 5
+    assert body["data"]["review"]["exclusive_bytes"] is None
+    assert body["data"]["review"]["physical_status"] == "unknown"
     assert body["message"] is None
 
 
@@ -200,4 +219,31 @@ def test_runtime_summary_source_degradation_is_not_fresh(client, admin, settings
     _write(settings, payload)
     body = client.get("/api/runtime-summary").json()
     assert body["status"] == "stale"
+    assert "部分数据源" in (body["message"] or "")
+
+
+def test_runtime_summary_review_sanitizes_paths_and_partial_source(client, admin, settings):
+    payload = _summary(int(time.time()))
+    payload["review"]["items"][0]["id"] = "../../private"
+    payload["review"]["items"][1]["category"] = "raw /secret/path"
+    payload["review"]["items"][1]["logical_bytes"] = 10**30
+    payload["review"]["exclusive_bytes"] = 10**30
+    payload["review"]["categories"] = {"metadata_missing": 3, "raw": 1}
+    payload["sources"]["review"] = {
+        "status": "partial",
+        "as_of": int(time.time()),
+        "age_seconds": 0,
+        "reason": "truncated",
+    }
+    _write(settings, payload)
+    body = client.get("/api/runtime-summary").json()
+    assert body["status"] == "stale"
+    assert body["data"]["review"]["exclusive_bytes"] is None
+    assert body["data"]["review"]["physical_status"] == "unknown"
+    assert body["data"]["review"]["categories"] == {"metadata_missing": 3}
+    assert body["data"]["review"]["items"][0]["category"] == "unknown"
+    assert body["data"]["review"]["items"][0]["logical_bytes"] is None
+    dumped = json.dumps(body)
+    assert "../../private" not in dumped
+    assert "raw /secret/path" not in dumped
     assert "部分数据源" in (body["message"] or "")

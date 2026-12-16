@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import time
 from datetime import datetime, timezone
 from typing import Any
@@ -25,6 +26,8 @@ from app.api.schemas import (
     RuntimeQbOut,
     RuntimeQueueItemOut,
     RuntimeQueueOut,
+    RuntimeReviewItemOut,
+    RuntimeReviewOut,
     RuntimeSourceOut,
     RuntimeSummaryDataOut,
     RuntimeSummaryOut,
@@ -51,7 +54,15 @@ _SOURCE_REASONS = {
     "stale",
     "query-failed",
     "empty-result",
+    "missing-root",
+    "unreadable-root",
+    "unreadable-entry",
+    "unreadable-file",
+    "unreadable-directory",
+    "truncated",
 }
+_REVIEW_CATEGORIES = {"metadata_missing", "failed_other", "unknown"}
+_REVIEW_STATUSES = {"fresh", "partial", "unavailable"}
 _PHASES = {"downloading", "budget", "trial", "metadata", "waiting", "other"}
 _WAIT_REASONS = {
     "budget-blocked",
@@ -61,6 +72,9 @@ _WAIT_REASONS = {
     "active-no-progress",
     "metadata",
     "slot-waiting",
+    "guard-waiting",
+    "guard-blocked",
+    "speed-unknown",
     "waiting",
     "other",
 }
@@ -179,7 +193,7 @@ def _source(raw: Any) -> RuntimeSourceOut | None:
     if not isinstance(raw, dict):
         return None
     status = raw.get("status")
-    if status not in {"fresh", "stale", "unavailable", "invalid"}:
+    if status not in {"fresh", "stale", "unavailable", "invalid", "partial"}:
         return None
     reason = raw.get("reason")
     return RuntimeSourceOut(
@@ -252,9 +266,76 @@ def _queue(raw: Any) -> tuple[RuntimeQueueOut | None, bool]:
     return RuntimeQueueOut(total=total, shown=shown, items=items), missing
 
 
+def _review(raw: Any) -> tuple[RuntimeReviewOut | None, bool]:
+    if not isinstance(raw, dict):
+        return None, True
+    status = raw.get("status")
+    if status not in _REVIEW_STATUSES:
+        return None, True
+    missing = False
+    categories: dict[str, int] | None = None
+    raw_categories = raw.get("categories")
+    if raw_categories is not None:
+        if not isinstance(raw_categories, dict):
+            missing = True
+        else:
+            categories = {}
+            for key, value in list(raw_categories.items())[:8]:
+                count = _integer(value)
+                if key not in _REVIEW_CATEGORIES or count is None:
+                    missing = True
+                    continue
+                categories[key] = count
+    items: list[RuntimeReviewItemOut] = []
+    raw_items = raw.get("items")
+    if raw_items is not None:
+        if not isinstance(raw_items, list):
+            missing = True
+        else:
+            for value in raw_items[:20]:
+                if not isinstance(value, dict):
+                    missing = True
+                    continue
+                ident = value.get("id")
+                category = value.get("category")
+                if not isinstance(ident, str) or not _SAFE_ID.fullmatch(ident):
+                    missing = True
+                    continue
+                items.append(
+                    RuntimeReviewItemOut(
+                        id=ident,
+                        category=category if category in _REVIEW_CATEGORIES else "unknown",
+                        files=_integer(value.get("files")),
+                        logical_bytes=_integer(value.get("logical_bytes")),
+                        wait_seconds=_integer(value.get("wait_seconds")),
+                    )
+                )
+    count = _integer(raw.get("count"))
+    shown = _integer(raw.get("shown"))
+    if count is None or shown is None or shown > 20:
+        missing = True
+    physical_status = raw.get("physical_status")
+    return (
+        RuntimeReviewOut(
+            status=status,
+            as_of=_timestamp(raw.get("as_of"), allow_zero=False),
+            count=count,
+            shown=shown,
+            media_files=_integer(raw.get("media_files")),
+            logical_bytes=_integer(raw.get("logical_bytes")),
+            exclusive_bytes=_integer(raw.get("exclusive_bytes")),
+            physical_status=physical_status if physical_status in {"unknown", "known"} else "unknown",
+            categories=categories,
+            oldest_wait_seconds=_integer(raw.get("oldest_wait_seconds")),
+            items=items,
+        ),
+        missing,
+    )
+
+
 def _read_bounded(path: Any) -> tuple[str, bytes | None]:
     """Read at most MAX_BYTES+1 from a regular, non-symlink file."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path, flags)
     except FileNotFoundError:
@@ -262,6 +343,8 @@ def _read_bounded(path: Any) -> tuple[str, bytes | None]:
     except OSError:
         return "unavailable", None
     try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return "unavailable", None
         chunks: list[bytes] = []
         remaining = MAX_BYTES + 1
         while remaining > 0:
@@ -309,7 +392,8 @@ def _snapshot(settings: Settings) -> tuple[str, int | None, str | None, dict[str
     ledger = _section(raw.get("event_ledger"), _LEDGER_FIELDS)
     sources, sources_missing = _sources(raw.get("sources"))
     queue, queue_missing = _queue(raw.get("queue"))
-    if not any(section is not None for section in (qb, guard, budget, pipeline, ledger)):
+    review, review_missing = _review(raw.get("review"))
+    if not any(section is not None for section in (qb, guard, budget, pipeline, ledger, review)):
         return "invalid", generated, "运行摘要缺少有效数据", None
 
     data = RuntimeSummaryDataOut(
@@ -320,8 +404,9 @@ def _snapshot(settings: Settings) -> tuple[str, int | None, str | None, dict[str
         event_ledger=RuntimeLedgerOut(**ledger) if ledger is not None else None,
         sources=sources,
         queue=queue,
+        review=review,
     )
-    missing = sources_missing or queue_missing
+    missing = sources_missing or queue_missing or review_missing
     missing = missing or any(
         value is None
         for section in (guard, pipeline, ledger)
@@ -348,10 +433,12 @@ def _snapshot(settings: Settings) -> tuple[str, int | None, str | None, dict[str
     if sources is not None:
         if any(source.status == "invalid" for source in sources.values()):
             status = "invalid"
-            message = "部分数据源无效，已显示为未知"
+            source_message = "部分数据源无效，已显示为未知"
+            message = f"{message}；{source_message}" if message else source_message
         elif any(source.status != "fresh" for source in sources.values()) and status == "fresh":
             status = "stale"
-            message = message or "部分数据源已过期或不可用"
+            source_message = "部分数据源已过期或不可用"
+            message = f"{message}；{source_message}" if message else source_message
     return status, generated, message, data.model_dump()
 
 

@@ -6,7 +6,7 @@ import { Card, CardBody, CardHeader } from "./ui/card";
 import { fmtAgo, fmtBytes, fmtDate, fmtNumber, fmtPercent, fmtSpeed } from "../lib/format";
 
 type RuntimeData = NonNullable<NonNullable<import("../types").RuntimeSummary["data"]>>;
-type SourceStatus = "fresh" | "stale" | "unavailable" | "invalid";
+type SourceStatus = "fresh" | "stale" | "unavailable" | "invalid" | "partial";
 
 const STATUS: Record<RuntimeViewStatus, { label: string; tone: Tone }> = {
   fresh: { label: "采样正常", tone: "success" },
@@ -21,6 +21,7 @@ const SOURCE_STATUS: Record<SourceStatus, { label: string; tone: Tone }> = {
   stale: { label: "过期", tone: "warn" },
   unavailable: { label: "不可用", tone: "neutral" },
   invalid: { label: "无效", tone: "danger" },
+  partial: { label: "部分", tone: "warn" },
 };
 
 const SOURCE_LABEL: Record<string, string> = {
@@ -31,6 +32,7 @@ const SOURCE_LABEL: Record<string, string> = {
   pipeline: "媒体上传",
   events: "事件",
   budget: "删除预算",
+  review: "待复核",
 };
 
 const PHASE_LABEL: Record<string, string> = {
@@ -50,6 +52,9 @@ const WAIT_LABEL: Record<string, string> = {
   "active-no-progress": "已启动但暂无进度",
   metadata: "获取元数据",
   "slot-waiting": "等待下载槽",
+  "guard-waiting": "守卫等待",
+  "guard-blocked": "容量守卫阻塞",
+  "speed-unknown": "速度未知",
   waiting: "等待调度",
   other: "原因未知",
 };

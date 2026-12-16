@@ -4287,13 +4287,56 @@ export interface components {
             /** Items */
             items?: components["schemas"]["RuntimeQueueItemOut"][] | null;
         };
+        /** RuntimeReviewItemOut */
+        RuntimeReviewItemOut: {
+            /** Id */
+            id: string;
+            /** Category */
+            category?: string | null;
+            /** Files */
+            files?: number | null;
+            /** Logical Bytes */
+            logical_bytes?: number | null;
+            /** Wait Seconds */
+            wait_seconds?: number | null;
+        };
+        /** RuntimeReviewOut */
+        RuntimeReviewOut: {
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "fresh" | "partial" | "unavailable";
+            /** As Of */
+            as_of?: number | null;
+            /** Count */
+            count?: number | null;
+            /** Shown */
+            shown?: number | null;
+            /** Media Files */
+            media_files?: number | null;
+            /** Logical Bytes */
+            logical_bytes?: number | null;
+            /** Exclusive Bytes */
+            exclusive_bytes?: number | null;
+            /** Physical Status */
+            physical_status?: string | null;
+            /** Categories */
+            categories?: {
+                [key: string]: number;
+            } | null;
+            /** Oldest Wait Seconds */
+            oldest_wait_seconds?: number | null;
+            /** Items */
+            items?: components["schemas"]["RuntimeReviewItemOut"][] | null;
+        };
         /** RuntimeSourceOut */
         RuntimeSourceOut: {
             /**
              * Status
              * @enum {string}
              */
-            status: "fresh" | "stale" | "unavailable" | "invalid";
+            status: "fresh" | "stale" | "unavailable" | "invalid" | "partial";
             /** As Of */
             as_of?: number | null;
             /** Age Seconds */
@@ -4313,6 +4356,7 @@ export interface components {
                 [key: string]: components["schemas"]["RuntimeSourceOut"];
             } | null;
             queue?: components["schemas"]["RuntimeQueueOut"] | null;
+            review?: components["schemas"]["RuntimeReviewOut"] | null;
         };
         /**
          * RuntimeSummaryOut

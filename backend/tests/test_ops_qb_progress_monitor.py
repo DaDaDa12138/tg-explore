@@ -550,7 +550,11 @@ def test_sample_speed_and_queue_use_same_generation_and_budget_evidence(
     monkeypatch.setattr(monitor, "ENV_PATH", env)
     monkeypatch.setattr(monitor, "STATE_PATH", state)
     monkeypatch.setattr(monitor, "GUARD_STATUS", guard)
+    monkeypatch.setattr(monitor, "GUARD_STATE", tmp_path / "missing-guard-state.json")
     monkeypatch.setattr(monitor, "REAPER_STATE", reaper)
+    monkeypatch.setattr(monitor, "REVIEW_FAIL_ROOT", tmp_path / "missing-fail")
+    monkeypatch.setattr(monitor, "REVIEW_NEEDS_REVIEW_ROOT", tmp_path / "missing-needs-review")
+    monkeypatch.setattr(monitor, "AMANE_DB", tmp_path / "missing-amane.db")
     monkeypatch.setattr(monitor, "RUNTIME_SUMMARY", tmp_path / "runtime-summary.json")
     monkeypatch.setattr(monitor, "PIPELINE_DB", tmp_path / "missing.db")
     monkeypatch.setattr(monitor, "HANDOFF_EVENTS", tmp_path / "handoff.jsonl")
@@ -570,3 +574,167 @@ def test_sample_speed_and_queue_use_same_generation_and_budget_evidence(
     assert row["budget"]["blocked"] is True
     assert row["budget"]["reason"] == "daily-count"
     assert row["sources"]["budget"]["status"] == "fresh"
+    assert row["review"]["status"] == "unavailable"
+    assert row["sources"]["review"]["status"] == "unavailable"
+
+
+def test_queue_wait_reason_never_guesses_from_guard_counts() -> None:
+    torrent = {"state": "stoppedDL", "added_on": 100, "dlspeed": 0}
+    budget = {"blocked": False}
+    guard = {"active": 0, "blocked": 0}
+    assert monitor._wait_reason(torrent, None, budget, guard, guard_trusted=True) == (
+        "waiting",
+        "unknown",
+    )
+    assert monitor._wait_reason(
+        torrent,
+        None,
+        budget,
+        guard,
+        guard_decision="guard-waiting",
+        guard_trusted=True,
+    ) == ("waiting", "guard-waiting")
+    assert monitor._wait_reason(
+        torrent,
+        None,
+        budget,
+        guard,
+        guard_decision="guard-blocked",
+        guard_trusted=True,
+    ) == ("waiting", "guard-blocked")
+
+
+def test_queue_requires_trusted_same_generation_reaper_budget() -> None:
+    torrent = {"state": "downloading", "added_on": 100, "dlspeed": 0}
+    record = {
+        "added_on": 100,
+        "fast_decision": "swarm-incomplete",
+        "fast_eligible": True,
+    }
+    assert monitor._wait_reason(
+        torrent,
+        record,
+        {"blocked": True},
+        {},
+        reaper_trusted=True,
+        budget_trusted=True,
+    ) == ("budget", "budget-blocked")
+    assert monitor._wait_reason(
+        torrent,
+        record,
+        {"blocked": False},
+        {},
+        reaper_trusted=True,
+        budget_trusted=True,
+    ) == ("budget", "eviction-pending")
+    assert monitor._wait_reason(
+        torrent,
+        record,
+        {"blocked": False},
+        {},
+        reaper_trusted=True,
+        budget_trusted=False,
+    ) == ("waiting", "unknown")
+    assert monitor._wait_reason(
+        torrent,
+        {**record, "fast_eligible": False},
+        {"blocked": True},
+        {},
+        reaper_trusted=True,
+        budget_trusted=True,
+    ) == ("trial", "active-no-progress")
+    assert monitor._wait_reason(
+        torrent,
+        {"added_on": 99, "fast_decision": "swarm-incomplete", "fast_eligible": True},
+        {"blocked": True},
+        {},
+        reaper_trusted=True,
+        budget_trusted=True,
+    ) == ("trial", "active-no-progress")
+    assert monitor._wait_reason(
+        {"state": "downloading", "added_on": 100},
+        None,
+        {"blocked": False},
+        {},
+    ) == ("other", "speed-unknown")
+
+
+def test_queue_guard_decision_uses_generation() -> None:
+    guard_state = {
+        "blocked_hashes": {"a" * 40: 150},
+        "paused_hashes": [],
+        "queue_since": {"a" * 40: 250},
+    }
+    assert monitor._guard_decision("a" * 40, 200, guard_state, True) is None
+    guard_state["paused_hashes"] = ["a" * 40]
+    assert monitor._guard_decision("a" * 40, 200, guard_state, True) == "guard-waiting"
+    guard_state["queue_since"]["a" * 40] = 100
+    assert monitor._guard_decision("a" * 40, 200, guard_state, True) is None
+    guard_state["blocked_hashes"]["a" * 40] = 220
+    assert monitor._guard_decision("a" * 40, 200, guard_state, True) == "guard-blocked"
+    assert monitor._guard_decision("a" * 40, 200, guard_state, False) is None
+
+
+def test_review_snapshot_counts_fixed_video_dirs_without_names(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    fail = tmp_path / "fail"
+    needs = tmp_path / "needs_review"
+    (fail / "META-001").mkdir(parents=True)
+    (fail / "UNKNOWN-002").mkdir()
+    (fail / "empty-dir").mkdir()
+    (fail / "META-001" / "secret-name.mp4").write_bytes(b"x" * 100)
+    (fail / "META-001" / "extra.nfo").write_text("ignored", encoding="utf-8")
+    (fail / "UNKNOWN-002" / "another.mkv").write_bytes(b"y" * 200)
+    (fail / "UNKNOWN-002" / "nested").mkdir()
+    (fail / "UNKNOWN-002" / "nested" / "ignored.mp4").write_bytes(b"z")
+    (needs / "OTHER-003").mkdir(parents=True)
+    (needs / "OTHER-003" / "third.mp4").write_bytes(b"w" * 50)
+    db = tmp_path / "amane.db"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE tasks (id INTEGER PRIMARY KEY, type TEXT, status TEXT, payload TEXT, error TEXT)")
+    con.execute(
+        "INSERT INTO tasks (type, status, payload, error) VALUES (?, ?, ?, ?)",
+        ("SCRAPE", "FAILED", json.dumps({"number": "META-001"}), "未找到 META-001 的元数据"),
+    )
+    con.commit()
+    con.close()
+    monkeypatch.setattr(monitor, "REVIEW_FAIL_ROOT", fail)
+    monkeypatch.setattr(monitor, "REVIEW_NEEDS_REVIEW_ROOT", needs)
+    monkeypatch.setattr(monitor, "AMANE_DB", db)
+
+    review, meta = monitor.review_snapshot(1_800_000_000)
+    assert review["status"] == "fresh"
+    assert meta["status"] == "fresh"
+    assert review["count"] == 3
+    assert review["media_files"] == 3
+    assert review["logical_bytes"] == 350
+    assert review["exclusive_bytes"] is None
+    assert review["physical_status"] == "unknown"
+    assert review["categories"] == {"metadata_missing": 1, "failed_other": 0, "unknown": 2}
+    assert len(review["items"]) == 3
+    dumped = json.dumps(review, ensure_ascii=False)
+    assert "secret-name" not in dumped
+    assert str(fail) not in dumped
+    assert "META-001" not in dumped
+
+
+def test_review_snapshot_distinguishes_missing_and_partial(tmp_path: Path, monkeypatch: Any) -> None:
+    fail = tmp_path / "missing-fail"
+    needs = tmp_path / "missing-needs"
+    monkeypatch.setattr(monitor, "REVIEW_FAIL_ROOT", fail)
+    monkeypatch.setattr(monitor, "REVIEW_NEEDS_REVIEW_ROOT", needs)
+    monkeypatch.setattr(monitor, "AMANE_DB", tmp_path / "missing.db")
+    review, meta = monitor.review_snapshot(1_800_000_000)
+    assert review["status"] == "unavailable"
+    assert review["count"] is None
+    assert meta["reason"] == "missing-root"
+
+    needs.mkdir()
+    (needs / "ONE").mkdir()
+    (needs / "ONE" / "video.mp4").write_bytes(b"x" * 10)
+    review, meta = monitor.review_snapshot(1_800_000_000)
+    assert review["status"] == "partial"
+    assert review["count"] == 1
+    assert review["categories"] is None
+    assert review["items"][0]["category"] == "unknown"

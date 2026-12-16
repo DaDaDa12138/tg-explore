@@ -32,6 +32,7 @@ import { EmptyState, ErrorState, SkeletonList } from "../components/ui/feedback"
 import { Field, Input, Select } from "../components/ui/input";
 import { PageHeader } from "../components/ui/page-header";
 import { ProgressBar } from "../components/ui/progress";
+import { ReviewMediaCard } from "../components/review-media-card";
 import { Switch } from "../components/ui/switch";
 import { Table, TableEmpty, Td, Th, Tr } from "../components/ui/table";
 import { Tabs } from "../components/ui/tabs";
@@ -620,6 +621,9 @@ export default function LibraryPage() {
               watchTotal={watchRows.length}
             />
           ) : null}
+          <div className="mb-4">
+            <ReviewMediaCard />
+          </div>
           <Tabs items={tabs} value={tab} onChange={(value) => setTab(value as TabKey)} className="mb-4" />
           {tab === "upload" ? (
             <UploadTab
@@ -793,8 +797,8 @@ function UploadTab({
   if (!library) return null;
 
   return (
-    <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_22rem]">
-      <Card>
+    <div className="grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,1fr)_22rem]">
+      <Card className="min-w-0">
         <CardHeader
           title="上传详情"
           description="自动上传源与手动任务的进度、文件计数和最近执行记录。"
@@ -881,7 +885,7 @@ function UploadTab({
         </CardBody>
       </Card>
 
-      <div className="space-y-4">
+      <div className="min-w-0 space-y-4">
         <Card>
           <CardHeader title="上传选项" icon={Upload} />
           <CardBody className="space-y-3 text-xs text-fg-muted">
