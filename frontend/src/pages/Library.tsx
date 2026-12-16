@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link } from "react-router";
+import { Link, useLocation } from "react-router";
 import {
   ChevronDown,
   ChevronRight,
@@ -352,6 +352,14 @@ function BrowseList({
 }
 
 export default function LibraryPage() {
+  const location = useLocation();
+
+  useEffect(() => {
+    if (location.hash !== "#review-media") return;
+    const target = document.getElementById("review-media");
+    if (target) target.scrollIntoView({ block: "start" });
+  }, [location.hash, location.key]);
+
   const { accounts, selectedId, loading: accountsLoading } = useAccount();
   const client = useQueryClient();
   const [tab, setTab] = useState<TabKey>("upload");

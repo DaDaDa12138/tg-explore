@@ -540,11 +540,12 @@ test("library review media card is compact, expandable and honest about unknown 
   await expect(card).toContainText("分类不可用");
   await expect(card).toContainText("扫描不完整");
 
-  state.reviewMode = "fresh";
+  state.reviewMode = "partial";
   state.runtimeMode = "stale";
   await page.reload();
+  await expect(card).toContainText("部分可用");
   await expect(card).toContainText("数据已过期");
-  await page.screenshot({ path: testInfo.outputPath("review-media-stale-390.png"), fullPage: true });
+  await page.screenshot({ path: testInfo.outputPath("review-media-partial-stale-390.png"), fullPage: true });
 });
 
 test("login form reaches the synthetic library", async ({ page }, testInfo) => {
@@ -687,6 +688,9 @@ test("dashboard runtime summary distinguishes fresh, blocked, stale and unknown"
   await expect(card).toContainText("快照不可用");
   await expect(card).toContainText("运行摘要版本不兼容");
   await page.screenshot({ path: testInfo.outputPath("download-flow-invalid-390.png"), fullPage: true });
+  await page.getByRole("link", { name: "前往媒体库待复核" }).click();
+  await expect(page).toHaveURL(/\/library#review-media$/);
+  await expect(page.getByTestId("review-media-card")).toBeVisible();
 });
 
 test("delivery detail opens its rule and returns with filters", async ({ page }, testInfo) => {

@@ -1,4 +1,5 @@
 import { ArrowDownToLine, ChevronRight, Clock3, RefreshCw, TriangleAlert } from "lucide-react";
+import { Link } from "react-router";
 import { useRuntimeSummary } from "../data/queries";
 import { runtimeViewStatus, type RuntimeViewStatus } from "../lib/runtime-status";
 import { Badge, type Tone } from "./ui/badge";
@@ -312,7 +313,17 @@ export function RuntimeFlowCard() {
         icon={ArrowDownToLine}
         title="下载与媒体流转"
         description="来自 qB 监控快照，只读；不会启动或删除任务"
-        actions={<Badge tone={badge.tone} dot>{badge.label}</Badge>}
+        actions={
+          <span className="flex flex-wrap items-center justify-end gap-2">
+            <Badge tone={badge.tone} dot>{badge.label}</Badge>
+            <Link
+              to="/library#review-media"
+              className="text-xs font-medium text-primary underline-offset-2 hover:underline"
+            >
+              前往媒体库待复核
+            </Link>
+          </span>
+        }
       />
       <CardBody className="space-y-3">
         {!data ? (

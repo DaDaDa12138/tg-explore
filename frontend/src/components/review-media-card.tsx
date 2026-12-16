@@ -115,7 +115,7 @@ export function ReviewMediaCard() {
     review.exclusive_bytes !== null &&
     review.exclusive_bytes !== undefined;
   return (
-    <Card data-testid="review-media-card">
+    <Card id="review-media" data-testid="review-media-card" className="scroll-mt-24">
       <CardHeader
         icon={ShieldAlert}
         title="待复核媒体"
