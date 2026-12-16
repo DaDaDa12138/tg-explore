@@ -1139,3 +1139,70 @@ class BackupDeleteOut(BaseModel):
 
     removed: str
 
+
+
+class RuntimeQbOut(BaseModel):
+    """Aggregate qBittorrent state; every field is nullable when missing."""
+
+    count: int | None = None
+    active_content: int | None = None
+    stalled: int | None = None
+    active_meta: int | None = None
+    waiting: int | None = None
+    zero_progress: int | None = None
+    availability_zero: int | None = None
+    downloaded_bytes: int | None = None
+    delta_downloaded_bytes: int | None = None
+    speed_bytes: int | None = None
+    total_size_bytes: int | None = None
+
+
+class RuntimeGuardOut(BaseModel):
+    free_bytes: int | None = None
+    room_bytes: int | None = None
+    reserve_bytes: int | None = None
+    staged_bytes: int | None = None
+    active: int | None = None
+    waiting: int | None = None
+    blocked: int | None = None
+    torrents: int | None = None
+
+
+class RuntimeBudgetOut(BaseModel):
+    enabled: bool | None = None
+    max_day: int | None = None
+    used_count: int | None = None
+    max_bytes: int | None = None
+    used_bytes: int | None = None
+    pending_bytes: int | None = None
+    blocked: bool | None = None
+    reason: str | None = None
+
+
+class RuntimePipelineOut(BaseModel):
+    jobs_24h: int | None = None
+    sent_24h: int | None = None
+    failed_24h: int | None = None
+
+
+class RuntimeLedgerOut(BaseModel):
+    handoff_committed_24h: int | None = None
+    coverage_start: int | None = None
+
+
+class RuntimeSummaryDataOut(BaseModel):
+    qb: RuntimeQbOut | None = None
+    guard: RuntimeGuardOut | None = None
+    budget: RuntimeBudgetOut | None = None
+    pipeline: RuntimePipelineOut | None = None
+    event_ledger: RuntimeLedgerOut | None = None
+
+
+class RuntimeSummaryOut(BaseModel):
+    """GET /api/runtime-summary; stale/unknown never masquerades as zero."""
+
+    status: Literal["fresh", "stale", "unavailable", "invalid"]
+    generated_at: str | None = None
+    age_seconds: int | None = None
+    message: str | None = None
+    data: RuntimeSummaryDataOut | None = None

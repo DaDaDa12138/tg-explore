@@ -1671,8 +1671,19 @@ def _has_payload(torrent: dict[str, Any]) -> bool:
     return downloaded > 0 or progress > 0
 
 
+def eviction_delete_files(torrent: dict[str, Any]) -> bool:
+    """A metadata-only failure owns no files, so deleting its entry must not
+    ask qBittorrent to delete a shared download root.
+    """
+    return _has_payload(torrent)
+
+
 def exclusive_path(torrent: dict[str, Any], all_torrents: dict[str, dict[str, Any]]) -> bool:
     """True only when no other torrent with payload references the same tree."""
+    if not _has_payload(torrent):
+        # A metadata-only magnet may report /downloads as content_path while
+        # every real payload lives below it.  It owns no bytes to delete.
+        return True
     path = str(torrent.get("content_path") or torrent.get("save_path") or "").rstrip("/")
     if not path:
         return False
@@ -2628,15 +2639,16 @@ def run() -> int:
         # below every keep threshold.  Files are useless without the torrent
         # record, so remove them together.  Archive only after qB confirms the
         # hash is gone, so a failed delete cannot leave a false eviction record.
+        delete_files = eviction_delete_files(torrent)
         if DRY_RUN:
-            delete_torrent(torrent_hash, torrent, reason, delete_files=True)
+            delete_torrent(torrent_hash, torrent, reason, delete_files=delete_files)
             deleted_this_run += 1
             if deleted_this_run >= max_run:
                 break
             continue
-        operation_id = begin_eviction(state, torrent, reason, at, True)
+        operation_id = begin_eviction(state, torrent, reason, at, delete_files)
         mark_eviction_requested(state, operation_id)
-        if not delete_torrent(torrent_hash, torrent, reason, delete_files=True):
+        if not delete_torrent(torrent_hash, torrent, reason, delete_files=delete_files):
             if FAST_TURNOVER:
                 note_fast_circuit(state, False, at)
             log_event(

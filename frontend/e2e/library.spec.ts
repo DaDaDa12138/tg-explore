@@ -39,13 +39,72 @@ type MockState = {
   jobsRequests: URLSearchParams[];
   failed24h: number;
   accountStatus: string;
+  runtimeMode: "fresh" | "blocked" | "stale" | "invalid" | "unavailable";
 };
 const state: MockState = {
   authenticated: true,
   jobsRequests: [],
   failed24h: 0,
   accountStatus: "online",
+  runtimeMode: "fresh",
 };
+
+function runtimePayload(mode: MockState["runtimeMode"]) {
+  if (mode === "unavailable" || mode === "invalid") {
+    return {
+      status: mode,
+      generated_at: null,
+      age_seconds: null,
+      message: mode === "invalid" ? "运行摘要版本不兼容" : "尚未生成下载运行快照",
+      data: null,
+    };
+  }
+  const now = Math.floor(Date.now() / 1000);
+  const blocked = mode === "blocked";
+  return {
+    status: mode === "stale" ? "stale" : "fresh",
+    generated_at: new Date((now - (mode === "stale" ? 20 * 60 : 20)) * 1000).toISOString(),
+    age_seconds: mode === "stale" ? 1200 : 20,
+    message: null,
+    data: {
+      qb: {
+        count: blocked ? 11 : 5,
+        active_content: blocked ? 0 : 1,
+        stalled: blocked ? 2 : 0,
+        active_meta: 1,
+        waiting: blocked ? 9 : 3,
+        zero_progress: 6,
+        availability_zero: 6,
+        downloaded_bytes: 1048576,
+        delta_downloaded_bytes: 524288,
+        speed_bytes: blocked ? 0 : 1048576,
+        total_size_bytes: 8388608,
+      },
+      guard: {
+        free_bytes: 32000000000,
+        room_bytes: 11000000000,
+        reserve_bytes: 20431323955,
+        staged_bytes: 14000000000,
+        active: blocked ? 0 : 1,
+        waiting: blocked ? 9 : 3,
+        blocked: blocked ? 2 : 0,
+        torrents: blocked ? 11 : 5,
+      },
+      budget: {
+        enabled: true,
+        max_day: 24,
+        used_count: blocked ? 145 : 2,
+        max_bytes: 53687091200,
+        used_bytes: blocked ? 30268527647 : 1000000,
+        pending_bytes: 0,
+        blocked,
+        reason: blocked ? "daily-count" : null,
+      },
+      pipeline: { jobs_24h: 18, sent_24h: 18, failed_24h: 0 },
+      event_ledger: { handoff_committed_24h: 13, coverage_start: now - 3600 },
+    },
+  };
+}
 
 const MOCK_STATUSES = ["done", "failed", "cancelled"] as const;
 const MOCK_KINDS = ["upload", "verify", "cleanup", "import"] as const;
@@ -233,6 +292,7 @@ async function installApi(page: Page) {
         recent: [],
       });
     }
+    if (path === "/api/runtime-summary") return json(route, runtimePayload(state.runtimeMode));
     if (path === "/api/library/libraries") return json(route, { items: [LIBRARY] });
     if (path === "/api/library/libraries/1/stats") {
       return json(route, { files: { done: 42, failed: 0 }, bytes: 1048576, last_job: null, cache: {} });
@@ -312,6 +372,7 @@ test.beforeEach(async ({ page }) => {
   state.jobsRequests = [];
   state.failed24h = 0;
   state.accountStatus = "online";
+  state.runtimeMode = "fresh";
   await installApi(page);
 });
 
@@ -411,6 +472,34 @@ test("dashboard shows a verified next action and links to failed deliveries", as
   );
   await page.screenshot({ path: testInfo.outputPath("dashboard-next-actions.png"), fullPage: true });
 });
+test("dashboard runtime summary distinguishes fresh, blocked, stale and unknown", async ({ page }, testInfo) => {
+  const card = page.getByTestId("runtime-flow");
+  await page.goto("/");
+  await expect(card).toContainText("采样正常");
+  await expect(card).toContainText("正在下载 1 个内容任务");
+  await expect(card).toContainText("媒体上传 · 24h");
+  await expect(card).toContainText("18/18");
+  await page.screenshot({ path: testInfo.outputPath("download-flow-fresh-1440.png"), fullPage: true });
+
+  state.runtimeMode = "blocked";
+  await page.reload();
+  await expect(card).toContainText("淘汰受阻：删除预算已满");
+  await expect(card).toContainText("145/24");
+  await page.setViewportSize({ width: 390, height: 900 });
+  await page.screenshot({ path: testInfo.outputPath("download-flow-blocked-390.png"), fullPage: true });
+
+  state.runtimeMode = "stale";
+  await page.reload();
+  await expect(card).toContainText("数据已过期");
+  await expect(card).toContainText("最后采样");
+
+  state.runtimeMode = "invalid";
+  await page.reload();
+  await expect(card).toContainText("快照不可用");
+  await expect(card).toContainText("运行摘要版本不兼容");
+  await page.screenshot({ path: testInfo.outputPath("download-flow-invalid-390.png"), fullPage: true });
+});
+
 test("delivery detail opens its rule and returns with filters", async ({ page }, testInfo) => {
   await page.goto("/deliveries?status=failed&q=SYNTH");
   await expect(page.locator("#main").getByRole("heading", { name: "投递记录" })).toBeVisible();

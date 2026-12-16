@@ -1007,6 +1007,32 @@ def test_exclusive_path_ignores_metadata_only_roots() -> None:
     assert reaper.exclusive_path(item, {"a" * 40: item, "b" * 40: meta}) is True
 
 
+def test_exclusive_path_allows_metadata_only_root_over_a_payload() -> None:
+    # A metadata-only magnet can report the shared /downloads root as its
+    # content_path.  It owns no bytes, so a real payload below that root must
+    # not block its own mature metadata failure.
+    meta = torrent(
+        state="metaDL",
+        progress=0,
+        size=0,
+        downloaded=0,
+        content_path="/downloads",
+        save_path="/downloads",
+    )
+    payload = torrent(
+        hash="b" * 40,
+        state="stoppedDL",
+        progress=0.2,
+        size=1024,
+        downloaded=200,
+        content_path="/downloads/show/item",
+        save_path="/downloads",
+    )
+    assert reaper.exclusive_path(meta, {"a" * 40: meta, "b" * 40: payload}) is True
+    assert reaper.eviction_delete_files(meta) is False
+    assert reaper.eviction_delete_files(payload) is True
+
+
 def test_exclusive_path_still_rejects_a_real_overlapping_payload() -> None:
     item = torrent(content_path="/downloads/show/item", save_path="/downloads")
     other = torrent(

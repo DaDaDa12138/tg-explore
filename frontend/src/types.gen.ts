@@ -1907,6 +1907,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/runtime-summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Runtime Summary */
+        get: operations["runtime_summary_api_runtime_summary_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/rss/{token}.xml": {
         parameters: {
             query?: never;
@@ -4139,6 +4156,114 @@ export interface components {
             channels: number;
             /** Items */
             items: number;
+        };
+        /** RuntimeBudgetOut */
+        RuntimeBudgetOut: {
+            /** Enabled */
+            enabled?: boolean | null;
+            /** Max Day */
+            max_day?: number | null;
+            /** Used Count */
+            used_count?: number | null;
+            /** Max Bytes */
+            max_bytes?: number | null;
+            /** Used Bytes */
+            used_bytes?: number | null;
+            /** Pending Bytes */
+            pending_bytes?: number | null;
+            /** Blocked */
+            blocked?: boolean | null;
+            /** Reason */
+            reason?: string | null;
+        };
+        /** RuntimeGuardOut */
+        RuntimeGuardOut: {
+            /** Free Bytes */
+            free_bytes?: number | null;
+            /** Room Bytes */
+            room_bytes?: number | null;
+            /** Reserve Bytes */
+            reserve_bytes?: number | null;
+            /** Staged Bytes */
+            staged_bytes?: number | null;
+            /** Active */
+            active?: number | null;
+            /** Waiting */
+            waiting?: number | null;
+            /** Blocked */
+            blocked?: number | null;
+            /** Torrents */
+            torrents?: number | null;
+        };
+        /** RuntimeLedgerOut */
+        RuntimeLedgerOut: {
+            /** Handoff Committed 24H */
+            handoff_committed_24h?: number | null;
+            /** Coverage Start */
+            coverage_start?: number | null;
+        };
+        /** RuntimePipelineOut */
+        RuntimePipelineOut: {
+            /** Jobs 24H */
+            jobs_24h?: number | null;
+            /** Sent 24H */
+            sent_24h?: number | null;
+            /** Failed 24H */
+            failed_24h?: number | null;
+        };
+        /**
+         * RuntimeQbOut
+         * @description Aggregate qBittorrent state; every field is nullable when missing.
+         */
+        RuntimeQbOut: {
+            /** Count */
+            count?: number | null;
+            /** Active Content */
+            active_content?: number | null;
+            /** Stalled */
+            stalled?: number | null;
+            /** Active Meta */
+            active_meta?: number | null;
+            /** Waiting */
+            waiting?: number | null;
+            /** Zero Progress */
+            zero_progress?: number | null;
+            /** Availability Zero */
+            availability_zero?: number | null;
+            /** Downloaded Bytes */
+            downloaded_bytes?: number | null;
+            /** Delta Downloaded Bytes */
+            delta_downloaded_bytes?: number | null;
+            /** Speed Bytes */
+            speed_bytes?: number | null;
+            /** Total Size Bytes */
+            total_size_bytes?: number | null;
+        };
+        /** RuntimeSummaryDataOut */
+        RuntimeSummaryDataOut: {
+            qb?: components["schemas"]["RuntimeQbOut"] | null;
+            guard?: components["schemas"]["RuntimeGuardOut"] | null;
+            budget?: components["schemas"]["RuntimeBudgetOut"] | null;
+            pipeline?: components["schemas"]["RuntimePipelineOut"] | null;
+            event_ledger?: components["schemas"]["RuntimeLedgerOut"] | null;
+        };
+        /**
+         * RuntimeSummaryOut
+         * @description GET /api/runtime-summary; stale/unknown never masquerades as zero.
+         */
+        RuntimeSummaryOut: {
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "fresh" | "stale" | "unavailable" | "invalid";
+            /** Generated At */
+            generated_at?: string | null;
+            /** Age Seconds */
+            age_seconds?: number | null;
+            /** Message */
+            message?: string | null;
+            data?: components["schemas"]["RuntimeSummaryDataOut"] | null;
         };
         /** SeedIn */
         SeedIn: {
@@ -8123,6 +8248,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    runtime_summary_api_runtime_summary_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RuntimeSummaryOut"];
                 };
             };
         };

@@ -8,9 +8,11 @@ production database, Telegram sessions, or host media.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -194,6 +196,54 @@ def main() -> None:
         await db.close()
 
     asyncio.run(seed())
+
+    runtime_dir = data_dir / "runtime"
+    runtime_dir.mkdir(parents=True, exist_ok=True)
+    runtime_dir.joinpath("summary.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "generated_at": int(time.time()),
+                "source": "e2e-fixture",
+                "qb": {
+                    "count": 5,
+                    "active_content": 1,
+                    "stalled": 0,
+                    "active_meta": 1,
+                    "waiting": 3,
+                    "zero_progress": 2,
+                    "availability_zero": 2,
+                    "downloaded_bytes": 1048576,
+                    "delta_downloaded_bytes": 524288,
+                    "speed_bytes": 1048576,
+                    "total_size_bytes": 8388608,
+                },
+                "guard": {
+                    "free_bytes": 32000000000,
+                    "room_bytes": 11000000000,
+                    "reserve_bytes": 20431323955,
+                    "staged_bytes": 14000000000,
+                    "active": 1,
+                    "waiting": 3,
+                    "blocked": 0,
+                    "torrents": 5,
+                },
+                "budget": {
+                    "enabled": True,
+                    "max_day": 24,
+                    "used_count": 2,
+                    "max_bytes": 53687091200,
+                    "used_bytes": 1000000,
+                    "pending_bytes": 0,
+                    "blocked": False,
+                    "reason": None,
+                },
+                "pipeline": {"jobs_24h": 18, "sent_24h": 18, "failed_24h": 0},
+                "event_ledger": {"handoff_committed_24h": 13, "coverage_start": int(time.time()) - 3600},
+            }
+        ),
+        encoding="utf-8",
+    )
 
     app = create_app(settings)
     uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning")

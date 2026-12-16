@@ -17,6 +17,7 @@ import type {
   RssPickableChannel,
   RssPreview,
   RssSubscription,
+  RuntimeSummary,
   SettingsSummary,
   Source,
   Stats,
@@ -91,6 +92,16 @@ export function useStats(accountId?: number) {
     queryKey: ["stats", accountId],
     queryFn: ({ signal }) => api<Stats>("/api/stats", { query: { account_id: accountId }, signal }),
     refetchInterval: 5000,
+  });
+}
+
+/** Host-written, read-only download/media snapshot; polling is deliberately slow. */
+export function useRuntimeSummary() {
+  return useQuery({
+    queryKey: ["runtime-summary"],
+    queryFn: ({ signal }) => api<RuntimeSummary>("/api/runtime-summary", { signal }),
+    refetchInterval: 60000,
+    staleTime: 30000,
   });
 }
 

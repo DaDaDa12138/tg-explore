@@ -53,6 +53,7 @@
   "GET /api/rss/feeds": "RssFeedListOut",
   "GET /api/rss/feeds/{feed_id}": "RssFeedDetailOut",
   "GET /api/rss/feeds/{feed_id}/preview": "RssPreviewOut",
+  "GET /api/runtime-summary": "RuntimeSummaryOut",
   "GET /api/settings": "SettingsSummaryOut",
   "GET /api/sources": "SourceOut[]",
   "GET /api/stats": "StatsOut",

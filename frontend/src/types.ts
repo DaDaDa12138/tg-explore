@@ -165,6 +165,8 @@ export type SeriesPoint = components["schemas"]["SeriesPointOut"];
 
 export type Stats = components["schemas"]["StatsOut"];
 
+export type RuntimeSummary = components["schemas"]["RuntimeSummaryOut"];
+
 export type LoginStartResult = components["schemas"]["LoginStartOut"];
 
 export type LoginStatus = "code_sent" | "password_required" | "authorized";

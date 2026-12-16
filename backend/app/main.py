@@ -30,6 +30,7 @@ from app.api import (
     routes_folders,
     routes_library,
     routes_routes,
+    routes_runtime,
     routes_settings,
     routes_stats,
     routes_system,
@@ -265,6 +266,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(routes_system.router)
     app.include_router(routes_traffic.router)
     app.include_router(routes_library.router)
+    app.include_router(routes_runtime.router)
     # Registered before the SPA catch-all, which would otherwise answer /rss/*.
     app.include_router(rss_router)
     app.include_router(rss_admin)
