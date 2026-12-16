@@ -541,6 +541,7 @@ test("dashboard shows a verified next action and links to failed deliveries", as
   await page.screenshot({ path: testInfo.outputPath("dashboard-next-actions.png"), fullPage: true });
 });
 test("dashboard runtime summary distinguishes fresh, blocked, stale and unknown", async ({ page }, testInfo) => {
+  await page.clock.install();
   const card = page.getByTestId("runtime-flow");
   await page.goto("/");
   await expect(card).toContainText("采样正常");
@@ -553,7 +554,7 @@ test("dashboard runtime summary distinguishes fresh, blocked, stale and unknown"
   await page.screenshot({ path: testInfo.outputPath("download-flow-fresh-1440.png"), fullPage: true });
 
   state.runtimeMode = "error";
-  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await page.clock.runFor(60000);
   await expect(card).toContainText("刷新失败，显示上次成功采样");
   await expect(card).toContainText("查看下载队列");
 
