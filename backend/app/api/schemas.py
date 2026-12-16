@@ -1149,11 +1149,16 @@ class RuntimeQbOut(BaseModel):
     stalled: int | None = None
     active_meta: int | None = None
     waiting: int | None = None
+    other: int | None = None
     zero_progress: int | None = None
+    progress_unknown: int | None = None
     availability_zero: int | None = None
+    availability_unknown: int | None = None
     downloaded_bytes: int | None = None
     delta_downloaded_bytes: int | None = None
     speed_bytes: int | None = None
+    speed_coverage: float | None = None
+    speed_elapsed_seconds: int | None = None
     total_size_bytes: int | None = None
 
 
@@ -1175,8 +1180,37 @@ class RuntimeBudgetOut(BaseModel):
     max_bytes: int | None = None
     used_bytes: int | None = None
     pending_bytes: int | None = None
+    remaining_bytes: int | None = None
     blocked: bool | None = None
     reason: str | None = None
+
+
+class RuntimeSourceOut(BaseModel):
+    status: Literal["fresh", "stale", "unavailable", "invalid"]
+    as_of: int | None = None
+    age_seconds: int | None = None
+    reason: str | None = None
+
+
+class RuntimeQueueItemOut(BaseModel):
+    id: str
+    state: str | None = None
+    phase: str | None = None
+    wait_reason: str | None = None
+    progress: float | None = None
+    left_bytes: int | None = None
+    downloaded_bytes: int | None = None
+    speed_bytes: int | None = None
+    seeds: int | None = None
+    availability: float | None = None
+    probe_active_seconds: int | None = None
+    added_at: int | None = None
+
+
+class RuntimeQueueOut(BaseModel):
+    total: int | None = None
+    shown: int | None = None
+    items: list[RuntimeQueueItemOut] | None = None
 
 
 class RuntimePipelineOut(BaseModel):
@@ -1196,6 +1230,8 @@ class RuntimeSummaryDataOut(BaseModel):
     budget: RuntimeBudgetOut | None = None
     pipeline: RuntimePipelineOut | None = None
     event_ledger: RuntimeLedgerOut | None = None
+    sources: dict[str, RuntimeSourceOut] | None = None
+    queue: RuntimeQueueOut | None = None
 
 
 class RuntimeSummaryOut(BaseModel):

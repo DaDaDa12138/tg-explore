@@ -61,23 +61,38 @@ function runtimePayload(mode: MockState["runtimeMode"]) {
   }
   const now = Math.floor(Date.now() / 1000);
   const blocked = mode === "blocked";
+  const stale = mode === "stale";
+  const sources = {
+    qb: { status: "fresh", as_of: now, age_seconds: 0, reason: null },
+    guard: { status: stale ? "stale" : "fresh", as_of: stale ? now - 1200 : now, age_seconds: stale ? 1200 : 0, reason: stale ? "stale" : null },
+    reaper: { status: "fresh", as_of: now, age_seconds: 0, reason: null },
+    env: { status: "fresh", as_of: now, age_seconds: 0, reason: null },
+    pipeline: { status: "fresh", as_of: now, age_seconds: 0, reason: null },
+    events: { status: "fresh", as_of: now, age_seconds: 0, reason: null },
+    budget: { status: "fresh", as_of: now, age_seconds: 0, reason: null },
+  };
   return {
-    status: mode === "stale" ? "stale" : "fresh",
-    generated_at: new Date((now - (mode === "stale" ? 20 * 60 : 20)) * 1000).toISOString(),
-    age_seconds: mode === "stale" ? 1200 : 20,
-    message: null,
+    status: stale ? "stale" : "fresh",
+    generated_at: new Date((now - (stale ? 20 * 60 : 20)) * 1000).toISOString(),
+    age_seconds: stale ? 1200 : 20,
+    message: stale ? "部分数据源已过期或不可用" : null,
     data: {
       qb: {
         count: blocked ? 11 : 5,
-        active_content: blocked ? 0 : 1,
+        active_content: blocked ? 2 : 1,
         stalled: blocked ? 2 : 0,
         active_meta: 1,
-        waiting: blocked ? 9 : 3,
-        zero_progress: 6,
-        availability_zero: 6,
+        waiting: blocked ? 8 : 3,
+        other: 0,
+        zero_progress: blocked ? 6 : 2,
+        progress_unknown: 0,
+        availability_zero: blocked ? 6 : 2,
+        availability_unknown: 0,
         downloaded_bytes: 1048576,
         delta_downloaded_bytes: 524288,
         speed_bytes: blocked ? 0 : 1048576,
+        speed_coverage: 1,
+        speed_elapsed_seconds: 60,
         total_size_bytes: 8388608,
       },
       guard: {
@@ -86,7 +101,7 @@ function runtimePayload(mode: MockState["runtimeMode"]) {
         reserve_bytes: 20431323955,
         staged_bytes: 14000000000,
         active: blocked ? 0 : 1,
-        waiting: blocked ? 9 : 3,
+        waiting: blocked ? 8 : 3,
         blocked: blocked ? 2 : 0,
         torrents: blocked ? 11 : 5,
       },
@@ -97,11 +112,61 @@ function runtimePayload(mode: MockState["runtimeMode"]) {
         max_bytes: 53687091200,
         used_bytes: blocked ? 30268527647 : 1000000,
         pending_bytes: 0,
+        remaining_bytes: blocked ? 0 : 53686091200,
         blocked,
         reason: blocked ? "daily-count" : null,
       },
       pipeline: { jobs_24h: 18, sent_24h: 18, failed_24h: 0 },
       event_ledger: { handoff_committed_24h: 13, coverage_start: now - 3600 },
+      sources,
+      queue: {
+        total: blocked ? 11 : 5,
+        shown: 3,
+        items: [
+          {
+            id: "a1b2c3d4e5f6",
+            state: blocked ? "stoppedDL" : "downloading",
+            phase: blocked ? "budget" : "downloading",
+            wait_reason: blocked ? "budget-blocked" : "downloading",
+            progress: 0.42,
+            left_bytes: 5242880,
+            downloaded_bytes: 3145728,
+            speed_bytes: blocked ? 0 : 1048576,
+            seeds: 8,
+            availability: 3.5,
+            probe_active_seconds: 900,
+            added_at: now - 600,
+          },
+          {
+            id: "task-2",
+            state: "metaDL",
+            phase: "metadata",
+            wait_reason: "metadata",
+            progress: null,
+            left_bytes: 0,
+            downloaded_bytes: 0,
+            speed_bytes: 0,
+            seeds: 0,
+            availability: 0,
+            probe_active_seconds: 600,
+            added_at: now - 500,
+          },
+          {
+            id: "task-3",
+            state: "stoppedDL",
+            phase: "waiting",
+            wait_reason: "slot-waiting",
+            progress: 0.1,
+            left_bytes: 1000000,
+            downloaded_bytes: 100000,
+            speed_bytes: 0,
+            seeds: 0,
+            availability: 0,
+            probe_active_seconds: 0,
+            added_at: now - 400,
+          },
+        ],
+      },
     },
   };
 }
@@ -477,14 +542,18 @@ test("dashboard runtime summary distinguishes fresh, blocked, stale and unknown"
   await page.goto("/");
   await expect(card).toContainText("采样正常");
   await expect(card).toContainText("正在下载 1 个内容任务");
-  await expect(card).toContainText("媒体上传 · 24h");
+  await expect(card).toContainText("媒体上传 · 近24h创建");
   await expect(card).toContainText("18/18");
+  await card.getByText("查看下载队列").click();
+  await expect(card).toContainText("等待下载槽");
+  await expect(card).toContainText("a1b2c3d4e5f6");
   await page.screenshot({ path: testInfo.outputPath("download-flow-fresh-1440.png"), fullPage: true });
 
   state.runtimeMode = "blocked";
   await page.reload();
   await expect(card).toContainText("淘汰受阻：删除预算已满");
   await expect(card).toContainText("145/24");
+  await expect(card).toContainText("2 个内容任务停滞");
   await page.setViewportSize({ width: 390, height: 900 });
   await page.screenshot({ path: testInfo.outputPath("download-flow-blocked-390.png"), fullPage: true });
 
@@ -492,6 +561,7 @@ test("dashboard runtime summary distinguishes fresh, blocked, stale and unknown"
   await page.reload();
   await expect(card).toContainText("数据已过期");
   await expect(card).toContainText("最后采样");
+  await expect(card).toContainText("容量守卫 · 过期");
 
   state.runtimeMode = "invalid";
   await page.reload();

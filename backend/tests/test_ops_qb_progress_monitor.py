@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import sqlite3
+import time
 from pathlib import Path
 from typing import Any
 
@@ -93,6 +94,8 @@ def test_sample_is_bounded_and_read_only(tmp_path: Path, monkeypatch: Any) -> No
     monkeypatch.setattr(monitor, "ENV_PATH", env)
     monkeypatch.setattr(monitor, "STATE_PATH", state)
     monkeypatch.setattr(monitor, "GUARD_STATUS", guard)
+    monkeypatch.setattr(monitor, "REAPER_STATE", tmp_path / "reaper-state.json")
+    monkeypatch.setattr(monitor, "RUNTIME_SUMMARY", tmp_path / "runtime-summary.json")
     monkeypatch.setattr(monitor, "PIPELINE_DB", tmp_path / "missing.db")
     monkeypatch.setattr(monitor, "HANDOFF_EVENTS", tmp_path / "handoff.jsonl")
     monkeypatch.setattr(monitor, "EVICTION_LOG", tmp_path / "evictions.jsonl")
@@ -246,11 +249,13 @@ def test_event_ledger_links_same_generation_handoff_job_and_cleanup() -> None:
             "torrent_hash": hash_,
             "added_on": now - 500,
             "completed_at": now - 120,
-            "created_at": "1970-01-01T00:00:00+00:00",
+            "created_at": now - 200,
             "status": "done",
             "manifest_state": "sent",
             "files": 2,
             "files_deleted": 2,
+            "manifest_sent_at": now - 50,
+            "source_cleanup_at": now - 40,
         }
     ]
     ledger, summary = monitor.update_event_ledger({}, info, handoffs, jobs, [], now)
@@ -334,17 +339,23 @@ def test_event_ledger_keeps_handoff_completion_between_samples() -> None:
         {
             "torrent_hash": hash_,
             "added_on": now - 600,
-            "created_at": "1970-01-01T00:00:00+00:00",
+            "created_at": now - 200,
             "status": "done",
             "manifest_state": "sent",
             "files": 1,
             "files_deleted": 1,
+            "manifest_sent_at": now - 50,
+            "source_cleanup_at": now - 40,
         }
     ]
     _, summary = monitor.update_event_ledger({}, [], handoffs, jobs, [], now)
-    assert summary["24h"]["accepted"] == 1
+    # Handoff/job evidence without a qB observation must not invent an accepted
+    # event; it may still prove handoff, manifest and cleanup for that generation.
+    assert summary["24h"]["accepted"] == 0
     assert summary["24h"]["handoff_committed"] == 1
     assert summary["24h"]["manifest_sent"] == 1
+    assert summary["24h"]["source_cleanup"] == 1
+    assert summary["24h"]["completion_rate"] is None
 
 
 def test_event_ledger_does_not_count_invalid_eviction_as_real_failure() -> None:
@@ -383,6 +394,8 @@ def test_event_ledger_resets_on_new_generation() -> None:
     assert summary["24h"]["manifest_sent"] == 0
     assert ledger[hash_]["generation"] == 200
     assert "manifest_sent" not in ledger[hash_]["stages"]
+    assert ledger[f"{hash_}:100"]["generation"] == 100
+    assert "manifest_sent" in ledger[f"{hash_}:100"]["stages"]
 
 
 def test_runtime_summary_is_bounded_and_omits_private_identifiers(
@@ -411,7 +424,14 @@ def test_runtime_summary_is_bounded_and_omits_private_identifiers(
         "downloaded": 4096,
         "delta_downloaded": 4096,
         "elapsed_seconds": 60,
+        "speed_bytes": 68,
+        "speed_coverage": 1.0,
         "total_size": 8192,
+        "sources": {
+            "qb": {"status": "fresh", "as_of": now, "age_seconds": 0, "reason": None},
+            "guard": {"status": "fresh", "as_of": now, "age_seconds": 0, "reason": None},
+        },
+        "queue": {"total": 4, "shown": 1, "items": [{"id": "task-1", "phase": "waiting"}]},
         "top": [{"hash": "privatehash", "name": "must-not-leak"}],
         "guard": {
             "free": 9000,
@@ -450,3 +470,103 @@ def test_runtime_summary_is_bounded_and_omits_private_identifiers(
     assert target.stat().st_size < 64 * 1024
     assert target.stat().st_mode & 0o777 == 0o640
     assert json.loads(target.read_text(encoding="utf-8")) == summary
+
+
+def test_sample_speed_and_queue_use_same_generation_and_budget_evidence(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    now = int(time.time())
+    hash_ = "a" * 40
+    env = tmp_path / "reaper.env"
+    env.write_text(
+        "QB_URL=http://qB\nQB_USER=u\nQB_PASS=p\n"
+        "QB_REAPER_FAST_TURNOVER=1\n"
+        "QB_REAPER_FAST_MAX_DELETIONS_PER_DAY=1\n"
+        "QB_REAPER_FAST_MAX_BYTES_PER_DAY=1000000\n",
+        encoding="utf-8",
+    )
+    guard = tmp_path / "guard.json"
+    guard.write_text(
+        json.dumps({"ts": now, "free": 100, "reserve_bytes": 50, "staged": 25, "qb": {"room": 50, "torrents": 1, "active": 0, "paused_hashes": 1}}),
+        encoding="utf-8",
+    )
+    reaper = tmp_path / "reaper.json"
+    reaper.write_text(
+        json.dumps(
+            {
+                "budget_events": [{"ts": now - 10, "bytes": 0}],
+                "pending_evictions": {},
+                "torrents": {
+                    hash_: {
+                        "added_on": 10,
+                        "fast_probe_active_seconds": 700,
+                        "fast_decision": "metadata-probe-timeout",
+                        "fast_decision_at": now,
+                        "fast_eligible": True,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    state = tmp_path / "state.json"
+    state.write_text(
+        json.dumps(
+            {
+                "ts": now - 60,
+                "speed_samples": {hash_: {"generation": 10, "downloaded": 100}},
+                "seen": {},
+                "ledger": {},
+                "ledger_coverage_start": now - 100,
+                "ledger_version": 2,
+            }
+        ),
+        encoding="utf-8",
+    )
+    info = [
+        {
+            "hash": hash_,
+            "state": "downloading",
+            "progress": 0.3,
+            "amount_left": 700,
+            "size": 1000,
+            "downloaded": 300,
+            "availability": 1.0,
+            "num_complete": 2,
+            "added_on": 10,
+        }
+    ]
+
+    class FakeQB:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def login(self) -> None:
+            return None
+
+        def get(self, _path: str) -> list[dict[str, Any]]:
+            return info
+
+    monkeypatch.setattr(monitor, "ENV_PATH", env)
+    monkeypatch.setattr(monitor, "STATE_PATH", state)
+    monkeypatch.setattr(monitor, "GUARD_STATUS", guard)
+    monkeypatch.setattr(monitor, "REAPER_STATE", reaper)
+    monkeypatch.setattr(monitor, "RUNTIME_SUMMARY", tmp_path / "runtime-summary.json")
+    monkeypatch.setattr(monitor, "PIPELINE_DB", tmp_path / "missing.db")
+    monkeypatch.setattr(monitor, "HANDOFF_EVENTS", tmp_path / "handoff.jsonl")
+    monkeypatch.setattr(monitor, "EVICTION_LOG", tmp_path / "evictions.jsonl")
+    monkeypatch.setattr(monitor, "QB", FakeQB)
+
+    row = monitor.sample()
+    assert row["speed_coverage"] == 1.0
+    assert row["speed_bytes"] is not None and 2 <= row["speed_bytes"] <= 4
+    assert row["queue"]["total"] == 1
+    assert row["queue"]["shown"] == 1
+    item = row["queue"]["items"][0]
+    assert item["id"] == hash_[:12]
+    assert item["phase"] == "budget"
+    assert item["wait_reason"] == "budget-blocked"
+    assert "name" not in item
+    assert row["budget"]["blocked"] is True
+    assert row["budget"]["reason"] == "daily-count"
+    assert row["sources"]["budget"]["status"] == "fresh"

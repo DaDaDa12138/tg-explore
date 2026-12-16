@@ -137,6 +137,9 @@ test("real backend: dashboard runtime summary comes from the host snapshot", asy
   await expect(card).toContainText("正在下载 1 个内容任务");
   await expect(card).toContainText("18/18");
   await expect(card).toContainText("最近采样平均速度");
+  await card.getByText("查看下载队列").click();
+  await expect(card).toContainText("a1b2c3d4e5f6");
+  await expect(card).toContainText("等待下载槽");
   await page.screenshot({ path: testInfo.outputPath("real-download-flow-1440.png"), fullPage: true });
 
   await page.setViewportSize({ width: 390, height: 900 });
