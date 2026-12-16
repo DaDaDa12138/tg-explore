@@ -1,20 +1,22 @@
 import { ArrowDownToLine, ChevronRight, Clock3, RefreshCw, TriangleAlert } from "lucide-react";
 import { useRuntimeSummary } from "../data/queries";
+import { runtimeViewStatus, type RuntimeViewStatus } from "../lib/runtime-status";
 import { Badge, type Tone } from "./ui/badge";
 import { Card, CardBody, CardHeader } from "./ui/card";
 import { fmtAgo, fmtBytes, fmtDate, fmtNumber, fmtPercent, fmtSpeed } from "../lib/format";
 
 type RuntimeData = NonNullable<NonNullable<import("../types").RuntimeSummary["data"]>>;
-type RuntimeStatus = "fresh" | "stale" | "unavailable" | "invalid";
+type SourceStatus = "fresh" | "stale" | "unavailable" | "invalid";
 
-const STATUS: Record<RuntimeStatus, { label: string; tone: Tone }> = {
+const STATUS: Record<RuntimeViewStatus, { label: string; tone: Tone }> = {
   fresh: { label: "采样正常", tone: "success" },
   stale: { label: "数据已过期", tone: "warn" },
   unavailable: { label: "尚未生成", tone: "neutral" },
   invalid: { label: "快照不可用", tone: "danger" },
+  disconnected: { label: "刷新失败", tone: "warn" },
 };
 
-const SOURCE_STATUS: Record<RuntimeStatus, { label: string; tone: Tone }> = {
+const SOURCE_STATUS: Record<SourceStatus, { label: string; tone: Tone }> = {
   fresh: { label: "正常", tone: "success" },
   stale: { label: "过期", tone: "warn" },
   unavailable: { label: "不可用", tone: "neutral" },
@@ -68,9 +70,9 @@ function epochAgo(value?: number | null): string {
 function Metric({ label, value, hint }: { label: string; value: string; hint?: string }) {
   return (
     <div className="min-w-0 rounded-control border border-line/70 bg-surface-2/35 px-3 py-2.5">
-      <p className="truncate text-[11px] font-medium text-fg-muted">{label}</p>
-      <p className="mt-1 truncate text-lg font-semibold leading-tight tracking-tight text-fg">{value}</p>
-      {hint ? <p className="mt-1 truncate text-[11px] text-fg-subtle">{hint}</p> : null}
+      <p className="break-words text-[11px] font-medium leading-snug text-fg-muted">{label}</p>
+      <p className="mt-1 break-words text-lg font-semibold leading-tight tracking-tight text-fg">{value}</p>
+      {hint ? <p className="mt-1 break-words text-[11px] leading-snug text-fg-subtle">{hint}</p> : null}
     </div>
   );
 }
@@ -79,18 +81,25 @@ function flowState(data: RuntimeData): { title: string; detail: string; tone: To
   const qb = data.qb;
   const guard = data.guard;
   const active = qb?.active_content;
-  const stalled = qb?.stalled ?? 0;
-  const moving = active === null || active === undefined ? null : Math.max(0, active - stalled);
-  if (moving !== null && moving > 0) {
+  const stalled = qb?.stalled;
+  if (active === null || active === undefined || stalled === null || stalled === undefined) {
+    return {
+      title: "下载状态未知",
+      detail: "qB 采样或停滞字段缺失，当前无法判断是否有真实下载活动；未知不会按 0 处理。",
+      tone: "neutral",
+    };
+  }
+  const moving = Math.max(0, active - stalled);
+  if (moving > 0) {
     return {
       title: `正在下载 ${fmtNumber(moving)} 个内容任务`,
       detail: `最近一次采样平均速度 ${fmtSpeed(qb?.speed_bytes)}；等待 ${countText(qb?.waiting)}，停滞 ${countText(qb?.stalled)}。`,
       tone: "success",
     };
   }
-  if ((qb?.stalled ?? 0) > 0) {
+  if (stalled > 0) {
     return {
-      title: `${fmtNumber(qb?.stalled)} 个内容任务停滞`,
+      title: `${fmtNumber(stalled)} 个内容任务停滞`,
       detail: "已进入真实探测；达到探测窗口后由淘汰器按证据决定继续或退出。",
       tone: "warn",
     };
@@ -102,10 +111,17 @@ function flowState(data: RuntimeData): { title: string; detail: string; tone: To
       tone: "info",
     };
   }
-  if ((guard?.blocked ?? 0) > 0) {
+  if (guard?.blocked === null || guard?.blocked === undefined) {
     return {
-      title: `${fmtNumber(guard?.blocked)} 个任务因容量不足等待`,
-      detail: `守卫可用空间 ${fmtBytes(guard?.room_bytes)}，预留 ${fmtBytes(guard?.reserve_bytes)}。`,
+      title: "等待原因未知",
+      detail: "容量守卫状态缺失，无法确认是否存在容量阻塞；请查看数据源状态。",
+      tone: "neutral",
+    };
+  }
+  if (guard.blocked > 0) {
+    return {
+      title: `${fmtNumber(guard.blocked)} 个任务因容量不足等待`,
+      detail: `守卫可用空间 ${fmtBytes(guard.room_bytes)}，预留 ${fmtBytes(guard.reserve_bytes)}。`,
       tone: "warn",
     };
   }
@@ -113,6 +129,13 @@ function flowState(data: RuntimeData): { title: string; detail: string; tone: To
     return {
       title: `${fmtNumber(qb?.waiting)} 个任务在等待下载槽位`,
       detail: `当前没有内容任务占用下载槽；qB 共 ${countText(qb?.count)}。`,
+      tone: "neutral",
+    };
+  }
+  if (qb?.waiting === null || qb?.waiting === undefined) {
+    return {
+      title: "等待任务数未知",
+      detail: "qB 等待字段缺失，无法判断队列是否为空。",
       tone: "neutral",
     };
   }
@@ -194,7 +217,7 @@ export function RuntimeFlowCard() {
   const query = useRuntimeSummary();
   const payload = query.data;
   const data = payload?.data;
-  const status: RuntimeStatus = payload?.status ?? "unavailable";
+  const status = runtimeViewStatus(payload?.status, query.isError);
   const badge = STATUS[status];
   const state = data ? flowState(data) : null;
 
@@ -229,7 +252,11 @@ export function RuntimeFlowCard() {
                 最后采样 {fmtDate(payload?.generated_at)}（{fmtAgo(payload?.generated_at)}）
               </span>
               <span className="text-fg-subtle">qB · 容量守卫 · 媒体库，同一份快照</span>
-              {payload?.message ? <span className="text-warn">{payload.message}</span> : null}
+              {query.isError ? (
+                <span className="text-warn">刷新失败，显示上次成功采样</span>
+              ) : payload?.message ? (
+                <span className="text-warn">{payload.message}</span>
+              ) : null}
             </div>
 
             <SourceStatus data={data} />
