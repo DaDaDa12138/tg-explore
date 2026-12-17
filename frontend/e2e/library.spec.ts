@@ -929,7 +929,7 @@ test("deep link opens a task outside page one and shows bounded qB origin", asyn
   await expect(page.getByText("清理记录 24/24 · 源已删除")).toBeVisible();
   await expect(page.getByText("生命周期时间线")).toBeVisible();
   await expect(page.getByText("快照新鲜")).toBeVisible();
-  await expect(page.getByText("Amane 整理")).toBeVisible();
+  await expect(page.getByText("Amane 整理", { exact: true }).first()).toBeVisible();
   await expect(page.getByText("已确认").first()).toBeVisible();
   await page.screenshot({ path: testInfo.outputPath("deep-link-origin.png"), fullPage: true });
 });
