@@ -144,7 +144,7 @@ class LibraryLifecycleOut(BaseModel):
     generated_at: str
     snapshot_at: str | None = None
     snapshot_state: Literal["fresh", "stale", "missing", "invalid", "not_applicable"]
-    origin: Literal["qb-handoff", "ambiguous", "none"]
+    origin: Literal["qb-handoff", "ambiguous", "none", "unknown"]
     hash_short: str | None = None
     stages: list[LibraryLifecycleStageOut]
     notes: list[str] = Field(default_factory=list)
@@ -2079,7 +2079,16 @@ def _job_lifecycle(
     options = row.options_json if isinstance(row.options_json, dict) else {}
     raw_origin = options.get("origin") if isinstance(options.get("origin"), dict) else None
     kind = str(raw_origin.get("kind") or "") if isinstance(raw_origin, dict) else ""
-    origin_label = "qb-handoff" if kind == "qb-handoff" else ("ambiguous" if kind == "ambiguous" else "none")
+    watch_job = bool(options.get("source") == "watch" or options.get("watch_source_id"))
+    origin_label = (
+        "qb-handoff"
+        if kind == "qb-handoff"
+        else (
+            "ambiguous"
+            if kind == "ambiguous"
+            else ("unknown" if watch_job else "none")
+        )
+    )
     hash_short: str | None = None
     full_hash = ""
     generation = 0
@@ -2141,6 +2150,17 @@ def _job_lifecycle(
         for key in ("accepted", "probe", "completed", "handoff", "organize"):
             stages.append(
                 _lifecycle_stage(key, "not_applicable", None, "ordinary-upload", None)
+            )
+    elif origin_label == "unknown":
+        for key in ("accepted", "probe", "completed", "handoff", "organize"):
+            stages.append(
+                _lifecycle_stage(
+                    key,
+                    "unknown",
+                    None,
+                    "no-origin-evidence",
+                    "任务未记录可验证的 qB 下载来源",
+                )
             )
     else:
         if snapshot_state == "missing":
@@ -2278,13 +2298,15 @@ def _job_lifecycle(
         snapshot_label = "stale"
     elif origin_label == "qb-handoff" and snapshot_state in {"missing", "invalid"}:
         snapshot_label = snapshot_state
-    elif origin_label == "qb-handoff":
+    elif origin_label in {"qb-handoff", "unknown"}:
         snapshot_label = "missing"
     else:
         snapshot_label = "not_applicable"
     generated_at = _lifecycle_iso(snapshot.get("generated_at")) if isinstance(snapshot, dict) else None
     if snapshot_label == "not_applicable":
         notes.append("普通上传任务没有 qB 下载阶段")
+    elif origin_label == "unknown":
+        notes.append("任务未记录可验证的 qB 下载来源，下载阶段保持未知")
     return LibraryLifecycleOut(
         job_id=int(row.id),
         generated_at=utc_iso(now()) or "",

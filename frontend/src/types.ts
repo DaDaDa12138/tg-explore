@@ -481,7 +481,7 @@ export interface LibraryJobLifecycle {
   generated_at: string;
   snapshot_at: string | null;
   snapshot_state: "fresh" | "stale" | "missing" | "invalid" | "not_applicable";
-  origin: "qb-handoff" | "ambiguous" | "none";
+  origin: "qb-handoff" | "ambiguous" | "none" | "unknown";
   hash_short: string | null;
   stages: LibraryLifecycleStage[];
   notes: string[];
