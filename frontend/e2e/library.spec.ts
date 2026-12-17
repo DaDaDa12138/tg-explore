@@ -1114,7 +1114,8 @@ test("content search handles literal text, filters, sort and compact file detail
   await page.getByRole("button", { name: "关闭" }).click();
 
   await page.goto("/library?file=3");
-  await expect(page.getByRole("tab", { name: /内容/ })).toHaveAttribute("aria-selected", "true");
+  await expect(page).toHaveURL(/file=3/);
+  await expect(page.locator('[role="tab"][aria-selected="true"]')).toContainText("内容");
   await expect(page.getByRole("dialog")).toContainText("第01集.ass");
 
   for (const width of [320, 390, 768, 1440]) {
