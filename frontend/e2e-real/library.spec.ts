@@ -32,7 +32,12 @@ test("real backend: login, jobs pagination, deep link receipt and 404", async ({
   await page.goto("/library?job=42");
   await expect(page.getByText("已定位任务 #42")).toBeVisible();
   await expect(page.getByText("清理记录 24/24 · 源已删除")).toBeVisible();
-  await page.screenshot({ path: testInfo.outputPath("real-receipt.png"), fullPage: true });
+  await expect(page.getByText("生命周期时间线")).toBeVisible();
+  await expect(page.getByText("快照新鲜")).toBeVisible();
+  await expect(page.getByText("Amane 整理")).toBeVisible();
+  await page.getByText("查看各阶段证据").click();
+  await expect(page.getByText("monitor-ledger")).toBeVisible();
+  await page.screenshot({ path: testInfo.outputPath("real-lifecycle-1440.png"), fullPage: true });
 
   await page.goto("/library?job=abc");
   await expect(page.getByText("任务链接无效")).toBeVisible();

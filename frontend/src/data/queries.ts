@@ -12,6 +12,7 @@ import type {
   Destination,
   FolderInfo,
   LibraryArchiveReceipts,
+  LibraryJobLifecycle,
   Route as RouteModel,
   RouteDetail,
   RoutePreview,
@@ -290,6 +291,7 @@ export function useLibraryArchiveReceipts(params: {
   category?: string;
   sourceId?: number | null;
   hours: number;
+  anchorId?: number | null;
 }) {
   return useQuery({
     queryKey: [
@@ -298,6 +300,7 @@ export function useLibraryArchiveReceipts(params: {
       params.category ?? null,
       params.sourceId ?? null,
       params.hours,
+      params.anchorId ?? null,
     ],
     queryFn: ({ signal }) =>
       api<LibraryArchiveReceipts>(
@@ -308,11 +311,21 @@ export function useLibraryArchiveReceipts(params: {
             source_id: params.sourceId ?? undefined,
             hours: params.hours,
             limit: 20,
+            anchor_id: params.anchorId ?? undefined,
           },
           signal,
         },
       ),
     enabled: Boolean(params.libraryId),
+    refetchInterval: 15000,
+  });
+}
+
+export function useJobLifecycle(jobId: number, enabled = true) {
+  return useQuery({
+    queryKey: ["library-job-lifecycle", jobId],
+    queryFn: ({ signal }) => api<LibraryJobLifecycle>(`/api/library/jobs/${jobId}/lifecycle`, { signal }),
+    enabled: enabled && Number.isFinite(jobId),
     refetchInterval: 15000,
   });
 }

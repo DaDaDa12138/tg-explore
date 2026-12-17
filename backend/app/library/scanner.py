@@ -11,6 +11,8 @@ from __future__ import annotations
 import hashlib
 import mimetypes
 import os
+import stat as stat_module
+import time
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Iterator
@@ -55,6 +57,25 @@ class ScanItem:
     mtime_ns: int
     ext: str
     media_kind: str
+
+
+@dataclass(frozen=True)
+class ScanReport:
+    """Bounded scan result with explicit completeness evidence.
+
+    ``items`` is always a lower bound when ``complete`` is false.  A caller
+    must not turn an unavailable, partial or truncated scan into "zero files".
+    """
+
+    items: tuple[ScanItem, ...]
+    root_state: str
+    entries_seen: int
+    entries_limit: int | None
+    max_files: int
+    truncated: bool
+    time_exhausted: bool
+    errors: int
+    complete: bool
 
 
 def kind_of(name: str) -> str:
@@ -259,6 +280,122 @@ def iter_media(root: Path, paths: list[str], *, max_files: int) -> Iterator[Scan
             return
 
 
+def scan_source_report(
+    source_root: Path,
+    *,
+    include_mode: str = "media",
+    recursive: bool = True,
+    max_files: int = 20000,
+    max_entries: int | None = None,
+    deadline: float | None = None,
+) -> ScanReport:
+    """Bounded scan with explicit lower-bound and failure semantics.
+
+    Every directory entry counts against ``max_entries`` (not only matching
+    files).  ``max_files`` caps the returned items.  A symlink is never
+    followed, and a FIFO or other non-regular entry is skipped without being
+    opened.  Errors are counted; an unreadable root is ``unavailable``.
+    """
+    limit = max(1, int(max_files))
+    entries_limit = None if max_entries is None else max(0, int(max_entries))
+    empty = ScanReport((), "unavailable", 0, entries_limit, limit, False, False, 0, False)
+    try:
+        root = source_root.expanduser().resolve()
+    except OSError:
+        return empty
+    try:
+        root_stat = root.stat()
+    except FileNotFoundError:
+        return replace(empty, root_state="missing")
+    except OSError:
+        return empty
+    if not stat_module.S_ISDIR(root_stat.st_mode):
+        return replace(empty, root_state="not-directory")
+    mode = include_mode if include_mode in {"video", "media", "all"} else "media"
+    items: list[ScanItem] = []
+    entries_seen = 0
+    errors = 0
+    truncated = False
+    time_exhausted = False
+    stack: list[Path] = [root]
+    while stack:
+        if deadline is not None and time.monotonic() >= deadline:
+            time_exhausted = True
+            truncated = True
+            break
+        directory = stack.pop()
+        try:
+            iterator = os.scandir(directory)
+        except OSError:
+            errors += 1
+            continue
+        try:
+            with iterator:
+                for entry in iterator:
+                    if entries_limit is not None and entries_seen >= entries_limit:
+                        truncated = True
+                        break
+                    entries_seen += 1
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            if (
+                                recursive
+                                and not entry.name.startswith(HIDDEN_PREFIX)
+                                and entry.name not in RESERVED_DIRS
+                            ):
+                                stack.append(Path(entry.path))
+                            continue
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        name = entry.name
+                        if name.startswith(HIDDEN_PREFIX) or name in RESERVED_DIRS:
+                            continue
+                        if is_temporary_name(name):
+                            continue
+                        if mode == "video" and kind_of(name) != "video":
+                            continue
+                        if mode == "media" and not is_media(name):
+                            continue
+                        file_stat = entry.stat(follow_symlinks=False)
+                        if not stat_module.S_ISREG(file_stat.st_mode) or file_stat.st_size <= 0:
+                            continue
+                        path = Path(entry.path)
+                        items.append(
+                            ScanItem(
+                                rel_path=path.relative_to(root).as_posix(),
+                                abs_path=path,
+                                size=int(file_stat.st_size),
+                                mtime_ns=int(file_stat.st_mtime_ns),
+                                ext=path.suffix.lower().lstrip("."),
+                                media_kind=kind_of(name),
+                            )
+                        )
+                        if len(items) >= limit:
+                            truncated = True
+                            break
+                    except OSError:
+                        errors += 1
+                        continue
+        except OSError:
+            errors += 1
+        if truncated or time_exhausted:
+            break
+    complete = not truncated and not time_exhausted and errors == 0
+    return ScanReport(
+        items=tuple(items),
+        root_state="ok",
+        entries_seen=entries_seen,
+        entries_limit=entries_limit,
+        max_files=limit,
+        truncated=truncated,
+        time_exhausted=time_exhausted,
+        errors=errors,
+        complete=complete,
+    )
+
+
 def scan_source(
     source_root: Path,
     *,
@@ -266,71 +403,15 @@ def scan_source(
     recursive: bool = True,
     max_files: int = 20000,
 ) -> list[ScanItem]:
-    """List files under an external watch root.
-
-    `source_root` itself may be the watched directory. Unlike `scan_inbox` this
-    can deliberately include non-media files (scraper sidecars), and it filters
-    downloader temporary files before the worker ever sees them. `video` is the
-    fail-closed mode for producers that publish sidecars by direct copy: only
-    completed video containers enter the index, so a half-written .nfo/.jpg can
-    never be uploaded and then deleted.
-    """
-    try:
-        source_root = source_root.resolve()
-    except OSError:
-        return []
-    if not source_root.is_dir():
-        return []
-    mode = include_mode if include_mode in {"video", "media", "all"} else "media"
-    items: list[ScanItem] = []
-    limit = max(1, int(max_files))
-    for dirpath, dirnames, filenames in os.walk(source_root, followlinks=False):
-        kept_dirs: list[str] = []
-        for name in sorted(dirnames):
-            if name.startswith(HIDDEN_PREFIX) or name in RESERVED_DIRS:
-                continue
-            candidate = Path(dirpath) / name
-            try:
-                if candidate.is_symlink():
-                    continue
-            except OSError:
-                continue
-            kept_dirs.append(name)
-        dirnames[:] = kept_dirs
-        if not recursive:
-            dirnames.clear()
-        for name in sorted(filenames):
-            if name.startswith(HIDDEN_PREFIX) or name in RESERVED_DIRS:
-                continue
-            if is_temporary_name(name):
-                continue
-            if mode == "video" and kind_of(name) != "video":
-                continue
-            if mode == "media" and not is_media(name):
-                continue
-            path = Path(dirpath) / name
-            try:
-                if path.is_symlink() or not path.is_file():
-                    continue
-                stat = path.stat()
-            except OSError:
-                continue
-            if stat.st_size <= 0:
-                continue
-            items.append(
-                ScanItem(
-                    rel_path=path.relative_to(source_root).as_posix(),
-                    abs_path=path,
-                    size=int(stat.st_size),
-                    mtime_ns=int(stat.st_mtime_ns),
-                    ext=path.suffix.lower().lstrip("."),
-                    media_kind=kind_of(name),
-                )
-            )
-            if len(items) >= limit:
-                return items
-    return items
-
+    """Backward-compatible list wrapper around the bounded scanner."""
+    return list(
+        scan_source_report(
+            source_root,
+            include_mode=include_mode,
+            recursive=recursive,
+            max_files=max_files,
+        ).items
+    )
 
 def scan_inbox(root: Path, directory: Path, *, max_files: int = 20000) -> list[ScanItem]:
     """Backward-compatible wrapper for the old per-library inbox.

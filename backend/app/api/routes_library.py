@@ -9,9 +9,14 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
+import os
 import secrets
-from datetime import timedelta
+import time
+from concurrent.futures import Future, ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Lock
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -48,6 +53,7 @@ from app.db.models import (
 from app.db.session import Database
 from app.library import importer, scanner, uploader
 from app.library.runtime import AccountMismatch, library_runtime
+from app.library.source_roles import safe_source_label, source_category
 from app.library.webdav import GLOBAL_TOKEN_KEY, folder_name
 from app.telegram.runtime import RuntimeManager
 from app.utils import now, utc_iso
@@ -120,6 +126,30 @@ class LibraryJobsOut(BaseModel):
     offset: int
 
 
+LifecycleState = Literal[
+    "confirmed", "unknown", "ambiguous", "not_applicable", "stale", "failed"
+]
+
+
+class LibraryLifecycleStageOut(BaseModel):
+    key: str
+    state: LifecycleState
+    at: str | None = None
+    evidence: str
+    detail: str | None = None
+
+
+class LibraryLifecycleOut(BaseModel):
+    job_id: int
+    generated_at: str
+    snapshot_at: str | None = None
+    snapshot_state: Literal["fresh", "stale", "missing", "invalid", "not_applicable"]
+    origin: Literal["qb-handoff", "ambiguous", "none"]
+    hash_short: str | None = None
+    stages: list[LibraryLifecycleStageOut]
+    notes: list[str] = Field(default_factory=list)
+
+
 class LibraryArchiveSourceOut(BaseModel):
     id: int
     label: str
@@ -131,8 +161,29 @@ class LibraryArchiveSourceOut(BaseModel):
     pending_bytes: int | None = None
     pending_unknown: bool = False
     pending_state: str = "not-applicable"
+    pending_entries: int = 0
+    pending_truncated: bool = False
+    pending_reason: str | None = None
+    pending_as_of: str | None = None
+    pending_cache_age_seconds: int | None = None
+    pending_complete: bool = False
+    queued_files: int = 0
+    queued_bytes: int = 0
     last_scan_at: str | None = None
     last_error: str | None = None
+
+
+class LibraryArchivePendingScanOut(BaseModel):
+    state: str = "unknown"
+    entries_seen: int = 0
+    entry_budget: int = 0
+    source_limit: int = 0
+    sources_scanned: int = 0
+    sources_skipped: int = 0
+    cache_hits: int = 0
+    max_cache_age_seconds: int | None = None
+    time_budget_ms: int = 0
+    truncated: bool = False
 
 
 class LibraryArchiveJobOut(BaseModel):
@@ -180,6 +231,10 @@ class LibraryArchiveOut(BaseModel):
     window_hours: int
     source_filter: int | None
     category_filter: str | None
+    has_more: bool = False
+    next_anchor_id: int | None = None
+    query_complete: bool = True
+    pending_scan: LibraryArchivePendingScanOut
 
 
 class LibraryCreate(BaseModel):
@@ -1196,71 +1251,295 @@ def _root_for(db: Database, settings: Settings, library_id: int, rel: str, root_
 
 
 def _archive_source_category(row: LibraryWatchSource) -> str:
-    path = str(row.path or "").replace("\\", "/").lower()
-    label = str(row.label or "").lower()
-    prefix = str(row.target_prefix or "").lower()
-    if (
-        "/fail" in path
-        or "fail" in label
-        or "失败" in label
-        or prefix.startswith("fail")
-    ):
-        return "fail"
-    if path.rstrip("/").endswith("/finish") or "finish" in label or "完成" in label:
-        return "finish"
-    return "other"
+    return source_category(
+        str(row.path or ""),
+        str(row.label or ""),
+        str(row.target_prefix or ""),
+    )
 
 
-async def _archive_pending(row: LibraryWatchSource, category: str) -> dict:
+ARCHIVE_PENDING_MAX_SOURCES = 8
+ARCHIVE_PENDING_MAX_ENTRIES = 2048
+ARCHIVE_PENDING_TOTAL_ENTRIES = 4096
+ARCHIVE_PENDING_TIME_SECONDS = 1.5
+ARCHIVE_PENDING_CACHE_SECONDS = 30
+ARCHIVE_PENDING_UNKNOWN_CACHE_SECONDS = 5
+_ARCHIVE_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="archive-scan")
+_ARCHIVE_CACHE: dict[tuple[int, str, str, bool], dict] = {}
+_ARCHIVE_INFLIGHT: set[tuple[int, str, str, bool]] = set()
+_ARCHIVE_LOCK = Lock()
+
+
+def _archive_pending_result(report: scanner.ScanReport, as_of: float) -> dict:
+    items = list(report.items)
+    truncated_by_files = len(items) > 500
+    lower = items[:500] if truncated_by_files else items
+    if report.root_state != "ok":
+        state = "unavailable"
+        reason = report.root_state
+    elif report.complete and not truncated_by_files:
+        state = "complete"
+        reason = None
+    elif report.time_exhausted:
+        state = "truncated"
+        reason = "time-budget"
+    elif report.truncated or truncated_by_files:
+        state = "truncated"
+        reason = "file-limit" if truncated_by_files and not report.truncated else "entry-limit"
+    elif report.errors > 0:
+        state = "partial"
+        reason = "read-error"
+    else:
+        state = "unknown"
+        reason = "incomplete"
+    complete = state == "complete"
+    return {
+        "pending_files": len(lower) if state != "unavailable" else None,
+        "pending_bytes": sum(int(item.size) for item in lower) if state != "unavailable" else None,
+        "pending_unknown": not complete,
+        "pending_state": state,
+        "pending_entries": int(report.entries_seen),
+        "pending_truncated": bool(report.truncated or truncated_by_files),
+        "pending_reason": reason,
+        "pending_as_of": as_of,
+        "pending_complete": complete,
+        "pending_errors": int(report.errors),
+    }
+
+
+def _archive_scan_sync(
+    key: tuple[int, str, str, bool],
+    path: Path,
+    include_mode: str,
+    recursive: bool,
+    max_entries: int,
+    deadline: float,
+) -> dict:
+    try:
+        report = scanner.scan_source_report(
+            path,
+            include_mode=include_mode,
+            recursive=recursive,
+            max_files=501,
+            max_entries=max_entries,
+            deadline=deadline,
+        )
+        result = _archive_pending_result(report, time.time())
+    except Exception:
+        result = {
+            "pending_files": None,
+            "pending_bytes": None,
+            "pending_unknown": True,
+            "pending_state": "unavailable",
+            "pending_entries": 0,
+            "pending_truncated": False,
+            "pending_reason": "scan-error",
+            "pending_as_of": time.time(),
+            "pending_complete": False,
+            "pending_errors": 1,
+        }
+    with _ARCHIVE_LOCK:
+        _ARCHIVE_CACHE[key] = result
+        _ARCHIVE_INFLIGHT.discard(key)
+    return result
+
+
+def _archive_pending_from_cache(cached: dict, *, stale: bool = False, reason: str | None = None) -> dict:
+    result = dict(cached)
+    raw_as_of = cached.get("pending_as_of")
+    if isinstance(raw_as_of, (int, float)):
+        result["pending_as_of"] = utc_iso(datetime.fromtimestamp(float(raw_as_of), tz=timezone.utc))
+    age = max(0, int(time.time() - float(raw_as_of or time.time())))
+    result["pending_cache_age_seconds"] = age
+    if stale:
+        result["pending_state"] = "stale"
+        result["pending_unknown"] = True
+        result["pending_reason"] = reason or "stale-cache"
+        result["pending_complete"] = False
+    else:
+        result["pending_reason"] = reason or cached.get("pending_reason")
+    return result
+
+
+async def _archive_pending(
+    row: LibraryWatchSource,
+    category: str,
+    *,
+    deadline: float | None = None,
+    max_entries: int | None = None,
+    source_index: int = 0,
+    stats: dict | None = None,
+) -> dict:
+    stats = stats if isinstance(stats, dict) else {}
     if category != "fail":
         return {
             "pending_files": None,
             "pending_bytes": None,
             "pending_unknown": False,
             "pending_state": "not-applicable",
+            "pending_entries": 0,
+            "pending_truncated": False,
+            "pending_reason": "category",
+            "pending_as_of": None,
+            "pending_cache_age_seconds": None,
+            "pending_complete": False,
         }
     path = Path(row.path)
-    try:
-        exists = await asyncio.to_thread(path.is_dir)
-    except OSError:
-        exists = False
-    if not exists:
-        return {
-            "pending_files": None,
-            "pending_bytes": None,
-            "pending_unknown": True,
-            "pending_state": "unavailable",
-        }
-    try:
-        items = await asyncio.to_thread(
-            scanner.scan_source,
-            path,
-            include_mode=row.include_mode or "video",
-            recursive=bool(row.recursive),
-            max_files=501,
+    mode = str(row.include_mode or "video")
+    recursive = bool(row.recursive)
+    key = (int(row.id), str(path), mode, recursive)
+    now_ts = time.time()
+    with _ARCHIVE_LOCK:
+        cached = _ARCHIVE_CACHE.get(key)
+        in_flight = key in _ARCHIVE_INFLIGHT
+    if cached is not None:
+        ttl = (
+            ARCHIVE_PENDING_CACHE_SECONDS
+            if cached.get("pending_complete")
+            else ARCHIVE_PENDING_UNKNOWN_CACHE_SECONDS
         )
-    except OSError:
+        if now_ts - float(cached.get("pending_as_of") or 0) <= ttl:
+            stats["cache_hits"] = int(stats.get("cache_hits") or 0) + 1
+            return _archive_pending_from_cache(cached)
+    if in_flight:
+        stats["sources_skipped"] = int(stats.get("sources_skipped") or 0) + 1
+        if cached is not None:
+            return _archive_pending_from_cache(cached, stale=True, reason="scan-in-flight")
+        return {
+            "pending_files": None,
+            "pending_bytes": None,
+            "pending_unknown": True,
+            "pending_state": "pending",
+            "pending_entries": 0,
+            "pending_truncated": False,
+            "pending_reason": "scan-in-flight",
+            "pending_as_of": None,
+            "pending_cache_age_seconds": None,
+            "pending_complete": False,
+        }
+    if source_index >= ARCHIVE_PENDING_MAX_SOURCES:
+        stats["sources_skipped"] = int(stats.get("sources_skipped") or 0) + 1
+        return {
+            "pending_files": None,
+            "pending_bytes": None,
+            "pending_unknown": True,
+            "pending_state": "unknown",
+            "pending_entries": 0,
+            "pending_truncated": False,
+            "pending_reason": "source-limit",
+            "pending_as_of": None,
+            "pending_cache_age_seconds": None,
+            "pending_complete": False,
+        }
+    if deadline is None or time.monotonic() >= deadline or (max_entries is not None and max_entries <= 0):
+        stats["sources_skipped"] = int(stats.get("sources_skipped") or 0) + 1
+        reason = "time-budget" if deadline is not None and time.monotonic() >= deadline else "entry-budget"
+        if cached is not None:
+            return _archive_pending_from_cache(cached, stale=True, reason=reason)
+        return {
+            "pending_files": None,
+            "pending_bytes": None,
+            "pending_unknown": True,
+            "pending_state": "unknown",
+            "pending_entries": 0,
+            "pending_truncated": False,
+            "pending_reason": reason,
+            "pending_as_of": None,
+            "pending_cache_age_seconds": None,
+            "pending_complete": False,
+        }
+    budget_entries = min(ARCHIVE_PENDING_MAX_ENTRIES, max_entries if max_entries is not None else ARCHIVE_PENDING_MAX_ENTRIES)
+    with _ARCHIVE_LOCK:
+        if key in _ARCHIVE_INFLIGHT:
+            in_flight = True
+        else:
+            _ARCHIVE_INFLIGHT.add(key)
+            in_flight = False
+    if in_flight:
+        stats["sources_skipped"] = int(stats.get("sources_skipped") or 0) + 1
+        if cached is not None:
+            return _archive_pending_from_cache(cached, stale=True, reason="scan-in-flight")
+        return {
+            "pending_files": None,
+            "pending_bytes": None,
+            "pending_unknown": True,
+            "pending_state": "pending",
+            "pending_entries": 0,
+            "pending_truncated": False,
+            "pending_reason": "scan-in-flight",
+            "pending_as_of": None,
+            "pending_cache_age_seconds": None,
+            "pending_complete": False,
+        }
+    remaining = max(0.05, float(deadline) - time.monotonic())
+    try:
+        future: Future = _ARCHIVE_EXECUTOR.submit(
+            _archive_scan_sync,
+            key,
+            path,
+            mode,
+            recursive,
+            budget_entries,
+            min(float(deadline), time.monotonic() + remaining),
+        )
+    except Exception:
+        with _ARCHIVE_LOCK:
+            _ARCHIVE_INFLIGHT.discard(key)
         return {
             "pending_files": None,
             "pending_bytes": None,
             "pending_unknown": True,
             "pending_state": "unavailable",
+            "pending_entries": 0,
+            "pending_truncated": False,
+            "pending_reason": "scan-submit-failed",
+            "pending_as_of": None,
+            "pending_cache_age_seconds": None,
+            "pending_complete": False,
         }
-    if len(items) > 500:
-        lower = items[:500]
+    try:
+        result = await asyncio.wait_for(asyncio.wrap_future(future), timeout=remaining)
+    except (asyncio.TimeoutError, TimeoutError):
+        stats["sources_skipped"] = int(stats.get("sources_skipped") or 0) + 1
+        with _ARCHIVE_LOCK:
+            finished = _ARCHIVE_CACHE.get(key)
+        if finished is not None:
+            return _archive_pending_from_cache(finished)
         return {
-            "pending_files": 500,
-            "pending_bytes": sum(int(item.size) for item in lower),
+            "pending_files": None,
+            "pending_bytes": None,
             "pending_unknown": True,
-            "pending_state": "truncated",
+            "pending_state": "unknown",
+            "pending_entries": 0,
+            "pending_truncated": False,
+            "pending_reason": "time-budget",
+            "pending_as_of": None,
+            "pending_cache_age_seconds": None,
+            "pending_complete": False,
         }
-    return {
-        "pending_files": len(items),
-        "pending_bytes": sum(int(item.size) for item in items),
-        "pending_unknown": False,
-        "pending_state": "known",
-    }
-
+    except Exception:
+        with _ARCHIVE_LOCK:
+            _ARCHIVE_INFLIGHT.discard(key)
+        return {
+            "pending_files": None,
+            "pending_bytes": None,
+            "pending_unknown": True,
+            "pending_state": "unavailable",
+            "pending_entries": 0,
+            "pending_truncated": False,
+            "pending_reason": "scan-error",
+            "pending_as_of": None,
+            "pending_cache_age_seconds": None,
+            "pending_complete": False,
+        }
+    stats["sources_scanned"] = int(stats.get("sources_scanned") or 0) + 1
+    stats["entries_seen"] = int(stats.get("entries_seen") or 0) + int(result.get("pending_entries") or 0)
+    if result.get("pending_truncated"):
+        stats["truncated"] = True
+    result = dict(result)
+    result["pending_as_of"] = utc_iso(datetime.fromtimestamp(float(result.get("pending_as_of") or time.time()), tz=timezone.utc))
+    result["pending_cache_age_seconds"] = 0
+    return result
 
 def _archive_state(row: LibraryJob, cleanup: dict) -> tuple[str, str | None]:
     status = str(row.status or "")
@@ -1304,6 +1583,37 @@ def _archive_state(row: LibraryJob, cleanup: dict) -> tuple[str, str | None]:
     return "manifest_unknown", "manifest-" + manifest
 
 
+def _archive_watch_source_id(row: LibraryJob) -> int | None:
+    options = getattr(row, "options_json", None)
+    if not isinstance(options, dict):
+        return None
+    source = str(options.get("source") or "")
+    watch_id = _job_option_int(row, "watch_source_id")
+    source_id = _job_option_int(row, "source_id")
+    if source == "watch":
+        return watch_id or source_id
+    if watch_id is not None:
+        return watch_id
+    return None
+
+
+def _archive_job_category(row: LibraryJob, sid: int) -> str:
+    options = getattr(row, "options_json", None)
+    if not isinstance(options, dict):
+        return "unknown"
+    snapshot = options.get("source_snapshot")
+    if not isinstance(snapshot, dict):
+        return "unknown"
+    try:
+        snapshot_id = int(snapshot.get("id") or 0)
+    except (TypeError, ValueError):
+        snapshot_id = 0
+    role = str(snapshot.get("role") or "")
+    if snapshot_id == sid and role in {"fail", "finish", "other"}:
+        return role
+    return "unknown"
+
+
 def _archive_job_out(row: LibraryJob, cleanup: dict) -> LibraryArchiveJobOut:
     return LibraryArchiveJobOut(
         id=row.id,
@@ -1337,10 +1647,47 @@ async def list_archive_receipts(
     hours: int = Query(default=168, ge=1, le=720),
     limit: int = Query(default=20, ge=1, le=50),
     offset: int = Query(default=0, ge=0, le=1000),
+    anchor_id: int | None = Query(default=None, ge=1),
     db: Database = Depends(get_db),
     _user=Depends(current_user),
 ):
     await _get_library(db, library_id)
+    cutoff = now() - timedelta(hours=hours)
+    options_col = LibraryJob.options_json
+    sid_expr = func.coalesce(
+        func.json_extract(options_col, "$.watch_source_id"),
+        func.json_extract(options_col, "$.source_id"),
+    )
+    watch_expr = or_(
+        func.json_extract(options_col, "$.source") == "watch",
+        func.json_extract(options_col, "$.watch_source_id").is_not(None),
+    )
+    snapshot_id_expr = func.json_extract(options_col, "$.source_snapshot.id")
+    snapshot_role_expr = case(
+        (snapshot_id_expr == sid_expr, func.json_extract(options_col, "$.source_snapshot.role")),
+        else_=None,
+    )
+    conditions = [
+        LibraryJob.library_id == library_id,
+        watch_expr,
+        LibraryJob.created_at.is_not(None),
+        LibraryJob.created_at >= cutoff,
+    ]
+    if source_id is not None:
+        conditions.append(sid_expr == source_id)
+    if category is not None:
+        if category == "unknown":
+            conditions.append(
+                or_(
+                    snapshot_role_expr.is_(None),
+                    snapshot_role_expr.notin_(("fail", "finish", "other")),
+                )
+            )
+        else:
+            conditions.append(snapshot_role_expr == category)
+    count_conditions = list(conditions)
+    if anchor_id is not None:
+        conditions.append(LibraryJob.id < anchor_id)
     async with db.read() as session:
         source_rows = list(
             (
@@ -1351,28 +1698,93 @@ async def list_archive_receipts(
                 )
             ).scalars().all()
         )
+        total = int(
+            (
+                await session.execute(
+                    select(func.count()).select_from(LibraryJob).where(*count_conditions)
+                )
+            ).scalar_one()
+        )
         job_rows = list(
             (
                 await session.execute(
                     select(LibraryJob)
-                    .where(LibraryJob.library_id == library_id)
+                    .where(*conditions)
                     .order_by(LibraryJob.id.desc())
-                    .limit(500)
+                    .offset(offset)
+                    .limit(limit + 1)
                 )
             ).scalars().all()
         )
+        queued_map: dict[int, tuple[int, int]] = {}
+        source_ids = [int(row.id) for row in source_rows]
+        if source_ids:
+            queued_rows = await session.execute(
+                select(
+                    LibraryFile.watch_source_id,
+                    func.count(),
+                    func.coalesce(func.sum(LibraryFile.size), 0),
+                )
+                .where(
+                    LibraryFile.library_id == library_id,
+                    LibraryFile.watch_source_id.in_(source_ids),
+                    LibraryFile.status.in_(
+                        ("pending", "hashing", "uploading", "verifying")
+                    ),
+                )
+                .group_by(LibraryFile.watch_source_id)
+            )
+            for sid, count, size in queued_rows:
+                queued_map[int(sid)] = (int(count or 0), int(size or 0))
+    has_more = len(job_rows) > limit
+    page = job_rows[:limit]
     sources: list[LibraryArchiveSourceOut] = []
     source_map: dict[int, LibraryWatchSource] = {}
-    source_categories: dict[int, str] = {}
+    pending_applicable = category in (None, "fail")
+    deadline = time.monotonic() + ARCHIVE_PENDING_TIME_SECONDS
+    scan_stats: dict = {
+        "entries_seen": 0,
+        "sources_scanned": 0,
+        "sources_skipped": 0,
+        "cache_hits": 0,
+        "truncated": False,
+    }
+    fail_index = 0
     for row in source_rows:
         source_map[int(row.id)] = row
         source_category = _archive_source_category(row)
-        source_categories[int(row.id)] = source_category
-        pending = await _archive_pending(row, source_category)
+        pending = {
+            "pending_files": None,
+            "pending_bytes": None,
+            "pending_unknown": False,
+            "pending_state": "not-applicable",
+            "pending_entries": 0,
+            "pending_truncated": False,
+            "pending_reason": "category",
+            "pending_as_of": None,
+            "pending_cache_age_seconds": None,
+            "pending_complete": False,
+        }
+        if (
+            pending_applicable
+            and source_category == "fail"
+            and (source_id is None or int(row.id) == source_id)
+        ):
+            remaining_entries = max(0, ARCHIVE_PENDING_TOTAL_ENTRIES - int(scan_stats["entries_seen"]))
+            pending = await _archive_pending(
+                row,
+                source_category,
+                deadline=deadline,
+                max_entries=remaining_entries,
+                source_index=fail_index,
+                stats=scan_stats,
+            )
+            fail_index += 1
+        queued_files, queued_bytes = queued_map.get(int(row.id), (0, 0))
         sources.append(
             LibraryArchiveSourceOut(
                 id=int(row.id),
-                label=str(row.label or f"自动源 #{row.id}"),
+                label=safe_source_label(str(row.label or ""), int(row.id)),
                 category=source_category,
                 enabled=bool(row.enabled),
                 completion_mode=str(row.completion_mode or "marker"),
@@ -1381,44 +1793,31 @@ async def list_archive_receipts(
                 pending_bytes=pending["pending_bytes"],
                 pending_unknown=bool(pending["pending_unknown"]),
                 pending_state=str(pending["pending_state"]),
+                pending_entries=int(pending.get("pending_entries") or 0),
+                pending_truncated=bool(pending.get("pending_truncated")),
+                pending_reason=pending.get("pending_reason"),
+                pending_as_of=pending.get("pending_as_of"),
+                pending_cache_age_seconds=pending.get("pending_cache_age_seconds"),
+                pending_complete=bool(pending.get("pending_complete")),
+                queued_files=queued_files,
+                queued_bytes=queued_bytes,
                 last_scan_at=utc_iso(row.last_scan_at),
-                # Never forward raw filesystem error text (it may contain host
-                # paths). The UI only needs to know that a source last errored.
                 last_error="error" if row.last_error else None,
             )
         )
 
-    cutoff = now() - timedelta(hours=hours)
-    selected: list[tuple[LibraryJob, int, dict]] = []
-    seen_jobs = 0
-    jobs_truncated = False
-    for row in job_rows:
-        sid = _job_option_int(row, "watch_source_id") or _job_option_int(row, "source_id")
-        if sid is None:
-            continue
-        if source_id is not None and sid != source_id:
-            continue
-        source = source_map.get(sid)
-        row_category = source_categories.get(sid, "unknown")
-        if category is not None and row_category != category:
-            continue
-        if row.created_at is None or row.created_at < cutoff:
-            continue
-        seen_jobs += 1
-        selected.append((row, sid, {"category": row_category}))
-    if len(job_rows) >= 500:
-        jobs_truncated = True
-
-    page = selected[offset : offset + limit]
     cleanup_rows: dict[int, dict] = {}
     if page:
         async with db.read() as session:
-            result = await session.execute(_cleanup_query([row.id for row, _, _ in page]))
+            result = await session.execute(_cleanup_query([row.id for row in page]))
             for raw in result.mappings():
                 cleanup_rows[int(raw["job_id"])] = dict(raw)
 
     items: list[LibraryArchiveItemOut] = []
-    for row, sid, meta in page:
+    for row in page:
+        sid = _archive_watch_source_id(row)
+        if sid is None:
+            continue
         source = source_map.get(sid)
         cleanup = _cleanup_receipt(row, cleanup_rows.get(int(row.id)))
         state, reason = _archive_state(row, cleanup)
@@ -1426,15 +1825,18 @@ async def list_archive_receipts(
             LibraryArchiveItemOut(
                 job=_archive_job_out(row, cleanup),
                 source_id=sid,
-                source_label=str(source.label) if source is not None and source.label else None,
-                source_category=meta["category"],
+                source_label=(
+                    safe_source_label(str(source.label or ""), int(source.id))
+                    if source is not None
+                    else None
+                ),
+                source_category=_archive_job_category(row, sid),
                 source_exists=source is not None,
                 archive_state=state,
                 state_reason=reason,
             )
         )
 
-    pending_applicable = category in (None, "fail")
     fail_sources = [
         source
         for source in sources
@@ -1453,23 +1855,54 @@ async def list_archive_receipts(
     else:
         pending_known = [source for source in fail_sources if source.pending_files is not None]
         pending_unknown = any(source.pending_unknown for source in fail_sources)
-        pending_files = sum(int(source.pending_files or 0) for source in pending_known)
-        pending_bytes = sum(int(source.pending_bytes or 0) for source in pending_known)
+        pending_files = sum(int(source.pending_files or 0) for source in pending_known) if pending_known else None
+        pending_bytes = sum(int(source.pending_bytes or 0) for source in pending_known) if pending_known else None
         if pending_unknown:
             pending_state = "unknown"
-        elif any(source.pending_state == "truncated" for source in fail_sources):
-            pending_state = "truncated"
-        elif len(pending_known) != len(fail_sources):
-            pending_state = "unknown"
+        elif all(source.pending_state == "complete" for source in fail_sources):
+            pending_state = "complete"
+        elif any(source.pending_state in {"partial", "truncated"} for source in fail_sources):
+            pending_state = "partial"
         else:
-            pending_state = "known"
+            pending_state = "unknown"
+
+    if not pending_applicable:
+        scan_state = "unknown"
+    elif not fail_sources:
+        scan_state = "no-source"
+    elif any(
+        source.pending_state in {"unknown", "unavailable", "stale", "pending"}
+        for source in fail_sources
+    ):
+        scan_state = "unknown"
+    elif all(source.pending_state == "complete" for source in fail_sources):
+        scan_state = "complete"
+    else:
+        scan_state = "partial"
+    cache_ages = [
+        int(source.pending_cache_age_seconds)
+        for source in fail_sources
+        if source.pending_cache_age_seconds is not None
+    ]
+    pending_scan = LibraryArchivePendingScanOut(
+        state=scan_state,
+        entries_seen=int(scan_stats["entries_seen"]),
+        entry_budget=ARCHIVE_PENDING_TOTAL_ENTRIES,
+        source_limit=ARCHIVE_PENDING_MAX_SOURCES,
+        sources_scanned=int(scan_stats["sources_scanned"]),
+        sources_skipped=int(scan_stats["sources_skipped"]),
+        cache_hits=int(scan_stats["cache_hits"]),
+        max_cache_age_seconds=max(cache_ages) if cache_ages else None,
+        time_budget_ms=int(ARCHIVE_PENDING_TIME_SECONDS * 1000),
+        truncated=bool(scan_stats["truncated"]),
+    )
     return LibraryArchiveOut(
         library_id=library_id,
         generated_at=utc_iso(now()),
         items=items,
-        total=seen_jobs,
+        total=total,
         shown=len(items),
-        truncated=jobs_truncated or seen_jobs > len(items),
+        truncated=has_more or total > len(items),
         sources=sources,
         pending_files=pending_files,
         pending_bytes=pending_bytes,
@@ -1478,6 +1911,10 @@ async def list_archive_receipts(
         window_hours=hours,
         source_filter=source_id,
         category_filter=category,
+        has_more=has_more,
+        next_anchor_id=int(page[-1].id) if has_more and page else None,
+        query_complete=True,
+        pending_scan=pending_scan,
     )
 
 
@@ -1576,6 +2013,290 @@ async def list_jobs(
     }
 
 
+LIFECYCLE_SNAPSHOT_PATH = Path(
+    os.environ.get("LIBRARY_LIFECYCLE_SNAPSHOT", "/opt/tg-copy/data/runtime/lifecycle.json")
+)
+LIFECYCLE_MAX_BYTES = 512 * 1024
+LIFECYCLE_STALE_SECONDS = 900
+
+
+def _lifecycle_iso(value: object) -> str | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        stamp = int(value)
+    except (TypeError, ValueError):
+        return None
+    if stamp <= 0:
+        return None
+    try:
+        return utc_iso(datetime.fromtimestamp(stamp, tz=timezone.utc))
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _load_lifecycle_snapshot() -> tuple[dict | None, str]:
+    path = LIFECYCLE_SNAPSHOT_PATH
+    try:
+        if not path.is_file():
+            return None, "missing"
+        if path.stat().st_size > LIFECYCLE_MAX_BYTES:
+            return None, "invalid"
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, "invalid"
+    if not isinstance(raw, dict) or raw.get("schema_version") != 1:
+        return None, "invalid"
+    if not isinstance(raw.get("jobs"), list):
+        return None, "invalid"
+    return raw, "ok"
+
+
+def _lifecycle_stage(
+    key: str,
+    state: str,
+    at: str | None,
+    evidence: str,
+    detail: str | None = None,
+) -> LibraryLifecycleStageOut:
+    allowed = {"confirmed", "unknown", "ambiguous", "not_applicable", "stale", "failed"}
+    return LibraryLifecycleStageOut(
+        key=key,
+        state=state if state in allowed else "unknown",
+        at=at,
+        evidence=evidence,
+        detail=detail,
+    )
+
+
+def _job_lifecycle(
+    row: LibraryJob,
+    cleanup: dict,
+    cleanup_at: str | None,
+    snapshot: dict | None,
+    snapshot_state: str,
+) -> LibraryLifecycleOut:
+    options = row.options_json if isinstance(row.options_json, dict) else {}
+    raw_origin = options.get("origin") if isinstance(options.get("origin"), dict) else None
+    kind = str(raw_origin.get("kind") or "") if isinstance(raw_origin, dict) else ""
+    origin_label = "qb-handoff" if kind == "qb-handoff" else ("ambiguous" if kind == "ambiguous" else "none")
+    hash_short: str | None = None
+    full_hash = ""
+    generation = 0
+    origin_completed = 0
+    origin_handoff = 0
+    amane_ids = False
+    if origin_label == "qb-handoff" and isinstance(raw_origin, dict):
+        full_hash = str(raw_origin.get("torrent_hash") or "")
+        try:
+            generation = int(raw_origin.get("added_on") or 0)
+            origin_completed = int(raw_origin.get("completed_at") or 0)
+        except (TypeError, ValueError):
+            generation = 0
+            origin_completed = 0
+        try:
+            origin_handoff = int(float(raw_origin.get("handoff_at") or 0))
+        except (TypeError, ValueError):
+            origin_handoff = 0
+        short = str(raw_origin.get("torrent_hash_short") or "")
+        if len(short) == 12 and all(c in "0123456789abcdefABCDEF" for c in short):
+            hash_short = short
+        try:
+            amane_ids = int(raw_origin.get("amane_task_id") or 0) > 0 and int(
+                raw_origin.get("amane_source_task_id") or 0
+            ) > 0
+        except (TypeError, ValueError):
+            amane_ids = False
+
+    snapshot_row: dict | None = None
+    if origin_label == "qb-handoff" and snapshot and snapshot_state in {"fresh", "stale"}:
+        if len(full_hash) >= 16 and generation > 0:
+            for item in snapshot.get("jobs") or []:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    if (
+                        int(item.get("job_id") or 0) == int(row.id)
+                        and str(item.get("torrent_hash") or "") == full_hash
+                        and int(item.get("generation") or 0) == generation
+                    ):
+                        snapshot_row = item
+                        break
+                except (TypeError, ValueError):
+                    continue
+    if origin_label == "qb-handoff" and snapshot_row is None and snapshot_state == "fresh":
+        snapshot_state = "missing"
+    snapshot_usable = snapshot_row is not None and snapshot_state == "fresh"
+    snapshot_stale = snapshot_row is not None and snapshot_state == "stale"
+
+    stages: list[LibraryLifecycleStageOut] = []
+    notes: list[str] = []
+
+    if origin_label == "ambiguous":
+        for key in ("accepted", "probe", "completed", "handoff", "organize"):
+            stages.append(
+                _lifecycle_stage(key, "ambiguous", None, "ambiguous-origin", "多个来源无法唯一关联")
+            )
+    elif origin_label == "none":
+        for key in ("accepted", "probe", "completed", "handoff", "organize"):
+            stages.append(
+                _lifecycle_stage(key, "not_applicable", None, "ordinary-upload", None)
+            )
+    else:
+        if snapshot_state == "missing":
+            notes.append("生命周期快照未包含此任务，下载阶段保持未知")
+        elif snapshot_state == "stale":
+            notes.append("生命周期快照已过期，下载阶段按过期展示")
+        elif snapshot_state == "invalid":
+            notes.append("生命周期快照不可读，下载阶段保持未知")
+        for key, snap_key in (
+            ("accepted", "accepted_at"),
+            ("probe", "probe_at"),
+            ("completed", "completed_at"),
+            ("handoff", "handoff_at"),
+        ):
+            snap_value = snapshot_row.get(snap_key) if isinstance(snapshot_row, dict) else None
+            snap_iso = _lifecycle_iso(snap_value)
+            if key == "completed" and origin_completed > 0:
+                stages.append(
+                    _lifecycle_stage(key, "confirmed", _lifecycle_iso(origin_completed), "job-origin")
+                )
+            elif key == "handoff" and origin_handoff > 0:
+                stages.append(
+                    _lifecycle_stage(key, "confirmed", _lifecycle_iso(origin_handoff), "job-origin")
+                )
+            elif snapshot_usable and snap_iso is not None:
+                stages.append(_lifecycle_stage(key, "confirmed", snap_iso, "monitor-ledger"))
+            elif snapshot_stale and snap_iso is not None:
+                stages.append(_lifecycle_stage(key, "stale", snap_iso, "monitor-ledger"))
+            else:
+                stages.append(
+                    _lifecycle_stage(
+                        key,
+                        "unknown",
+                        None,
+                        "snapshot-missing" if snapshot_state == "missing" else "monitor-ledger",
+                    )
+                )
+        organize = snapshot_row.get("organize") if isinstance(snapshot_row, dict) else None
+        if not amane_ids:
+            stages.append(
+                _lifecycle_stage(
+                    "organize",
+                    "unknown",
+                    None,
+                    "missing-identity",
+                    "任务没有可验证的 Amane 身份",
+                )
+            )
+        elif isinstance(organize, dict):
+            org_state = str(organize.get("state") or "unknown")
+            org_at = _lifecycle_iso(organize.get("at"))
+            org_evidence = str(organize.get("evidence") or "amane-task-links")
+            if snapshot_stale and org_state != "unknown":
+                stages.append(_lifecycle_stage("organize", "stale", org_at, org_evidence[:64]))
+            elif snapshot_state == "invalid":
+                stages.append(_lifecycle_stage("organize", "unknown", None, "snapshot-invalid"))
+            else:
+                mapped = org_state if org_state in {"confirmed", "ambiguous", "unknown"} else "unknown"
+                stages.append(
+                    _lifecycle_stage("organize", mapped, org_at, org_evidence[:64])
+                )
+        else:
+            stages.append(
+                _lifecycle_stage("organize", "unknown", None, "snapshot-missing")
+            )
+
+    stages.append(
+        _lifecycle_stage(
+            "job_created",
+            "confirmed" if row.created_at is not None else "unknown",
+            utc_iso(row.created_at),
+            "job-db",
+        )
+    )
+
+    total = int(row.total or 0)
+    done = int(row.done or 0)
+    if row.status == LIB_JOB_DONE and total > 0 and done >= total:
+        upload_state = "confirmed"
+    elif row.status == LIB_JOB_FAILED:
+        upload_state = "failed"
+    elif row.status in {LIB_JOB_QUEUED, LIB_JOB_SCANNING, LIB_JOB_RUNNING, LIB_JOB_PAUSED}:
+        upload_state = "unknown"
+    else:
+        upload_state = "unknown"
+    stages.append(
+        _lifecycle_stage(
+            "upload",
+            upload_state,
+            utc_iso(row.finished_at) if upload_state == "confirmed" else None,
+            "job-db",
+            f"{done}/{total}" if total > 0 else None,
+        )
+    )
+
+    manifest = _manifest_state_effective(row)
+    if manifest in {"sent", "legacy_recorded"}:
+        manifest_state = "confirmed"
+    elif manifest in {"failed", "partial"}:
+        manifest_state = "failed" if manifest == "failed" else "ambiguous"
+    else:
+        manifest_state = "unknown"
+    stages.append(
+        _lifecycle_stage(
+            "manifest",
+            manifest_state,
+            utc_iso(row.finished_at) if manifest_state == "confirmed" else None,
+            "manifest-db",
+            manifest,
+        )
+    )
+
+    cleanup_state = str(cleanup.get("state") or "empty")
+    cleanup_map = {
+        "complete": "confirmed",
+        "failed": "failed",
+        "partial": "ambiguous",
+        "retained": "not_applicable",
+        "no_source": "not_applicable",
+        "empty": "not_applicable",
+    }
+    stages.append(
+        _lifecycle_stage(
+            "cleanup",
+            cleanup_map.get(cleanup_state, "unknown"),
+            cleanup_at if cleanup_state == "complete" else None,
+            "cleanup-receipt",
+            cleanup_state,
+        )
+    )
+
+    if origin_label == "qb-handoff" and snapshot_state == "fresh":
+        snapshot_label = "fresh"
+    elif origin_label == "qb-handoff" and snapshot_state == "stale":
+        snapshot_label = "stale"
+    elif origin_label == "qb-handoff" and snapshot_state in {"missing", "invalid"}:
+        snapshot_label = snapshot_state
+    elif origin_label == "qb-handoff":
+        snapshot_label = "missing"
+    else:
+        snapshot_label = "not_applicable"
+    generated_at = _lifecycle_iso(snapshot.get("generated_at")) if isinstance(snapshot, dict) else None
+    if snapshot_label == "not_applicable":
+        notes.append("普通上传任务没有 qB 下载阶段")
+    return LibraryLifecycleOut(
+        job_id=int(row.id),
+        generated_at=utc_iso(now()) or "",
+        snapshot_at=generated_at,
+        snapshot_state=snapshot_label,
+        origin=origin_label,
+        hash_short=hash_short,
+        stages=stages,
+        notes=notes,
+    )
+
+
 @router.get("/jobs/{job_id}", response_model=LibraryJobOut)
 async def get_job(job_id: int, db: Database = Depends(get_db), _user=Depends(current_user)):
     async with db.read() as session:
@@ -1586,6 +2307,39 @@ async def get_job(job_id: int, db: Database = Depends(get_db), _user=Depends(cur
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "job not found")
     return _job_out(row)
+
+
+@router.get("/jobs/{job_id}/lifecycle", response_model=LibraryLifecycleOut)
+async def get_job_lifecycle(
+    job_id: int,
+    db: Database = Depends(get_db),
+    _user=Depends(current_user),
+):
+    async with db.read() as session:
+        row = await session.get(LibraryJob, job_id)
+        if row is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "job not found")
+        raw = (await session.execute(_cleanup_query([job_id]))).mappings().first()
+        cleanup = _cleanup_receipt(row, dict(raw) if raw is not None else None)
+        deleted_at = (
+            await session.execute(
+                select(func.max(LibraryFile.source_deleted_at)).where(LibraryFile.job_id == job_id)
+            )
+        ).scalar_one()
+    snapshot, snapshot_status = _load_lifecycle_snapshot()
+    snapshot_state = snapshot_status
+    if snapshot_status == "ok" and isinstance(snapshot, dict):
+        generated = snapshot.get("generated_at")
+        try:
+            stamp = int(generated)
+        except (TypeError, ValueError):
+            stamp = 0
+        age = int(time.time()) - stamp
+        if stamp <= 0 or age > LIFECYCLE_STALE_SECONDS or age < -300:
+            snapshot_state = "stale"
+        else:
+            snapshot_state = "fresh"
+    return _job_lifecycle(row, cleanup, utc_iso(deleted_at), snapshot, snapshot_state)
 
 
 async def _job_action(job_id: int, action: str, db: Database) -> dict:

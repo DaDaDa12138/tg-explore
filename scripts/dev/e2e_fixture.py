@@ -47,6 +47,7 @@ def main() -> None:
     os.environ.setdefault("TELEGRAM_API_HASH", "0123456789abcdef0123456789abcdef")
     os.environ.setdefault("SECRET_KEY", "e2e-only-secret-not-for-production")
     os.environ.setdefault("DATA_DIR", str(data_dir))
+    os.environ.setdefault("LIBRARY_LIFECYCLE_SNAPSHOT", str(data_dir / "runtime" / "lifecycle.json"))
 
     import uvicorn
     from app.config import Settings
@@ -184,6 +185,21 @@ def main() -> None:
                         "ephemeral": True,
                         "source_id": 4,
                         "watch_source_id": 4,
+                        "source_snapshot": {"id": 4, "role": "fail"},
+                        "origin": {
+                            "kind": "qb-handoff",
+                            "torrent_hash": "a1b2c3d4e5f6" * 3 + "a1b2",
+                            "torrent_hash_short": "a1b2c3d4e5f6",
+                            "torrent_name": "SYNTH-042.mkv",
+                            "torrent_size": 1048576,
+                            "added_on": 1700000000,
+                            "completed_at": 1700003600,
+                            "handoff_at": 1700003600,
+                            "amane_task_id": 52035,
+                            "amane_source_task_id": 52033,
+                            "amane_library_id": 1,
+                            "amane_task_finished_at": 1700003500,
+                        },
                         "cleanup_policy": {
                             "delete_after_upload": True,
                             "completion_mode": "atomic",
@@ -443,6 +459,34 @@ def main() -> None:
     )
 
     app = create_app(settings)
+    runtime_dir.joinpath("lifecycle.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "generated_at": runtime_now,
+                "coverage_start": 1700000000,
+                "jobs": [
+                    {
+                        "job_id": 42,
+                        "torrent_hash": "a1b2c3d4e5f6" * 3 + "a1b2",
+                        "torrent_hash_short": "a1b2c3d4e5f6",
+                        "generation": 1700000000,
+                        "accepted_at": 1700000000,
+                        "probe_at": 1700000010,
+                        "completed_at": 1700003600,
+                        "handoff_at": 1700003600,
+                        "organize": {
+                            "state": "unknown",
+                            "evidence": "missing-identity",
+                            "at": 0,
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
     uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning")
 
 

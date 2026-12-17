@@ -16,6 +16,7 @@ import json
 import os
 import sqlite3
 import stat
+import sys
 import time
 import urllib.parse
 import urllib.request
@@ -69,6 +70,12 @@ RUNTIME_SUMMARY = Path(
 )
 RUNTIME_SCHEMA_VERSION = 1
 RUNTIME_MAX_BYTES = 64 * 1024
+LIFECYCLE_SNAPSHOT = Path(
+    os.environ.get("QB_MONITOR_LIFECYCLE", "/opt/tg-copy/data/runtime/lifecycle.json")
+)
+LIFECYCLE_MAX_BYTES = 512 * 1024
+LIFECYCLE_MAX_JOBS = 300
+LIFECYCLE_STALE_SECONDS = 900
 SOURCE_MAX_BYTES = 2 * 1024 * 1024
 MAX_SPEED_SAMPLES = 2000
 MAX_LINES = int(os.environ.get("QB_MONITOR_MAX_LINES", "20000"))
@@ -1018,6 +1025,11 @@ def pipeline_origins(limit: int = 5000) -> list[dict[str, Any]]:
                 "torrent_hash": hash_,
                 "added_on": added_on,
                 "completed_at": int_value(origin.get("completed_at")),
+                "handoff_at": float(optional_float(origin.get("handoff_at")) or 0.0),
+                "amane_task_id": int_value(origin.get("amane_task_id")),
+                "amane_source_task_id": int_value(origin.get("amane_source_task_id")),
+                "amane_library_id": int_value(origin.get("amane_library_id")),
+                "amane_task_finished_at": int_value(origin.get("amane_task_finished_at")),
                 "status": str(status or ""),
                 "manifest_state": str(manifest or ""),
                 "created_at": str(created_at or ""),
@@ -1029,6 +1041,200 @@ def pipeline_origins(limit: int = 5000) -> list[dict[str, Any]]:
             }
         )
     return result
+
+
+def _amane_organize_evidence(jobs: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
+    """Verify ORGANIZE DONE evidence for qB jobs with bounded Amane queries.
+
+    Only the task ids carried by the producer claim are used.  A missing link,
+    different root, missing media id or non-terminal task is never promoted to
+    a confirmed organize step.
+    """
+    result: dict[int, dict[str, Any]] = {}
+    wanted: list[dict[str, Any]] = []
+    task_ids: set[int] = set()
+    for job in jobs[:LIFECYCLE_MAX_JOBS]:
+        job_id = int_value(job.get("job_id"))
+        organize_id = int_value(job.get("amane_task_id"))
+        source_id = int_value(job.get("amane_source_task_id"))
+        if organize_id <= 0 or source_id <= 0:
+            result[job_id] = {"state": "unknown", "evidence": "missing-identity", "at": 0}
+            continue
+        wanted.append(job)
+        task_ids.add(organize_id)
+        task_ids.add(source_id)
+    if not wanted:
+        return result
+    if not AMANE_DB.exists():
+        for job in wanted:
+            result[int_value(job.get("job_id"))] = {
+                "state": "unknown", "evidence": "amane-unavailable", "at": 0,
+            }
+        return result
+    ids = sorted(task_ids)[:600]
+    placeholders = ",".join("?" for _ in ids)
+    try:
+        uri = f"file:{AMANE_DB}?mode=ro"
+        with sqlite3.connect(uri, uri=True, timeout=3) as con:
+            con.execute("PRAGMA query_only=ON")
+            task_rows = con.execute(
+                f"SELECT id, type, status, payload, finished_at, root_task_id FROM tasks WHERE id IN ({placeholders})",
+                ids,
+            ).fetchall()
+            link_rows = con.execute(
+                "SELECT parent_task_id, child_task_id, key FROM task_links "
+                f"WHERE child_task_id IN ({placeholders}) LIMIT 1000",
+                ids,
+            ).fetchall()
+    except sqlite3.Error:
+        for job in wanted:
+            result[int_value(job.get("job_id"))] = {
+                "state": "unknown", "evidence": "amane-unavailable", "at": 0,
+            }
+        return result
+    tasks: dict[int, dict[str, Any]] = {}
+    for task_id, task_type, status, payload_raw, finished_at, root_task_id in task_rows:
+        try:
+            payload = json.loads(payload_raw or "{}")
+        except (TypeError, ValueError):
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        tasks[int(task_id)] = {
+            "type": str(task_type or ""),
+            "status": str(status or ""),
+            "payload": payload,
+            "finished_at": finished_at,
+            "root_task_id": int_value(root_task_id),
+        }
+    links: set[tuple[int, int, str]] = set()
+    for parent, child, key in link_rows:
+        links.add((int_value(parent), int_value(child), str(key or "")))
+    for job in wanted:
+        job_id = int_value(job.get("job_id"))
+        organize_id = int_value(job.get("amane_task_id"))
+        source_id = int_value(job.get("amane_source_task_id"))
+        organize = tasks.get(organize_id)
+        scrape = tasks.get(source_id)
+        if organize is None or scrape is None:
+            result[job_id] = {"state": "unknown", "evidence": "missing-task", "at": 0}
+            continue
+        organize_payload = organize.get("payload") or {}
+        scrape_payload = scrape.get("payload") or {}
+        media_ids = organize_payload.get("media_file_ids")
+        if not isinstance(media_ids, list):
+            media_ids = []
+        media_id = int_value(scrape_payload.get("media_file_id"))
+        linked = any(
+            parent == source_id and child == organize_id and key.startswith("organize:")
+            for parent, child, key in links
+        )
+        root_ok = (
+            organize.get("root_task_id", 0) > 0
+            and organize.get("root_task_id") == scrape.get("root_task_id")
+        )
+        media_ok = media_id > 0 and media_id in {int_value(item) for item in media_ids}
+        valid = (
+            organize.get("type") == "ORGANIZE"
+            and organize.get("status") == "DONE"
+            and scrape.get("type") == "SCRAPE"
+            and scrape.get("status") == "DONE"
+            and linked
+            and root_ok
+            and media_ok
+        )
+        if valid:
+            result[job_id] = {
+                "state": "confirmed",
+                "evidence": "amane-task-links",
+                "at": event_time(organize.get("finished_at"), 0),
+            }
+        else:
+            result[job_id] = {
+                "state": "ambiguous",
+                "evidence": "amane-mismatch",
+                "at": 0,
+            }
+    return result
+
+
+def build_lifecycle_snapshot(
+    jobs: list[dict[str, Any]],
+    ledger: dict[str, Any],
+    now: int,
+    coverage_start: int,
+) -> dict[str, Any]:
+    """Build a bounded private lifecycle snapshot for the app read model.
+
+    The snapshot keeps the full torrent hash only in this private file; API
+    responses expose at most the existing 12-hex short hash.  Every stage is
+    tied to the same hash+generation or to an explicit Amane task chain.
+    """
+    selected = sorted(jobs, key=lambda item: int_value(item.get("job_id")), reverse=True)[:LIFECYCLE_MAX_JOBS]
+    organize = _amane_organize_evidence(selected)
+    rows: list[dict[str, Any]] = []
+    for job in selected:
+        job_id = int_value(job.get("job_id"))
+        hash_ = str(job.get("torrent_hash") or "")
+        generation = int_value(job.get("added_on"))
+        if job_id <= 0 or len(hash_) < 16 or generation <= 0:
+            continue
+        record = ledger.get(hash_) if isinstance(ledger, dict) else None
+        stages: dict[str, Any] = {}
+        if isinstance(record, dict) and int_value(record.get("generation")) == generation:
+            raw_stages = record.get("stages")
+            if isinstance(raw_stages, dict):
+                stages = raw_stages
+        rows.append(
+            {
+                "job_id": job_id,
+                "torrent_hash": hash_,
+                "torrent_hash_short": hash_[:12],
+                "generation": generation,
+                "accepted_at": event_time(stages.get("accepted"), 0),
+                "baseline_observed_at": event_time(stages.get("baseline_observed"), 0),
+                "probe_at": event_time(stages.get("first_effective_probe"), 0),
+                "completed_at": event_time(stages.get("completed"), 0),
+                "handoff_at": event_time(stages.get("handoff_committed"), 0),
+                "job_created_at": event_time(job.get("created_at"), 0),
+                "manifest_sent_at": event_time(job.get("manifest_sent_at"), 0),
+                "source_cleanup_at": event_time(job.get("source_cleanup_at"), 0),
+                "organize": organize.get(job_id, {"state": "unknown", "evidence": "missing", "at": 0}),
+            }
+        )
+    return {
+        "schema_version": 1,
+        "generated_at": int(now),
+        "coverage_start": int(coverage_start),
+        "jobs": rows,
+    }
+
+
+def write_lifecycle_snapshot(payload: dict[str, Any], path: Path = LIFECYCLE_SNAPSHOT) -> None:
+    """Atomically write the private lifecycle snapshot within a hard size cap."""
+    jobs = payload.get("jobs")
+    if not isinstance(jobs, list):
+        jobs = []
+    payload = dict(payload)
+    payload["jobs"] = jobs[:LIFECYCLE_MAX_JOBS]
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n"
+    while len(encoded.encode("utf-8")) > LIFECYCLE_MAX_BYTES and payload["jobs"]:
+        payload["jobs"] = payload["jobs"][:-1]
+        encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n"
+    if len(encoded.encode("utf-8")) > LIFECYCLE_MAX_BYTES:
+        raise ValueError("lifecycle snapshot exceeds size limit")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    with tmp.open("w", encoding="utf-8") as handle:
+        handle.write(encoded)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.chmod(tmp, 0o640)
+    try:
+        os.chown(tmp, -1, RUNTIME_GID)
+    except (AttributeError, PermissionError):
+        pass
+    os.replace(tmp, path)
 
 
 def update_event_ledger(
@@ -2038,6 +2244,19 @@ def main() -> int:
     with OUT_PATH.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
     write_runtime_summary(runtime_summary(row, read_env(ENV_PATH), int(row["ts"])))
+    try:
+        state = read_json(STATE_PATH)
+        ledger = state.get("ledger") if isinstance(state, dict) else {}
+        coverage_start = int_value(state.get("ledger_coverage_start")) if isinstance(state, dict) else 0
+        snapshot = build_lifecycle_snapshot(
+            pipeline_origins(),
+            ledger if isinstance(ledger, dict) else {},
+            int(row["ts"]),
+            coverage_start,
+        )
+        write_lifecycle_snapshot(snapshot, LIFECYCLE_SNAPSHOT)
+    except Exception as exc:  # keep the progress sampler alive; app will show stale/missing
+        print(f"lifecycle snapshot failed: {exc}", file=sys.stderr)
     return 0
 
 

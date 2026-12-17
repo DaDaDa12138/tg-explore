@@ -1071,3 +1071,145 @@ def test_review_truncates_across_roots(tmp_path: Path, monkeypatch: Any) -> None
     assert review["media_files"] == 1
     assert review["count"] == 1
     assert "truncated" in meta["reason"]
+
+
+def _amane_lifecycle_db(path: Path) -> None:
+    con = sqlite3.connect(path)
+    con.execute(
+        "CREATE TABLE tasks (id INTEGER PRIMARY KEY, type TEXT, status TEXT, "
+        "payload TEXT, finished_at INTEGER, root_task_id INTEGER)"
+    )
+    con.execute(
+        "CREATE TABLE task_links (id INTEGER PRIMARY KEY, parent_task_id INTEGER, "
+        "child_task_id INTEGER, key TEXT)"
+    )
+    con.execute(
+        "INSERT INTO tasks VALUES (52033, 'SCRAPE', 'DONE', ?, 1700000100, 52033)",
+        (json.dumps({"number": "TEAM-061", "media_file_id": 1}),),
+    )
+    con.execute(
+        "INSERT INTO tasks VALUES (52035, 'ORGANIZE', 'DONE', ?, 1700000200, 52033)",
+        (json.dumps({"media_file_ids": [1]}),),
+    )
+    con.execute(
+        "INSERT INTO tasks VALUES (52034, 'SCRAPE', 'DONE', ?, 1700000100, 52034)",
+        (json.dumps({"number": "TEAM-062", "media_file_id": 2}),),
+    )
+    con.execute(
+        "INSERT INTO task_links (parent_task_id, child_task_id, key) "
+        "VALUES (52033, 52035, 'organize:1')"
+    )
+    con.execute(
+        "INSERT INTO task_links (parent_task_id, child_task_id, key) "
+        "VALUES (52034, 52035, 'organize:1')"
+    )
+    con.commit()
+    con.close()
+
+
+def test_lifecycle_snapshot_uses_same_generation_and_aman_links(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    db = tmp_path / "amane.db"
+    _amane_lifecycle_db(db)
+    monkeypatch.setattr(monitor, "AMANE_DB", db)
+    full_hash = "c" * 40
+    jobs = [
+        {
+            "job_id": 1263,
+            "torrent_hash": full_hash,
+            "added_on": 1000,
+            "completed_at": 1001,
+            "handoff_at": 1002,
+            "created_at": "2026-12-17T00:00:00Z",
+            "manifest_sent_at": 1700000300,
+            "amane_task_id": 52035,
+            "amane_source_task_id": 52033,
+        }
+    ]
+    ledger = {
+        full_hash: {
+            "generation": 1000,
+            "stages": {
+                "accepted": 900,
+                "first_effective_probe": 901,
+                "completed": 1001,
+                "handoff_committed": 1002,
+            },
+        }
+    }
+    snapshot = monitor.build_lifecycle_snapshot(jobs, ledger, 2000, 800)
+    assert snapshot["schema_version"] == 1
+    assert snapshot["generated_at"] == 2000
+    row = snapshot["jobs"][0]
+    assert row["job_id"] == 1263
+    assert row["torrent_hash"] == full_hash
+    assert row["generation"] == 1000
+    assert row["accepted_at"] == 900
+    assert row["probe_at"] == 901
+    assert row["completed_at"] == 1001
+    assert row["handoff_at"] == 1002
+    assert row["organize"]["state"] == "confirmed"
+    assert row["organize"]["evidence"] == "amane-task-links"
+    assert row["organize"]["at"] == 1700000200
+
+    other_generation = {full_hash: {"generation": 999, "stages": {"accepted": 1}}}
+    stale_generation = monitor.build_lifecycle_snapshot(jobs, other_generation, 2000, 800)
+    assert stale_generation["jobs"][0]["accepted_at"] == 0
+    assert stale_generation["jobs"][0]["probe_at"] == 0
+    assert stale_generation["jobs"][0]["organize"]["state"] == "confirmed"
+
+
+def test_lifecycle_snapshot_degrades_missing_and_mismatched_aman_identity(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    db = tmp_path / "amane.db"
+    _amane_lifecycle_db(db)
+    monkeypatch.setattr(monitor, "AMANE_DB", db)
+    full_hash = "d" * 40
+    jobs = [
+        {
+            "job_id": 1,
+            "torrent_hash": full_hash,
+            "added_on": 10,
+            "amane_task_id": 52035,
+            "amane_source_task_id": 52033,
+        },
+        {
+            "job_id": 2,
+            "torrent_hash": "e" * 40,
+            "added_on": 10,
+            "amane_task_id": 52035,
+            "amane_source_task_id": 52034,
+        },
+        {"job_id": 3, "torrent_hash": "f" * 40, "added_on": 10},
+    ]
+    snapshot = monitor.build_lifecycle_snapshot(jobs, {}, 100, 1)
+    by_id = {row["job_id"]: row for row in snapshot["jobs"]}
+    assert by_id[1]["organize"]["state"] == "confirmed"
+    assert by_id[2]["organize"]["state"] == "ambiguous"
+    assert by_id[2]["organize"]["evidence"] == "amane-mismatch"
+    assert by_id[3]["organize"]["state"] == "unknown"
+    assert by_id[3]["organize"]["evidence"] == "missing-identity"
+
+
+def test_write_lifecycle_snapshot_is_atomic_private_and_bounded(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    path = tmp_path / "runtime" / "lifecycle.json"
+    monkeypatch.setattr(monitor, "LIFECYCLE_MAX_JOBS", 1)
+    monitor.write_lifecycle_snapshot(
+        {
+            "schema_version": 1,
+            "generated_at": 1,
+            "jobs": [
+                {"job_id": 1, "torrent_hash": "a" * 40},
+                {"job_id": 2, "torrent_hash": "b" * 40},
+            ],
+        },
+        path,
+    )
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert [row["job_id"] for row in payload["jobs"]] == [1]
+    assert (path.stat().st_mode & 0o777) == 0o640
+    assert not path.with_name(path.name + ".tmp").exists()
