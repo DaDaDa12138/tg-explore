@@ -1,7 +1,7 @@
 # Telegram API audit (tg-copy)
 
 - Date: 2026-12-17
-- App version: 0.1.29 (iteration 050)
+- App version: 0.1.30 (iteration 051)
 - Library: Telethon 1.45.0 (`uv.lock`; installed in `.venv`)
 - Telegram API layer observed in official docs: 225
 - Scope: library upload, part send/adoption, manifest download, verification and the errors that can change durable state. This is an audit of the paths touched in this iteration, not a claim that every Telegram method used by the product is verified.
@@ -16,6 +16,8 @@
 - File references: https://core.telegram.org/api/file-references
 - Telethon documentation: https://docs.telethon.dev/
 - Telethon 1.45.0 local signatures checked with `inspect.signature` for `send_file`, `upload_file`, `iter_download`.
+- rclone VFS documentation (read 2026-12-17): https://rclone.org/commands/rclone_mount/
+- TDLib/tdesktop source snapshots (metadata only, not vendored): https://github.com/tdlib/td `ba53e6ae`, https://github.com/telegramdesktop/tdesktop `a963d094`.
 
 ## Interface matrix
 
@@ -26,11 +28,20 @@ Status vocabulary: **doc checked** = official page read; **source checked** = lo
 | `upload.saveFilePart` / `upload.saveBigFilePart` | `backend/app/telegram/upload.py:upload_range`, `_upload_big_range`; called by `LibraryWorker._process_file` | Part size 512 KiB recommended; `part_size % 1024 = 0` and `524288 % part_size = 0`; `saveBigFilePart` above 10 MB; `file_total_parts`; temp storage lasts minutes to hours | `FILE_PARTS_INVALID`, `FILE_PART_TOO_BIG`, `FILE_PART_SIZE_CHANGED`, `FILE_PART_X_MISSING`, `MD5_CHECKSUM_INVALID`; retry is finite (`PART_RETRIES`), FloodWait is surfaced | docs; source; uploader tests for exact length/short read; no live RPC | doc/source/mock |
 | `messages.sendMedia` | `backend/app/pipeline/deliver.py:send_library_document`; called by `jobs._process_file` and `_write_manifest` | `random_id` is a 64-bit idempotency key; `InputMediaUploadedDocument`; `InputFile`/`InputFileBig`; `message` is caption | A response may be lost after the server accepted the request; retry the same logical send with the same `random_id`; `RANDOM_ID_DUPLICATE` means the id was already used. `send_file()` drops `random_id`, so raw `SendMediaRequest` is used | docs; source; `test_deliver.py` handle-reuse test; `test_library.py` lost-send retry test | doc/source/mock |
 | `messages.getMessages` with `search` | `jobs._claim_part` | Search is a hint, not an identity check; the wrapper now requires exact caption, document size, channel, and a unique match | Ambiguous matches are not adopted; old rows without intent are only adopted with a full SHA-256 token | source; tests for wrong caption/size/ambiguity | source/mock |
-| `upload.getFile` / `iter_download` | `jobs._download_manifest_bounded`; `stream` wrappers | Manifest bytes are read with a hard `max_bytes` limit and declared/actual length check; offset/limit are bounded | Oversize, missing declared size, short read, and non-bytes chunks are rejected; old manifests are not rewritten | source; bounded download test; production read path not replayed in this iteration | source/mock |
-| File references | `stream` / message media cache (audit in progress) | `file_reference` is not a permanent object id; it expires and must be refetched from the source message/channel | Correct refresh path must be per account/channel/message/file version; current iteration does not change media format or introduce cross-account copying | official file-references page read; local stream path not fully audited yet | doc checked / PARTIAL |
+| `upload.getFile` / `iter_download` | `deliver.fetch_range`; `stream._load_block/read_exact`; `jobs._download_manifest_bounded` | `fetch_range` requests a 4 KiB-aligned power-of-two chunk (≤512 KiB), trims to the exact requested length and stops at document EOF; stream rejects over-read/short reads; manifest reads are hard-bounded | Empty/non-bytes replies are short reads; oversize manifests are rejected; no retry is hidden inside the range primitive. Full-file downloads keep the 512 KiB request size | official files page; source; exact-range tests 100/5000 bytes and over-reading fake transport | doc/source/mock |
+| File references | `deliver.Sender._fresh/_refresh_reference`; `stream._iter_part`; `cache.MessageCache` | `file_reference` expires and is not a permanent object id. Cached references now carry a 300 s TTL plus `(chat_id,message_id,document.id,size,access_hash,dc_id)` identity; chunk/message cache keys include version, channel and document identity | Refresh is serialized per key, rechecks freshness, rejects a changed document, and returns no data instead of using a stale reference; FloodWait remains surfaced. No cross-account reuse | official file-references page; source; reference TTL/mismatch mock tests; no live expired-reference sample | doc/source/mock / real PARTIAL |
 | FloodWait / SLOWMODE / RANDOM_ID_DUPLICATE | `runtime.note_flood`, `LibraryWorker._process_file` | `FLOOD_WAIT_X` and `SLOWMODE_WAIT_X` are server-authoritative waits; `RANDOM_ID_DUPLICATE` is a duplicate random id | FloodWait is re-raised as `RetryLater` after noting the deadline; duplicate random id marks the part unknown and reconciles before another send; no account rotation | official error database descriptions; source; mock tests | doc/source/mock |
 | 303 redirects / DC migration | Telethon client | `FILE_MIGRATE_X`, `USER_MIGRATE_X`, etc. require repeating against the indicated DC | Telethon owns transport redirects; app does not implement a second account or DC bypass | official errors page; no app-level test | doc checked / upstream |
 | `messages.deleteMessages` / cleanup | cleanup worker (outside this iteration's touched paths) | Remote deletion must follow durable cleanup intent; library source cleanup remains separate | No new remote delete path was added; historical cleanup receipts are read-only | source review from earlier iteration; not re-exercised here | source checked / PARTIAL |
+
+## Findings and changes in iteration 051
+
+1. **Exact ranges** — `fetch_range` previously returned the first transport chunk unchanged; a 100-byte request could yield 4096 bytes. It now loops until the exact range is filled, trims over-read bytes and rejects empty/short replies. `stream` also clamps an over-reading sender and checks identity on every read.
+2. **Versioned cache identity** — chunk paths and message-cache keys include library, account/channel identity, file version, part layout, message id and document identity. A file without a full hash gets a version-derived namespace rather than sharing the old hash-less key; `max_bytes=0` no longer writes to disk.
+3. **Reference refresh** — references are keyed by channel/message and validated by document identity with a 300 s TTL; refresh is locked per key and refuses a changed document. A stale reference cannot silently serve bytes from a new file version.
+4. **Claim ambiguity** — search failure, truncation or multiple matches mark the send unknown and wait for reconciliation; they are not treated as "not sent". Caption/message/text, document size and channel are checked; legacy rows require a full SHA token.
+5. **Verification evidence** — metadata is fetched with `force=True`, local content checks refuse a missing/changed source, and the successful mode (`size`/`sample`/`full`) is persisted only if the file version is unchanged at commit. A failed check never refreshes `verified_at`.
+6. **Bounded upload tasks** — the large-file uploader uses a sliding window (`2×` concurrency factor) instead of pre-creating one task per 512 KiB part.
 
 ## Findings and changes in iteration 050
 
@@ -46,12 +57,13 @@ Status vocabulary: **doc checked** = official page read; **source checked** = lo
 ## Explicitly not verified this iteration
 
 - No real Telegram test channel or live RPC was used; production remains read-only for this audit.
-- `stream`/`cache`/runtime flood accounting and full file-reference refresh behavior still need a line-by-line audit; the file-reference row is PARTIAL.
+- `stream`/`cache`/reference refresh are now source-checked and mock-tested for exact ranges, versioned keys, TTL and changed-document rejection; a real expired-reference sample is still absent, so the file-reference row remains real-sample PARTIAL.
+- Runtime account/session and FloodWait deadline sharing across all callers were not re-audited end-to-end in this iteration.
 - No claim is made that every Telegram error or Bot API/MTProto/TDLib difference is covered.
 - Telethon's default layer can move independently of the official page layer; the installed 1.45.0 schema must be checked before pinning a layer in future work.
 
 ## Next round
 
-- Complete `stream.py`, `cache.py`, runtime/account/session, delete/history and channel-peer audits; add mock tests for `FILE_REFERENCE_EXPIRED`, `SLOWMODE_WAIT`, `FILE_MIGRATE_X`, and FloodWait deadline sharing.
+- Complete runtime/account/session, delete/history and channel-peer audits; add mock tests for `SLOWMODE_WAIT`, `FILE_MIGRATE_X`, and FloodWait deadline sharing across workers.
 - Record actual layer from the installed Telethon schema and compare against official layer 225.
 - If an authorized test channel is provided, run a small upload/download/reconcile drill and label it real-sample evidence; do not use production channels for fault injection.

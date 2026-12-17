@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "TG Copy",
-    "version": "0.1.29"
+    "version": "0.1.30"
   },
   "paths": {
     "/healthz": {
@@ -5296,6 +5296,33 @@
             "schema": {
               "type": "integer",
               "title": "File Id"
+            }
+          },
+          {
+            "name": "library_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Library Id"
+            }
+          },
+          {
+            "name": "verify_mode",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "size",
+              "title": "Verify Mode"
             }
           },
           {

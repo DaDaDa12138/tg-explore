@@ -31,7 +31,7 @@ from app.db.models import (
     LibraryWatchSource,
 )
 from app.library import importer, jobs, scanner, source_roles, uploader
-from app.library.cache import ChunkCache
+from app.library.cache import ChunkCache, MissingPart
 from app.library.runtime import AccountMismatch, library_runtime
 from sqlalchemy import event, func, insert, select, text
 
@@ -191,6 +191,71 @@ async def test_chunk_cache_single_flight(tmp_path):
     assert first == second == b"x" * 1024
     assert calls == 1
     assert cache.hits + cache.misses == 1
+
+
+
+
+async def test_chunk_cache_versions_identity_and_zero_budget(tmp_path):
+    cache = ChunkCache(tmp_path / "cache", max_bytes=1024**2, chunk_bytes=1024, min_free_bytes=0)
+    first = cache.path_for(
+        1,
+        "a" * 64,
+        0,
+        0,
+        version="v1",
+        message_id=10,
+        channel_id=20,
+        document_id="doc",
+        offset=0,
+        part_length=1024,
+    )
+    second = cache.path_for(
+        1,
+        "a" * 64,
+        0,
+        0,
+        version="v2",
+        message_id=10,
+        channel_id=20,
+        document_id="doc",
+        offset=0,
+        part_length=1024,
+    )
+    assert first != second
+    with pytest.raises(ValueError):
+        cache.path_for(1, "", 0, 0)
+
+    zero = ChunkCache(tmp_path / "zero", max_bytes=0, chunk_bytes=1024, min_free_bytes=0)
+    calls = 0
+
+    async def short_loader() -> bytes:
+        nonlocal calls
+        calls += 1
+        return b"short"
+
+    with pytest.raises(MissingPart):
+        await zero.get(
+            library_id=1,
+            sha256="b" * 64,
+            part_idx=0,
+            chunk_idx=0,
+            expected=10,
+            loader=short_loader,
+        )
+    assert calls == 1
+    assert zero.bypasses == 1
+    assert not (tmp_path / "zero").exists()
+
+
+def test_chunk_cache_guard_reserve_raises_min_free(tmp_path):
+    cache = ChunkCache(
+        tmp_path,
+        max_bytes=1024**2,
+        chunk_bytes=1024,
+        min_free_bytes=100,
+        guard_reserve_bytes=500,
+    )
+    assert cache.min_free_bytes == 500
 
 
 def _seed(client):
@@ -3740,11 +3805,19 @@ async def test_process_file_reuses_random_id_after_lost_send_and_records_mode(cl
         sender=sender,
         note_flood=lambda seconds: asyncio.sleep(0),
     )
+    class Messages:
+        async def get(self, runtime, library, message_id, **kwargs):
+            return SimpleNamespace(
+                id=message_id,
+                document=SimpleNamespace(size=10),
+                chat_id=0,
+            )
+
     worker = jobs.LibraryWorker(
         settings=client.app.state.settings,
         db=client.app.state.db,
         runtimes=SimpleNamespace(get=lambda account_id: runtime),
-        streamer=SimpleNamespace(),
+        streamer=SimpleNamespace(messages=Messages()),
         cache=None,
     )
     # Keep the test deterministic: no video probe and one small part.
@@ -3761,3 +3834,142 @@ async def test_process_file_reuses_random_id_after_lost_send_and_records_mode(cl
     assert part.message_id == 555
     assert part.send_state == "sent"
     assert part.send_random_id == sender.random_ids[0]
+
+
+async def test_verify_job_reports_missing_source_and_size_check_needs_no_bytes(client, tmp_path):
+    library_id = _seed(client)
+    root = tmp_path / "lib"
+    root.mkdir()
+    _set_library_root(client, library_id, root)
+
+    async def setup(mode: str):
+        rel_path = f"Movies/missing-{mode}.mkv"
+        async with client.app.state.db.write() as session:
+            job = LibraryJob(
+                library_id=library_id,
+                kind="verify",
+                root=str(root),
+                options_json={"verify_mode": mode},
+                paths_json=[rel_path],
+                status="queued",
+            )
+            session.add(job)
+            await session.flush()
+            row = LibraryFile(
+                library_id=library_id,
+                job_id=job.id,
+                rel_path=rel_path,
+                name=f"missing-{mode}.mkv",
+                size=10,
+                mtime_ns=123,
+                status=LIB_FILE_DONE,
+                part_count=1,
+            )
+            session.add(row)
+            await session.flush()
+            session.add(
+                LibraryPart(
+                    file_id=row.id,
+                    idx=0,
+                    offset=0,
+                    length=10,
+                    message_id=77,
+                    channel_id=777001,
+                    status=LIB_PART_VERIFIED,
+                )
+            )
+            await session.flush()
+            return job.id, row.id
+
+    class Messages:
+        async def get(self, runtime, library, message_id, **kwargs):
+            return SimpleNamespace(
+                id=message_id,
+                chat_id=777001,
+                document=SimpleNamespace(id=99, size=10, access_hash=1, dc_id=2),
+            )
+
+    runtime = SimpleNamespace(account_id=1, client=SimpleNamespace())
+    worker = jobs.LibraryWorker(
+        settings=client.app.state.settings,
+        db=client.app.state.db,
+        runtimes=SimpleNamespace(get=lambda account_id: runtime),
+        streamer=SimpleNamespace(messages=Messages()),
+        cache=None,
+    )
+
+    async def run(mode: str):
+        job_id, file_id = await setup(mode)
+        async with client.app.state.db.read() as session:
+            job = await session.get(LibraryJob, job_id)
+            library = await session.get(Library, library_id)
+        await worker._verify_job(job, library, root)
+        async with client.app.state.db.read() as session:
+            row = await session.get(LibraryFile, file_id)
+            part = (
+                await session.execute(select(LibraryPart).where(LibraryPart.file_id == file_id))
+            ).scalars().one()
+            return row.status, row.error, row.verify_mode, row.verified_at, part.status
+
+    status, error, mode, verified_at, part_status = client.portal.call(lambda: run("sample"))
+    assert status == "failed"
+    assert error.startswith("verify:local_source:")
+    assert verified_at is None
+    assert part_status == LIB_PART_VERIFIED
+
+    status, error, mode, verified_at, part_status = client.portal.call(lambda: run("size"))
+    assert status == LIB_FILE_DONE
+    assert error == ""
+    assert mode == "size"
+    assert verified_at is not None
+    assert part_status == LIB_PART_VERIFIED
+
+
+async def test_verify_entry_defaults_to_metadata_and_requires_source_for_content(
+    client, admin, tmp_path
+):
+    library_id = _seed(client)
+
+    async def setup():
+        async with client.app.state.db.write() as session:
+            row = LibraryFile(
+                library_id=library_id,
+                rel_path="Movies/a.mp4",
+                name="a.mp4",
+                size=10,
+                status=LIB_FILE_DONE,
+            )
+            session.add(row)
+            await session.flush()
+            return row.id
+
+    file_id = client.portal.call(setup)
+    response = client.post(
+        f"/api/library/entries/{file_id}/verify?library_id={library_id}",
+        headers={"x-csrf-token": admin},
+    )
+    assert response.status_code == 200, response.text
+
+    async def job_options():
+        async with client.app.state.db.read() as session:
+            job = await session.get(LibraryJob, response.json()["id"])
+            return job.options_json
+
+    assert client.portal.call(job_options) == {"verify_mode": "size"}
+
+    response = client.post(
+        f"/api/library/entries/{file_id}/verify?library_id={library_id}&verify_mode=full",
+        headers={"x-csrf-token": admin},
+    )
+    assert response.status_code == 409
+    assert "本地源不可用" in response.json()["detail"]
+
+
+async def test_verify_error_categories_are_safe_and_stable():
+    assert jobs._verify_error_category(RuntimeError("local source unavailable")) == "local_source"
+    assert jobs._verify_error_category(RuntimeError("source file changed during verification")) == "source_changed"
+    assert jobs._verify_error_category(RuntimeError("part 0 metadata timed out")) == "timeout"
+    assert jobs._verify_error_category(RuntimeError("part 0 hash mismatch")) == "integrity"
+    text = jobs._safe_verify_error(RuntimeError("secret /host/path"))
+    assert text.startswith("verify:unknown:")
+    assert "secret" not in text and "/host" not in text

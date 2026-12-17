@@ -16,6 +16,7 @@ from sqlalchemy import select
 from app.db.models import Library, LibraryFile, LibraryPart
 from app.library.cache import ChunkCache, MessageCache, MissingPart
 from app.library.runtime import library_runtime
+from app.library.uploader import file_version
 
 log = logging.getLogger(__name__)
 
@@ -32,6 +33,7 @@ def parts_of(file_row: LibraryFile) -> list[dict]:
                 "offset": int(row.get("offset", 0)),
                 "length": int(row.get("length", 0)),
                 "message_id": int(row.get("message_id") or 0),
+                "channel_id": int(row.get("channel_id") or 0),
             }
             for row in rows
             if row.get("message_id")
@@ -111,6 +113,7 @@ async def load_parts(db, file_row: LibraryFile) -> list[dict]:
             "offset": int(part.offset),
             "length": int(part.length),
             "message_id": int(part.message_id or 0),
+            "channel_id": int(part.channel_id or 0),
         }
         for part in parts
     ]
@@ -162,6 +165,8 @@ class LibraryStreamer:
         local_end: int,
     ) -> AsyncIterator[bytes]:
         chunk_size = self.cache.chunk_bytes
+        version = file_version(int(file_row.size), int(getattr(file_row, "mtime_ns", 0) or 0))
+        document_id = str(getattr(file_row, "tg_file_id", "") or "")
         pos = local_start
         while pos < local_end:
             chunk_idx = pos // chunk_size
@@ -171,13 +176,27 @@ class LibraryStreamer:
                 break
             block = await self.cache.get(
                 library_id=library.id,
-                sha256=file_row.sha256 or f"file{file_row.id}",
+                sha256=file_row.sha256 or "",
                 part_idx=int(part["idx"]),
                 chunk_idx=int(chunk_idx),
                 loader=lambda chunk_start=chunk_start, block_len=block_len: self._load_block(
-                    runtime, library, part["message_id"], chunk_start, block_len
+                    runtime,
+                    library,
+                    part["message_id"],
+                    chunk_start,
+                    block_len,
+                    version=version,
+                    channel_id=int(part.get("channel_id") or 0),
+                    document_id=document_id,
+                    part_length=int(part["length"]),
                 ),
                 expected=block_len,
+                version=version,
+                message_id=int(part["message_id"]),
+                channel_id=int(part.get("channel_id") or 0),
+                document_id=document_id,
+                offset=int(part["offset"]),
+                part_length=int(part["length"]),
             )
             take_from = max(0, pos - chunk_start)
             take_to = min(len(block), local_end - chunk_start)
@@ -189,8 +208,28 @@ class LibraryStreamer:
             yield block[take_from:take_to]
             pos = chunk_start + take_to
 
-    async def _load_block(self, runtime, library: Library, message_id: int, offset: int, length: int) -> bytes:
-        message = await self.messages.get(runtime, library, message_id)
+    async def _load_block(
+        self,
+        runtime,
+        library: Library,
+        message_id: int,
+        offset: int,
+        length: int,
+        *,
+        version: str,
+        channel_id: int,
+        document_id: str,
+        part_length: int,
+    ) -> bytes:
+        message = await self.messages.get(
+            runtime,
+            library,
+            message_id,
+            version=version,
+            channel_id=channel_id,
+            document_id=document_id,
+            document_size=part_length,
+        )
         sender = runtime.sender
         if sender is None:
             raise MissingPart("account has no sender")
@@ -202,6 +241,8 @@ class LibraryStreamer:
             data = await sender.read_range(message, cursor, want)
             if not data:
                 raise MissingPart(f"Telegram returned no data at {cursor} of message {message_id}")
+            if len(data) > want:
+                data = data[:want]
             out.extend(data)
             cursor += len(data)
             remaining -= len(data)
@@ -219,16 +260,31 @@ class LibraryStreamer:
         if runtime is None or runtime.client is None:
             raise MissingPart("account is not connected")
         parts = await load_parts(self.db, file_row)
+        version = file_version(int(file_row.size), int(getattr(file_row, "mtime_ns", 0) or 0))
+        document_id = str(getattr(file_row, "tg_file_id", "") or "")
         out = bytearray()
         for part, local, want in _segments(parts, offset, offset + length):
-            message = await self.messages.get(runtime, library, part["message_id"])
+            message = await self.messages.get(
+                runtime,
+                library,
+                part["message_id"],
+                version=version,
+                channel_id=int(part.get("channel_id") or 0),
+                document_id=document_id,
+                document_size=int(part["length"]),
+                force=True,
+            )
             sender = runtime.sender
+            if sender is None:
+                raise MissingPart("account has no sender")
             got = 0
             while got < want:
                 slice_len = min(self.read_slice, want - got)
                 data = await sender.read_range(message, local + got, slice_len)
                 if not data:
                     raise MissingPart(f"short read at {offset + len(out) + got}")
+                if len(data) > slice_len:
+                    data = data[:slice_len]
                 out.extend(data)
                 got += len(data)
         return bytes(out)

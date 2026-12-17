@@ -135,6 +135,9 @@ FILE_FLOOD_WINDOW = 120.0
 # the whole file, downloaded again from byte zero.
 REFERENCE_REFRESHES = 3
 REFERENCE_CACHE = 64
+# A renewed file reference is only trusted for a bounded time.  Telegram can
+# invalidate it sooner; the sender still retries on FILE_REFERENCE_EXPIRED.
+REFERENCE_TTL = 300.0
 # Same idea for uploads: a 1.6 GB video takes ~25 minutes over one stream.
 UPLOAD_STREAMS = 8
 # Above this size a file is downloaded and uploaded at the same time instead of
@@ -350,20 +353,60 @@ def chunk_length(length: int) -> int:
 
 
 async def fetch_range(client: TelegramClient, message: types.Message, offset: int, length: int) -> bytes:
-    """Read one byte range of a message's file and release the connection."""
-    # A GetFile limit must be a 4 KB power-of-two multiple, and Telethon answers an
-    # unaligned offset with "An invalid limit was provided" instead of fixing the limit.
-    # Shrink the request until it divides the offset; aligned callers keep the full size.
-    size = chunk_length(length)
-    while size > DOWNLOAD_CHUNK_MIN and offset % size:
-        size //= 2
-    iterator = client.iter_download(message, offset=offset, request_size=size, limit=1)
-    try:
-        async for chunk in iterator:
-            return chunk
+    """Read exactly ``length`` bytes starting at ``offset``.
+
+    ``upload.getFile`` only accepts 4 KB power-of-two limits and Telethon may
+    hand back a full transport chunk even when the caller asked for a short
+    tail.  Returning that chunk unchanged used to leak bytes past the requested
+    range into WebDAV/RSS callers.  Trim every chunk and keep fetching until the
+    exact range is covered; a short/empty reply is an error, never a silent
+    truncation.
+    """
+    if length <= 0:
         return b""
-    finally:
-        await close_iterator(iterator)
+    if offset < 0:
+        raise ValueError("range offset must be non-negative")
+    requested = int(length)
+    # A full-file reader asks for 512 KiB even at the tail.  Telegram
+    # legitimately stops at EOF, so clamp to the document size when it is
+    # known; a request wholly past EOF is an empty range, not a short read.
+    total = int(media_size(message) or 0)
+    if total > 0:
+        if offset >= total:
+            return b""
+        length = min(int(length), total - offset)
+    out = bytearray()
+    cursor = int(offset)
+    remaining = int(length)
+    first = True
+    while remaining > 0:
+        # A GetFile limit must be a 4 KB power-of-two multiple, and Telethon answers
+        # an unaligned offset with "An invalid limit was provided" instead of fixing
+        # the limit.  Ask for the next power-of-two (up to 512 KiB) so a tail or a
+        # photo is normally one request, then trim the returned chunk; shrink until
+        # the request divides the offset when the caller starts mid-chunk.
+        target = requested if first else remaining
+        size = DOWNLOAD_CHUNK_MIN
+        while size < target and size < DOWNLOAD_CHUNK:
+            size *= 2
+        while size > DOWNLOAD_CHUNK_MIN and cursor % size:
+            size //= 2
+        iterator = client.iter_download(message, offset=cursor, request_size=size, limit=1)
+        chunk = b""
+        try:
+            async for piece in iterator:
+                chunk = piece
+                break
+        finally:
+            await close_iterator(iterator)
+        if not isinstance(chunk, (bytes, bytearray)) or not chunk:
+            raise OSError(f"Telegram returned a short read at {cursor} ({remaining} bytes remaining)")
+        take = min(len(chunk), remaining)
+        out.extend(chunk[:take])
+        cursor += take
+        remaining -= take
+        first = False
+    return bytes(out)
 
 
 class Sender:
@@ -407,7 +450,10 @@ class Sender:
         self._protected_peers: set[int] = set()
         # Renewed messages, keyed by (peer, message id): a file reference goes stale
         # long before a four-gigabyte download finishes.
-        self._refreshed: dict[tuple[int, int], types.Message] = {}
+        # (peer, message, document identity) -> (stored_at, message).  A
+        # refreshed message must not be reused for another document/version.
+        self._refreshed: dict[tuple, tuple[float, types.Message]] = {}
+        self._reference_locks: dict[tuple, asyncio.Lock] = {}
         # Used to space out the albums of a comment thread; the worker does its own
         # acquire for ordinary deliveries before calling send().
         self.limiter = limiter
@@ -1771,7 +1817,12 @@ class Sender:
                     queue: list[tuple[int, int, asyncio.Task]] = []
                     for index in lane:
                         offset = index * DOWNLOAD_CHUNK
-                        task = asyncio.create_task(self._chunk(message, offset, DOWNLOAD_CHUNK))
+                        length = (
+                            DOWNLOAD_CHUNK
+                            if media_size(message)
+                            else min(DOWNLOAD_CHUNK, size - offset)
+                        )
+                        task = asyncio.create_task(self._chunk(message, offset, length))
                         pending.append(task)
                         queue.append((index, offset, task))
                         while len(queue) >= depth:
@@ -2037,36 +2088,71 @@ class Sender:
         if stats is not None:
             stats[key] = stats.get(key, 0.0) + seconds
 
+    @staticmethod
+    def _reference_identity(message: types.Message) -> tuple:
+        document = getattr(message, "document", None)
+        return (
+            int(getattr(message, "chat_id", 0) or 0),
+            int(getattr(message, "id", 0) or 0),
+            str(getattr(document, "id", "") or ""),
+            int(getattr(document, "size", 0) or 0),
+            str(getattr(document, "access_hash", "") or ""),
+            int(getattr(document, "dc_id", 0) or 0),
+        )
+
     def _fresh(self, message: types.Message) -> types.Message:
-        """The renewed copy of a message, if this sender has already fetched one."""
-        peer = getattr(message, "chat_id", None)
-        if not peer:
+        """The renewed copy of a message, if still valid for this document."""
+        key = self._reference_identity(message)
+        if not key[0] or not key[1]:
             return message
-        return self._refreshed.get((int(peer), int(message.id)), message)
+        cached = self._refreshed.get(key)
+        if cached is None:
+            return message
+        stored_at, fresh = cached
+        if time.monotonic() - stored_at > REFERENCE_TTL:
+            self._refreshed.pop(key, None)
+            return message
+        if self._reference_identity(fresh) != key:
+            self._refreshed.pop(key, None)
+            return message
+        return fresh
 
     async def _refresh_reference(self, message: types.Message) -> types.Message | None:
         """Read the message again so Telegram hands out a new file reference.
 
         The bytes already uploaded stay valid and the offset is unchanged, so this
         turns an expired reference into one extra request instead of a delivery that
-        starts the whole file over.
+        starts the whole file over.  The renewed message must describe the same
+        peer/document; a changed message is never allowed to swap the bytes under
+        an in-flight read.  Concurrent refreshes for one key share one request.
         """
-        peer = getattr(message, "chat_id", None)
-        if not peer:
+        key = self._reference_identity(message)
+        peer, message_id = key[0], key[1]
+        if not peer or not message_id:
             return None
-        await self.download_pacer.wait()
-        try:
-            found = await self.client.get_messages(int(peer), ids=[int(message.id)])
-        except Exception as exc:  # a failed renewal just fails the delivery
-            log.debug("download %s: could not renew the file reference (%s)", message.id, exc)
-            return None
-        fresh = found[0] if isinstance(found, list) and found else found
-        if fresh is None or getattr(fresh, "media", None) is None:
-            return None
-        self._refreshed[(int(peer), int(message.id))] = fresh
-        while len(self._refreshed) > REFERENCE_CACHE:
-            self._refreshed.pop(next(iter(self._refreshed)))
-        return fresh
+        lock = self._reference_locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            cached = self._fresh(message)
+            if cached is not message:
+                return cached
+            await self.download_pacer.wait()
+            try:
+                found = await self.client.get_messages(int(peer), ids=[int(message_id)])
+            except Exception as exc:  # a failed renewal just fails the delivery
+                log.debug("download %s: could not renew the file reference (%s)", message_id, exc)
+                return None
+            fresh = found[0] if isinstance(found, list) and found else found
+            if fresh is None or getattr(fresh, "media", None) is None:
+                return None
+            if self._reference_identity(fresh) != key:
+                log.warning("download %s: renewed message changed its document identity", message_id)
+                return None
+            self._refreshed[key] = (time.monotonic(), fresh)
+            while len(self._refreshed) > REFERENCE_CACHE:
+                self._refreshed.pop(next(iter(self._refreshed)))
+            while len(self._reference_locks) > REFERENCE_CACHE:
+                self._reference_locks.pop(next(iter(self._reference_locks)))
+            return fresh
 
     def _reject_oversized(self, message: types.Message) -> None:
         """Refuse a file Telegram would not accept, before spending bandwidth on it."""
@@ -2234,9 +2320,9 @@ class Sender:
             handle.truncate(start)
             offset = start
             while offset < size:
-                # Ask for a full chunk even at the tail: Telegram returns what is
-                # left and stops, while a short request (a 57321-byte photo ends
-                # with 53248) is one of the limits it refuses outright.
+                # Ask for a full chunk even at the tail: fetch_range clamps to
+                # the document size and trims, so a short request is never
+                # refused as an odd limit and the reader never over-reads.
                 chunk = await self._chunk(message, offset, DOWNLOAD_CHUNK)
                 if not chunk:
                     break

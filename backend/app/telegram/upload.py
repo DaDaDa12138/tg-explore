@@ -40,6 +40,10 @@ FLOOD_RETRIES = 20
 MAX_FLOOD_SLEEP = 60
 # Hard cap so a bad setting cannot open a hundred connections.
 MAX_STREAMS = 16
+# Keep a bounded sliding window of upload tasks.  Creating one task per 512 KiB
+# part up front would allocate ~7,800 tasks for a 4 GiB video; the semaphore
+# alone only limits concurrent requests, not queued coroutine objects.
+UPLOAD_WINDOW_FACTOR = 2
 # Telegram accepts up to 512 KB per part. Telethon picks 128 KB for files up to
 # 100 MB and 256 KB up to 750 MB, which turns a 99 MB video into 794 round trips
 # and halves the throughput; a fixed 512 KB part keeps the count four times lower.
@@ -226,6 +230,34 @@ async def save_part(
         return throttled
 
 
+async def _run_part_tasks(part_count: int, window: int, send_part) -> None:
+    """Run upload parts with at most ``window`` pending tasks.
+
+    ``send_part`` is an async callable taking the part index.  A failure cancels
+    every still-pending task before propagating, so a failed part never leaves
+    detached uploads running in the background.
+    """
+    pending: set[asyncio.Task] = set()
+    limit = max(1, int(window))
+    try:
+        for index in range(int(part_count)):
+            pending.add(asyncio.create_task(send_part(index)))
+            if len(pending) >= limit:
+                done, _ = await asyncio.wait(
+                    pending, return_when=asyncio.FIRST_COMPLETED
+                )
+                for task in done:
+                    pending.discard(task)
+                    task.result()
+        if pending:
+            await asyncio.gather(*pending)
+    except BaseException:
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        raise
+
+
 async def _upload_big(
     client,
     path: str,
@@ -278,14 +310,8 @@ async def _upload_big(
             if progress is not None:
                 progress(sent, size)
 
-    tasks = [asyncio.create_task(send_part(index)) for index in range(part_count)]
     try:
-        await asyncio.gather(*tasks)
-    except BaseException:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        raise
+        await _run_part_tasks(part_count, streams * UPLOAD_WINDOW_FACTOR, send_part)
     finally:
         os.close(handle)
     if throttled:
@@ -356,14 +382,8 @@ async def _upload_big_range(
             if progress is not None:
                 progress(sent, length)
 
-    tasks = [asyncio.create_task(send_part(index)) for index in range(part_count)]
     try:
-        await asyncio.gather(*tasks)
-    except BaseException:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        raise
+        await _run_part_tasks(part_count, streams * UPLOAD_WINDOW_FACTOR, send_part)
     finally:
         os.close(handle)
     if throttled:
