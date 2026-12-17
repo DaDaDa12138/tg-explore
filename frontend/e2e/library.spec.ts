@@ -723,7 +723,7 @@ test("library review media card is compact, expandable and honest about unknown 
   await page.screenshot({ path: testInfo.outputPath("review-diagnostics-320.png"), fullPage: true });
   await page.setViewportSize({ width: 390, height: 900 });
 
-  await card.getByRole("button", { name: /原因未定 2/ }).click();
+  await card.getByRole("button", { name: /原因未定 1/ }).click();
   await expect(card.locator("#review-item-r1b2c3d4e5f6a > summary")).toBeVisible();
   await expect(card.locator("#review-item-r0a1b2c3d4e5f")).toHaveCount(0);
   await page.screenshot({ path: testInfo.outputPath("review-filter-390.png"), fullPage: true });
