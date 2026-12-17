@@ -188,7 +188,7 @@ def main() -> None:
                             "delete_after_upload": True,
                             "completion_mode": "atomic",
                             "watch_source_id": 4,
-                            "captured_at": stamp,
+                            "captured_at": int(stamp.timestamp()),
                         },
                     }
                 job = LibraryJob(
