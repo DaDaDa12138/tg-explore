@@ -452,9 +452,9 @@ const ENTRIES = [
     ext: ".mkv",
     media_kind: "video",
     size: 3000,
-    sha256: null,
+    checksum_available: false,
     status: "done",
-    error: null,
+    error_category: null,
     attempts: 1,
     part_count: 2,
     mime: "video/x-matroska",
@@ -471,9 +471,9 @@ const ENTRIES = [
     ext: ".mp4",
     media_kind: "video",
     size: 1000,
-    sha256: null,
+    checksum_available: false,
     status: "failed",
-    error: "synthetic failure",
+    error_category: "upload",
     attempts: 2,
     part_count: 0,
     mime: "video/mp4",
@@ -490,9 +490,9 @@ const ENTRIES = [
     ext: ".ass",
     media_kind: "subtitle",
     size: 500,
-    sha256: null,
+    checksum_available: false,
     status: "done",
-    error: null,
+    error_category: null,
     attempts: 1,
     part_count: 1,
     mime: "text/x-ssa",
@@ -509,9 +509,9 @@ const ENTRIES = [
     ext: ".mkv",
     media_kind: "video",
     size: 2000,
-    sha256: null,
+    checksum_available: false,
     status: "done",
-    error: null,
+    error_category: null,
     attempts: 1,
     part_count: 1,
     mime: "video/x-matroska",
@@ -528,9 +528,9 @@ const ENTRIES = [
     ext: ".jpg",
     media_kind: "image",
     size: 100,
-    sha256: null,
+    checksum_available: false,
     status: "done",
-    error: null,
+    error_category: null,
     attempts: 1,
     part_count: 1,
     mime: "image/jpeg",
@@ -1082,7 +1082,7 @@ test("content search handles literal text, filters, sort and compact file detail
   const search = page.getByRole("textbox", { name: "搜索文件" });
   await search.fill("100%_done");
   await expect(page.getByText("匹配 1 条")).toBeVisible();
-  await expect(page.getByText("Shows/Alpha/100%_done.mkv")).toBeVisible();
+  await expect(page.locator("table").getByText("Shows/Alpha/100%_done.mkv")).toBeVisible();
 
   await search.fill("%");
   await expect(page.getByText("匹配 1 条")).toBeVisible();
@@ -1090,10 +1090,10 @@ test("content search handles literal text, filters, sort and compact file detail
   await expect(page.getByText("匹配 2 条")).toBeVisible();
   await search.fill("第01集");
   await expect(page.getByText("匹配 1 条")).toBeVisible();
-  await expect(page.getByText("Shows/中文/第01集.ass")).toBeVisible();
+  await expect(page.locator("table").getByText("Shows/中文/第01集.ass")).toBeVisible();
   await search.fill("a\\b");
   await expect(page.getByText("匹配 1 条")).toBeVisible();
-  await expect(page.getByText("Shows/Beta/a\\b.mkv")).toBeVisible();
+  await expect(page.locator("table").getByText("Shows/Beta/a\\b.mkv")).toBeVisible();
 
   await page.getByRole("button", { name: "清空筛选" }).click();
   await expect(page.getByText("共 5 条", { exact: true })).toBeVisible();
@@ -1132,6 +1132,47 @@ test("content search handles literal text, filters, sort and compact file detail
       fullPage: true,
     });
   }
+});
+
+test("content list stays compact on mobile with collapsible filters and bound detail", async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/library?lib=1&file=3");
+  await expect(page).toHaveURL(/file=3/);
+  await expect(page.locator('[role="tab"][aria-selected="true"]')).toContainText("内容");
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("第01集.ass");
+  await expect(dialog).toContainText("校验摘要");
+  await expect(dialog).toContainText("未记录");
+  await dialog.getByRole("button", { name: "关闭" }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+
+  await expect(page.locator("table")).toBeHidden();
+  await page.getByRole("button", { name: /^筛选/ }).click();
+  await expect(page.getByLabel("按媒体类型筛选")).toBeVisible();
+  await page.getByLabel("按媒体类型筛选").selectOption("subtitle");
+  await expect(page.getByText("匹配 1 条")).toBeVisible();
+  await expect(page.getByText("第01集.ass").first()).toBeVisible();
+  await page.getByRole("button", { name: "清空筛选" }).first().click();
+  await page.getByRole("button", { name: /^筛选/ }).click();
+  await expect(page.getByLabel("按媒体类型筛选")).toBeHidden();
+  for (const width of [320, 390, 768]) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto("/library");
+    await page.getByRole("tab", { name: /内容/ }).click();
+    await expect(page.getByText("共 5 条", { exact: true })).toBeVisible();
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    );
+    expect(overflow, `mobile content overflow at ${width}px`).toBeLessThanOrEqual(1);
+    await page.screenshot({
+      path: testInfo.outputPath(`content-mobile-${width}.png`),
+      fullPage: true,
+    });
+  }
+  await page.goto("/library?job=4242&file=3");
+  await expect(page).not.toHaveURL(/file=3/);
+  await expect(page.locator('[role="tab"][aria-selected="true"]')).toContainText("任务");
+  await expect(page).toHaveURL(/job=4242/);
 });
 
 test("library stays inside the viewport at four widths", async ({ page }, testInfo) => {

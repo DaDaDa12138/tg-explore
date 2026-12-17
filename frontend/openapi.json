@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "TG Copy",
-    "version": "0.1.27"
+    "version": "0.1.28"
   },
   "paths": {
     "/healthz": {
@@ -5209,6 +5209,16 @@
               "type": "integer",
               "title": "File Id"
             }
+          },
+          {
+            "name": "library_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "title": "Library Id"
+            }
           }
         ],
         "responses": {
@@ -9375,6 +9385,50 @@
             ],
             "title": "Total Files"
           },
+          "amane_task_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Amane Task Id"
+          },
+          "amane_source_task_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Amane Source Task Id"
+          },
+          "amane_library_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Amane Library Id"
+          },
+          "amane_task_finished_at": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Amane Task Finished At"
+          },
           "count": {
             "anyOf": [
               {
@@ -9654,6 +9708,7 @@
             "type": "string",
             "enum": [
               "qb-handoff",
+              "amane-bundle",
               "partial",
               "ambiguous",
               "none",

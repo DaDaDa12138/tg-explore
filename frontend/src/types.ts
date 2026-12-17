@@ -481,14 +481,14 @@ export interface LibraryJobLifecycle {
   generated_at: string;
   snapshot_at: string | null;
   snapshot_state: "fresh" | "stale" | "missing" | "invalid" | "not_applicable";
-  origin: "qb-handoff" | "partial" | "ambiguous" | "none" | "unknown";
+  origin: "qb-handoff" | "amane-bundle" | "partial" | "ambiguous" | "none" | "unknown";
   hash_short: string | null;
   stages: LibraryLifecycleStage[];
   notes: string[];
 }
 
 export interface LibraryJobOrigin {
-  kind: "qb-handoff" | "ambiguous" | string;
+  kind: "qb-handoff" | "amane-bundle" | "ambiguous" | string;
   torrent_hash_short?: string | null;
   torrent_name?: string | null;
   torrent_size?: number | null;
@@ -497,6 +497,10 @@ export interface LibraryJobOrigin {
   handoff_at?: number | null;
   covered_files?: number | null;
   total_files?: number | null;
+  amane_task_id?: number | null;
+  amane_source_task_id?: number | null;
+  amane_library_id?: number | null;
+  amane_task_finished_at?: number | null;
   count?: number | null;
 }
 
@@ -509,9 +513,9 @@ export interface LibraryFileRow {
   ext: string;
   media_kind: string;
   size: number;
-  sha256: string | null;
   status: string;
-  error: string | null;
+  error_category: string | null;
+  checksum_available: boolean;
   attempts: number;
   part_count: number;
   mime: string | null;

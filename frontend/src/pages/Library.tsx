@@ -18,6 +18,7 @@ import {
   Plus,
   RefreshCw,
   Server,
+  SlidersHorizontal,
   Trash2,
   Upload,
   X,
@@ -57,6 +58,12 @@ import type {
   LibraryStats,
   LibraryWatchSource,
 } from "../types";
+
+const ERROR_CATEGORY_LABEL: Record<string, string> = {
+  upload: "上传或校验失败",
+  cleanup: "清理未完成",
+  other: "处理异常",
+};
 
 type TabKey = "upload" | "content" | "access" | "jobs";
 
@@ -379,6 +386,8 @@ export default function LibraryPage() {
   const [jobOffset, setJobOffset] = useState(0);
   const [jobAnchor, setJobAnchor] = useState(0);
   const [jobParam, setJobParam] = useUrlState("job");
+  const [fileParam, setFileParam] = useUrlState("file");
+  const [libParam, setLibParam] = useUrlState("lib");
   const [jobStatus, setJobStatus] = useUrlState("status");
   const [jobKind, setJobKind] = useUrlState("kind");
   const clearJobFilters = useClearUrlState(["status", "kind"]);
@@ -408,10 +417,15 @@ export default function LibraryPage() {
 
   useEffect(() => {
     const params = new URLSearchParams(location.search);
+    if (jobParam) return;
     if (["cq", "cstatus", "ckind", "csort", "file"].some((key) => params.get(key))) {
       setTab("content");
     }
-  }, [location.search]);
+  }, [location.search, jobParam]);
+
+  useEffect(() => {
+    if (tab === "content" && jobParam) setJobParam("");
+  }, [tab, jobParam, setJobParam]);
   const [createOpen, setCreateOpen] = useState(false);
   const [token, setToken] = useState<{ token: string; url: string; username: string } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -449,7 +463,9 @@ export default function LibraryPage() {
     setCreateOpen(false);
     setJobOffset(0);
     setJobAnchor(0);
-  }, [selectedId]);
+    setFileParam("");
+    setLibParam("");
+  }, [selectedId, setFileParam, setLibParam]);
 
   useEffect(() => {
     setJobOffset(0);
@@ -459,8 +475,9 @@ export default function LibraryPage() {
   useEffect(() => {
     if (jobParam) {
       setTab("jobs");
+      if (fileParam) setFileParam("");
     }
-  }, [jobParam]);
+  }, [jobParam, fileParam, setFileParam]);
 
   useEffect(() => {
     const job = deepJob.data;
@@ -481,6 +498,14 @@ export default function LibraryPage() {
     }
     if (!rows.some((row) => row.id === libraryId)) setLibraryId(rows[0].id);
   }, [rows, libraryId]);
+
+  useEffect(() => {
+    if (!libParam || rows.length === 0) return;
+    const wanted = parseJobId(libParam);
+    const match = wanted ? rows.find((row) => row.id === wanted && row.account_id === selectedId) : null;
+    if (match) setLibraryId(match.id);
+    else setLibParam("");
+  }, [libParam, rows, selectedId, setLibParam]);
 
   const jobs = useQuery({
     queryKey: ["library-jobs", activeLibraryId, jobOffset, jobAnchor, jobStatus, jobKind],
@@ -595,6 +620,28 @@ export default function LibraryPage() {
     { value: "jobs", label: "任务", icon: ListChecks, count: jobTotal },
   ];
 
+  const statusCards = (
+    <div className="space-y-4">
+      <ReviewMediaCard />
+      <ArchiveReceiptsCard libraryId={activeLibraryId} />
+    </div>
+  );
+
+  function changeTab(value: string) {
+    const next = value as TabKey;
+    setTab(next);
+    if (next === "content") {
+      setJobParam("");
+    } else if (next === "jobs") {
+      setFileParam("");
+      setLibParam("");
+    } else {
+      setFileParam("");
+      setLibParam("");
+      setJobParam("");
+    }
+  }
+
   return (
     <div>
       <PageHeader
@@ -607,6 +654,8 @@ export default function LibraryPage() {
               value={libraryId}
               onChange={(next) => {
                 setJobParam("");
+                setFileParam("");
+                setLibParam("");
                 setLibraryId(next);
               }}
               onCreate={() => setCreateOpen(true)}
@@ -668,11 +717,8 @@ export default function LibraryPage() {
               watchTotal={watchRows.length}
             />
           ) : null}
-          <div className="mb-4 space-y-4">
-            <ReviewMediaCard />
-            <ArchiveReceiptsCard libraryId={activeLibraryId} />
-          </div>
-          <Tabs items={tabs} value={tab} onChange={(value) => setTab(value as TabKey)} className="mb-4" />
+          {tab !== "content" ? <div className="mb-4">{statusCards}</div> : null}
+          <Tabs items={tabs} value={tab} onChange={changeTab} className="mb-4" />
           {tab === "upload" ? (
             <UploadTab
               library={library}
@@ -681,7 +727,10 @@ export default function LibraryPage() {
               onOpenJobs={() => setTab("jobs")}
             />
           ) : tab === "content" ? (
-            <ContentTab library={library} active={jobActive} onChanged={refreshLibrary} />
+            <>
+              <ContentTab library={library} active={jobActive} onChanged={refreshLibrary} />
+              <div className="mt-4">{statusCards}</div>
+            </>
           ) : tab === "access" ? (
             <AccessTab
               library={library}
@@ -735,6 +784,9 @@ export default function LibraryPage() {
         defaultAccountId={selectedId ?? accounts[0]?.id ?? 0}
         onCreated={(created) => {
           setLibraryId(created.id);
+          setJobParam("");
+          setFileParam("");
+          setLibParam("");
           setCreateOpen(false);
           void refreshLibrary();
         }}
@@ -1094,6 +1146,8 @@ function ContentTab({
   const [queryInput, setQueryInput] = useState(queryParam);
   const [offset, setOffset] = useState(0);
   const [busy, setBusy] = useState<number | null>(null);
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const scrollRef = useRef(0);
   const limit = 100;
   const sort = sortParam || "name";
   const fileId = parseJobId(fileParam);
@@ -1141,8 +1195,12 @@ function ContentTab({
   }, [entries.data, offset]);
 
   const detail = useQuery({
-    queryKey: ["library-entry", fileId],
-    queryFn: ({ signal }) => api<LibraryFileRow>(`/api/library/entries/${fileId}`, { signal }),
+    queryKey: ["library-entry", library?.id, fileId],
+    queryFn: ({ signal }) =>
+      api<LibraryFileRow>(`/api/library/entries/${fileId}`, {
+        query: { library_id: library?.id ?? 0 },
+        signal,
+      }),
     enabled: Boolean(library && fileId),
     retry: false,
   });
@@ -1179,12 +1237,26 @@ function ContentTab({
     }
   }
 
+  function openFile(row: LibraryFileRow) {
+    scrollRef.current = window.scrollY;
+    setFileParam(String(row.id));
+  }
+
+  function closeFile() {
+    setFileParam("");
+    const top = scrollRef.current;
+    window.requestAnimationFrame(() => window.scrollTo({ top }));
+  }
+
   function clearAllFilters() {
     clearFilters();
     setOffset(0);
   }
 
   if (!library) return null;
+
+  const items = entries.data?.items ?? [];
+  const activeFilterCount = [status, kind, sortParam].filter(Boolean).length;
 
   return (
     <>
@@ -1195,58 +1267,95 @@ function ContentTab({
           icon={Database}
         />
         <CardBody className="p-0">
-          <div className="flex flex-col gap-2 border-b border-line p-3 sm:flex-row sm:flex-wrap sm:items-center">
-            <Input
-              className="h-11 w-full sm:h-9 sm:w-64"
-              placeholder="搜索路径、文件名或扩展名"
-              aria-label="搜索文件"
-              maxLength={128}
-              value={queryInput}
-              onChange={(event) => setQueryInput(event.target.value)}
-            />
-            <Select
-              className="h-11 w-full sm:h-9 sm:w-32"
-              aria-label="按媒体类型筛选"
-              value={kind}
-              onChange={(event) => setKind(event.target.value)}
+          <div className="border-b border-line p-3">
+            <div className="flex items-center gap-2">
+              <Input
+                className="h-11 flex-1 sm:h-9 sm:max-w-64"
+                placeholder="搜索路径、文件名或扩展名"
+                aria-label="搜索文件"
+                maxLength={128}
+                value={queryInput}
+                onChange={(event) => setQueryInput(event.target.value)}
+              />
+              <Button
+                size="sm"
+                variant="secondary"
+                className="h-11 shrink-0 sm:hidden"
+                aria-expanded={filtersOpen}
+                aria-controls="content-advanced-filters"
+                onClick={() => setFiltersOpen((value) => !value)}
+              >
+                <SlidersHorizontal className="h-4 w-4" />
+                筛选{activeFilterCount ? ` ${activeFilterCount}` : ""}
+              </Button>
+            </div>
+            <div
+              id="content-advanced-filters"
+              className={cn(
+                "mt-2 flex-col gap-2",
+                filtersOpen ? "flex" : "hidden",
+                "sm:flex sm:flex-row sm:flex-wrap sm:items-center",
+              )}
             >
-              <option value="">全部类型</option>
-              <option value="video">视频</option>
-              <option value="audio">音频</option>
-              <option value="image">图片</option>
-              <option value="subtitle">字幕</option>
-              <option value="other">其他</option>
-            </Select>
-            <Select
-              className="h-11 w-full sm:h-9 sm:w-32"
-              aria-label="按状态筛选"
-              value={status}
-              onChange={(event) => setStatus(event.target.value)}
-            >
-              <option value="">全部状态</option>
-              <option value="done">已完成</option>
-              <option value="failed">失败</option>
-              <option value="uploading">上传中</option>
-              <option value="verifying">复核中</option>
-              <option value="pending">待处理</option>
-            </Select>
-            <Select
-              className="h-11 w-full sm:h-9 sm:w-36"
-              aria-label="排序方式"
-              value={sort}
-              onChange={(event) => setSortParam(event.target.value === "name" ? "" : event.target.value)}
-            >
-              <option value="name">按名称</option>
-              <option value="recent">最近上传</option>
-              <option value="size">按大小</option>
-            </Select>
-            <Button size="sm" variant="ghost" disabled={!hasFilters} onClick={clearAllFilters}>
-              <X className="h-4 w-4" />
-              清空筛选
-            </Button>
-            <span className="text-xs text-fg-muted sm:ml-auto" aria-live="polite">
-              {hasFilters ? `匹配 ${fmtNumber(total)} 条` : `共 ${fmtNumber(total)} 条`}
-            </span>
+              <Select
+                className="h-11 w-full sm:h-9 sm:w-32"
+                aria-label="按媒体类型筛选"
+                value={kind}
+                onChange={(event) => setKind(event.target.value)}
+              >
+                <option value="">全部类型</option>
+                <option value="video">视频</option>
+                <option value="audio">音频</option>
+                <option value="image">图片</option>
+                <option value="subtitle">字幕</option>
+                <option value="other">其他</option>
+              </Select>
+              <Select
+                className="h-11 w-full sm:h-9 sm:w-32"
+                aria-label="按状态筛选"
+                value={status}
+                onChange={(event) => setStatus(event.target.value)}
+              >
+                <option value="">全部状态</option>
+                <option value="done">已完成</option>
+                <option value="failed">失败</option>
+                <option value="uploading">上传中</option>
+                <option value="verifying">复核中</option>
+                <option value="pending">待处理</option>
+              </Select>
+              <Select
+                className="h-11 w-full sm:h-9 sm:w-36"
+                aria-label="排序方式"
+                value={sort}
+                onChange={(event) => setSortParam(event.target.value === "name" ? "" : event.target.value)}
+              >
+                <option value="name">按名称</option>
+                <option value="recent">最近上传</option>
+                <option value="size">按大小</option>
+              </Select>
+            </div>
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              {status ? <Badge tone="info">状态：{labelFor(status)}</Badge> : null}
+              {kind ? <Badge tone="info">类型：{MEDIA_KIND_LABEL[kind] ?? kind}</Badge> : null}
+              {sortParam ? (
+                <Badge tone="info">
+                  排序：{sortParam === "recent" ? "最近上传" : sortParam === "size" ? "大小" : "名称"}
+                </Badge>
+              ) : null}
+              <Button
+                size="sm"
+                variant="ghost"
+                className="h-11 sm:h-9"
+                disabled={!hasFilters}
+                onClick={clearAllFilters}
+              >
+                <X className="h-4 w-4" />
+                清空筛选
+              </Button>
+              <span className="text-xs text-fg-muted sm:ml-auto" aria-live="polite">
+                {hasFilters ? `匹配 ${fmtNumber(total)} 条` : `共 ${fmtNumber(total)} 条`}
+              </span>
+            </div>
           </div>
           {entries.error ? (
             <div className="p-4">
@@ -1258,85 +1367,162 @@ function ContentTab({
             </div>
           ) : (
             <>
-              <Table scrollable>
-                <thead>
-                  <tr>
-                    <Th>路径</Th>
-                    <Th>类型</Th>
-                    <Th>大小</Th>
-                    <Th>状态</Th>
-                    <Th>分片</Th>
-                    <Th>上传时间</Th>
-                    <Th className="text-right">操作</Th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {(entries.data?.items ?? []).length === 0 ? (
-                    <TableEmpty colSpan={7}>
-                      {hasFilters ? (
-                        <span>
-                          没有匹配的文件。
-                          <button className="ml-1 text-primary underline" onClick={clearAllFilters}>
-                            清空筛选
-                          </button>
-                        </span>
-                      ) : (
-                        "还没有索引。到「上传」页选择一个目录开始。"
-                      )}
-                    </TableEmpty>
+              {items.length === 0 ? (
+                <div className="px-4 py-10 text-center text-sm text-fg-muted">
+                  {hasFilters ? (
+                    <span>
+                      没有匹配的文件。
+                      <button className="ml-1 text-primary underline" onClick={clearAllFilters}>
+                        清空筛选
+                      </button>
+                    </span>
                   ) : (
-                    (entries.data?.items ?? []).map((row) => (
-                      <Tr key={row.id}>
-                        <Td className="max-w-[22rem]">
+                    "还没有索引。到「上传」页选择一个目录开始。"
+                  )}
+                </div>
+              ) : (
+                <>
+                  <div className="divide-y divide-line md:hidden">
+                    {items.map((row) => (
+                      <div key={row.id} className="p-3">
+                        <div className="flex items-start gap-2">
                           <button
-                            className="block max-w-full truncate text-left text-sm hover:text-primary"
-                            title={row.rel_path}
-                            onClick={() => setFileParam(String(row.id))}
+                            className="min-w-0 flex-1 text-left"
+                            onClick={() => openFile(row)}
+                            aria-label={`查看 ${row.name || row.rel_path} 详情`}
                           >
-                            {row.rel_path}
+                            <span className="block break-words text-sm font-medium text-fg">
+                              {row.name || row.rel_path}
+                            </span>
+                            {row.rel_path !== row.name ? (
+                              <span className="mt-0.5 block break-all text-xs text-fg-muted">
+                                {row.rel_path}
+                              </span>
+                            ) : null}
                           </button>
-                          {row.error ? <p className="mt-0.5 truncate text-[11px] text-danger">{row.error}</p> : null}
-                        </Td>
-                        <Td className="whitespace-nowrap text-xs text-fg-muted">
-                          {MEDIA_KIND_LABEL[row.media_kind] ?? row.media_kind}
-                          {row.ext ? <span className="ml-1 text-fg-subtle">{row.ext}</span> : null}
-                        </Td>
-                        <Td className="whitespace-nowrap text-xs text-fg-muted">{fmtBytes(row.size)}</Td>
-                        <Td>
+                          <Button
+                            size="icon-sm"
+                            className="h-11 w-11 shrink-0"
+                            variant="ghost"
+                            title="文件详情"
+                            onClick={() => openFile(row)}
+                          >
+                            <ChevronRight className="h-4 w-4" />
+                          </Button>
+                        </div>
+                        <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-fg-muted">
                           <Badge tone={toneFor(row.status)} dot>
                             {labelFor(row.status)}
                           </Badge>
-                        </Td>
-                        <Td className="text-xs text-fg-muted">{row.part_count}</Td>
-                        <Td className="whitespace-nowrap text-xs text-fg-muted">{row.uploaded_at ? fmtDate(row.uploaded_at) : "—"}</Td>
-                        <Td>
-                          <div className="flex justify-end gap-1">
-                            <Button size="icon-sm" className="h-11 w-11 sm:h-8 sm:w-8" variant="ghost" title="文件详情" onClick={() => setFileParam(String(row.id))}>
-                              <ChevronRight className="h-4 w-4" />
-                            </Button>
-                            <Button size="icon-sm" className="h-11 w-11 sm:h-8 sm:w-8" variant="ghost" title="校验" loading={busy === row.id} onClick={() => void verify(row)}>
-                              <RefreshCw className="h-4 w-4" />
-                            </Button>
-                            <Button size="icon-sm" className="h-11 w-11 sm:h-8 sm:w-8" variant="ghost" title="删除索引" loading={busy === row.id} onClick={() => void remove(row)}>
-                              <Trash2 className="h-4 w-4" />
-                            </Button>
-                          </div>
-                        </Td>
-                      </Tr>
-                    ))
-                  )}
-                </tbody>
-              </Table>
+                          <span>{MEDIA_KIND_LABEL[row.media_kind] ?? row.media_kind}{row.ext ? ` · ${row.ext}` : ""}</span>
+                          <span>·</span>
+                          <span>{fmtBytes(row.size)}</span>
+                          <span>·</span>
+                          <span>{row.part_count} 分片</span>
+                        </div>
+                        {row.error_category ? (
+                          <p className="mt-1 text-xs text-danger">
+                            {ERROR_CATEGORY_LABEL[row.error_category] ?? "处理异常"}
+                          </p>
+                        ) : null}
+                        <div className="mt-2 flex flex-wrap gap-2">
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="h-11"
+                            loading={busy === row.id}
+                            onClick={() => void verify(row)}
+                          >
+                            <RefreshCw className="h-4 w-4" />
+                            校验
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="h-11"
+                            loading={busy === row.id}
+                            onClick={() => void remove(row)}
+                          >
+                            <Trash2 className="h-4 w-4" />
+                            删除索引
+                          </Button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="hidden md:block">
+                    <Table scrollable>
+                      <thead>
+                        <tr>
+                          <Th>路径</Th>
+                          <Th>类型</Th>
+                          <Th>大小</Th>
+                          <Th>状态</Th>
+                          <Th>分片</Th>
+                          <Th>上传时间</Th>
+                          <Th className="text-right">操作</Th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {items.map((row) => (
+                          <Tr key={row.id}>
+                            <Td className="max-w-[22rem]">
+                              <button
+                                className="block max-w-full truncate text-left text-sm hover:text-primary"
+                                title={row.rel_path}
+                                onClick={() => openFile(row)}
+                              >
+                                {row.rel_path}
+                              </button>
+                              {row.error_category ? (
+                                <p className="mt-0.5 truncate text-[11px] text-danger">
+                                  {ERROR_CATEGORY_LABEL[row.error_category] ?? "处理异常"}
+                                </p>
+                              ) : null}
+                            </Td>
+                            <Td className="whitespace-nowrap text-xs text-fg-muted">
+                              {MEDIA_KIND_LABEL[row.media_kind] ?? row.media_kind}
+                              {row.ext ? <span className="ml-1 text-fg-subtle">{row.ext}</span> : null}
+                            </Td>
+                            <Td className="whitespace-nowrap text-xs text-fg-muted">{fmtBytes(row.size)}</Td>
+                            <Td>
+                              <Badge tone={toneFor(row.status)} dot>
+                                {labelFor(row.status)}
+                              </Badge>
+                            </Td>
+                            <Td className="text-xs text-fg-muted">{row.part_count}</Td>
+                            <Td className="whitespace-nowrap text-xs text-fg-muted">{row.uploaded_at ? fmtDate(row.uploaded_at) : "—"}</Td>
+                            <Td>
+                              <div className="flex justify-end gap-1">
+                                <Button size="icon-sm" className="h-11 w-11 sm:h-8 sm:w-8" variant="ghost" title="文件详情" onClick={() => openFile(row)}>
+                                  <ChevronRight className="h-4 w-4" />
+                                </Button>
+                                <Button size="icon-sm" className="h-11 w-11 sm:h-8 sm:w-8" variant="ghost" title="校验" loading={busy === row.id} onClick={() => void verify(row)}>
+                                  <RefreshCw className="h-4 w-4" />
+                                </Button>
+                                <Button size="icon-sm" className="h-11 w-11 sm:h-8 sm:w-8" variant="ghost" title="删除索引" loading={busy === row.id} onClick={() => void remove(row)}>
+                                  <Trash2 className="h-4 w-4" />
+                                </Button>
+                              </div>
+                            </Td>
+                          </Tr>
+                        ))}
+                      </tbody>
+                    </Table>
+                  </div>
+                </>
+              )}
               <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line px-4 py-3 text-xs text-fg-muted">
                 <span>
                   第 {page} / {pages} 页，共 {fmtNumber(total)} 条
                 </span>
                 <div className="flex gap-2">
-                  <Button size="sm" variant="secondary" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - limit))}>
+                  <Button size="sm" className="h-11 sm:h-9" variant="secondary" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - limit))}>
                     上一页
                   </Button>
                   <Button
                     size="sm"
+                    className="h-11 sm:h-9"
                     variant="secondary"
                     disabled={offset + limit >= total}
                     onClick={() => setOffset(offset + limit)}
@@ -1351,7 +1537,7 @@ function ContentTab({
       </Card>
       <Dialog
         open={Boolean(fileParam)}
-        onClose={() => setFileParam("")}
+        onClose={closeFile}
         title="文件详情"
         description="只读详情，不改变文件或索引。"
         size="md"
@@ -1384,6 +1570,14 @@ function ContentTab({
             <dd className="text-fg">{selected.verified_at ? fmtDate(selected.verified_at) : "未知"}</dd>
             <dt className="text-fg-muted">分片数</dt>
             <dd className="text-fg">{selected.part_count}</dd>
+            <dt className="text-fg-muted">校验摘要</dt>
+            <dd className="text-fg">{selected.checksum_available ? "已记录（不展示完整值）" : "未记录"}</dd>
+            {selected.error_category ? (
+              <>
+                <dt className="text-fg-muted">异常类别</dt>
+                <dd className="text-fg">{ERROR_CATEGORY_LABEL[selected.error_category] ?? "处理异常"}</dd>
+              </>
+            ) : null}
             <dt className="text-fg-muted">关联 Job</dt>
             <dd className="text-fg">
               {selected.job_id ? (

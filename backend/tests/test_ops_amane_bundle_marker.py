@@ -722,3 +722,28 @@ def test_bundle_marker_carries_validated_ready_origin(tmp_path):
     assert origin["total_files"] == 1
     assert origin["files"][0]["path"] == "ADN-805.mp4"
     assert origin["files"][0]["ino"] == stat.st_ino
+
+
+def test_ready_origin_scan_is_bounded_and_fails_closed(tmp_path):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("amane_bundle_marker_049", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+
+    ready = tmp_path / "ready"
+    ready.mkdir()
+    for index in range(65):
+        (ready / f"entry-{index:03d}").mkdir()
+    origins, complete = module._load_ready_origins([ready])
+    assert origins == [] and complete is False
+
+    # A FIFO named like a marker must not block or count as an origin.
+    fifo_root = tmp_path / "fifo-ready"
+    fifo_bundle = fifo_root / "FIFO"
+    fifo_bundle.mkdir(parents=True)
+    os.mkfifo(fifo_bundle / ".tgcopy-done")
+    origins, complete = module._load_ready_origins([fifo_root])
+    assert origins == [] and complete is True
+    assert module._origin_for_bundle(fifo_root, [{"path": "x", "size": 1, "mtime_ns": 1, "dev": 1, "ino": 1}], [], complete=False) is None

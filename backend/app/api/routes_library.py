@@ -54,7 +54,7 @@ from app.db.models import (
 )
 from app.db.session import Database
 from app.library import importer, scanner, uploader
-from app.library.origin import normalize_origin_payload
+from app.library.origin import normalize_amane_origin, normalize_origin_payload
 from app.library.runtime import AccountMismatch, library_runtime
 from app.library.source_roles import safe_source_label, source_category
 from app.library.webdav import GLOBAL_TOKEN_KEY, folder_name
@@ -93,6 +93,10 @@ class LibraryJobOrigin(BaseModel):
     handoff_at: float | None = None
     covered_files: int | None = None
     total_files: int | None = None
+    amane_task_id: int | None = None
+    amane_source_task_id: int | None = None
+    amane_library_id: int | None = None
+    amane_task_finished_at: int | None = None
     count: int | None = None
 
 
@@ -149,7 +153,7 @@ class LibraryLifecycleOut(BaseModel):
     generated_at: str
     snapshot_at: str | None = None
     snapshot_state: Literal["fresh", "stale", "missing", "invalid", "not_applicable"]
-    origin: Literal["qb-handoff", "partial", "ambiguous", "none", "unknown"]
+    origin: Literal["qb-handoff", "amane-bundle", "partial", "ambiguous", "none", "unknown"]
     hash_short: str | None = None
     stages: list[LibraryLifecycleStageOut]
     notes: list[str] = Field(default_factory=list)
@@ -389,6 +393,19 @@ def _job_origin(row: LibraryJob) -> dict | None:
         except (TypeError, ValueError):
             count = 0
         return {"kind": "ambiguous", "count": max(0, count)}
+    if kind == "amane-bundle":
+        origin = normalize_amane_origin(raw)
+        if origin is None:
+            return None
+        return {
+            "kind": "amane-bundle",
+            "covered_files": origin["covered_files"],
+            "total_files": origin["total_files"],
+            "amane_task_id": origin["amane_task_id"],
+            "amane_source_task_id": origin["amane_source_task_id"],
+            "amane_library_id": origin["amane_library_id"],
+            "amane_task_finished_at": origin["amane_task_finished_at"],
+        }
     if kind != "qb-handoff":
         return None
     origin = normalize_origin_payload(raw, require_files=False)
@@ -557,6 +574,17 @@ def _job_out(row: LibraryJob) -> dict:
     }
 
 
+def _file_error_category(row: LibraryFile) -> str | None:
+    """Return a safe, stable category instead of the raw worker error."""
+    if row.cleanup_error:
+        return "cleanup"
+    if not row.error:
+        return None
+    if row.status in {"failed", "pending", "hashing", "uploading", "verifying"}:
+        return "upload"
+    return "other"
+
+
 def _file_out(row: LibraryFile, *, job_id: int | None = None) -> dict:
     return {
         "id": row.id,
@@ -567,9 +595,9 @@ def _file_out(row: LibraryFile, *, job_id: int | None = None) -> dict:
         "ext": row.ext,
         "media_kind": row.media_kind,
         "size": int(row.size),
-        "sha256": row.sha256,
         "status": row.status,
-        "error": row.error,
+        "error_category": _file_error_category(row),
+        "checksum_available": bool(row.sha256),
         "attempts": int(row.attempts),
         "part_count": int(row.part_count),
         "mime": row.mime,
@@ -2305,6 +2333,7 @@ def _job_lifecycle(
     kind = str(raw_origin.get("kind") or "") if isinstance(raw_origin, dict) else ""
     watch_job = bool(options.get("source") == "watch" or options.get("watch_source_id"))
     validated: dict | None = None
+    amane_validated: dict | None = None
     invalid_origin = False
     if kind == "ambiguous":
         origin_label = "ambiguous"
@@ -2317,6 +2346,15 @@ def _job_lifecycle(
             origin_label = "partial"
         else:
             origin_label = "qb-handoff"
+    elif kind == "amane-bundle":
+        amane_validated = normalize_amane_origin(raw_origin)
+        if amane_validated is None:
+            origin_label = "unknown"
+            invalid_origin = True
+        elif amane_validated["covered_files"] < amane_validated["total_files"]:
+            origin_label = "partial"
+        else:
+            origin_label = "amane-bundle"
     elif raw_origin:
         origin_label = "unknown"
         invalid_origin = True
@@ -2366,7 +2404,7 @@ def _job_lifecycle(
     generation = 0
     origin_completed = 0
     origin_handoff = 0
-    amane_ids = False
+    amane_ids = bool(amane_validated)
     if validated is not None:
         full_hash = validated["torrent_hash"]
         generation = validated["added_on"]
@@ -2407,6 +2445,22 @@ def _job_lifecycle(
             stages.append(
                 _lifecycle_stage(key, "ambiguous", None, "partial-origin", detail)
             )
+        notes.append(detail)
+    elif amane_validated is not None:
+        detail = "独立 Amane 身份，未记录 qB 下载来源"
+        if amane_validated["covered_files"] < amane_validated["total_files"]:
+            detail = f"来源仅覆盖 {amane_validated['covered_files']}/{amane_validated['total_files']} 个文件，不能证明整个任务"
+        for key in ("accepted", "probe", "completed", "handoff"):
+            stages.append(_lifecycle_stage(key, "unknown", None, "amane-identity", detail))
+        stages.append(
+            _lifecycle_stage(
+                "organize",
+                "unknown",
+                None,
+                "amane-identity",
+                "Amane 身份已记录，快照未提供可验证的整理阶段",
+            )
+        )
         notes.append(detail)
     elif origin_label == "none":
         for key in ("accepted", "probe", "completed", "handoff", "organize"):
@@ -2563,7 +2617,9 @@ def _job_lifecycle(
         )
     )
 
-    if origin_label in {"qb-handoff", "partial"} and snapshot_state == "fresh":
+    if amane_validated is not None:
+        snapshot_label = "not_applicable"
+    elif origin_label in {"qb-handoff", "partial"} and snapshot_state == "fresh":
         snapshot_label = "fresh"
     elif origin_label in {"qb-handoff", "partial"} and snapshot_state == "stale":
         snapshot_label = "stale"
@@ -2743,12 +2799,13 @@ async def list_entries(
 @router.get("/entries/{file_id}")
 async def get_entry(
     file_id: int,
+    library_id: int = Query(..., ge=1),
     db: Database = Depends(get_db),
     _user=Depends(current_user),
 ):
     async with db.read() as session:
         row = await session.get(LibraryFile, file_id)
-        if row is None or row.deleted_at is not None:
+        if row is None or row.deleted_at is not None or row.library_id != library_id:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "entry not found")
         library = await session.get(Library, row.library_id)
         if library is None:

@@ -33,6 +33,8 @@ from pathlib import Path
 MARKER = ".tgcopy-done"
 HASH_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 MAX_READY_ENTRIES = 64
+MAX_READY_ROOTS = 16
+MAX_READY_SECONDS = 2.0
 MAX_ORIGIN_FILES = 64
 MAX_MARKER_BYTES = 64 * 1024
 VIDEO_EXT = {".mp4", ".mkv", ".avi", ".mov", ".m4v", ".webm", ".ts", ".m2ts", ".wmv", ".flv"}
@@ -325,106 +327,178 @@ def _int(value: object, *, minimum: int = 0) -> int | None:
     return value
 
 
-def _load_ready_origins(ready_roots: list[Path]) -> list[dict]:
-    """Read bounded qB handoff markers from ready roots (never by name)."""
-    origins: list[dict] = []
-    for root in ready_roots:
-        try:
-            entries = list(os.scandir(root))
-        except OSError:
-            continue
-        if len(entries) > MAX_READY_ENTRIES:
-            return []
-        for entry in entries:
-            try:
-                if entry.is_dir(follow_symlinks=False):
-                    marker = Path(entry.path) / MARKER
-                elif entry.is_file(follow_symlinks=False) and entry.name.endswith(".tgcopy-done"):
-                    marker = Path(entry.path)
-                else:
-                    continue
-                st = marker.lstat()
-                if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode) or st.st_size > MAX_MARKER_BYTES:
-                    continue
-                payload = json.loads(marker.read_text(encoding="utf-8", errors="replace"))
-            except (OSError, ValueError):
-                continue
-            if not isinstance(payload, dict) or payload.get("kind") != "qb-handoff":
-                continue
-            hash_value = payload.get("torrent_hash")
-            added_on = _int(payload.get("added_on"), minimum=1)
-            completed_at = _int(payload.get("completed_at"), minimum=1)
-            torrent_size = _int(payload.get("torrent_size"), minimum=1)
-            handoff_at = payload.get("at")
-            files = payload.get("files")
-            if (
-                not isinstance(hash_value, str)
-                or not HASH_RE.fullmatch(hash_value)
-                or added_on is None
-                or completed_at is None
-                or torrent_size is None
-                or type(handoff_at) not in (int, float)
-                or not math.isfinite(float(handoff_at))
-                or float(handoff_at) <= 0
-                or added_on > completed_at
-                or completed_at > int(handoff_at)
-                or not isinstance(files, list)
-                or not files
-                or len(files) > MAX_ORIGIN_FILES
-            ):
-                continue
-            parsed_files = []
-            for item in files:
-                if not isinstance(item, dict):
-                    break
-                rel = item.get("path")
-                size = _int(item.get("size"), minimum=0)
-                mtime_ns = _int(item.get("mtime_ns"), minimum=0)
-                dev = _int(item.get("dev"), minimum=0)
-                ino = _int(item.get("ino"), minimum=0)
-                if (
-                    not isinstance(rel, str)
-                    or not rel
-                    or rel.startswith("/")
-                    or "\\" in rel
-                    or ".." in rel.split("/")
-                    or size is None
-                    or mtime_ns is None
-                    or dev is None
-                    or ino is None
-                ):
-                    break
-                parsed_files.append(
-                    {"path": rel, "size": size, "mtime_ns": mtime_ns, "dev": dev, "ino": ino}
-                )
-            if len(parsed_files) != len(files):
-                continue
-            name = payload.get("torrent_name")
-            origins.append(
-                {
-                    "kind": "qb-handoff",
-                    "torrent_hash": hash_value,
-                    "torrent_name": name[:255] if isinstance(name, str) else "",
-                    "torrent_size": torrent_size,
-                    "added_on": added_on,
-                    "completed_at": completed_at,
-                    "handoff_at": float(handoff_at),
-                    "files": parsed_files,
-                }
-            )
-    return origins
-
-
-def _origin_for_bundle(bundle: Path, members: list[dict], origins: list[dict]) -> dict | None:
-    """Match a ready qB marker by file identity, never by release name."""
-    if not members or not origins:
+def _read_ready_marker(marker: Path) -> dict | None:
+    """Open one regular marker without following links and read it bounded."""
+    fd = -1
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(marker, flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_MARKER_BYTES:
+            return None
+        raw = b""
+        while len(raw) <= MAX_MARKER_BYTES:
+            chunk = os.read(fd, min(8192, MAX_MARKER_BYTES + 1 - len(raw)))
+            if not chunk:
+                break
+            raw += chunk
+        if len(raw) > MAX_MARKER_BYTES or len(raw) != st.st_size:
+            return None
+        payload = json.loads(raw.decode("utf-8", errors="replace"))
+    except (OSError, ValueError, UnicodeError):
         return None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    return payload if isinstance(payload, dict) else None
+
+
+def _load_ready_origins(ready_roots: list[Path]) -> tuple[list[dict], bool]:
+    """Read bounded qB handoff markers from ready roots (never by name).
+
+    ``complete`` is False as soon as a root, the entry budget, or the time
+    budget is exhausted; callers must not claim a unique origin from a
+    truncated scan.
+    """
+    origins: list[dict] = []
+    complete = True
+    deadline = time.monotonic() + MAX_READY_SECONDS
+    seen = 0
+    if len(ready_roots) > MAX_READY_ROOTS:
+        complete = False
+    for root in ready_roots[:MAX_READY_ROOTS]:
+        try:
+            iterator = os.scandir(root)
+        except OSError:
+            complete = False
+            continue
+        try:
+            with iterator:
+                for entry in iterator:
+                    if seen >= MAX_READY_ENTRIES or time.monotonic() >= deadline:
+                        complete = False
+                        break
+                    seen += 1
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            marker = Path(entry.path) / MARKER
+                        elif entry.is_file(follow_symlinks=False) and entry.name.endswith(".tgcopy-done"):
+                            marker = Path(entry.path)
+                        else:
+                            continue
+                    except OSError:
+                        continue
+                    payload = _read_ready_marker(marker)
+                    if not isinstance(payload, dict) or payload.get("kind") != "qb-handoff":
+                        continue
+                    hash_value = payload.get("torrent_hash")
+                    added_on = _int(payload.get("added_on"), minimum=1)
+                    completed_at = _int(payload.get("completed_at"), minimum=1)
+                    torrent_size = _int(payload.get("torrent_size"), minimum=1)
+                    handoff_at = payload.get("at")
+                    files = payload.get("files")
+                    if (
+                        not isinstance(hash_value, str)
+                        or not HASH_RE.fullmatch(hash_value)
+                        or added_on is None
+                        or completed_at is None
+                        or torrent_size is None
+                        or added_on > 4_102_444_800
+                        or completed_at > 4_102_444_800
+                        or type(handoff_at) not in (int, float)
+                        or not math.isfinite(float(handoff_at))
+                        or not 0 < float(handoff_at) <= 4_102_444_800
+                        or added_on > completed_at
+                        or completed_at > int(handoff_at)
+                        or not isinstance(files, list)
+                        or not files
+                        or len(files) > MAX_ORIGIN_FILES
+                    ):
+                        continue
+                    if payload.get("covered_files", len(files)) != len(files) or payload.get("total_files", len(files)) != len(files):
+                        continue
+                    parsed_files = []
+                    seen_paths: set[str] = set()
+                    seen_ids: set[tuple[int, int, int, int]] = set()
+                    for item in files:
+                        if not isinstance(item, dict):
+                            break
+                        rel = item.get("path")
+                        size = _int(item.get("size"), minimum=0)
+                        mtime_ns = _int(item.get("mtime_ns"), minimum=0)
+                        dev = _int(item.get("dev"), minimum=0)
+                        ino = _int(item.get("ino"), minimum=0)
+                        if (
+                            not isinstance(rel, str)
+                            or not rel
+                            or rel.startswith("/")
+                            or "\\" in rel
+                            or ".." in rel.split("/")
+                            or size is None
+                            or mtime_ns is None
+                            or dev is None
+                            or ino is None
+                            or mtime_ns > 4_102_444_800 * 1_000_000_000
+                            or size > (1 << 63) - 1
+                            or dev > (1 << 64) - 1
+                            or ino > (1 << 64) - 1
+                            or rel in seen_paths
+                            or (size, mtime_ns, dev, ino) in seen_ids
+                        ):
+                            break
+                        seen_paths.add(rel)
+                        seen_ids.add((size, mtime_ns, dev, ino))
+                        parsed_files.append(
+                            {"path": rel, "size": size, "mtime_ns": mtime_ns, "dev": dev, "ino": ino}
+                        )
+                    if len(parsed_files) != len(files):
+                        continue
+                    name = payload.get("torrent_name")
+                    origins.append(
+                        {
+                            "kind": "qb-handoff",
+                            "torrent_hash": hash_value,
+                            "torrent_name": name[:255] if isinstance(name, str) else "",
+                            "torrent_size": torrent_size,
+                            "added_on": added_on,
+                            "completed_at": completed_at,
+                            "handoff_at": float(handoff_at),
+                            "files": parsed_files,
+                        }
+                    )
+                    if len(origins) >= MAX_READY_ENTRIES:
+                        complete = False
+                        break
+        finally:
+            pass
+    return origins, complete
+
+
+def _origin_for_bundle(
+    bundle: Path, members: list[dict], origins: list[dict], *, complete: bool = True
+) -> dict | None:
+    """Match a ready qB marker by file identity, never by release name."""
+    if not complete or not members or not origins:
+        return None
+    seen_paths: set[str] = set()
+    seen_ids: set[tuple[int, int, int, int]] = set()
+    for member in members:
+        ident = (member["size"], member["mtime_ns"], member["dev"], member["ino"])
+        if member["path"] in seen_paths or ident in seen_ids:
+            return None
+        seen_paths.add(member["path"])
+        seen_ids.add(ident)
     matches: list[tuple[dict, list[dict]]] = []
     for origin in origins:
-        by_identity = {
-            (item["size"], item["mtime_ns"], item["dev"], item["ino"]): item
-            for item in origin["files"]
-        }
+        by_identity = {}
+        for item in origin["files"]:
+            ident = (item["size"], item["mtime_ns"], item["dev"], item["ino"])
+            if ident in by_identity:
+                return None
+            by_identity[ident] = item
         matched = [
             member
             for member in members
@@ -576,7 +650,7 @@ def run(args: argparse.Namespace) -> dict:
             for row in library_rows
             if row["path"] and Path(row["path"]).expanduser().is_dir()
         ]
-        ready_origins = _load_ready_origins(ready_roots)
+        ready_origins, ready_origins_complete = _load_ready_origins(ready_roots)
     finally:
         conn.close()
     report = {
@@ -660,7 +734,7 @@ def run(args: argparse.Namespace) -> dict:
         payload = marker_payload(
             task,
             bundle,
-            origin=_origin_for_bundle(bundle, bundle_members(bundle), ready_origins),
+            origin=_origin_for_bundle(bundle, bundle_members(bundle), ready_origins, complete=ready_origins_complete),
         )
         if not payload["files"]:
             attempts = _attempts(task_id, deferred)

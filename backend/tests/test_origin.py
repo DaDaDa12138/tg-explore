@@ -104,7 +104,8 @@ def test_aman_origin_is_nested_and_verified_against_bundle(tmp_path):
     assert parse_origin_claim(mismatch, video) is None
 
     missing_origin = {key: value for key, value in claim.items() if key != "origin"}
-    assert parse_origin_claim(missing_origin, video) is None
+    independent = parse_origin_claim(missing_origin, video)
+    assert independent is not None and independent["kind"] == "amane-bundle"
 
 
 def test_origin_payload_rejects_bool_nan_overflow_and_bad_coverage(tmp_path):
@@ -144,3 +145,51 @@ def test_read_completion_claim_is_bounded_to_source_root(tmp_path):
     other = outside / "movie.mkv"
     other.write_bytes(b"x")
     assert read_completion_claim(root, other) is None
+
+
+def test_origin_rejects_large_ints_path_change_and_marker_coverage_lies(tmp_path):
+    video = tmp_path / "movie.mkv"
+    identity = _file(video)
+    claim = _qb_claim(identity)
+
+    huge = dict(claim, added_on=10**400)
+    assert normalize_origin_payload(huge, require_files=True) is None
+    assert parse_origin_claim(huge, video) is None
+
+    fake = dict(claim, covered_files=10, total_files=10)
+    assert parse_origin_claim(fake, video) is None
+
+    renamed = tmp_path / "different.mkv"
+    video.rename(renamed)
+    assert parse_origin_claim(claim, renamed) is None
+
+
+def test_aman_bundle_without_qb_origin_keeps_independent_identity(tmp_path):
+    video = tmp_path / "video.mp4"
+    identity = _file(video)
+    top_files = [
+        {"path": identity["path"], "size": identity["size"], "mtime_ns": identity["mtime_ns"]}
+    ]
+    claim = {
+        "format": "tgcopy-bundle/1",
+        "producer": "amane",
+        "task_id": 52182,
+        "source_task_id": 52176,
+        "library_id": 1,
+        "task_finished_at": 1700000300,
+        "files": top_files,
+    }
+    parsed = parse_origin_claim(claim, video)
+    assert parsed is not None
+    assert parsed["kind"] == "amane-bundle"
+    assert parsed["amane_task_id"] == 52182
+    assert parsed["amane_source_task_id"] == 52176
+    assert parsed["amane_library_id"] == 1
+    assert parsed["covered_files"] == 1 and parsed["total_files"] == 1
+
+    huge = dict(claim, task_finished_at=10**400)
+    assert parse_origin_claim(huge, video) is None
+    duplicate = dict(claim, files=[top_files[0], top_files[0]])
+    assert parse_origin_claim(duplicate, video) is None
+    changed = dict(claim, files=[{**top_files[0], "size": identity["size"] + 1}])
+    assert parse_origin_claim(changed, video) is None
