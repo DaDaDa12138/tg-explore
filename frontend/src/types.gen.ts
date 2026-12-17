@@ -3513,7 +3513,7 @@ export interface components {
              * Origin
              * @enum {string}
              */
-            origin: "qb-handoff" | "ambiguous" | "none";
+            origin: "qb-handoff" | "ambiguous" | "none" | "unknown";
             /** Hash Short */
             hash_short?: string | null;
             /** Stages */

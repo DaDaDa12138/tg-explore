@@ -103,6 +103,7 @@ export function JobLifecycleTimeline({ jobId, enabled = true }: { jobId: number;
           </Badge>
         ) : null}
         {data?.origin === "ambiguous" ? <Badge tone="warn">来源歧义</Badge> : null}
+        {data?.origin === "unknown" ? <Badge tone="warn">来源未记录</Badge> : null}
         {data?.origin === "none" ? <Badge tone="neutral">普通上传</Badge> : null}
         {data?.hash_short ? (
           <span className="font-mono text-[11px] text-fg-subtle">短 hash {data.hash_short}</span>

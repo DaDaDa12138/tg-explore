@@ -2841,6 +2841,16 @@ def test_job_lifecycle_ambiguous_and_ordinary_origins(client, admin, tmp_path, m
     assert ordinary_states["accepted"] == "not_applicable"
     assert ordinary_states["organize"] == "not_applicable"
     assert ordinary_states["upload"] == "confirmed"
+    watch_id = _seed_lifecycle_job(
+        client, library_id, options={"source": "watch", "watch_source_id": 3}
+    )
+    watch = client.get(f"/api/library/jobs/{watch_id}/lifecycle").json()
+    assert watch["snapshot_state"] == "missing"
+    assert watch["origin"] == "unknown"
+    watch_states = {stage["key"]: stage["state"] for stage in watch["stages"]}
+    assert watch_states["accepted"] == "unknown"
+    assert watch_states["organize"] == "unknown"
+    assert "下载来源" in " ".join(watch["notes"])
 
 
 def test_job_lifecycle_requires_auth(client, admin):
