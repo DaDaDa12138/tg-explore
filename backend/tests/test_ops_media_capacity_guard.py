@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -1157,3 +1158,52 @@ def test_plan_admission_does_not_turn_unknown_left_into_zero() -> None:
     assert unknown["reason"] == "left-unknown"
     assert unknown["left"] is None
     assert guard.known_amount_left({"amount_left": "not-a-number", "size": 1000, "progress": 0.5}) is None
+
+
+def test_plan_admission_unknown_active_holds_slot_and_blocks_stopped() -> None:
+    torrents = [
+        {"hash": "active", "state": "downloading", "size": 1000, "progress": None},
+        {"hash": "stopped", "state": "stoppedDL", "amount_left": 100, "size": 1000},
+    ]
+    plan = guard.plan_admission(torrents, guard.RESERVE_BYTES + 500, slots=1)
+    assert plan.start == []
+    assert plan.stop == []
+    active = plan.decisions["active"]
+    assert active["decision"] == "active"
+    assert active["reason"] == "left-unknown"
+    assert active["fit"] is False
+    stopped = plan.decisions["stopped"]
+    assert stopped["reason"] == "capacity-unknown"
+    assert stopped["fit"] is False
+
+
+def test_plan_admission_unknown_candidates_respect_retry_and_user_hold() -> None:
+    torrents = [
+        {"hash": "unknown", "state": "stoppedDL", "size": 1000, "progress": None},
+        {"hash": "retry", "state": "stoppedDL", "size": 1000, "progress": None},
+        {"hash": "hold", "state": "pausedDL", "size": 1000, "progress": None},
+    ]
+    plan = guard.plan_admission(
+        torrents,
+        guard.RESERVE_BYTES + 500,
+        slots=2,
+        pending_retry={"retry"},
+        owned={"unknown"},
+    )
+    assert plan.decisions["unknown"]["reason"] == "left-unknown"
+    assert plan.decisions["unknown"]["candidate"] is True
+    assert plan.decisions["retry"]["reason"] == "retry"
+    assert plan.decisions["retry"]["candidate"] is False
+    assert plan.decisions["hold"]["reason"] == "protected"
+    assert plan.decisions["hold"]["candidate"] is False
+
+
+def test_known_amount_left_rejects_ambiguous_values() -> None:
+    for value in (True, False, None, -1, "1.5", "nan", float("nan"), float("inf")):
+        assert guard.known_amount_left({"amount_left": value}) is None
+    assert guard.known_amount_left({"amount_left": "100"}) == 100
+    assert guard.known_amount_left({"amount_left": 0}) == 0
+    assert guard.known_amount_left({"amount_left": True}) is None
+    assert guard.known_amount_left({"size": 1000, "progress": True}) is None
+    assert guard.known_amount_left({"size": 1000, "progress": math.nan}) is None
+    assert guard.known_amount_left({"size": 1000, "progress": 0.5}) == 500

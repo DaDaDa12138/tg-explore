@@ -1724,6 +1724,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/library/libraries/{library_id}/archive-receipts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Archive Receipts */
+        get: operations["list_archive_receipts_api_library_libraries__library_id__archive_receipts_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/library/jobs": {
         parameters: {
             query?: never;
@@ -3106,6 +3123,128 @@ export interface components {
             /** Verify Mode */
             verify_mode?: string | null;
         };
+        /** LibraryArchiveItemOut */
+        LibraryArchiveItemOut: {
+            job: components["schemas"]["LibraryArchiveJobOut"];
+            /** Source Id */
+            source_id: number;
+            /** Source Label */
+            source_label?: string | null;
+            /**
+             * Source Category
+             * @enum {string}
+             */
+            source_category: "fail" | "finish" | "other" | "unknown";
+            /** Source Exists */
+            source_exists: boolean;
+            /** Archive State */
+            archive_state: string;
+            /** State Reason */
+            state_reason?: string | null;
+        };
+        /** LibraryArchiveJobOut */
+        LibraryArchiveJobOut: {
+            /** Id */
+            id: number;
+            /** Library Id */
+            library_id: number;
+            /** Status */
+            status: string;
+            /** Kind */
+            kind: string;
+            /** Total */
+            total: number;
+            /** Done */
+            done: number;
+            /** Failed */
+            failed: number;
+            /** Bytes Total */
+            bytes_total: number;
+            /** Bytes Done */
+            bytes_done: number;
+            /** Manifest State */
+            manifest_state: string;
+            /** Manifest State Effective */
+            manifest_state_effective: string;
+            /** Manifest Message Id */
+            manifest_message_id: number | null;
+            cleanup: components["schemas"]["LibraryJobCleanup"];
+            /** Source Id */
+            source_id?: number | null;
+            /** Watch Source Id */
+            watch_source_id?: number | null;
+            /** Created At */
+            created_at: string | null;
+            /** Finished At */
+            finished_at: string | null;
+        };
+        /** LibraryArchiveOut */
+        LibraryArchiveOut: {
+            /** Library Id */
+            library_id: number;
+            /** Generated At */
+            generated_at: string;
+            /** Items */
+            items: components["schemas"]["LibraryArchiveItemOut"][];
+            /** Total */
+            total: number;
+            /** Shown */
+            shown: number;
+            /** Truncated */
+            truncated: boolean;
+            /** Sources */
+            sources: components["schemas"]["LibraryArchiveSourceOut"][];
+            /** Pending Files */
+            pending_files: number | null;
+            /** Pending Bytes */
+            pending_bytes: number | null;
+            /** Pending Unknown */
+            pending_unknown: boolean;
+            /** Pending State */
+            pending_state: string;
+            /** Window Hours */
+            window_hours: number;
+            /** Source Filter */
+            source_filter: number | null;
+            /** Category Filter */
+            category_filter: string | null;
+        };
+        /** LibraryArchiveSourceOut */
+        LibraryArchiveSourceOut: {
+            /** Id */
+            id: number;
+            /** Label */
+            label: string;
+            /**
+             * Category
+             * @enum {string}
+             */
+            category: "fail" | "finish" | "other";
+            /** Enabled */
+            enabled: boolean;
+            /** Completion Mode */
+            completion_mode: string;
+            /** Delete After Upload */
+            delete_after_upload: boolean;
+            /** Pending Files */
+            pending_files?: number | null;
+            /** Pending Bytes */
+            pending_bytes?: number | null;
+            /**
+             * Pending Unknown
+             * @default false
+             */
+            pending_unknown: boolean;
+            /**
+             * Pending State
+             * @default not-applicable
+             */
+            pending_state: string;
+            /** Last Scan At */
+            last_scan_at?: string | null;
+            /** Last Error */
+            last_error?: string | null;
+        };
         /** LibraryCreate */
         LibraryCreate: {
             /** Name */
@@ -3158,6 +3297,8 @@ export interface components {
             no_source: number;
             /** Retained */
             retained: number;
+            /** Policy Unknown */
+            policy_unknown: number;
             /** Failed */
             failed: number;
             /** State */
@@ -8055,6 +8196,43 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_archive_receipts_api_library_libraries__library_id__archive_receipts_get: {
+        parameters: {
+            query?: {
+                source_id?: number | null;
+                category?: ("fail" | "finish" | "other" | "unknown") | null;
+                hours?: number;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path: {
+                library_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LibraryArchiveOut"];
                 };
             };
             /** @description Validation Error */

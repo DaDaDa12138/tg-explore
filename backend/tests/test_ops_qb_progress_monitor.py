@@ -826,7 +826,7 @@ def test_review_task_chain_uses_latest_generation_and_rejects_ambiguity(
         "child_task_id INTEGER, key TEXT)"
     )
 
-    def task(task_id: int, name: str, kind: str, status: str, root: int | None, error: str = "", finished: int = 1_800_000_000) -> None:
+    def task(task_id: int, name: str, kind: str, status: str, root: int | None, error: str = "", finished: int | None = 1_800_000_000) -> None:
         con.execute(
             "INSERT INTO tasks (id, type, status, payload, error, finished_at, root_task_id) "
             "VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -854,7 +854,7 @@ def test_review_task_chain_uses_latest_generation_and_rejects_ambiguity(
     link(30, 31)
     # A newer non-terminal task is processing, even with an old failure.
     task(40, "PENDING-ONE", "SCRAPE", "DONE", 40)
-    task(41, "PENDING-ONE", "ORGANIZE", "PENDING", 40)
+    task(41, "PENDING-ONE", "ORGANIZE", "PENDING", 40, finished=None)
     link(40, 41)
     # The old failure is superseded by a newer successful organize generation.
     task(50, "SUPERSEDED", "SCRAPE", "FAILED", 50, "未找到 SUPERSEDED 的元数据")
@@ -891,8 +891,9 @@ def test_review_task_chain_uses_latest_generation_and_rejects_ambiguity(
     assert by_name[31]["category"] == "organize_failed"
     assert by_name[31]["recovery_condition"] == "requires-organize-diagnosis"
     assert by_name[41]["task_chain_state"] == "processing"
-    assert by_name[41]["category"] == "processing"
-    assert by_name[41]["recovery_condition"] == "wait-for-task"
+    assert by_name[41]["task_evidence"] == "code-only"
+    assert by_name[41]["category"] == "unknown"
+    assert by_name[41]["recovery_condition"] == "insufficient-evidence"
     assert by_name[52]["task_chain_state"] == "organize_done"
     assert by_name[52]["category"] == "unknown"
     assert by_name[60]["task_evidence"] == "code-only"
@@ -901,9 +902,65 @@ def test_review_task_chain_uses_latest_generation_and_rejects_ambiguity(
     assert by_name[90]["task_chain_state"] == "failed_other"
     assert by_name[90]["category"] == "failed_other"
     assert review["categories"]["organize_failed"] == 1
-    assert review["categories"]["processing"] == 1
+    assert review["categories"]["processing"] == 0
     assert review["categories"]["failed_other"] == 1
     assert review["categories"]["metadata_missing"] == 0
+
+
+def test_review_truncated_task_query_degrades_all_codes_to_ambiguous(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    fail = tmp_path / "fail"
+    fail.mkdir()
+    for name in ("TRUNC-A", "TRUNC-B"):
+        (fail / name).mkdir()
+        (fail / name / "video.mp4").write_bytes(b"x")
+        os.utime(fail / name, (1_800_000_000, 1_800_000_000))
+    db = tmp_path / "amane.db"
+    con = sqlite3.connect(db)
+    con.execute(
+        "CREATE TABLE tasks (id INTEGER PRIMARY KEY, type TEXT, status TEXT, "
+        "payload TEXT, error TEXT, finished_at INTEGER, root_task_id INTEGER)"
+    )
+    con.execute(
+        "CREATE TABLE task_links (id INTEGER PRIMARY KEY, parent_task_id INTEGER, "
+        "child_task_id INTEGER, key TEXT)"
+    )
+    for task_id, name in ((1, "TRUNC-A"), (2, "TRUNC-B")):
+        con.execute(
+            "INSERT INTO tasks (id, type, status, payload, error, finished_at, root_task_id) "
+            "VALUES (?, 'SCRAPE', 'FAILED', ?, '未找到元数据', 1800000000, ?)",
+            (task_id, json.dumps({"number": name}), task_id),
+        )
+    con.commit()
+    con.close()
+    monkeypatch.setattr(monitor, "REVIEW_FAIL_ROOT", fail)
+    monkeypatch.setattr(monitor, "REVIEW_NEEDS_REVIEW_ROOT", tmp_path / "missing-needs")
+    monkeypatch.setattr(monitor, "AMANE_DB", db)
+    monkeypatch.setattr(monitor, "REVIEW_TASK_LIMIT", 1)
+    review, meta = monitor.review_snapshot(1_800_000_000)
+    assert review["status"] == "partial"
+    assert "truncated" in (meta.get("reason") or "")
+    assert review["items"]
+    for item in review["items"]:
+        assert item["task_chain_state"] == "ambiguous"
+        assert item["task_evidence"] == "ambiguous"
+        assert item["category"] == "unknown"
+        assert item["recovery_condition"] == "insufficient-evidence"
+
+
+def test_review_snapshot_skips_fifo_without_blocking(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    fail = tmp_path / "fail"
+    (fail / "FIFO-CASE").mkdir(parents=True)
+    os.mkfifo(fail / "FIFO-CASE" / "video.mp4")
+    monkeypatch.setattr(monitor, "REVIEW_FAIL_ROOT", fail)
+    monkeypatch.setattr(monitor, "REVIEW_NEEDS_REVIEW_ROOT", tmp_path / "missing-needs")
+    monkeypatch.setattr(monitor, "AMANE_DB", tmp_path / "missing.db")
+    review, _ = monitor.review_snapshot(1_800_000_000)
+    assert review["count"] == 0
+    assert review["items"] == []
 
 
 def test_admission_freshness_is_shared_by_queue_and_capacity(monkeypatch: Any) -> None:

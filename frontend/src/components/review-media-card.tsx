@@ -108,10 +108,10 @@ function ReviewItemDetails({ item, complete }: { item: ReviewItem; complete?: bo
   const recovery = item.recovery_condition ?? "insufficient-evidence";
   const retained =
     item.source_retained === true
-      ? "源文件保留"
+      ? "当次扫描时源文件可见"
       : item.source_retained === false
-        ? "源文件保留状态未知"
-        : "源文件保留未知";
+        ? "当次扫描未见源文件（可能已清理）"
+        : "当次源文件状态未知";
   const cleanup =
     item.cleanup_confirmed === true
       ? "已确认清理"
@@ -120,7 +120,7 @@ function ReviewItemDetails({ item, complete }: { item: ReviewItem; complete?: bo
         : "清理状态未知";
   return (
     <div className="mt-2 border-t border-line/60 pt-2">
-      <dl className="space-y-1.5 text-[11px] leading-relaxed">
+      <dl className="space-y-1.5 text-xs leading-relaxed">
         <DiagnosticRow label="可信身份">
           <span className="font-mono">{item.id}</span>
           {" · "}
@@ -158,7 +158,7 @@ function ReviewItemDetails({ item, complete }: { item: ReviewItem; complete?: bo
           仅诊断 · {retained} · {cleanup}
         </DiagnosticRow>
       </dl>
-      <p className="mt-2 break-words text-[11px] text-fg-subtle">
+      <p className="mt-2 break-words text-xs text-fg-subtle">
         当前仅展示只读诊断，不提供重试、移动、上传或删除按钮；恢复需要可靠接口与另行授权。
       </p>
     </div>
@@ -175,16 +175,22 @@ function ReviewDetails({ review }: { review: Review }) {
   const [expanded, setExpanded] = useState<string | null>(null);
   const [detailsOpen, setDetailsOpen] = useState(false);
 
+  const deepFound = Boolean(deepId && items.some((item) => item.id === deepId));
+
   useEffect(() => {
     if (!deepId) return;
     setFilter("all");
     setDetailsOpen(true);
+    if (!deepFound) {
+      setExpanded(null);
+      return;
+    }
     setExpanded(deepId);
     const timer = window.setTimeout(() => {
       document.getElementById(`review-item-${deepId}`)?.scrollIntoView({ block: "start" });
     }, 120);
     return () => window.clearTimeout(timer);
-  }, [deepId, items.length]);
+  }, [deepId, deepFound, items.length]);
 
   const counts = useMemo(() => {
     const result: Record<string, number> = {};
@@ -196,9 +202,13 @@ function ReviewDetails({ review }: { review: Review }) {
   }, [items]);
 
   const filters = useMemo(() => {
-    const keys = CATEGORY_ORDER.filter((key) => (review.categories?.[key] ?? counts[key] ?? 0) > 0 || items.some((item) => (item.category ?? "unknown") === key));
+    const keys = CATEGORY_ORDER.filter((key) => (counts[key] ?? 0) > 0);
     return ["all", ...keys];
-  }, [counts, items, review.categories]);
+  }, [counts]);
+
+  useEffect(() => {
+    if (!filters.includes(filter)) setFilter("all");
+  }, [filters, filter]);
 
   const filtered = filter === "all" ? items : items.filter((item) => (item.category ?? "unknown") === filter);
 
@@ -224,7 +234,7 @@ function ReviewDetails({ review }: { review: Review }) {
             {filters.length > 1 ? (
               <div className="flex flex-wrap gap-1.5" aria-label="按失败分类筛选">
                 {filters.map((key) => {
-                  const count = key === "all" ? items.length : (review.categories?.[key] ?? counts[key] ?? 0);
+                  const count = key === "all" ? items.length : (counts[key] ?? 0);
                   const active = filter === key;
                   return (
                     <button
@@ -232,7 +242,7 @@ function ReviewDetails({ review }: { review: Review }) {
                       type="button"
                       aria-pressed={active}
                       onClick={() => setFilter(key)}
-                      className={`rounded-full border px-2.5 py-1 text-[11px] transition-colors ${
+                      className={`rounded-full border px-2.5 py-1 text-xs transition-colors ${
                         active
                           ? "border-fg/60 bg-fg text-bg"
                           : "border-line/70 bg-surface text-fg-muted hover:text-fg"
@@ -244,9 +254,15 @@ function ReviewDetails({ review }: { review: Review }) {
                 })}
               </div>
             ) : null}
-            {review.categories === null ? (
-              <p className="break-words text-[11px] text-fg-subtle">
-                分类汇总不完整，筛选仅作用于已显示的复核项。
+            <p className="break-words text-xs text-fg-subtle">
+              筛选与计数仅基于已展示的 {fmtNumber(items.length)} 项；全量扫描统计见上方分类徽标。
+            </p>
+            {deepId && !deepFound ? (
+              <p className="break-words rounded-control border border-line/70 bg-surface px-2.5 py-2 text-xs text-fg-muted">
+                未找到复核项 <span className="font-mono">{deepId}</span>，可能已归档或不在当前扫描范围。
+                <Link className="ml-1 underline decoration-line underline-offset-2 hover:text-fg" to="/library?status=done&kind=upload">
+                  查看近期归档任务历史
+                </Link>
               </p>
             ) : null}
             {filtered.length === 0 ? (
@@ -265,7 +281,7 @@ function ReviewDetails({ review }: { review: Review }) {
                 >
                   <summary className="flex cursor-pointer list-none flex-wrap items-center gap-x-2 gap-y-1">
                     <ChevronRight className="h-3.5 w-3.5 shrink-0 text-fg-muted transition-transform group-open:rotate-90" aria-hidden />
-                    <span className="min-w-0 break-all font-mono text-[11px] text-fg-muted">{item.id}</span>
+                    <span className="min-w-0 break-all font-mono text-xs text-fg-muted">{item.id}</span>
                     <Badge tone={categoryTone(item.category)}>
                       {CATEGORY_LABEL[item.category ?? "unknown"] ?? "原因未定"}
                     </Badge>
@@ -280,7 +296,7 @@ function ReviewDetails({ review }: { review: Review }) {
               ))
             )}
             {shown !== null && shown !== undefined && shown < (total ?? 0) ? (
-              <p className="break-words text-[11px] text-fg-subtle">
+              <p className="break-words text-xs text-fg-subtle">
                 仅展示前 {fmtNumber(shown)} 项；其余未展示项不在此处推断分类。
               </p>
             ) : null}
@@ -363,7 +379,7 @@ export function ReviewMediaCard() {
               )}
               <Badge tone="neutral">等待最久 {duration(review.oldest_wait_seconds)}</Badge>
             </div>
-            <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-fg-muted">
+            <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-fg-muted">
               <span>
                 独占物理占用{" "}
                 {physicalKnown ? fmtBytes(review.exclusive_bytes) : "未知"}
@@ -375,12 +391,12 @@ export function ReviewMediaCard() {
                   : `${logicalPrefix}${fmtBytes(review.logical_bytes)}`}
               </span>
             </div>
-            <p className="break-words text-[11px] leading-relaxed text-fg-subtle">
+            <p className="break-words text-xs leading-relaxed text-fg-subtle">
               {physicalKnown
                 ? "物理占用由固定目录的独占扫描确认；逻辑大小不作为可回收空间。"
                 : "尚未证明文件独占物理块，物理占用显示为未知；逻辑大小不代表可回收空间。"}
             </p>
-            <p className="break-words text-[11px] text-fg-subtle">
+            <p className="break-words text-xs text-fg-subtle">
               最近采样{" "}
               {review.as_of === null || review.as_of === undefined
                 ? "—"
