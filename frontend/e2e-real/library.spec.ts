@@ -36,7 +36,7 @@ test("real backend: login, jobs pagination, deep link receipt and 404", async ({
   await expect(page.getByText("快照新鲜")).toBeVisible();
   await expect(page.getByText(/^Amane 整理/).first()).toBeVisible();
   await page.getByText("查看各阶段证据").click();
-  await expect(page.getByText("monitor-ledger").first()).toBeVisible();
+  await expect(page.getByText("监控事件账本").first()).toBeVisible();
   await page.screenshot({ path: testInfo.outputPath("real-lifecycle-1440.png"), fullPage: true });
 
   await page.goto("/library?job=abc");
@@ -48,6 +48,50 @@ test("real backend: login, jobs pagination, deep link receipt and 404", async ({
     (text) => !text.includes("WebSocket connection") && !text.includes("404 (Not Found)"),
   );
   expect(unexpected).toEqual([]);
+});
+
+test("real backend: content search, type filter and compact file detail", async ({ page }, testInfo) => {
+  await page.goto("/library");
+  await page.getByRole("textbox", { name: "密码" }).fill("e2e-password");
+  await page.getByRole("button", { name: /^登录$/ }).click();
+  await expect(page.locator("#main").getByRole("heading", { name: "媒体库" })).toBeVisible({ timeout: 15_000 });
+
+  await page.getByRole("tab", { name: /内容/ }).click();
+  await expect(page.getByText("共 160 条", { exact: true })).toBeVisible();
+  const search = page.getByRole("textbox", { name: "搜索文件" });
+  await search.fill("video-23");
+  await expect(page.getByText("匹配 1 条")).toBeVisible();
+  await expect(page.getByText("Shows/TASK-42/video-23.mkv")).toBeVisible();
+
+  await search.fill("%");
+  await expect(page.getByText("匹配 0 条")).toBeVisible();
+  await expect(page.getByText("没有匹配的文件")).toBeVisible();
+  await page.getByRole("button", { name: "清空筛选" }).first().click();
+  await expect(page.getByText("共 160 条", { exact: true })).toBeVisible();
+  await page.getByLabel("按媒体类型筛选").selectOption("subtitle");
+  await expect(page.getByText("匹配 0 条")).toBeVisible();
+  await page.getByLabel("按媒体类型筛选").selectOption("video");
+  await search.fill("TASK-42");
+  await expect(page.getByText("匹配 24 条")).toBeVisible();
+
+  const row = page.locator("tbody tr", { hasText: "Shows/TASK-42/video-23.mkv" });
+  await row.getByTitle("文件详情").click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("文件详情");
+  await expect(dialog).toContainText("Shows/TASK-42/video-23.mkv");
+  await expect(dialog).toContainText("Job #42");
+  await expect(dialog).toContainText("只读详情");
+  await page.screenshot({ path: testInfo.outputPath("real-content-search-detail-1440.png"), fullPage: true });
+
+  await page.setViewportSize({ width: 390, height: 900 });
+  await page.goto("/library");
+  await page.getByRole("tab", { name: /内容/ }).click();
+  await expect(page.getByText("共 160 条", { exact: true })).toBeVisible();
+  const overflow = await page.evaluate(
+    () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+  );
+  expect(overflow).toBeLessThanOrEqual(1);
+  await page.screenshot({ path: testInfo.outputPath("real-content-search-390.png"), fullPage: true });
 });
 
 test("real backend: mobile filters and expanded cleanup receipt are operable", async ({ page }, testInfo) => {

@@ -470,7 +470,7 @@ export interface LibraryArchivePendingScan {
 
 export interface LibraryLifecycleStage {
   key: string;
-  state: "confirmed" | "unknown" | "ambiguous" | "not_applicable" | "stale" | "failed";
+  state: "confirmed" | "unknown" | "ambiguous" | "not_applicable" | "stale" | "failed" | "processing";
   at: string | null;
   evidence: string;
   detail: string | null;
@@ -481,7 +481,7 @@ export interface LibraryJobLifecycle {
   generated_at: string;
   snapshot_at: string | null;
   snapshot_state: "fresh" | "stale" | "missing" | "invalid" | "not_applicable";
-  origin: "qb-handoff" | "ambiguous" | "none" | "unknown";
+  origin: "qb-handoff" | "partial" | "ambiguous" | "none" | "unknown";
   hash_short: string | null;
   stages: LibraryLifecycleStage[];
   notes: string[];
@@ -495,14 +495,18 @@ export interface LibraryJobOrigin {
   added_on?: number | null;
   completed_at?: number | null;
   handoff_at?: number | null;
+  covered_files?: number | null;
+  total_files?: number | null;
   count?: number | null;
 }
 
 export interface LibraryFileRow {
   id: number;
   library_id: number;
+  job_id: number | null;
   rel_path: string;
   name: string;
+  ext: string;
   media_kind: string;
   size: number;
   sha256: string | null;

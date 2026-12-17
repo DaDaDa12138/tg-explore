@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "TG Copy",
-    "version": "0.1.26"
+    "version": "0.1.27"
   },
   "paths": {
     "/healthz": {
@@ -5099,6 +5099,7 @@
             "required": false,
             "schema": {
               "type": "string",
+              "maxLength": 128,
               "default": "",
               "title": "Q"
             }
@@ -5114,11 +5115,46 @@
             }
           },
           {
+            "name": "media_kind",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "",
+                "video",
+                "audio",
+                "image",
+                "subtitle",
+                "other"
+              ],
+              "type": "string",
+              "default": "",
+              "title": "Media Kind"
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "name",
+                "recent",
+                "size"
+              ],
+              "type": "string",
+              "default": "name",
+              "title": "Sort"
+            }
+          },
+          {
             "name": "limit",
             "in": "query",
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 500,
+              "minimum": 1,
               "default": 100,
               "title": "Limit"
             }
@@ -5129,8 +5165,87 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "minimum": 0,
               "default": 0,
               "title": "Offset"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/library/entries/{file_id}": {
+      "get": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Get Entry",
+        "operationId": "get_entry_api_library_entries__file_id__get",
+        "parameters": [
+          {
+            "name": "file_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "File Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Delete Entry",
+        "operationId": "delete_entry_api_library_entries__file_id__delete",
+        "parameters": [
+          {
+            "name": "file_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "File Id"
             }
           }
         ],
@@ -5187,46 +5302,6 @@
                 }
               ],
               "title": "Root Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/library/entries/{file_id}": {
-      "delete": {
-        "tags": [
-          "library"
-        ],
-        "summary": "Delete Entry",
-        "operationId": "delete_entry_api_library_entries__file_id__delete",
-        "parameters": [
-          {
-            "name": "file_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "title": "File Id"
             }
           }
         ],
@@ -9278,6 +9353,28 @@
             ],
             "title": "Handoff At"
           },
+          "covered_files": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Covered Files"
+          },
+          "total_files": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Total Files"
+          },
           "count": {
             "anyOf": [
               {
@@ -9557,6 +9654,7 @@
             "type": "string",
             "enum": [
               "qb-handoff",
+              "partial",
               "ambiguous",
               "none",
               "unknown"
@@ -9613,7 +9711,8 @@
               "ambiguous",
               "not_applicable",
               "stale",
-              "failed"
+              "failed",
+              "processing"
             ],
             "title": "State"
           },

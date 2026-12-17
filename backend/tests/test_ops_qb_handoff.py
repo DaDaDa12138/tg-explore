@@ -268,6 +268,10 @@ def test_completion_marker_records_bounded_qb_origin(tmp_path: Path) -> None:
     item = tmp_path / "movie.mkv"
     item.write_bytes(b"bytes")
 
+    files = qb_handoff.marker_file_identities(
+        item, [{"name": "movie.mkv", "priority": 1}]
+    )
+    assert files and files[0]["size"] == 5
     qb_handoff.write_completion_marker(
         item,
         torrent_hash="a" * 40,
@@ -275,6 +279,7 @@ def test_completion_marker_records_bounded_qb_origin(tmp_path: Path) -> None:
         torrent_size=5,
         added_on=1797000000,
         completed_at=1797000100,
+        files=files,
     )
 
     claim = json.loads((tmp_path / "movie.mkv.tgcopy-done").read_text())
@@ -285,6 +290,8 @@ def test_completion_marker_records_bounded_qb_origin(tmp_path: Path) -> None:
     assert claim["added_on"] == 1797000000
     assert claim["completed_at"] == 1797000100
     assert claim["at"] > 0
+    assert claim["files"][0]["path"] == "movie.mkv"
+    assert claim["files"][0]["ino"] == item.stat().st_ino
 
 
 def test_handoff_event_is_private_and_durable(tmp_path: Path, monkeypatch) -> None:

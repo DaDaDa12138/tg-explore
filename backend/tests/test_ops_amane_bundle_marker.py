@@ -649,3 +649,76 @@ def test_duplicate_link_to_the_same_parent_is_not_ambiguous(tmp_path):
     report = json.loads(result.stdout)
     assert len(report["marked"]) == 1
     assert (bundle / ".tgcopy-done").is_file()
+
+
+def test_bundle_marker_carries_validated_ready_origin(tmp_path):
+    ready = tmp_path / "ready"
+    finish = tmp_path / "finish"
+    ready_bundle = ready / "ADN-805"
+    finish_bundle = finish / "2026" / "ADN-805"
+    ready_bundle.mkdir(parents=True)
+    finish_bundle.mkdir(parents=True)
+    video = ready_bundle / "ADN-805.mp4"
+    video.write_bytes(b"video-bytes")
+    stat = video.stat()
+    when = datetime.now(timezone.utc)
+    stamp = int(when.timestamp())
+    (ready_bundle / ".tgcopy-done").write_text(
+        json.dumps(
+            {
+                "kind": "qb-handoff",
+                "name": "ADN-805",
+                "at": stamp,
+                "torrent_hash": "a" * 40,
+                "torrent_name": "ADN-805",
+                "torrent_size": stat.st_size,
+                "added_on": stamp - 100,
+                "completed_at": stamp - 50,
+                "files": [
+                    {
+                        "path": "ADN-805.mp4",
+                        "size": stat.st_size,
+                        "mtime_ns": stat.st_mtime_ns,
+                        "dev": stat.st_dev,
+                        "ino": stat.st_ino,
+                    }
+                ],
+            }
+        )
+    )
+    # The organizer moves the media across the bundle boundary; the inode,
+    # size and mtime survive, which is the file identity the marker carries.
+    video.rename(finish_bundle / "ADN-805.mp4")
+    db = tmp_path / "amane.db"
+    _make_db(db, finish, when, number="ADN-805")
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "UPDATE libraries SET path=?, video_template=? WHERE id=1",
+        (str(ready), str(finish / "{year}" / "{number}" / "{number}.{ext}")),
+    )
+    conn.commit()
+    conn.close()
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--db",
+            str(db),
+            "--checkpoint",
+            str(tmp_path / "state.json"),
+            "--apply",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert json.loads(result.stdout)["marked"]
+    claim = json.loads((finish_bundle / ".tgcopy-done").read_text())
+    origin = claim["origin"]
+    assert origin["kind"] == "qb-handoff"
+    assert origin["torrent_hash"] == "a" * 40
+    assert origin["covered_files"] == 1
+    assert origin["total_files"] == 1
+    assert origin["files"][0]["path"] == "ADN-805.mp4"
+    assert origin["files"][0]["ino"] == stat.st_ino

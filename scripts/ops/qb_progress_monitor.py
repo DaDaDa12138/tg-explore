@@ -13,7 +13,9 @@ import errno
 import hashlib
 import http.cookiejar
 import json
+import math
 import os
+import re
 import sqlite3
 import stat
 import sys
@@ -76,6 +78,7 @@ LIFECYCLE_SNAPSHOT = Path(
 LIFECYCLE_MAX_BYTES = 512 * 1024
 LIFECYCLE_MAX_JOBS = 300
 LIFECYCLE_STALE_SECONDS = 900
+HASH_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 SOURCE_MAX_BYTES = 2 * 1024 * 1024
 MAX_SPEED_SAMPLES = 2000
 MAX_LINES = int(os.environ.get("QB_MONITOR_MAX_LINES", "20000"))
@@ -976,15 +979,38 @@ def read_event_tail(path: Path, limit: int = 2000) -> list[dict[str, Any]]:
     return rows
 
 
-def pipeline_origins(limit: int = 5000) -> list[dict[str, Any]]:
-    """Recent qB-origin jobs, read-only and bounded.
+def _origin_int(value: Any, minimum: int = 1) -> int | None:
+    if type(value) is not int or value < minimum:
+        return None
+    return value
 
-    This is the durable job side of the event chain: origin options are the
-    producer's full hash/generation, never a short-hash guess.  A missing DB or
-    old schema yields an empty list (unknown), not a zero completion claim.
+
+def _origin_float(value: Any) -> float | None:
+    if type(value) not in (int, float):
+        return None
+    result = float(value)
+    if not math.isfinite(result) or result <= 0:
+        return None
+    return result
+
+
+def pipeline_origins_status(limit: int = 5000) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Recent qB-origin jobs plus an explicit collection status.
+
+    SQLite failure and a real empty table must not look the same to the
+    lifecycle snapshot: the caller gets ``ok=False``/``error`` in that case.
     """
+    status: dict[str, Any] = {
+        "ok": False,
+        "error": None,
+        "truncated": False,
+        "rows": 0,
+        "limit": limit,
+        "window_days": 7,
+    }
     if not PIPELINE_DB.exists():
-        return []
+        status["error"] = "db-missing"
+        return [], status
     try:
         uri = f"file:{PIPELINE_DB}?mode=ro"
         with sqlite3.connect(uri, uri=True, timeout=3) as con:
@@ -1002,12 +1028,16 @@ def pipeline_origins(limit: int = 5000) -> list[dict[str, Any]]:
                 ORDER BY j.id DESC
                 LIMIT ?
                 """,
-                (limit,),
+                (limit + 1,),
             ).fetchall()
-    except sqlite3.Error:
-        return []
+    except sqlite3.Error as exc:
+        status["error"] = f"sqlite-{type(exc).__name__}"
+        return [], status
+    status["ok"] = True
+    status["truncated"] = len(rows) > limit
+    rows = rows[:limit]
     result: list[dict[str, Any]] = []
-    for job_id, status, manifest, created_at, finished_at, options_raw, files, deleted, last_deleted in rows:
+    for job_id, job_status, manifest, created_at, finished_at, options_raw, files, deleted, last_deleted in rows:
         try:
             options = json.loads(options_raw or "{}")
         except (TypeError, ValueError):
@@ -1015,32 +1045,54 @@ def pipeline_origins(limit: int = 5000) -> list[dict[str, Any]]:
         origin = options.get("origin") if isinstance(options, dict) else None
         if not isinstance(origin, dict):
             continue
-        hash_ = str(origin.get("torrent_hash") or "")
-        added_on = int_value(origin.get("added_on"))
-        if len(hash_) < 16 or not added_on:
+        hash_ = origin.get("torrent_hash")
+        added_on = _origin_int(origin.get("added_on"))
+        completed_at = _origin_int(origin.get("completed_at"))
+        torrent_size = _origin_int(origin.get("torrent_size"))
+        handoff_at = _origin_float(origin.get("handoff_at"))
+        if (
+            not isinstance(hash_, str)
+            or not HASH_RE.fullmatch(hash_)
+            or added_on is None
+            or completed_at is None
+            or torrent_size is None
+            or handoff_at is None
+            or added_on > completed_at
+            or completed_at > handoff_at
+        ):
             continue
+        covered = _origin_int(origin.get("covered_files"), minimum=0)
+        total = _origin_int(origin.get("total_files"), minimum=0)
         result.append(
             {
                 "job_id": int(job_id or 0),
                 "torrent_hash": hash_,
+                "torrent_size": torrent_size,
                 "added_on": added_on,
-                "completed_at": int_value(origin.get("completed_at")),
-                "handoff_at": float(optional_float(origin.get("handoff_at")) or 0.0),
+                "completed_at": completed_at,
+                "handoff_at": handoff_at,
+                "covered_files": covered,
+                "total_files": total,
                 "amane_task_id": int_value(origin.get("amane_task_id")),
                 "amane_source_task_id": int_value(origin.get("amane_source_task_id")),
                 "amane_library_id": int_value(origin.get("amane_library_id")),
                 "amane_task_finished_at": int_value(origin.get("amane_task_finished_at")),
-                "status": str(status or ""),
+                "status": str(job_status or ""),
                 "manifest_state": str(manifest or ""),
                 "created_at": str(created_at or ""),
                 "finished_at": str(finished_at or ""),
                 "files": int(files or 0),
                 "files_deleted": int(deleted or 0),
                 "source_cleanup_at": event_time(last_deleted, 0) if int(files or 0) and int(files or 0) == int(deleted or 0) else 0,
-                "manifest_sent_at": event_time(finished_at, 0) if status == "done" and manifest == "sent" else 0,
+                "manifest_sent_at": event_time(finished_at, 0) if job_status == "done" and manifest == "sent" else 0,
             }
         )
-    return result
+    status["rows"] = len(result)
+    return result, status
+
+
+def pipeline_origins(limit: int = 5000) -> list[dict[str, Any]]:
+    return pipeline_origins_status(limit)[0]
 
 
 def _amane_organize_evidence(jobs: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
@@ -1072,6 +1124,7 @@ def _amane_organize_evidence(jobs: list[dict[str, Any]]) -> dict[int, dict[str, 
             }
         return result
     ids = sorted(task_ids)[:600]
+    id_set = set(ids)
     placeholders = ",".join("?" for _ in ids)
     try:
         uri = f"file:{AMANE_DB}?mode=ro"
@@ -1107,13 +1160,20 @@ def _amane_organize_evidence(jobs: list[dict[str, Any]]) -> dict[int, dict[str, 
             "finished_at": finished_at,
             "root_task_id": int_value(root_task_id),
         }
-    links: set[tuple[int, int, str]] = set()
+    links: list[tuple[int, int, str]] = []
     for parent, child, key in link_rows:
-        links.add((int_value(parent), int_value(child), str(key or "")))
+        links.append((int_value(parent), int_value(child), str(key or "")))
+    links_truncated = len(link_rows) >= 1000
     for job in wanted:
         job_id = int_value(job.get("job_id"))
         organize_id = int_value(job.get("amane_task_id"))
         source_id = int_value(job.get("amane_source_task_id"))
+        if organize_id == source_id or organize_id not in id_set or source_id not in id_set:
+            result[job_id] = {"state": "unknown", "evidence": "identity-limit", "at": 0}
+            continue
+        if links_truncated:
+            result[job_id] = {"state": "unknown", "evidence": "links-truncated", "at": 0}
+            continue
         organize = tasks.get(organize_id)
         scrape = tasks.get(source_id)
         if organize is None or scrape is None:
@@ -1125,15 +1185,21 @@ def _amane_organize_evidence(jobs: list[dict[str, Any]]) -> dict[int, dict[str, 
         if not isinstance(media_ids, list):
             media_ids = []
         media_id = int_value(scrape_payload.get("media_file_id"))
-        linked = any(
-            parent == source_id and child == organize_id and key.startswith("organize:")
+        organize_links = [
+            (parent, child)
             for parent, child, key in links
-        )
+            if child == organize_id and key.startswith("organize:")
+        ]
+        linked = len(organize_links) == 1 and organize_links[0][0] == source_id
         root_ok = (
             organize.get("root_task_id", 0) > 0
             and organize.get("root_task_id") == scrape.get("root_task_id")
         )
         media_ok = media_id > 0 and media_id in {int_value(item) for item in media_ids}
+        job_library = int_value(job.get("amane_library_id"))
+        library_ok = job_library <= 0 or int_value(organize_payload.get("library_id")) == job_library
+        job_finished = int_value(job.get("amane_task_finished_at"))
+        finished_ok = job_finished <= 0 or event_time(organize.get("finished_at"), 0) == job_finished
         valid = (
             organize.get("type") == "ORGANIZE"
             and organize.get("status") == "DONE"
@@ -1142,6 +1208,8 @@ def _amane_organize_evidence(jobs: list[dict[str, Any]]) -> dict[int, dict[str, 
             and linked
             and root_ok
             and media_ok
+            and library_ok
+            and finished_ok
         )
         if valid:
             result[job_id] = {
@@ -1163,6 +1231,7 @@ def build_lifecycle_snapshot(
     ledger: dict[str, Any],
     now: int,
     coverage_start: int,
+    collection: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a bounded private lifecycle snapshot for the app read model.
 
@@ -1177,8 +1246,14 @@ def build_lifecycle_snapshot(
         job_id = int_value(job.get("job_id"))
         hash_ = str(job.get("torrent_hash") or "")
         generation = int_value(job.get("added_on"))
-        if job_id <= 0 or len(hash_) < 16 or generation <= 0:
+        if job_id <= 0 or not HASH_RE.fullmatch(hash_) or generation <= 0:
             continue
+        covered = int_value(job.get("covered_files"))
+        total = int_value(job.get("total_files"))
+        if covered is not None and total is not None and 0 <= covered <= total and total > 0:
+            coverage = "complete" if covered == total else "partial"
+        else:
+            coverage = "unknown"
         record = ledger.get(hash_) if isinstance(ledger, dict) else None
         stages: dict[str, Any] = {}
         if isinstance(record, dict) and int_value(record.get("generation")) == generation:
@@ -1191,6 +1266,9 @@ def build_lifecycle_snapshot(
                 "torrent_hash": hash_,
                 "torrent_hash_short": hash_[:12],
                 "generation": generation,
+                "covered_files": covered,
+                "total_files": total,
+                "coverage": coverage,
                 "accepted_at": event_time(stages.get("accepted"), 0),
                 "baseline_observed_at": event_time(stages.get("baseline_observed"), 0),
                 "probe_at": event_time(stages.get("first_effective_probe"), 0),
@@ -1206,6 +1284,14 @@ def build_lifecycle_snapshot(
         "schema_version": 1,
         "generated_at": int(now),
         "coverage_start": int(coverage_start),
+        "collection": collection or {
+            "ok": True,
+            "error": None,
+            "truncated": False,
+            "rows": len(rows),
+            "limit": 0,
+            "window_days": 7,
+        },
         "jobs": rows,
     }
 
@@ -2248,11 +2334,13 @@ def main() -> int:
         state = read_json(STATE_PATH)
         ledger = state.get("ledger") if isinstance(state, dict) else {}
         coverage_start = int_value(state.get("ledger_coverage_start")) if isinstance(state, dict) else 0
+        pipeline_jobs, pipeline_collection = pipeline_origins_status()
         snapshot = build_lifecycle_snapshot(
-            pipeline_origins(),
+            pipeline_jobs,
             ledger if isinstance(ledger, dict) else {},
             int(row["ts"]),
             coverage_start,
+            collection=pipeline_collection,
         )
         write_lifecycle_snapshot(snapshot, LIFECYCLE_SNAPSHOT)
     except Exception as exc:  # keep the progress sampler alive; app will show stale/missing

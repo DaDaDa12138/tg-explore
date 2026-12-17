@@ -24,6 +24,48 @@ const STATE_LABEL: Record<string, string> = {
   not_applicable: "不适用",
   stale: "已过期",
   failed: "失败",
+  processing: "处理中",
+};
+
+const EVIDENCE_LABEL: Record<string, string> = {
+  "job-db": "任务库记录",
+  "job-origin": "任务来源记录",
+  "monitor-ledger": "监控事件账本",
+  "snapshot-missing": "快照未包含该任务",
+  "snapshot-invalid": "快照不可读",
+  "ordinary-upload": "普通上传",
+  "ambiguous-origin": "多个来源无法唯一关联",
+  "partial-origin": "来源覆盖不完整",
+  "invalid-origin": "来源字段无效",
+  "no-origin-evidence": "任务未记录可验证的下载来源",
+  "manifest-db": "任务库 manifest 记录",
+  "cleanup-receipt": "清理回执",
+  "amane-task-links": "Amane 任务关联",
+  "amane-unavailable": "Amane 任务库不可用",
+  "missing-identity": "缺少 Amane 身份",
+  "missing-task": "Amane 任务缺失",
+  "amane-mismatch": "Amane 任务不匹配",
+  "identity-limit": "Amane 身份查询超限",
+  "links-truncated": "Amane 任务链接被截断",
+  missing: "快照未包含该任务",
+};
+
+const DETAIL_LABEL: Record<string, string> = {
+  sent: "manifest 已发送（未记录发送时间）",
+  "legacy-recorded": "仅旧记录，无法确认发送时间",
+  legacy_recorded: "仅旧记录，无法确认发送时间",
+  failed: "失败",
+  partial: "部分完成",
+  none: "尚未记录",
+  pending: "待处理",
+  unknown: "未知",
+  complete: "清理完成",
+  retained: "源文件保留",
+  no_source: "无来源",
+  empty: "无待清理",
+  historical_unknown: "历史策略未知",
+  waiting_cleanup: "等待清理",
+  waiting_verification: "等待验证",
 };
 
 const STATE_TONE: Record<string, Tone> = {
@@ -33,6 +75,7 @@ const STATE_TONE: Record<string, Tone> = {
   not_applicable: "neutral",
   stale: "warn",
   failed: "danger",
+  processing: "info",
 };
 
 const SNAPSHOT_LABEL: Record<string, string> = {
@@ -81,8 +124,8 @@ function StageRow({ jobId, stage }: { jobId: number; stage: LibraryLifecycleStag
         ) : null}
       </div>
       <p className="mt-1 break-words text-[11px] leading-relaxed text-fg-subtle">
-        {stage.evidence}
-        {stage.detail ? ` · ${stage.detail}` : ""}
+        {EVIDENCE_LABEL[stage.evidence] ?? "证据状态未识别"}
+        {stage.detail ? ` · ${DETAIL_LABEL[stage.detail] ?? stage.detail}` : ""}
       </p>
     </li>
   );
@@ -102,9 +145,14 @@ export function JobLifecycleTimeline({ jobId, enabled = true }: { jobId: number;
             {SNAPSHOT_LABEL[data.snapshot_state] ?? data.snapshot_state}
           </Badge>
         ) : null}
-        {data?.origin === "ambiguous" ? <Badge tone="warn">来源歧义</Badge> : null}
-        {data?.origin === "unknown" ? <Badge tone="warn">来源未记录</Badge> : null}
-        {data?.origin === "none" ? <Badge tone="neutral">普通上传</Badge> : null}
+        {data?.stages.some((stage) => stage.key === "accepted") ? (
+          <>
+            {data.origin === "partial" ? <Badge tone="warn">来源部分覆盖</Badge> : null}
+            {data.origin === "ambiguous" ? <Badge tone="warn">来源歧义</Badge> : null}
+            {data.origin === "unknown" ? <Badge tone="warn">来源未记录</Badge> : null}
+            {data.origin === "none" ? <Badge tone="neutral">普通上传</Badge> : null}
+          </>
+        ) : null}
         {data?.hash_short ? (
           <span className="font-mono text-[11px] text-fg-subtle">短 hash {data.hash_short}</span>
         ) : null}

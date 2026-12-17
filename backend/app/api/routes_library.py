@@ -12,7 +12,9 @@ import hashlib
 import json
 import os
 import secrets
+import stat as stat_module
 import time
+from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -52,6 +54,7 @@ from app.db.models import (
 )
 from app.db.session import Database
 from app.library import importer, scanner, uploader
+from app.library.origin import normalize_origin_payload
 from app.library.runtime import AccountMismatch, library_runtime
 from app.library.source_roles import safe_source_label, source_category
 from app.library.webdav import GLOBAL_TOKEN_KEY, folder_name
@@ -88,6 +91,8 @@ class LibraryJobOrigin(BaseModel):
     added_on: int | None = None
     completed_at: int | None = None
     handoff_at: float | None = None
+    covered_files: int | None = None
+    total_files: int | None = None
     count: int | None = None
 
 
@@ -127,7 +132,7 @@ class LibraryJobsOut(BaseModel):
 
 
 LifecycleState = Literal[
-    "confirmed", "unknown", "ambiguous", "not_applicable", "stale", "failed"
+    "confirmed", "unknown", "ambiguous", "not_applicable", "stale", "failed", "processing"
 ]
 
 
@@ -144,7 +149,7 @@ class LibraryLifecycleOut(BaseModel):
     generated_at: str
     snapshot_at: str | None = None
     snapshot_state: Literal["fresh", "stale", "missing", "invalid", "not_applicable"]
-    origin: Literal["qb-handoff", "ambiguous", "none", "unknown"]
+    origin: Literal["qb-handoff", "partial", "ambiguous", "none", "unknown"]
     hash_short: str | None = None
     stages: list[LibraryLifecycleStageOut]
     notes: list[str] = Field(default_factory=list)
@@ -386,27 +391,19 @@ def _job_origin(row: LibraryJob) -> dict | None:
         return {"kind": "ambiguous", "count": max(0, count)}
     if kind != "qb-handoff":
         return None
-    short = str(raw.get("torrent_hash_short") or "")
-    if len(short) != 12 or any(c not in "0123456789abcdefABCDEF" for c in short):
+    origin = normalize_origin_payload(raw, require_files=False)
+    if origin is None:
         return None
-
-    def _int(key: str) -> int:
-        try:
-            return max(0, int(raw.get(key) or 0))
-        except (TypeError, ValueError):
-            return 0
-    try:
-        handoff_at = max(0.0, float(raw.get("handoff_at") or 0))
-    except (TypeError, ValueError):
-        handoff_at = 0.0
     return {
         "kind": "qb-handoff",
-        "torrent_hash_short": short,
-        "torrent_name": str(raw.get("torrent_name") or "")[:255] or None,
-        "torrent_size": _int("torrent_size"),
-        "added_on": _int("added_on"),
-        "completed_at": _int("completed_at"),
-        "handoff_at": handoff_at,
+        "torrent_hash_short": origin["torrent_hash_short"],
+        "torrent_name": origin["torrent_name"] or None,
+        "torrent_size": origin["torrent_size"],
+        "added_on": origin["added_on"],
+        "completed_at": origin["completed_at"],
+        "handoff_at": origin["handoff_at"],
+        "covered_files": origin["covered_files"],
+        "total_files": origin["total_files"],
     }
 
 
@@ -560,12 +557,14 @@ def _job_out(row: LibraryJob) -> dict:
     }
 
 
-def _file_out(row: LibraryFile) -> dict:
+def _file_out(row: LibraryFile, *, job_id: int | None = None) -> dict:
     return {
         "id": row.id,
         "library_id": row.library_id,
+        "job_id": job_id,
         "rel_path": row.rel_path,
         "name": row.name,
+        "ext": row.ext,
         "media_kind": row.media_kind,
         "size": int(row.size),
         "sha256": row.sha256,
@@ -578,6 +577,21 @@ def _file_out(row: LibraryFile) -> dict:
         "uploaded_at": utc_iso(row.uploaded_at),
         "created_at": utc_iso(row.created_at),
     }
+
+
+def _escape_like(value: str) -> str:
+    """Make user text literal inside an ILIKE pattern (ESCAPE '\\')."""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+async def _entry_job_ids(session, library_id: int, rows: list[LibraryFile]) -> set[int]:
+    ids = {row.job_id for row in rows if row.job_id is not None}
+    if not ids:
+        return set()
+    found = await session.scalars(
+        select(LibraryJob.id).where(LibraryJob.library_id == library_id, LibraryJob.id.in_(ids))
+    )
+    return set(found.all())
 
 
 async def _get_library(db: Database, library_id: int) -> Library:
@@ -1264,10 +1278,34 @@ ARCHIVE_PENDING_TOTAL_ENTRIES = 4096
 ARCHIVE_PENDING_TIME_SECONDS = 1.5
 ARCHIVE_PENDING_CACHE_SECONDS = 30
 ARCHIVE_PENDING_UNKNOWN_CACHE_SECONDS = 5
+ARCHIVE_PENDING_CACHE_ENTRIES = 64
+ARCHIVE_PENDING_MAX_INFLIGHT = 4
 _ARCHIVE_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="archive-scan")
-_ARCHIVE_CACHE: dict[tuple[int, str, str, bool], dict] = {}
-_ARCHIVE_INFLIGHT: set[tuple[int, str, str, bool]] = set()
+_ARCHIVE_CACHE: OrderedDict[tuple[int, str, str, bool], dict] = OrderedDict()
+_ARCHIVE_INFLIGHT: dict[tuple[int, str, str, bool], object] = {}
 _ARCHIVE_LOCK = Lock()
+
+
+def _archive_cache_get(key: tuple[int, str, str, bool]) -> dict | None:
+    with _ARCHIVE_LOCK:
+        cached = _ARCHIVE_CACHE.get(key)
+        if cached is not None:
+            _ARCHIVE_CACHE.move_to_end(key)
+        return cached
+
+
+def _archive_cache_put(key: tuple[int, str, str, bool], value: dict) -> None:
+    with _ARCHIVE_LOCK:
+        _ARCHIVE_CACHE[key] = value
+        _ARCHIVE_CACHE.move_to_end(key)
+        while len(_ARCHIVE_CACHE) > ARCHIVE_PENDING_CACHE_ENTRIES:
+            _ARCHIVE_CACHE.popitem(last=False)
+
+
+def _archive_clear_inflight(key: tuple[int, str, str, bool], token: object) -> None:
+    with _ARCHIVE_LOCK:
+        if _ARCHIVE_INFLIGHT.get(key) is token:
+            _ARCHIVE_INFLIGHT.pop(key, None)
 
 
 def _archive_pending_result(report: scanner.ScanReport, as_of: float) -> dict:
@@ -1309,6 +1347,7 @@ def _archive_pending_result(report: scanner.ScanReport, as_of: float) -> dict:
 
 def _archive_scan_sync(
     key: tuple[int, str, str, bool],
+    token: object,
     path: Path,
     include_mode: str,
     recursive: bool,
@@ -1338,9 +1377,8 @@ def _archive_scan_sync(
             "pending_complete": False,
             "pending_errors": 1,
         }
-    with _ARCHIVE_LOCK:
-        _ARCHIVE_CACHE[key] = result
-        _ARCHIVE_INFLIGHT.discard(key)
+    _archive_cache_put(key, result)
+    _archive_clear_inflight(key, token)
     return result
 
 
@@ -1389,8 +1427,8 @@ async def _archive_pending(
     recursive = bool(row.recursive)
     key = (int(row.id), str(path), mode, recursive)
     now_ts = time.time()
+    cached = _archive_cache_get(key)
     with _ARCHIVE_LOCK:
-        cached = _ARCHIVE_CACHE.get(key)
         in_flight = key in _ARCHIVE_INFLIGHT
     if cached is not None:
         ttl = (
@@ -1449,16 +1487,19 @@ async def _archive_pending(
             "pending_complete": False,
         }
     budget_entries = min(ARCHIVE_PENDING_MAX_ENTRIES, max_entries if max_entries is not None else ARCHIVE_PENDING_MAX_ENTRIES)
+    token = object()
+    in_flight_reason: str | None = None
     with _ARCHIVE_LOCK:
         if key in _ARCHIVE_INFLIGHT:
-            in_flight = True
+            in_flight_reason = "scan-in-flight"
+        elif len(_ARCHIVE_INFLIGHT) >= ARCHIVE_PENDING_MAX_INFLIGHT:
+            in_flight_reason = "queue-limit"
         else:
-            _ARCHIVE_INFLIGHT.add(key)
-            in_flight = False
-    if in_flight:
+            _ARCHIVE_INFLIGHT[key] = token
+    if in_flight_reason is not None:
         stats["sources_skipped"] = int(stats.get("sources_skipped") or 0) + 1
         if cached is not None:
-            return _archive_pending_from_cache(cached, stale=True, reason="scan-in-flight")
+            return _archive_pending_from_cache(cached, stale=True, reason=in_flight_reason)
         return {
             "pending_files": None,
             "pending_bytes": None,
@@ -1466,7 +1507,7 @@ async def _archive_pending(
             "pending_state": "pending",
             "pending_entries": 0,
             "pending_truncated": False,
-            "pending_reason": "scan-in-flight",
+            "pending_reason": in_flight_reason,
             "pending_as_of": None,
             "pending_cache_age_seconds": None,
             "pending_complete": False,
@@ -1476,6 +1517,7 @@ async def _archive_pending(
         future: Future = _ARCHIVE_EXECUTOR.submit(
             _archive_scan_sync,
             key,
+            token,
             path,
             mode,
             recursive,
@@ -1483,8 +1525,7 @@ async def _archive_pending(
             min(float(deadline), time.monotonic() + remaining),
         )
     except Exception:
-        with _ARCHIVE_LOCK:
-            _ARCHIVE_INFLIGHT.discard(key)
+        _archive_clear_inflight(key, token)
         return {
             "pending_files": None,
             "pending_bytes": None,
@@ -1497,12 +1538,37 @@ async def _archive_pending(
             "pending_cache_age_seconds": None,
             "pending_complete": False,
         }
+    def _done(fut: Future) -> None:
+        if fut.cancelled():
+            _archive_clear_inflight(key, token)
+            return
+        try:
+            fut.result()
+        except Exception:
+            _archive_cache_put(
+                key,
+                {
+                    "pending_files": None,
+                    "pending_bytes": None,
+                    "pending_unknown": True,
+                    "pending_state": "unavailable",
+                    "pending_entries": 0,
+                    "pending_truncated": False,
+                    "pending_reason": "scan-error",
+                    "pending_as_of": time.time(),
+                    "pending_complete": False,
+                    "pending_errors": 1,
+                },
+            )
+        finally:
+            _archive_clear_inflight(key, token)
+
+    future.add_done_callback(_done)
     try:
         result = await asyncio.wait_for(asyncio.wrap_future(future), timeout=remaining)
     except (asyncio.TimeoutError, TimeoutError):
         stats["sources_skipped"] = int(stats.get("sources_skipped") or 0) + 1
-        with _ARCHIVE_LOCK:
-            finished = _ARCHIVE_CACHE.get(key)
+        finished = _archive_cache_get(key)
         if finished is not None:
             return _archive_pending_from_cache(finished)
         return {
@@ -1518,8 +1584,7 @@ async def _archive_pending(
             "pending_complete": False,
         }
     except Exception:
-        with _ARCHIVE_LOCK:
-            _ARCHIVE_INFLIGHT.discard(key)
+        _archive_clear_inflight(key, token)
         return {
             "pending_files": None,
             "pending_bytes": None,
@@ -1652,6 +1717,10 @@ async def list_archive_receipts(
     _user=Depends(current_user),
 ):
     await _get_library(db, library_id)
+    if anchor_id is not None and offset:
+        raise HTTPException(
+            status_code=400, detail="anchor_id and offset cannot be combined"
+        )
     cutoff = now() - timedelta(hours=hours)
     options_col = LibraryJob.options_json
     sid_expr = func.coalesce(
@@ -2035,22 +2104,175 @@ def _lifecycle_iso(value: object) -> str | None:
         return None
 
 
-def _load_lifecycle_snapshot() -> tuple[dict | None, str]:
-    path = LIFECYCLE_SNAPSHOT_PATH
+def _read_regular_bounded(path: Path, limit: int) -> bytes | None:
+    """Read one regular file without following symlinks or blocking on FIFOs."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        if not path.is_file():
-            return None, "missing"
-        if path.stat().st_size > LIFECYCLE_MAX_BYTES:
-            return None, "invalid"
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None, "invalid"
-    if not isinstance(raw, dict) or raw.get("schema_version") != 1:
-        return None, "invalid"
-    if not isinstance(raw.get("jobs"), list):
-        return None, "invalid"
-    return raw, "ok"
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat_module.S_ISREG(st.st_mode) or st.st_size > limit:
+            return None
+        chunks: list[bytes] = []
+        total = 0
+        while total <= limit:
+            chunk = os.read(fd, min(65536, limit + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > limit:
+            return None
+        return b"".join(chunks)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
 
+
+LIFECYCLE_MAX_JOBS = 300
+LIFECYCLE_MAX_TIME = 4_102_444_800  # 2100-01-01, rejects overflow and far-future values
+LIFECYCLE_ORGANIZE_STATES = {"confirmed", "ambiguous", "unknown"}
+LIFECYCLE_ORGANIZE_EVIDENCE = {
+    "missing-identity",
+    "amane-unavailable",
+    "missing-task",
+    "amane-task-links",
+    "amane-mismatch",
+    "missing",
+    "identity-limit",
+    "links-truncated",
+}
+
+
+def _lifecycle_time(value: object) -> int | None:
+    if type(value) is not int or value < 0 or value > LIFECYCLE_MAX_TIME:
+        return None
+    return value
+
+
+def _validate_lifecycle_snapshot(raw: object) -> dict | None:
+    if not isinstance(raw, dict) or type(raw.get("schema_version")) is not int:
+        return None
+    if raw.get("schema_version") != 1:
+        return None
+    generated = _lifecycle_time(raw.get("generated_at"))
+    if generated is None or generated <= 0:
+        return None
+    collection = raw.get("collection")
+    if collection is not None:
+        if not isinstance(collection, dict) or type(collection.get("ok")) is not bool:
+            return None
+        if collection.get("error") is not None and not isinstance(collection.get("error"), str):
+            return None
+        if type(collection.get("truncated")) is not bool:
+            return None
+        for key in ("rows", "limit", "window_days"):
+            if type(collection.get(key)) is not int or collection.get(key) < 0:
+                return None
+    jobs = raw.get("jobs")
+    if not isinstance(jobs, list) or len(jobs) > LIFECYCLE_MAX_JOBS:
+        return None
+    seen: set[int] = set()
+    time_keys = (
+        "accepted_at",
+        "baseline_observed_at",
+        "probe_at",
+        "completed_at",
+        "handoff_at",
+        "job_created_at",
+        "manifest_sent_at",
+        "source_cleanup_at",
+    )
+    for item in jobs:
+        if not isinstance(item, dict):
+            return None
+        job_id = item.get("job_id")
+        if type(job_id) is not int or job_id <= 0 or job_id in seen:
+            return None
+        seen.add(job_id)
+        hash_value = item.get("torrent_hash")
+        generation = item.get("generation")
+        if (
+            not isinstance(hash_value, str)
+            or len(hash_value) != 40
+            or any(c not in "0123456789abcdefABCDEF" for c in hash_value)
+            or type(generation) is not int
+            or generation <= 0
+            or generation > LIFECYCLE_MAX_TIME
+        ):
+            return None
+        times: dict[str, int] = {}
+        for key in time_keys:
+            value = item.get(key, 0)
+            parsed = _lifecycle_time(value)
+            if parsed is None:
+                return None
+            times[key] = parsed
+        chain = [
+            times["accepted_at"],
+            times["probe_at"],
+            times["completed_at"],
+            times["handoff_at"],
+        ]
+        present = [value for value in chain if value > 0]
+        if present != sorted(present):
+            return None
+        if times["job_created_at"] and times["handoff_at"] and times["job_created_at"] < times["handoff_at"]:
+            return None
+        if times["manifest_sent_at"] and times["job_created_at"] and times["manifest_sent_at"] < times["job_created_at"]:
+            return None
+        if times["source_cleanup_at"] and times["job_created_at"] and times["source_cleanup_at"] < times["job_created_at"]:
+            return None
+        covered = item.get("covered_files")
+        total = item.get("total_files")
+        if covered is not None or total is not None:
+            if (
+                type(covered) is not int
+                or type(total) is not int
+                or covered < 0
+                or total <= 0
+                or covered > total
+            ):
+                return None
+            if item.get("coverage") not in {"complete", "partial", "unknown"}:
+                return None
+        organize = item.get("organize")
+        if organize is None:
+            continue
+        if not isinstance(organize, dict):
+            return None
+        state = organize.get("state")
+        evidence = organize.get("evidence")
+        at = _lifecycle_time(organize.get("at", 0))
+        if (
+            state not in LIFECYCLE_ORGANIZE_STATES
+            or evidence not in LIFECYCLE_ORGANIZE_EVIDENCE
+            or at is None
+        ):
+            return None
+        if state == "confirmed" and (evidence != "amane-task-links" or at <= 0):
+            return None
+    return raw
+
+
+def _load_lifecycle_snapshot() -> tuple[dict | None, str]:
+    try:
+        raw_bytes = _read_regular_bounded(LIFECYCLE_SNAPSHOT_PATH, LIFECYCLE_MAX_BYTES)
+    except OSError:
+        return None, "missing"
+    if raw_bytes is None:
+        return None, "missing" if not LIFECYCLE_SNAPSHOT_PATH.exists() else "invalid"
+    try:
+        raw = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None, "invalid"
+    validated = _validate_lifecycle_snapshot(raw)
+    if validated is None:
+        return None, "invalid"
+    return validated, "ok"
 
 def _lifecycle_stage(
     key: str,
@@ -2059,7 +2281,9 @@ def _lifecycle_stage(
     evidence: str,
     detail: str | None = None,
 ) -> LibraryLifecycleStageOut:
-    allowed = {"confirmed", "unknown", "ambiguous", "not_applicable", "stale", "failed"}
+    allowed = {
+        "confirmed", "unknown", "ambiguous", "not_applicable", "stale", "failed", "processing"
+    }
     return LibraryLifecycleStageOut(
         key=key,
         state=state if state in allowed else "unknown",
@@ -2080,88 +2304,121 @@ def _job_lifecycle(
     raw_origin = options.get("origin") if isinstance(options.get("origin"), dict) else None
     kind = str(raw_origin.get("kind") or "") if isinstance(raw_origin, dict) else ""
     watch_job = bool(options.get("source") == "watch" or options.get("watch_source_id"))
-    origin_label = (
-        "qb-handoff"
-        if kind == "qb-handoff"
-        else (
-            "ambiguous"
-            if kind == "ambiguous"
-            else ("unknown" if watch_job else "none")
+    validated: dict | None = None
+    invalid_origin = False
+    if kind == "ambiguous":
+        origin_label = "ambiguous"
+    elif kind == "qb-handoff":
+        validated = normalize_origin_payload(raw_origin, require_files=False)
+        if validated is None:
+            origin_label = "unknown"
+            invalid_origin = True
+        elif validated["covered_files"] < validated["total_files"]:
+            origin_label = "partial"
+        else:
+            origin_label = "qb-handoff"
+    elif raw_origin:
+        origin_label = "unknown"
+        invalid_origin = True
+    elif watch_job:
+        origin_label = "unknown"
+    else:
+        origin_label = "none"
+
+    notes: list[str] = []
+    generated_at = utc_iso(now()) or ""
+    if row.kind != "upload":
+        stages = [
+            _lifecycle_stage(
+                "job_created",
+                "confirmed" if row.created_at is not None else "unknown",
+                utc_iso(row.created_at),
+                "job-db",
+            )
+        ]
+        if row.status == LIB_JOB_DONE:
+            execution_state, execution_at = "confirmed", utc_iso(row.finished_at)
+        elif row.status == LIB_JOB_FAILED:
+            execution_state, execution_at = "failed", utc_iso(row.finished_at)
+        elif row.status in {LIB_JOB_QUEUED, LIB_JOB_SCANNING, LIB_JOB_RUNNING, LIB_JOB_PAUSED}:
+            execution_state, execution_at = "processing", None
+        else:
+            execution_state, execution_at = "unknown", None
+        stages.append(
+            _lifecycle_stage(
+                "execution", execution_state, execution_at, "job-db", f"任务类型：{row.kind}"
+            )
         )
-    )
+        notes.append("非上传任务不适用九阶段生命周期")
+        return LibraryLifecycleOut(
+            job_id=int(row.id),
+            generated_at=generated_at,
+            snapshot_at=None,
+            snapshot_state="not_applicable",
+            origin="none",
+            hash_short=None,
+            stages=stages,
+            notes=notes,
+        )
+
     hash_short: str | None = None
     full_hash = ""
     generation = 0
     origin_completed = 0
     origin_handoff = 0
     amane_ids = False
-    if origin_label == "qb-handoff" and isinstance(raw_origin, dict):
-        full_hash = str(raw_origin.get("torrent_hash") or "")
-        try:
-            generation = int(raw_origin.get("added_on") or 0)
-            origin_completed = int(raw_origin.get("completed_at") or 0)
-        except (TypeError, ValueError):
-            generation = 0
-            origin_completed = 0
-        try:
-            origin_handoff = int(float(raw_origin.get("handoff_at") or 0))
-        except (TypeError, ValueError):
-            origin_handoff = 0
-        short = str(raw_origin.get("torrent_hash_short") or "")
-        if len(short) == 12 and all(c in "0123456789abcdefABCDEF" for c in short):
-            hash_short = short
-        try:
-            amane_ids = int(raw_origin.get("amane_task_id") or 0) > 0 and int(
-                raw_origin.get("amane_source_task_id") or 0
-            ) > 0
-        except (TypeError, ValueError):
-            amane_ids = False
+    if validated is not None:
+        full_hash = validated["torrent_hash"]
+        generation = validated["added_on"]
+        origin_completed = validated["completed_at"]
+        origin_handoff = int(validated["handoff_at"])
+        hash_short = validated["torrent_hash_short"]
+        amane_ids = bool(
+            validated.get("amane_task_id") and validated.get("amane_source_task_id")
+        )
 
     snapshot_row: dict | None = None
-    if origin_label == "qb-handoff" and snapshot and snapshot_state in {"fresh", "stale"}:
-        if len(full_hash) >= 16 and generation > 0:
-            for item in snapshot.get("jobs") or []:
-                if not isinstance(item, dict):
-                    continue
-                try:
-                    if (
-                        int(item.get("job_id") or 0) == int(row.id)
-                        and str(item.get("torrent_hash") or "") == full_hash
-                        and int(item.get("generation") or 0) == generation
-                    ):
-                        snapshot_row = item
-                        break
-                except (TypeError, ValueError):
-                    continue
-    if origin_label == "qb-handoff" and snapshot_row is None and snapshot_state == "fresh":
+    if origin_label in {"qb-handoff", "partial"} and snapshot and snapshot_state in {"fresh", "stale"}:
+        for item in snapshot.get("jobs") or []:
+            if (
+                item.get("job_id") == int(row.id)
+                and item.get("torrent_hash") == full_hash
+                and item.get("generation") == generation
+            ):
+                snapshot_row = item
+                break
+    if origin_label in {"qb-handoff", "partial"} and snapshot_row is None and snapshot_state == "fresh":
         snapshot_state = "missing"
     snapshot_usable = snapshot_row is not None and snapshot_state == "fresh"
     snapshot_stale = snapshot_row is not None and snapshot_state == "stale"
 
     stages: list[LibraryLifecycleStageOut] = []
-    notes: list[str] = []
-
     if origin_label == "ambiguous":
         for key in ("accepted", "probe", "completed", "handoff", "organize"):
             stages.append(
                 _lifecycle_stage(key, "ambiguous", None, "ambiguous-origin", "多个来源无法唯一关联")
             )
+    elif origin_label == "partial" and validated is not None:
+        detail = (
+            f"来源仅覆盖 {validated['covered_files']}/{validated['total_files']} 个文件，"
+            "不能证明整个任务"
+        )
+        for key in ("accepted", "probe", "completed", "handoff", "organize"):
+            stages.append(
+                _lifecycle_stage(key, "ambiguous", None, "partial-origin", detail)
+            )
+        notes.append(detail)
     elif origin_label == "none":
         for key in ("accepted", "probe", "completed", "handoff", "organize"):
             stages.append(
                 _lifecycle_stage(key, "not_applicable", None, "ordinary-upload", None)
             )
     elif origin_label == "unknown":
+        detail = "任务未记录可验证的 qB 下载来源"
+        evidence = "invalid-origin" if invalid_origin else "no-origin-evidence"
         for key in ("accepted", "probe", "completed", "handoff", "organize"):
-            stages.append(
-                _lifecycle_stage(
-                    key,
-                    "unknown",
-                    None,
-                    "no-origin-evidence",
-                    "任务未记录可验证的 qB 下载来源",
-                )
-            )
+            stages.append(_lifecycle_stage(key, "unknown", None, evidence, detail))
+        notes.append(detail)
     else:
         if snapshot_state == "missing":
             notes.append("生命周期快照未包含此任务，下载阶段保持未知")
@@ -2212,20 +2469,16 @@ def _job_lifecycle(
         elif isinstance(organize, dict):
             org_state = str(organize.get("state") or "unknown")
             org_at = _lifecycle_iso(organize.get("at"))
-            org_evidence = str(organize.get("evidence") or "amane-task-links")
+            org_evidence = str(organize.get("evidence") or "missing")
             if snapshot_stale and org_state != "unknown":
                 stages.append(_lifecycle_stage("organize", "stale", org_at, org_evidence[:64]))
             elif snapshot_state == "invalid":
                 stages.append(_lifecycle_stage("organize", "unknown", None, "snapshot-invalid"))
             else:
                 mapped = org_state if org_state in {"confirmed", "ambiguous", "unknown"} else "unknown"
-                stages.append(
-                    _lifecycle_stage("organize", mapped, org_at, org_evidence[:64])
-                )
+                stages.append(_lifecycle_stage("organize", mapped, org_at, org_evidence[:64]))
         else:
-            stages.append(
-                _lifecycle_stage("organize", "unknown", None, "snapshot-missing")
-            )
+            stages.append(_lifecycle_stage("organize", "unknown", None, "snapshot-missing"))
 
     stages.append(
         _lifecycle_stage(
@@ -2240,36 +2493,54 @@ def _job_lifecycle(
     done = int(row.done or 0)
     if row.status == LIB_JOB_DONE and total > 0 and done >= total:
         upload_state = "confirmed"
+        upload_at = utc_iso(row.finished_at)
     elif row.status == LIB_JOB_FAILED:
         upload_state = "failed"
+        upload_at = utc_iso(row.finished_at)
     elif row.status in {LIB_JOB_QUEUED, LIB_JOB_SCANNING, LIB_JOB_RUNNING, LIB_JOB_PAUSED}:
-        upload_state = "unknown"
+        upload_state = "processing"
+        upload_at = None
     else:
         upload_state = "unknown"
+        upload_at = None
     stages.append(
         _lifecycle_stage(
             "upload",
             upload_state,
-            utc_iso(row.finished_at) if upload_state == "confirmed" else None,
+            upload_at,
             "job-db",
             f"{done}/{total}" if total > 0 else None,
         )
     )
 
     manifest = _manifest_state_effective(row)
-    if manifest in {"sent", "legacy_recorded"}:
+    if manifest == "sent":
         manifest_state = "confirmed"
-    elif manifest in {"failed", "partial"}:
-        manifest_state = "failed" if manifest == "failed" else "ambiguous"
+        manifest_at = None
+        manifest_detail = "manifest 已发送（未记录发送时间）"
+    elif manifest == "legacy_recorded":
+        manifest_state = "ambiguous"
+        manifest_at = None
+        manifest_detail = "仅旧记录，无法确认发送时间"
+    elif manifest == "failed":
+        manifest_state = "failed"
+        manifest_at = None
+        manifest_detail = manifest
+    elif manifest == "partial":
+        manifest_state = "ambiguous"
+        manifest_at = None
+        manifest_detail = manifest
     else:
         manifest_state = "unknown"
+        manifest_at = None
+        manifest_detail = manifest or "unknown"
     stages.append(
         _lifecycle_stage(
             "manifest",
             manifest_state,
-            utc_iso(row.finished_at) if manifest_state == "confirmed" else None,
+            manifest_at,
             "manifest-db",
-            manifest,
+            manifest_detail,
         )
     )
 
@@ -2292,32 +2563,32 @@ def _job_lifecycle(
         )
     )
 
-    if origin_label == "qb-handoff" and snapshot_state == "fresh":
+    if origin_label in {"qb-handoff", "partial"} and snapshot_state == "fresh":
         snapshot_label = "fresh"
-    elif origin_label == "qb-handoff" and snapshot_state == "stale":
+    elif origin_label in {"qb-handoff", "partial"} and snapshot_state == "stale":
         snapshot_label = "stale"
-    elif origin_label == "qb-handoff" and snapshot_state in {"missing", "invalid"}:
+    elif origin_label in {"qb-handoff", "partial"} and snapshot_state in {"missing", "invalid"}:
         snapshot_label = snapshot_state
-    elif origin_label in {"qb-handoff", "unknown"}:
+    elif origin_label == "unknown":
         snapshot_label = "missing"
     else:
         snapshot_label = "not_applicable"
-    generated_at = _lifecycle_iso(snapshot.get("generated_at")) if isinstance(snapshot, dict) else None
+    snapshot_generated = (
+        _lifecycle_iso(snapshot.get("generated_at")) if isinstance(snapshot, dict) else None
+    )
     if snapshot_label == "not_applicable":
-        notes.append("普通上传任务没有 qB 下载阶段")
-    elif origin_label == "unknown":
-        notes.append("任务未记录可验证的 qB 下载来源，下载阶段保持未知")
+        if origin_label == "none":
+            notes.append("普通上传任务没有 qB 下载阶段")
     return LibraryLifecycleOut(
         job_id=int(row.id),
-        generated_at=utc_iso(now()) or "",
-        snapshot_at=generated_at,
+        generated_at=generated_at,
+        snapshot_at=snapshot_generated,
         snapshot_state=snapshot_label,
         origin=origin_label,
         hash_short=hash_short,
         stages=stages,
         notes=notes,
     )
-
 
 @router.get("/jobs/{job_id}", response_model=LibraryJobOut)
 async def get_job(job_id: int, db: Database = Depends(get_db), _user=Depends(current_user)):
@@ -2407,38 +2678,83 @@ async def cancel_job(job_id: int, db: Database = Depends(get_db), _user=Depends(
 @router.get("/entries")
 async def list_entries(
     library_id: int,
-    q: str = "",
+    q: str = Query("", max_length=128),
     status_filter: str = "",
-    limit: int = 100,
-    offset: int = 0,
+    media_kind: Literal["", "video", "audio", "image", "subtitle", "other"] = "",
+    sort: Literal["name", "recent", "size"] = "name",
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
     db: Database = Depends(get_db),
     _user=Depends(current_user),
 ):
     await _get_library(db, library_id)
     async with db.read() as session:
-        statement = select(LibraryFile).where(LibraryFile.library_id == library_id)
-        if q.strip():
-            needle = f"%{q.strip()}%"
+        statement = select(LibraryFile).where(
+            LibraryFile.library_id == library_id,
+            LibraryFile.deleted_at.is_(None),
+        )
+        needle = q.strip()
+        if needle:
+            pattern = f"%{_escape_like(needle)}%"
             statement = statement.where(
-                or_(LibraryFile.rel_path.ilike(needle), LibraryFile.name.ilike(needle))
+                or_(
+                    LibraryFile.rel_path.ilike(pattern, escape="\\"),
+                    LibraryFile.name.ilike(pattern, escape="\\"),
+                )
             )
         if status_filter.strip():
             statement = statement.where(LibraryFile.status == status_filter.strip())
+        if media_kind:
+            statement = statement.where(LibraryFile.media_kind == media_kind)
         total = (
             await session.execute(
                 select(func.count()).select_from(statement.subquery())
             )
         ).scalar_one()
+        if sort == "recent":
+            order = (
+                case((LibraryFile.uploaded_at.is_(None), 1), else_=0),
+                LibraryFile.uploaded_at.desc(),
+                LibraryFile.id.desc(),
+            )
+        elif sort == "size":
+            order = (LibraryFile.size.desc(), LibraryFile.rel_path, LibraryFile.id)
+        else:
+            order = (func.lower(LibraryFile.rel_path), LibraryFile.rel_path, LibraryFile.id)
         rows = list(
             (
                 await session.scalars(
-                    statement.order_by(LibraryFile.rel_path)
-                    .offset(max(0, offset))
-                    .limit(max(1, min(limit, 500)))
+                    statement.order_by(*order)
+                    .offset(offset)
+                    .limit(limit)
                 )
             ).all()
         )
-    return {"total": int(total), "items": [_file_out(row) for row in rows]}
+        valid_jobs = await _entry_job_ids(session, library_id, rows)
+    return {
+        "total": int(total),
+        "items": [
+            _file_out(row, job_id=row.job_id if row.job_id in valid_jobs else None)
+            for row in rows
+        ],
+    }
+
+
+@router.get("/entries/{file_id}")
+async def get_entry(
+    file_id: int,
+    db: Database = Depends(get_db),
+    _user=Depends(current_user),
+):
+    async with db.read() as session:
+        row = await session.get(LibraryFile, file_id)
+        if row is None or row.deleted_at is not None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "entry not found")
+        library = await session.get(Library, row.library_id)
+        if library is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "library not found")
+        valid_jobs = await _entry_job_ids(session, row.library_id, [row])
+    return _file_out(row, job_id=row.job_id if row.job_id in valid_jobs else None)
 
 
 @router.post("/entries/{file_id}/verify")

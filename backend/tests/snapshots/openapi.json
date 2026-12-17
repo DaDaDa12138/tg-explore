@@ -38,6 +38,7 @@
   "GET /api/library/browse": null,
   "GET /api/library/dav": null,
   "GET /api/library/entries": null,
+  "GET /api/library/entries/{file_id}": null,
   "GET /api/library/jobs": "LibraryJobsOut",
   "GET /api/library/jobs/{job_id}": "LibraryJobOut",
   "GET /api/library/jobs/{job_id}/lifecycle": "LibraryLifecycleOut",

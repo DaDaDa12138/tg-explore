@@ -20,14 +20,21 @@ from __future__ import annotations
 import argparse
 import fcntl
 import json
+import math
 import os
+import re
 import sqlite3
+import stat
 import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 MARKER = ".tgcopy-done"
+HASH_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+MAX_READY_ENTRIES = 64
+MAX_ORIGIN_FILES = 64
+MAX_MARKER_BYTES = 64 * 1024
 VIDEO_EXT = {".mp4", ".mkv", ".avi", ".mov", ".m4v", ".webm", ".ts", ".m2ts", ".wmv", ".flv"}
 SIDECAR_NAMES = {"poster.jpg", "thumb.jpg", "fanart.jpg", "folder.jpg", "banner.jpg"}
 TEMP_SUFFIXES = (".part", ".tmp", ".crdownload", ".aria2", ".downloading", ".!qb")
@@ -129,6 +136,8 @@ def bundle_members(root: Path) -> list[dict]:
                     "path": path.relative_to(root).as_posix(),
                     "size": int(stat.st_size),
                     "mtime_ns": int(stat.st_mtime_ns),
+                    "dev": int(stat.st_dev),
+                    "ino": int(stat.st_ino),
                 }
             )
     return members
@@ -310,7 +319,146 @@ def parent_number(task: sqlite3.Row) -> str:
     return number
 
 
-def marker_payload(task: sqlite3.Row, root: Path) -> dict:
+def _int(value: object, *, minimum: int = 0) -> int | None:
+    if type(value) is not int or value < minimum:
+        return None
+    return value
+
+
+def _load_ready_origins(ready_roots: list[Path]) -> list[dict]:
+    """Read bounded qB handoff markers from ready roots (never by name)."""
+    origins: list[dict] = []
+    for root in ready_roots:
+        try:
+            entries = list(os.scandir(root))
+        except OSError:
+            continue
+        if len(entries) > MAX_READY_ENTRIES:
+            return []
+        for entry in entries:
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    marker = Path(entry.path) / MARKER
+                elif entry.is_file(follow_symlinks=False) and entry.name.endswith(".tgcopy-done"):
+                    marker = Path(entry.path)
+                else:
+                    continue
+                st = marker.lstat()
+                if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode) or st.st_size > MAX_MARKER_BYTES:
+                    continue
+                payload = json.loads(marker.read_text(encoding="utf-8", errors="replace"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(payload, dict) or payload.get("kind") != "qb-handoff":
+                continue
+            hash_value = payload.get("torrent_hash")
+            added_on = _int(payload.get("added_on"), minimum=1)
+            completed_at = _int(payload.get("completed_at"), minimum=1)
+            torrent_size = _int(payload.get("torrent_size"), minimum=1)
+            handoff_at = payload.get("at")
+            files = payload.get("files")
+            if (
+                not isinstance(hash_value, str)
+                or not HASH_RE.fullmatch(hash_value)
+                or added_on is None
+                or completed_at is None
+                or torrent_size is None
+                or type(handoff_at) not in (int, float)
+                or not math.isfinite(float(handoff_at))
+                or float(handoff_at) <= 0
+                or added_on > completed_at
+                or completed_at > int(handoff_at)
+                or not isinstance(files, list)
+                or not files
+                or len(files) > MAX_ORIGIN_FILES
+            ):
+                continue
+            parsed_files = []
+            for item in files:
+                if not isinstance(item, dict):
+                    break
+                rel = item.get("path")
+                size = _int(item.get("size"), minimum=0)
+                mtime_ns = _int(item.get("mtime_ns"), minimum=0)
+                dev = _int(item.get("dev"), minimum=0)
+                ino = _int(item.get("ino"), minimum=0)
+                if (
+                    not isinstance(rel, str)
+                    or not rel
+                    or rel.startswith("/")
+                    or "\\" in rel
+                    or ".." in rel.split("/")
+                    or size is None
+                    or mtime_ns is None
+                    or dev is None
+                    or ino is None
+                ):
+                    break
+                parsed_files.append(
+                    {"path": rel, "size": size, "mtime_ns": mtime_ns, "dev": dev, "ino": ino}
+                )
+            if len(parsed_files) != len(files):
+                continue
+            name = payload.get("torrent_name")
+            origins.append(
+                {
+                    "kind": "qb-handoff",
+                    "torrent_hash": hash_value,
+                    "torrent_name": name[:255] if isinstance(name, str) else "",
+                    "torrent_size": torrent_size,
+                    "added_on": added_on,
+                    "completed_at": completed_at,
+                    "handoff_at": float(handoff_at),
+                    "files": parsed_files,
+                }
+            )
+    return origins
+
+
+def _origin_for_bundle(bundle: Path, members: list[dict], origins: list[dict]) -> dict | None:
+    """Match a ready qB marker by file identity, never by release name."""
+    if not members or not origins:
+        return None
+    matches: list[tuple[dict, list[dict]]] = []
+    for origin in origins:
+        by_identity = {
+            (item["size"], item["mtime_ns"], item["dev"], item["ino"]): item
+            for item in origin["files"]
+        }
+        matched = [
+            member
+            for member in members
+            if (member["size"], member["mtime_ns"], member["dev"], member["ino"]) in by_identity
+        ]
+        if matched:
+            matches.append((origin, matched))
+    if len(matches) != 1:
+        return None
+    origin, matched = matches[0]
+    return {
+        "kind": "qb-handoff",
+        "torrent_hash": origin["torrent_hash"],
+        "torrent_name": origin["torrent_name"],
+        "torrent_size": origin["torrent_size"],
+        "added_on": origin["added_on"],
+        "completed_at": origin["completed_at"],
+        "handoff_at": origin["handoff_at"],
+        "files": [
+            {
+                "path": member["path"],
+                "size": member["size"],
+                "mtime_ns": member["mtime_ns"],
+                "dev": member["dev"],
+                "ino": member["ino"],
+            }
+            for member in matched
+        ],
+        "covered_files": len(matched),
+        "total_files": len(members),
+    }
+
+
+def marker_payload(task: sqlite3.Row, root: Path, *, origin: dict | None = None) -> dict:
     members = bundle_members(root)
     number = parent_number(task)
     return {
@@ -325,6 +473,7 @@ def marker_payload(task: sqlite3.Row, root: Path) -> dict:
         "created_at": int(time.time()),
         "bundle_identity": _identity(root),
         "files": members,
+        **({"origin": origin} if origin is not None else {}),
     }
 
 
@@ -415,12 +564,19 @@ def run(args: argparse.Namespace) -> dict:
         if due:
             marks = ",".join("?" for _ in due)
             rows += fetch_tasks(conn, f"o.id IN ({marks})", tuple(due), "ORDER BY o.id", 50)
+        library_rows = list(conn.execute("SELECT video_template, path FROM libraries"))
         roots = [
             root
-            for root in (template_root(row["video_template"]) for row in conn.execute("SELECT video_template FROM libraries"))
+            for root in (template_root(row["video_template"]) for row in library_rows)
             if root is not None
         ]
         roots = [root.resolve() for root in roots if root.is_dir()]
+        ready_roots = [
+            Path(row["path"]).expanduser().resolve()
+            for row in library_rows
+            if row["path"] and Path(row["path"]).expanduser().is_dir()
+        ]
+        ready_origins = _load_ready_origins(ready_roots)
     finally:
         conn.close()
     report = {
@@ -501,7 +657,11 @@ def run(args: argparse.Namespace) -> dict:
             review.pop(str(task_id), None)
             report["skipped"].append({"task": task_id, "path": str(bundle), "reason": "marker exists"})
             continue
-        payload = marker_payload(task, bundle)
+        payload = marker_payload(
+            task,
+            bundle,
+            origin=_origin_for_bundle(bundle, bundle_members(bundle), ready_origins),
+        )
         if not payload["files"]:
             attempts = _attempts(task_id, deferred)
             _defer_or_review(
