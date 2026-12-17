@@ -442,6 +442,104 @@ const ARCHIVE_ITEMS = [
   },
 ];
 
+const ENTRIES = [
+  {
+    id: 1,
+    library_id: 1,
+    job_id: 4242,
+    rel_path: "Shows/Alpha/100%_done.mkv",
+    name: "100%_done.mkv",
+    ext: ".mkv",
+    media_kind: "video",
+    size: 3000,
+    sha256: null,
+    status: "done",
+    error: null,
+    attempts: 1,
+    part_count: 2,
+    mime: "video/x-matroska",
+    verified_at: "2026-01-02T03:04:05Z",
+    uploaded_at: "2026-01-02T03:03:05Z",
+    created_at: "2026-01-02T03:00:00Z",
+  },
+  {
+    id: 2,
+    library_id: 1,
+    job_id: null,
+    rel_path: "Shows/Alpha/100X_done.mp4",
+    name: "100X_done.mp4",
+    ext: ".mp4",
+    media_kind: "video",
+    size: 1000,
+    sha256: null,
+    status: "failed",
+    error: "synthetic failure",
+    attempts: 2,
+    part_count: 0,
+    mime: "video/mp4",
+    verified_at: null,
+    uploaded_at: null,
+    created_at: "2026-01-02T03:00:00Z",
+  },
+  {
+    id: 3,
+    library_id: 1,
+    job_id: 4242,
+    rel_path: "Shows/中文/第01集.ass",
+    name: "第01集.ass",
+    ext: ".ass",
+    media_kind: "subtitle",
+    size: 500,
+    sha256: null,
+    status: "done",
+    error: null,
+    attempts: 1,
+    part_count: 1,
+    mime: "text/x-ssa",
+    verified_at: "2026-01-02T03:04:05Z",
+    uploaded_at: "2026-01-02T03:03:05Z",
+    created_at: "2026-01-02T03:00:00Z",
+  },
+  {
+    id: 4,
+    library_id: 1,
+    job_id: null,
+    rel_path: "Shows/Beta/a\\b.mkv",
+    name: "a\\b.mkv",
+    ext: ".mkv",
+    media_kind: "video",
+    size: 2000,
+    sha256: null,
+    status: "done",
+    error: null,
+    attempts: 1,
+    part_count: 1,
+    mime: "video/x-matroska",
+    verified_at: "2026-01-02T03:04:05Z",
+    uploaded_at: "2026-01-02T03:03:05Z",
+    created_at: "2026-01-02T03:00:00Z",
+  },
+  {
+    id: 5,
+    library_id: 1,
+    job_id: null,
+    rel_path: "Shows/Gamma/cover.jpg",
+    name: "cover.jpg",
+    ext: ".jpg",
+    media_kind: "image",
+    size: 100,
+    sha256: null,
+    status: "done",
+    error: null,
+    attempts: 1,
+    part_count: 1,
+    mime: "image/jpeg",
+    verified_at: "2026-01-02T03:04:05Z",
+    uploaded_at: "2026-01-02T03:03:05Z",
+    created_at: "2026-01-02T03:00:00Z",
+  },
+];
+
 function matchingJobs(status: string, kind: string) {
   return Array.from({ length: TOTAL_JOBS }, (_, index) => TOTAL_JOBS - index)
     .map((id) => ({
@@ -690,6 +788,38 @@ async function installApi(page: Page) {
           truncated: false,
         },
       });
+    }
+    if (path === "/api/library/entries") {
+      const q = (url.searchParams.get("q") ?? "").toLowerCase();
+      const status = url.searchParams.get("status_filter") ?? "";
+      const kind = url.searchParams.get("media_kind") ?? "";
+      const sort = url.searchParams.get("sort") ?? "name";
+      const offset = Number(url.searchParams.get("offset") ?? "0");
+      const limit = Number(url.searchParams.get("limit") ?? "100");
+      const filtered = ENTRIES.filter(
+        (row) =>
+          (!q || row.rel_path.toLowerCase().includes(q) || row.name.toLowerCase().includes(q)) &&
+          (!status || row.status === status) &&
+          (!kind || row.media_kind === kind),
+      );
+      const sorted = [...filtered].sort((a, b) => {
+        if (sort === "size") return b.size - a.size;
+        if (sort === "recent") return b.uploaded_at.localeCompare(a.uploaded_at);
+        return a.rel_path.localeCompare(b.rel_path);
+      });
+      return json(route, {
+        total: sorted.length,
+        items: sorted.slice(offset, offset + limit),
+      });
+    }
+    const entryVerify = path.match(/^\/api\/library\/entries\/(\d+)\/verify$/);
+    if (entryVerify && request.method() === "POST") return json(route, job(4242));
+    const entryMatch = path.match(/^\/api\/library\/entries\/(\d+)$/);
+    if (entryMatch) {
+      const id = Number(entryMatch[1]);
+      if (request.method() === "DELETE") return json(route, {});
+      const found = ENTRIES.find((row) => row.id === id);
+      return found ? json(route, found) : json(route, { detail: "entry not found" }, 404);
     }
     if (path === "/api/library/jobs") {
       state.jobsRequests.push(url.searchParams);
@@ -941,6 +1071,66 @@ test("deep link reports invalid and missing tasks without crashing", async ({ pa
   await page.goto("/library?job=9999");
   await expect(page.getByText(/任务 #9999/)).toBeVisible();
   await expect(page.getByText(/job not found/)).toBeVisible();
+});
+
+test("content search handles literal text, filters, sort and compact file detail", async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/library");
+  await page.getByRole("tab", { name: /内容/ }).click();
+  await expect(page.getByText("共 5 条")).toBeVisible();
+
+  const search = page.getByRole("textbox", { name: "搜索文件" });
+  await search.fill("100%_done");
+  await expect(page.getByText("匹配 1 条")).toBeVisible();
+  await expect(page.getByText("Shows/Alpha/100%_done.mkv")).toBeVisible();
+
+  await search.fill("%");
+  await expect(page.getByText("匹配 1 条")).toBeVisible();
+  await search.fill("_");
+  await expect(page.getByText("匹配 2 条")).toBeVisible();
+  await search.fill("第01集");
+  await expect(page.getByText("匹配 1 条")).toBeVisible();
+  await expect(page.getByText("Shows/中文/第01集.ass")).toBeVisible();
+  await search.fill("a\\b");
+  await expect(page.getByText("匹配 1 条")).toBeVisible();
+  await expect(page.getByText("Shows/Beta/a\\b.mkv")).toBeVisible();
+
+  await page.getByRole("button", { name: "清空筛选" }).click();
+  await expect(page.getByText("共 5 条")).toBeVisible();
+  await page.getByLabel("按媒体类型筛选").selectOption("subtitle");
+  await expect(page.getByText("匹配 1 条")).toBeVisible();
+  await page.getByLabel("按媒体类型筛选").selectOption("video");
+  await page.getByLabel("排序方式").selectOption("size");
+  await expect(page.locator("tbody tr").first()).toContainText("Shows/Alpha/100%_done.mkv");
+
+  const row = page.locator("tbody tr", { hasText: "Shows/Alpha/100%_done.mkv" });
+  await row.getByTitle("文件详情").click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("文件详情");
+  await expect(dialog).toContainText("Shows/Alpha/100%_done.mkv");
+  await expect(dialog).toContainText("Job #4242");
+  await expect(dialog).toContainText("2");
+  await page.screenshot({ path: testInfo.outputPath("content-search-detail-1440.png"), fullPage: true });
+  await page.getByRole("button", { name: "关闭" }).click();
+
+  await page.goto("/library?file=3");
+  await expect(page.getByRole("tab", { name: /内容/ })).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByRole("dialog")).toContainText("第01集.ass");
+
+  for (const width of [320, 390, 768, 1440]) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto("/library");
+    await page.getByRole("tab", { name: /内容/ }).click();
+    await expect(page.getByText("共 5 条")).toBeVisible();
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    );
+    expect(overflow, `content overflow at ${width}px`).toBeLessThanOrEqual(1);
+    await page.screenshot({
+      path: testInfo.outputPath(`content-search-${width}.png`),
+      fullPage: true,
+    });
+  }
 });
 
 test("library stays inside the viewport at four widths", async ({ page }, testInfo) => {

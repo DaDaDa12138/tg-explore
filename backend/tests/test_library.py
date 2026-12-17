@@ -7,6 +7,7 @@ import json
 import os
 import struct
 import time
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -28,7 +29,7 @@ from app.db.models import (
 from app.library import importer, jobs, scanner, source_roles, uploader
 from app.library.cache import ChunkCache
 from app.library.runtime import AccountMismatch, library_runtime
-from sqlalchemy import event, func, select, text
+from sqlalchemy import event, func, insert, select, text
 
 
 def test_clean_rel_rejects_escapes():
@@ -2188,6 +2189,7 @@ def test_completion_marker_copies_qb_origin_to_job(client, tmp_path):
     )
     client.portal.call(worker._watch_tick)
     stat = item.stat()
+    current = os.stat(item)
     (inbox / "movie.mkv.tgcopy-done").write_text(
         json.dumps(
             {
@@ -2200,7 +2202,16 @@ def test_completion_marker_copies_qb_origin_to_job(client, tmp_path):
                 "added_on": 1797000000,
                 "completed_at": 1797000100,
                 "size": stat.st_size,
-                "mtime_ns": os.stat(item).st_mtime_ns,
+                "mtime_ns": current.st_mtime_ns,
+                "files": [
+                    {
+                        "path": item.name,
+                        "size": current.st_size,
+                        "mtime_ns": current.st_mtime_ns,
+                        "dev": current.st_dev,
+                        "ino": current.st_ino,
+                    }
+                ],
             }
         )
     )
@@ -2222,6 +2233,76 @@ def test_completion_marker_copies_qb_origin_to_job(client, tmp_path):
     assert "torrent_hash" not in dto
     assert dto["torrent_name"] == "Example.Release"
     assert dto["handoff_at"] == 1797000200.0
+    assert raw["covered_files"] == 1
+    assert raw["total_files"] == 1
+
+
+def test_amane_bundle_origin_only_covers_matched_files(client, tmp_path):
+    import json
+    import os
+
+    inbox = tmp_path / "Inbox"
+    inbox.mkdir()
+    video = inbox / "video.mkv"
+    poster = inbox / "poster.jpg"
+    video.write_bytes(b"video")
+    poster.write_bytes(b"poster")
+    files = []
+    for path in (video, poster):
+        current = os.stat(path)
+        files.append(
+            {
+                "path": path.name,
+                "size": current.st_size,
+                "mtime_ns": current.st_mtime_ns,
+                "dev": current.st_dev,
+                "ino": current.st_ino,
+            }
+        )
+    video_identity = files[0]
+    marker = {
+        "format": "tgcopy-bundle/1",
+        "producer": "amane",
+        "task_id": 52182,
+        "source_task_id": 52176,
+        "number": "DOKS-699",
+        "library_id": 1,
+        "task_started_at": 1797000000,
+        "task_finished_at": 1797000300,
+        "created_at": 1797000300,
+        "bundle_identity": {"device": 1, "inode": 1},
+        "files": files,
+        "origin": {
+            "kind": "qb-handoff",
+            "torrent_hash": "b" * 40,
+            "torrent_name": "DOKS-699",
+            "torrent_size": 11,
+            "added_on": 1797000000,
+            "completed_at": 1797000100,
+            "handoff_at": 1797000200.0,
+            "covered_files": 1,
+            "total_files": 2,
+            "files": [video_identity],
+        },
+    }
+    (inbox / ".tgcopy-done").write_text(json.dumps(marker))
+    worker = _watch_worker(
+        client, tmp_path, source_path=inbox, completion_mode="marker", watch_completion="marker"
+    )
+    client.portal.call(worker._watch_tick)
+    client.portal.call(worker._watch_tick)
+
+    async def job_origin():
+        async with client.app.state.db.read() as session:
+            row = (await session.execute(select(LibraryJob))).scalars().first()
+            assert row is not None
+            return row.options_json.get("origin"), int(row.total or 0)
+
+    origin, total = client.portal.call(job_origin)
+    assert total == 2
+    assert origin["kind"] == "qb-handoff"
+    assert origin["covered_files"] == 1
+    assert origin["total_files"] == 2
 
 
 def test_completion_marker_rejects_a_stale_claim(client, tmp_path):
@@ -2625,6 +2706,155 @@ def test_archive_receipts_are_read_only_filterable_and_hide_paths(client, admin,
 
     assert client.get(f"/api/library/libraries/{library_id}/archive-receipts?hours=0").status_code == 422
     assert client.get(f"/api/library/libraries/{library_id}/archive-receipts?limit=51").status_code == 422
+    mixed = client.get(
+        f"/api/library/libraries/{library_id}/archive-receipts?anchor_id=1&offset=1"
+    )
+    assert mixed.status_code == 400
+
+
+def _seed_search_rows(client, library_id: int):
+    stamp = jobs.now()
+
+    async def seed():
+        db = client.app.state.db
+        async with db.write() as session:
+            job = LibraryJob(
+                library_id=library_id,
+                kind="upload",
+                root="/fixture",
+                status=LIB_JOB_DONE,
+                total=1,
+                done=1,
+                created_at=stamp,
+                finished_at=stamp,
+                updated_at=stamp,
+            )
+            session.add(job)
+            await session.flush()
+            rows = [
+                LibraryFile(
+                    library_id=library_id, job_id=job.id, rel_path="Alpha/100%_done.mkv",
+                    name="100%_done.mkv", ext=".mkv", media_kind="video", size=30,
+                    status=LIB_FILE_DONE, uploaded_at=stamp, verified_at=stamp,
+                ),
+                LibraryFile(
+                    library_id=library_id, job_id=job.id, rel_path="Alpha/100X_done.mkv",
+                    name="100X_done.mkv", ext=".mkv", media_kind="video", size=10,
+                    status=LIB_FILE_DONE, uploaded_at=stamp - timedelta(seconds=10),
+                ),
+                LibraryFile(
+                    library_id=library_id, rel_path="Alpha/100%_other.mp4",
+                    name="100%_other.mp4", ext=".mp4", media_kind="video", size=20,
+                    status="failed", uploaded_at=stamp - timedelta(seconds=20),
+                ),
+                LibraryFile(
+                    library_id=library_id, rel_path="中文/第01集.mp4",
+                    name="第01集.mp4", ext=".mp4", media_kind="video", size=40,
+                    status=LIB_FILE_DONE, uploaded_at=stamp - timedelta(seconds=30),
+                ),
+                LibraryFile(
+                    library_id=library_id, rel_path="Docs/readme.txt",
+                    name="readme.txt", ext=".txt", media_kind="other", size=5,
+                    status=LIB_FILE_DONE, uploaded_at=stamp - timedelta(seconds=40),
+                ),
+                LibraryFile(
+                    library_id=library_id, rel_path="Weird/a\\b.mkv",
+                    name="a\\b.mkv", ext=".mkv", media_kind="video", size=7,
+                    status=LIB_FILE_DONE, uploaded_at=stamp - timedelta(seconds=50),
+                ),
+                LibraryFile(
+                    library_id=library_id, rel_path="Tombstone/hidden.mkv",
+                    name="hidden.mkv", ext=".mkv", media_kind="video", size=99,
+                    status=LIB_FILE_DONE, uploaded_at=stamp, deleted_at=stamp,
+                ),
+            ]
+            session.add_all(rows)
+            await session.flush()
+            return job.id, rows[0].id, rows[-1].id
+
+    return client.portal.call(seed)
+
+
+def test_library_entries_search_filters_sort_detail_and_tombstones(client, admin):
+    library_id = _seed(client)
+    job_id, first_id, tombstone_id = _seed_search_rows(client, library_id)
+    base = f"/api/library/entries?library_id={library_id}"
+
+    body = client.get(f"{base}&q=100%25_done").json()
+    assert body["total"] == 1
+    assert [row["rel_path"] for row in body["items"]] == ["Alpha/100%_done.mkv"]
+    assert body["items"][0]["job_id"] == job_id
+    assert body["items"][0]["ext"] == ".mkv"
+
+    assert client.get(f"{base}&q=100%25").json()["total"] == 2
+    assert client.get(f"{base}&q=_").json()["total"] == 3
+    assert client.get(f"{base}&q=%5C").json()["total"] == 1
+    assert client.get(f"{base}&q=第01集").json()["total"] == 1
+    assert client.get(f"{base}&q=mkv").json()["total"] == 3
+    assert client.get(f"{base}&q=Tombstone").json()["total"] == 0
+
+    other = client.get(f"{base}&media_kind=other").json()
+    assert [row["rel_path"] for row in other["items"]] == ["Docs/readme.txt"]
+    failed = client.get(f"{base}&status_filter=failed").json()
+    assert [row["rel_path"] for row in failed["items"]] == ["Alpha/100%_other.mp4"]
+
+    by_size = client.get(f"{base}&sort=size").json()["items"]
+    assert by_size[0]["size"] == 40 and by_size[-1]["size"] == 5
+    by_recent = client.get(f"{base}&sort=recent").json()["items"]
+    assert by_recent[0]["rel_path"] == "Alpha/100%_done.mkv"
+    by_name = client.get(f"{base}&sort=name").json()["items"]
+    assert by_name[0]["rel_path"] == "Alpha/100%_done.mkv"
+
+    page1 = client.get(f"{base}&limit=2&offset=0").json()
+    page2 = client.get(f"{base}&limit=2&offset=2").json()
+    page3 = client.get(f"{base}&limit=2&offset=4").json()
+    assert page1["total"] == 6
+    ids = [row["id"] for page in (page1, page2, page3) for row in page["items"]]
+    assert len(ids) == 6 and len(set(ids)) == 6
+    assert tombstone_id not in ids
+
+    detail = client.get(f"/api/library/entries/{first_id}")
+    assert detail.status_code == 200
+    assert detail.json()["job_id"] == job_id
+    assert client.get(f"/api/library/entries/{tombstone_id}").status_code == 404
+
+    assert client.get(f"{base}&q={'x' * 129}").status_code == 422
+    assert client.get(f"{base}&limit=501").status_code == 422
+
+
+def test_library_entries_16k_search_is_bounded(client, admin):
+    library_id = _seed(client)
+
+    async def seed_many():
+        db = client.app.state.db
+        async with db.write() as session:
+            rows = [
+                {
+                    "library_id": library_id,
+                    "rel_path": f"Bulk/needle_{i:05d}.mkv",
+                    "name": f"needle_{i:05d}.mkv",
+                    "ext": ".mkv",
+                    "media_kind": "video" if i % 5 else "other",
+                    "size": i + 1,
+                    "status": LIB_FILE_DONE,
+                }
+                for i in range(16000)
+            ]
+            await session.execute(insert(LibraryFile), rows)
+            await session.commit()
+
+    client.portal.call(seed_many)
+    started = time.monotonic()
+    body = client.get(
+        f"/api/library/entries?library_id={library_id}&q=needle_00042&limit=100"
+    ).json()
+    elapsed = time.monotonic() - started
+    assert body["total"] == 1
+    assert body["items"][0]["name"] == "needle_00042.mkv"
+    assert elapsed < 5.0
+    literal = client.get(f"/api/library/entries?library_id={library_id}&q=%25").json()
+    assert literal["total"] == 0
+    assert client.get(f"/api/library/entries?library_id={library_id}&limit=100").json()["total"] == 16000
 
 
 def _seed_lifecycle_job(client, library_id: int, *, options: dict, finished: bool = True) -> int:
@@ -2688,10 +2918,12 @@ def test_job_lifecycle_uses_same_generation_and_hides_private_fields(client, adm
                 "added_on": added_on,
                 "completed_at": added_on + 100,
                 "handoff_at": added_on + 200,
+                "covered_files": 1,
+                "total_files": 1,
                 "amane_task_id": 52035,
                 "amane_source_task_id": 52033,
                 "amane_library_id": 1,
-                "amane_task_finished_at": added_on + 150,
+                "amane_task_finished_at": added_on + 250,
             },
             "cleanup_policy": {"delete_after_upload": True},
         },
@@ -2764,9 +2996,12 @@ def test_job_lifecycle_degrades_stale_missing_and_mismatched_generation(client, 
                 "kind": "qb-handoff",
                 "torrent_hash": torrent_hash,
                 "torrent_hash_short": torrent_hash[:12],
+                "torrent_size": 10,
                 "added_on": added_on,
                 "completed_at": added_on + 100,
                 "handoff_at": added_on + 200,
+                "covered_files": 1,
+                "total_files": 1,
                 "amane_task_id": 52035,
                 "amane_source_task_id": 52033,
             },
@@ -3007,3 +3242,75 @@ def test_archive_receipts_paginate_beyond_500_with_db_filters(client, admin, tmp
     assert all(item["source_id"] == fail_id for item in second_body["items"])
     assert all(item["job"]["id"] < body["next_anchor_id"] for item in second_body["items"])
     assert all(item["source_category"] == "fail" for item in second_body["items"])
+
+
+def test_archive_cache_is_lru_and_inflight_tokens_are_owned():
+    routes_library._ARCHIVE_CACHE.clear()
+    routes_library._ARCHIVE_INFLIGHT.clear()
+    try:
+        key = (1, "/fixture", "video", True)
+        first = object()
+        second = object()
+        routes_library._ARCHIVE_INFLIGHT[key] = first
+        routes_library._archive_clear_inflight(key, second)
+        assert key in routes_library._ARCHIVE_INFLIGHT
+        routes_library._archive_clear_inflight(key, first)
+        assert key not in routes_library._ARCHIVE_INFLIGHT
+
+        for i in range(70):
+            routes_library._archive_cache_put((i, "/fixture", "video", True), {"pending_as_of": i})
+        assert len(routes_library._ARCHIVE_CACHE) == routes_library.ARCHIVE_PENDING_CACHE_ENTRIES
+        assert (0, "/fixture", "video", True) not in routes_library._ARCHIVE_CACHE
+        assert (69, "/fixture", "video", True) in routes_library._ARCHIVE_CACHE
+        routes_library._archive_cache_get((1, "/fixture", "video", True))
+        routes_library._archive_cache_put((70, "/fixture", "video", True), {"pending_as_of": 70})
+        assert (2, "/fixture", "video", True) not in routes_library._ARCHIVE_CACHE
+    finally:
+        routes_library._ARCHIVE_CACHE.clear()
+        routes_library._ARCHIVE_INFLIGHT.clear()
+
+
+def test_archive_pending_timeout_clears_own_inflight(monkeypatch, tmp_path):
+    from concurrent.futures import Future
+
+    routes_library._ARCHIVE_CACHE.clear()
+    routes_library._ARCHIVE_INFLIGHT.clear()
+    row = SimpleNamespace(id=91, path=str(tmp_path), include_mode="video", recursive=True)
+    pending: Future = Future()
+    monkeypatch.setattr(routes_library._ARCHIVE_EXECUTOR, "submit", lambda *a, **k: pending)
+    try:
+        result = asyncio.run(
+            routes_library._archive_pending(
+                row,
+                "fail",
+                deadline=time.monotonic() + 0.05,
+                max_entries=10,
+            )
+        )
+        assert result["pending_reason"] == "time-budget"
+        assert not routes_library._ARCHIVE_INFLIGHT
+    finally:
+        routes_library._ARCHIVE_CACHE.clear()
+        routes_library._ARCHIVE_INFLIGHT.clear()
+
+
+def test_archive_pending_queue_limit_does_not_add_inflight(tmp_path):
+    routes_library._ARCHIVE_CACHE.clear()
+    routes_library._ARCHIVE_INFLIGHT.clear()
+    row = SimpleNamespace(id=92, path=str(tmp_path), include_mode="video", recursive=True)
+    try:
+        for i in range(routes_library.ARCHIVE_PENDING_MAX_INFLIGHT):
+            routes_library._ARCHIVE_INFLIGHT[(i, "/busy", "video", True)] = object()
+        result = asyncio.run(
+            routes_library._archive_pending(
+                row,
+                "fail",
+                deadline=time.monotonic() + 1,
+                max_entries=10,
+            )
+        )
+        assert result["pending_reason"] == "queue-limit"
+        assert (row.id, str(tmp_path), "video", True) not in routes_library._ARCHIVE_INFLIGHT
+    finally:
+        routes_library._ARCHIVE_CACHE.clear()
+        routes_library._ARCHIVE_INFLIGHT.clear()

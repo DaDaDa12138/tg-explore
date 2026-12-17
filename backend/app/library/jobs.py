@@ -51,6 +51,7 @@ from app.db.models import (
     LibraryWatchSource,
 )
 from app.library import importer, integrity, scanner, uploader
+from app.library.origin import parse_origin_claim, read_completion_claim
 from app.library.runtime import library_runtime
 from app.library.source_roles import source_category
 from app.utils import human_bytes, now, utc_iso
@@ -498,57 +499,14 @@ class LibraryWorker:
     def _completion_origin(
         self, source_root: Path, path: Path
     ) -> dict[str, object] | None:
-        """Return bounded qB handoff origin metadata, if this file has one.
+        """Return bounded origin metadata validated against this file.
 
-        The completion claim is the only producer-owned evidence.  A missing or
-        malformed claim is not an error: old Amane bundles and ordinary uploads
-        remain N/A.  Never expose a download path, magnet or credential here.
+        qB handoff markers and Amane bundle markers are both accepted, but
+        Amane's nested origin is only evidence for the files it actually
+        covers.  Malformed or legacy claims yield None rather than a guess.
         """
-        marker = path.with_name(path.name + ".tgcopy-done")
-        if not marker.is_file():
-            for parent in path.parents:
-                candidate = parent / ".tgcopy-done"
-                if candidate.is_file():
-                    marker = candidate
-                    break
-                if parent == source_root:
-                    break
-        if not marker.is_file():
-            return None
-        try:
-            claim = json.loads(marker.read_text(errors="replace"))
-        except (OSError, ValueError):
-            return None
-        if not isinstance(claim, dict) or claim.get("kind") != "qb-handoff":
-            return None
-        torrent_hash = str(claim.get("torrent_hash") or "")
-        if len(torrent_hash) < 16 or any(c not in "0123456789abcdefABCDEF" for c in torrent_hash):
-            return None
-        try:
-            torrent_size = int(claim.get("torrent_size") or 0)
-            added_on = int(claim.get("added_on") or 0)
-            completed_at = int(claim.get("completed_at") or 0)
-            handoff_at = float(claim.get("at") or 0)
-            amane_task_id = int(claim.get("task_id") or 0)
-            amane_source_task_id = int(claim.get("source_task_id") or 0)
-            amane_library_id = int(claim.get("library_id") or 0)
-            amane_task_finished_at = int(claim.get("task_finished_at") or 0)
-        except (TypeError, ValueError):
-            return None
-        return {
-            "kind": "qb-handoff",
-            "torrent_hash": torrent_hash,
-            "torrent_hash_short": torrent_hash[:12],
-            "torrent_name": str(claim.get("torrent_name") or "")[:255],
-            "torrent_size": max(0, torrent_size),
-            "added_on": max(0, added_on),
-            "completed_at": max(0, completed_at),
-            "handoff_at": max(0.0, handoff_at),
-            "amane_task_id": max(0, amane_task_id),
-            "amane_source_task_id": max(0, amane_source_task_id),
-            "amane_library_id": max(0, amane_library_id),
-            "amane_task_finished_at": max(0, amane_task_finished_at),
-        }
+        claim = read_completion_claim(source_root, path)
+        return parse_origin_claim(claim, path)
 
     def _completion_ready(self, source_root: Path, item: scanner.ScanItem) -> bool:
         """Return whether the producer's completion claim matches these bytes.
@@ -734,7 +692,8 @@ class LibraryWorker:
     ) -> list[str]:
         """Create/update file rows and return the target paths to upload."""
         paths: list[str] = []
-        origins: dict[str, dict[str, object]] = {}
+        origins: dict[tuple[str, int], dict[str, object]] = {}
+        origin_counts: dict[tuple[str, int], int] = {}
         source_root = Path(source.path).expanduser().resolve()
         stamp = now()
         async with self.db.write() as session:
@@ -815,7 +774,9 @@ class LibraryWorker:
                 paths.append(target)
                 origin = self._completion_origin(source_root, item.abs_path)
                 if origin is not None:
-                    origins[str(origin["torrent_hash"])] = origin
+                    key = (str(origin["torrent_hash"]), int(origin["added_on"]))
+                    origins[key] = origin
+                    origin_counts[key] = origin_counts.get(key, 0) + 1
             await session.flush()
 
             if not paths:
@@ -832,6 +793,12 @@ class LibraryWorker:
             ).scalar_one()
             if active:
                 return []
+            single_origin: dict[str, object] | None = None
+            if len(origins) == 1:
+                key, origin = next(iter(origins.items()))
+                single_origin = dict(origin)
+                single_origin["covered_files"] = min(len(paths), origin_counts.get(key, 0))
+                single_origin["total_files"] = len(paths)
             job = LibraryJob(
                 library_id=library.id,
                 kind="upload",
@@ -853,8 +820,8 @@ class LibraryWorker:
                         "captured_at": int(stamp.timestamp()),
                     },
                     **(
-                        {"origin": next(iter(origins.values()))}
-                        if len(origins) == 1
+                        {"origin": single_origin}
+                        if single_origin is not None
                         else {"origin": {"kind": "ambiguous", "count": len(origins)}}
                         if origins
                         else {}

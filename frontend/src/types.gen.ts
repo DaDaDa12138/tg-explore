@@ -1870,6 +1870,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/library/entries/{file_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Entry */
+        get: operations["get_entry_api_library_entries__file_id__get"];
+        put?: never;
+        post?: never;
+        /** Delete Entry */
+        delete: operations["delete_entry_api_library_entries__file_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/library/entries/{file_id}/verify": {
         parameters: {
             query?: never;
@@ -1882,23 +1900,6 @@ export interface paths {
         /** Verify Entry */
         post: operations["verify_entry_api_library_entries__file_id__verify_post"];
         delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/library/entries/{file_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post?: never;
-        /** Delete Entry */
-        delete: operations["delete_entry_api_library_entries__file_id__delete"];
         options?: never;
         head?: never;
         patch?: never;
@@ -3431,6 +3432,10 @@ export interface components {
             completed_at?: number | null;
             /** Handoff At */
             handoff_at?: number | null;
+            /** Covered Files */
+            covered_files?: number | null;
+            /** Total Files */
+            total_files?: number | null;
             /** Count */
             count?: number | null;
         };
@@ -3513,7 +3518,7 @@ export interface components {
              * Origin
              * @enum {string}
              */
-            origin: "qb-handoff" | "ambiguous" | "none" | "unknown";
+            origin: "qb-handoff" | "partial" | "ambiguous" | "none" | "unknown";
             /** Hash Short */
             hash_short?: string | null;
             /** Stages */
@@ -3529,7 +3534,7 @@ export interface components {
              * State
              * @enum {string}
              */
-            state: "confirmed" | "unknown" | "ambiguous" | "not_applicable" | "stale" | "failed";
+            state: "confirmed" | "unknown" | "ambiguous" | "not_applicable" | "stale" | "failed" | "processing";
             /** At */
             at?: string | null;
             /** Evidence */
@@ -8629,6 +8634,8 @@ export interface operations {
                 library_id: number;
                 q?: string;
                 status_filter?: string;
+                media_kind?: "" | "video" | "audio" | "image" | "subtitle" | "other";
+                sort?: "name" | "recent" | "size";
                 limit?: number;
                 offset?: number;
             };
@@ -8658,11 +8665,9 @@ export interface operations {
             };
         };
     };
-    verify_entry_api_library_entries__file_id__verify_post: {
+    get_entry_api_library_entries__file_id__get: {
         parameters: {
-            query?: {
-                root_id?: string | null;
-            };
+            query?: never;
             header?: never;
             path: {
                 file_id: number;
@@ -8694,6 +8699,39 @@ export interface operations {
     delete_entry_api_library_entries__file_id__delete: {
         parameters: {
             query?: never;
+            header?: never;
+            path: {
+                file_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    verify_entry_api_library_entries__file_id__verify_post: {
+        parameters: {
+            query?: {
+                root_id?: string | null;
+            };
             header?: never;
             path: {
                 file_id: number;

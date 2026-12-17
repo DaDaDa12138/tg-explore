@@ -1099,10 +1099,6 @@ def _amane_lifecycle_db(path: Path) -> None:
         "INSERT INTO task_links (parent_task_id, child_task_id, key) "
         "VALUES (52033, 52035, 'organize:1')"
     )
-    con.execute(
-        "INSERT INTO task_links (parent_task_id, child_task_id, key) "
-        "VALUES (52034, 52035, 'organize:1')"
-    )
     con.commit()
     con.close()
 

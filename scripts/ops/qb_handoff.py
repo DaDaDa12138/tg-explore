@@ -381,6 +381,48 @@ def quarantine_invalid(
     return True, str(dest)
 
 
+def marker_file_identities(
+    root: Path, selected: list[dict[str, Any]], *, limit: int = 64
+) -> list[dict[str, Any]]:
+    """Return bounded file identities for the selected qB payload.
+
+    The marker is written after the atomic move, so these identities describe
+    the actual destination bytes.  If the list is too large or any selected
+    file cannot be stat'ed, the marker deliberately carries no file list and
+    the watcher treats the origin as unknown.
+    """
+    identities: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for entry in selected:
+        if int(entry.get("priority", 1) or 0) == 0:
+            continue
+        path = resolve_torrent_file(root, str(entry.get("name", "")))
+        if path is None:
+            return []
+        try:
+            st = path.lstat()
+        except OSError:
+            return []
+        if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+            return []
+        rel = path.name if root.is_file() else path.relative_to(root).as_posix()
+        if rel in seen:
+            continue
+        seen.add(rel)
+        identities.append(
+            {
+                "path": rel,
+                "size": int(st.st_size),
+                "mtime_ns": int(st.st_mtime_ns),
+                "dev": int(st.st_dev),
+                "ino": int(st.st_ino),
+            }
+        )
+        if len(identities) > limit:
+            return []
+    return identities
+
+
 def write_completion_marker(
     path: Path,
     *,
@@ -389,6 +431,7 @@ def write_completion_marker(
     torrent_size: int = 0,
     added_on: int = 0,
     completed_at: int = 0,
+    files: list[dict[str, Any]] | None = None,
 ) -> bool:
     """Claim that ``path`` is fully written and ready for tg-copy.
 
@@ -414,6 +457,8 @@ def write_completion_marker(
                 "completed_at": int(completed_at or 0),
             }
         )
+        if files:
+            payload["files"] = files
     try:
         marker.parent.mkdir(parents=True, exist_ok=True)
         tmp = marker.with_name(marker.name + ".tmp")
@@ -941,6 +986,7 @@ def run_once(*, dry_run: bool = False) -> dict[str, Any]:
             torrent_size=int(torrent.get("size") or 0),
             added_on=int(torrent.get("added_on") or 0),
             completed_at=int(torrent.get("completion_on") or 0),
+            files=marker_file_identities(dest, selected),
         )
         payload = handoff_event_payload(
             torrent_hash=hash_,
