@@ -706,7 +706,7 @@ test("library review media card is compact, expandable and honest about unknown 
   await expect(card).toContainText("脱敏目录 ID；未绑定可操作媒体身份");
   await expect(card).toContainText("任务链已关联");
   await expect(card).toContainText("需要补充可靠元数据来源");
-  await expect(card).toContainText("仅诊断 · 源文件保留 · 未确认清理");
+  await expect(card).toContainText("仅诊断 · 当次扫描时源文件可见 · 未确认清理");
   await page.screenshot({ path: testInfo.outputPath("review-diagnostics-1440.png"), fullPage: true });
   await page.setViewportSize({ width: 390, height: 900 });
   const overflow = await page.evaluate(
