@@ -91,7 +91,26 @@ test("real backend: content search, type filter and compact file detail", async 
     () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
   );
   expect(overflow).toBeLessThanOrEqual(1);
+  await expect(page.locator("table")).toBeHidden();
   await page.screenshot({ path: testInfo.outputPath("real-content-search-390.png"), fullPage: true });
+
+  await page.getByRole("button", { name: /查看 .* 详情/ }).first().click();
+  const mobileDialog = page.getByRole("dialog");
+  await expect(mobileDialog).toContainText("文件详情");
+  await expect(mobileDialog).toContainText("校验摘要");
+  await page.screenshot({ path: testInfo.outputPath("real-content-mobile-detail-390.png"), fullPage: true });
+  await mobileDialog.getByRole("button", { name: "关闭" }).click();
+  await page.getByRole("button", { name: /^筛选/ }).click();
+  await expect(page.getByLabel("按媒体类型筛选")).toBeVisible();
+  await page.getByLabel("按媒体类型筛选").selectOption("subtitle");
+  await expect(page.getByText("匹配 0 条")).toBeVisible();
+  await page.getByRole("button", { name: "清空筛选" }).first().click();
+  await expect(page.getByText("共 160 条", { exact: true })).toBeVisible();
+
+  await page.goto("/library?job=42&file=1");
+  await expect(page).not.toHaveURL(/file=1/);
+  await expect(page).toHaveURL(/job=42/);
+  await expect(page.locator('[role="tab"][aria-selected="true"]')).toContainText("任务");
 });
 
 test("real backend: mobile filters and expanded cleanup receipt are operable", async ({ page }, testInfo) => {

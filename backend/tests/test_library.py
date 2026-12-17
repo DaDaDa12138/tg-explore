@@ -2813,10 +2813,33 @@ def test_library_entries_search_filters_sort_detail_and_tombstones(client, admin
     assert len(ids) == 6 and len(set(ids)) == 6
     assert tombstone_id not in ids
 
-    detail = client.get(f"/api/library/entries/{first_id}")
+    detail = client.get(f"/api/library/entries/{first_id}?library_id={library_id}")
     assert detail.status_code == 200
-    assert detail.json()["job_id"] == job_id
-    assert client.get(f"/api/library/entries/{tombstone_id}").status_code == 404
+    body = detail.json()
+    assert body["job_id"] == job_id
+    assert "sha256" not in body and "error" not in body
+    assert "error_category" in body and "checksum_available" in body
+    assert client.get(f"/api/library/entries/{first_id}").status_code == 422
+    async def make_other_library():
+        db = client.app.state.db
+        async with db.write() as session:
+            first = await session.get(Library, library_id)
+            other = Library(
+                name="Other library",
+                account_id=first.account_id,
+                destination_id=first.destination_id,
+                channel_id=first.channel_id,
+                channel_access_hash=first.channel_access_hash,
+                channel_title=first.channel_title,
+                verify_mode="sample",
+            )
+            session.add(other)
+            await session.flush()
+            return other.id
+
+    other_library = client.portal.call(make_other_library)
+    assert client.get(f"/api/library/entries/{first_id}?library_id={other_library}").status_code == 404
+    assert client.get(f"/api/library/entries/{tombstone_id}?library_id={library_id}").status_code == 404
 
     assert client.get(f"{base}&q={'x' * 129}").status_code == 422
     assert client.get(f"{base}&limit=501").status_code == 422
@@ -3086,6 +3109,38 @@ def test_job_lifecycle_ambiguous_and_ordinary_origins(client, admin, tmp_path, m
     assert watch_states["accepted"] == "unknown"
     assert watch_states["organize"] == "unknown"
     assert "下载来源" in " ".join(watch["notes"])
+
+
+def test_job_lifecycle_keeps_independent_aman_identity(client, admin, tmp_path, monkeypatch):
+    library_id = _seed(client)
+    monkeypatch.setattr(routes_library, "LIFECYCLE_SNAPSHOT_PATH", tmp_path / "absent.json")
+    job_id = _seed_lifecycle_job(
+        client,
+        library_id,
+        options={
+            "source": "watch",
+            "watch_source_id": 3,
+            "origin": {
+                "kind": "amane-bundle",
+                "amane_task_id": 52182,
+                "amane_source_task_id": 52176,
+                "amane_library_id": 1,
+                "amane_task_finished_at": 1700000300,
+                "covered_files": 2,
+                "total_files": 2,
+            },
+        },
+    )
+    body = client.get(f"/api/library/jobs/{job_id}/lifecycle").json()
+    assert body["origin"] == "amane-bundle"
+    assert body["snapshot_state"] == "not_applicable"
+    stages = {stage["key"]: stage for stage in body["stages"]}
+    for key in ("accepted", "probe", "completed", "handoff", "organize"):
+        assert stages[key]["state"] == "unknown"
+        assert stages[key]["evidence"] == "amane-identity"
+    assert stages["job_created"]["state"] == "confirmed"
+    assert "独立 Amane 身份" in " ".join(body["notes"])
+    assert "secret-name" not in json.dumps(body)
 
 
 def test_job_lifecycle_requires_auth(client, admin):

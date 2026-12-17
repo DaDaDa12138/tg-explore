@@ -51,7 +51,7 @@ from app.db.models import (
     LibraryWatchSource,
 )
 from app.library import importer, integrity, scanner, uploader
-from app.library.origin import parse_origin_claim, read_completion_claim
+from app.library.origin import parse_origin_claim, read_completion_claim_with_root
 from app.library.runtime import library_runtime
 from app.library.source_roles import source_category
 from app.utils import human_bytes, now, utc_iso
@@ -505,8 +505,11 @@ class LibraryWorker:
         Amane's nested origin is only evidence for the files it actually
         covers.  Malformed or legacy claims yield None rather than a guess.
         """
-        claim = read_completion_claim(source_root, path)
-        return parse_origin_claim(claim, path)
+        found = read_completion_claim_with_root(source_root, path)
+        if found is None:
+            return None
+        claim, marker_root = found
+        return parse_origin_claim(claim, path, root=marker_root)
 
     def _completion_ready(self, source_root: Path, item: scanner.ScanItem) -> bool:
         """Return whether the producer's completion claim matches these bytes.
@@ -774,7 +777,16 @@ class LibraryWorker:
                 paths.append(target)
                 origin = self._completion_origin(source_root, item.abs_path)
                 if origin is not None:
-                    key = (str(origin["torrent_hash"]), int(origin["added_on"]))
+                    if origin.get("kind") == "qb-handoff":
+                        key: tuple[object, ...] = ("qb", str(origin["torrent_hash"]), int(origin["added_on"]))
+                    else:
+                        key = (
+                            "amane",
+                            int(origin["amane_task_id"]),
+                            int(origin["amane_source_task_id"]),
+                            int(origin["amane_library_id"]),
+                            int(origin["amane_task_finished_at"]),
+                        )
                     origins[key] = origin
                     origin_counts[key] = origin_counts.get(key, 0) + 1
             await session.flush()

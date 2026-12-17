@@ -3436,6 +3436,14 @@ export interface components {
             covered_files?: number | null;
             /** Total Files */
             total_files?: number | null;
+            /** Amane Task Id */
+            amane_task_id?: number | null;
+            /** Amane Source Task Id */
+            amane_source_task_id?: number | null;
+            /** Amane Library Id */
+            amane_library_id?: number | null;
+            /** Amane Task Finished At */
+            amane_task_finished_at?: number | null;
             /** Count */
             count?: number | null;
         };
@@ -3518,7 +3526,7 @@ export interface components {
              * Origin
              * @enum {string}
              */
-            origin: "qb-handoff" | "partial" | "ambiguous" | "none" | "unknown";
+            origin: "qb-handoff" | "amane-bundle" | "partial" | "ambiguous" | "none" | "unknown";
             /** Hash Short */
             hash_short?: string | null;
             /** Stages */
@@ -8667,7 +8675,9 @@ export interface operations {
     };
     get_entry_api_library_entries__file_id__get: {
         parameters: {
-            query?: never;
+            query: {
+                library_id: number;
+            };
             header?: never;
             path: {
                 file_id: number;

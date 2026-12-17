@@ -43,6 +43,7 @@ const EVIDENCE_LABEL: Record<string, string> = {
   "amane-task-links": "Amane 任务关联",
   "amane-unavailable": "Amane 任务库不可用",
   "missing-identity": "缺少 Amane 身份",
+  "amane-identity": "独立 Amane 身份",
   "missing-task": "Amane 任务缺失",
   "amane-mismatch": "Amane 任务不匹配",
   "identity-limit": "Amane 身份查询超限",
@@ -151,6 +152,7 @@ export function JobLifecycleTimeline({ jobId, enabled = true }: { jobId: number;
             {data.origin === "ambiguous" ? <Badge tone="warn">来源歧义</Badge> : null}
             {data.origin === "unknown" ? <Badge tone="warn">来源未记录</Badge> : null}
             {data.origin === "none" ? <Badge tone="neutral">普通上传</Badge> : null}
+            {data.origin === "amane-bundle" ? <Badge tone="info">Amane 身份</Badge> : null}
           </>
         ) : null}
         {data?.hash_short ? (
