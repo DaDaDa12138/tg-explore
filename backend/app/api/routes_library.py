@@ -603,7 +603,82 @@ def _file_out(row: LibraryFile, *, job_id: int | None = None) -> dict:
         "mime": row.mime,
         "verified_at": utc_iso(row.verified_at),
         "uploaded_at": utc_iso(row.uploaded_at),
+        "verify_mode": row.verify_mode or "",
         "created_at": utc_iso(row.created_at),
+    }
+
+
+def _source_cleanup_state(row: LibraryFile) -> str:
+    if row.source_deleted_at is not None:
+        return "deleted"
+    if row.cleanup_error:
+        return "failed"
+    if row.watch_source_id is not None:
+        return "not_recorded"
+    return "not_applicable"
+
+
+async def _entry_storage(session, row: LibraryFile) -> dict:
+    """Read-only storage health; only reported facts, never host paths/secrets."""
+    parts = list(
+        (
+            await session.execute(
+                select(LibraryPart)
+                .where(LibraryPart.file_id == row.id)
+                .order_by(LibraryPart.idx)
+            )
+        ).scalars().all()
+    )
+    expected = int(row.part_count or 0)
+    stored = [part for part in parts if part.message_id]
+    verified = [part for part in stored if part.status == "verified"]
+    contiguous = bool(parts) and all(
+        int(part.idx) == index
+        and int(part.offset) == sum(int(p.length) for p in parts[:index])
+        and int(part.length) > 0
+        for index, part in enumerate(parts)
+    )
+    total = sum(int(part.length) for part in stored)
+    complete = (
+        expected > 0
+        and len(parts) == expected
+        and len(stored) == expected
+        and contiguous
+        and total == int(row.size)
+    )
+    if complete:
+        coverage = "complete"
+    elif stored:
+        coverage = "partial"
+    else:
+        coverage = "none"
+    if row.verified_at and complete and len(verified) == expected:
+        remote_state = "verified"
+    elif row.verified_at:
+        remote_state = "partial"
+    else:
+        remote_state = "unchecked"
+    manifest_state = "unknown"
+    if row.job_id is not None:
+        job = await session.get(LibraryJob, row.job_id)
+        if job is not None and job.library_id == row.library_id:
+            manifest_state = _manifest_state_effective(job)
+    return {
+        "parts_expected": expected,
+        "parts_stored": len(stored),
+        "parts_verified": len(verified),
+        "parts_rows": len(parts),
+        "covered_bytes": total,
+        "coverage": coverage,
+        "message_count": len({int(part.message_id) for part in stored}),
+        "remote_state": remote_state,
+        "verified_at": utc_iso(row.verified_at),
+        "verify_mode": row.verify_mode or "",
+        "manifest_state": manifest_state,
+        "source_cleanup_state": _source_cleanup_state(row),
+        "source_deleted_at": utc_iso(row.source_deleted_at),
+        "superseded_parts_count": len(row.superseded_parts_json or []),
+        "superseded_at": utc_iso(row.superseded_at),
     }
 
 
@@ -2811,7 +2886,10 @@ async def get_entry(
         if library is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "library not found")
         valid_jobs = await _entry_job_ids(session, row.library_id, [row])
-    return _file_out(row, job_id=row.job_id if row.job_id in valid_jobs else None)
+        storage = await _entry_storage(session, row)
+    result = _file_out(row, job_id=row.job_id if row.job_id in valid_jobs else None)
+    result["storage"] = storage
+    return result
 
 
 @router.post("/entries/{file_id}/verify")

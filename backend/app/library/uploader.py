@@ -88,13 +88,28 @@ def probe_video(path: str) -> VideoMeta | None:
 
 
 def choose_part_bytes(configured: int, *, premium: bool, max_upload_bytes: int) -> int:
+    """Choose a safe application-level part size.
+
+    The account ceiling is a hard capability. If it is too small to hold the
+    minimum part plus the upload envelope, fail loudly instead of silently
+    raising the configured size above what the account can send.
+    """
     ceiling = PART_CEILING_PREMIUM if premium else PART_CEILING_REGULAR
-    # Leave room for Telegram's own envelope so the document is never rejected as
-    # "too big" before the part count is even considered.
-    cap = max(MIN_PART_BYTES, int(max_upload_bytes or (4 * GIB if premium else 2 * GIB)) - 64 * MIB)
-    if configured and configured > 0:
+    limit = int(max_upload_bytes or (4 * GIB if premium else 2 * GIB))
+    if limit <= 0:
+        raise ValueError("account upload limit is invalid")
+    cap = limit - 64 * MIB
+    if cap < MIN_PART_BYTES:
+        raise ValueError(
+            f"account upload limit {limit} is too small for a {MIN_PART_BYTES} byte part"
+        )
+    if configured and configured < 0:
+        raise ValueError("configured part size is invalid")
+    if configured and configured < MIN_PART_BYTES:
+        raise ValueError(f"configured part size must be at least {MIN_PART_BYTES} bytes")
+    if configured:
         # A configured value is a preference, never a way past Telegram's ceiling.
-        return min(ceiling, cap, max(MIN_PART_BYTES, int(configured)))
+        return min(ceiling, cap, int(configured))
     return min(ceiling, cap)
 
 
@@ -105,14 +120,29 @@ def part_count(size: int, part_bytes: int) -> int:
 
 
 def _hash_sync(path: str, offset: int = 0, length: int | None = None) -> str:
+    size = os.path.getsize(path)
+    offset = int(offset)
+    if offset < 0:
+        raise ValueError("hash offset must not be negative")
+    if length is None:
+        remaining = size - offset
+    else:
+        remaining = int(length)
+        if remaining < 0:
+            raise ValueError("hash length must not be negative")
+    if offset > size or offset + remaining > size:
+        raise ValueError(f"hash range {offset}+{remaining} exceeds file size {size}")
+    expected = remaining
     digest = hashlib.sha256()
-    remaining = os.path.getsize(path) - offset if length is None else int(length)
     with open(path, "rb") as handle:
         handle.seek(offset)
         while remaining > 0:
             block = handle.read(min(HASH_BUFFER, remaining))
             if not block:
-                break
+                raise ValueError(
+                    f"short read at {offset + expected - remaining}: "
+                    f"expected {expected}, got {expected - remaining}"
+                )
             digest.update(block)
             remaining -= len(block)
     return digest.hexdigest()
@@ -132,15 +162,99 @@ def part_name(file_name: str, idx: int, total: int) -> str:
     return f"{file_name[:keep]}{suffix}"
 
 
-def part_caption(rel_path: str, idx: int, total: int, length: int, sha256: str) -> str:
+def file_version(size: int, mtime_ns: int) -> str:
+    """A bounded version tag for one file identity (size + nanosecond mtime)."""
+    return hashlib.sha256(f"{int(size)}:{int(mtime_ns)}".encode("ascii")).hexdigest()[:12]
+
+
+def part_fingerprint(
+    file_id: int,
+    idx: int,
+    total: int,
+    offset: int,
+    length: int,
+    version: str,
+    channel_id: int = 0,
+) -> str:
+    raw = f"{int(file_id)}:{int(idx)}:{int(total)}:{int(offset)}:{int(length)}:{version}:{int(channel_id or 0)}"
+    return hashlib.sha256(raw.encode("ascii")).hexdigest()
+
+
+def part_random_id(
+    file_id: int,
+    idx: int,
+    total: int,
+    offset: int,
+    length: int,
+    version: str,
+    channel_id: int = 0,
+) -> int:
+    """Deterministic signed 64-bit random_id for one logical part send."""
+    digest = hashlib.sha256(
+        ("tgcopy-send:" + part_fingerprint(file_id, idx, total, offset, length, version, channel_id)).encode("ascii")
+    ).digest()
+    value = int.from_bytes(digest[:8], "big", signed=True)
+    return value or 1
+
+
+def part_caption(
+    rel_path: str,
+    idx: int,
+    total: int,
+    length: int,
+    sha256: str,
+    version: str | None = None,
+) -> str:
     # Telegram captions are limited to 1024 characters; the path is the only
     # unbounded piece and the token is what recovery actually searches for.
     path = rel_path[:900]
+    suffix = f" v={version}" if version else ""
     return (
         f"{path}\n"
         f"part {idx + 1}/{total} · {length} bytes\n"
-        f"#tgcopy k={sha256[:16]} p={idx + 1}/{total} s={length}"
+        f"#tgcopy k={sha256[:16]} p={idx + 1}/{total} s={length}{suffix}"
     )
+
+
+def caption_identity_matches(
+    caption: str,
+    rel_path: str,
+    idx: int,
+    total: int,
+    length: int,
+    sha256: str = "",
+) -> bool:
+    """Structural caption check for import; version is optional for old parts."""
+    import re
+
+    lines = [line.strip() for line in (caption or "").splitlines() if line.strip()]
+    if len(lines) < 3:
+        return False
+    if lines[0] != rel_path[:900]:
+        return False
+    if lines[1] != f"part {idx + 1}/{total} · {length} bytes":
+        return False
+    match = re.search(
+        r"#tgcopy\s+k=([0-9a-fA-F]{1,64})\s+p=(\d+)/(\d+)\s+s=(\d+)", lines[-1]
+    )
+    if not match:
+        return False
+    token, part_idx, part_total, part_size = match.groups()
+    if sha256 and not sha256.lower().startswith(token.lower()):
+        return False
+    return int(part_idx) == idx + 1 and int(part_total) == total and int(part_size) == length
+
+
+def caption_matches_part(
+    caption: str,
+    rel_path: str,
+    idx: int,
+    total: int,
+    length: int,
+    token: str,
+    version: str | None,
+) -> bool:
+    return caption == part_caption(rel_path, idx, total, length, token, version)
 
 
 def library_file_mime(name: str) -> str:

@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useLocation } from "react-router";
 import {
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   Database,
   FileVideo,
@@ -1128,6 +1129,30 @@ function UploadTab({
   );
 }
 
+const VERIFY_MODE_LABEL: Record<string, string> = {
+  size: "大小一致（未读取内容）",
+  sample: "抽样一致（文件级首/中/尾）",
+  full: "完整哈希一致（全分片）",
+  "": "未知（旧记录未保存方式）",
+};
+
+const MANIFEST_STATE_LABEL: Record<string, string> = {
+  sent: "已发送",
+  legacy_recorded: "仅旧记录，发送时间未知",
+  pending: "待发送",
+  unknown: "发送结果未知",
+  failed: "发送失败",
+  partial: "部分记录",
+  none: "尚未发送",
+};
+
+const SOURCE_CLEANUP_LABEL: Record<string, string> = {
+  deleted: "已清理源文件",
+  failed: "源清理失败",
+  not_recorded: "已记录源，尚未清理",
+  not_applicable: "非源文件上传",
+};
+
 function ContentTab({
   library,
   active,
@@ -1148,7 +1173,7 @@ function ContentTab({
   const [busy, setBusy] = useState<number | null>(null);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const scrollRef = useRef(0);
-  const limit = 100;
+  const limit = 25;
   const sort = sortParam || "name";
   const fileId = parseJobId(fileParam);
   const hasFilters = Boolean(queryParam || status || kind || sortParam);
@@ -1357,6 +1382,35 @@ function ContentTab({
               </span>
             </div>
           </div>
+          {pages > 1 && !entries.isLoading ? (
+            <div className="flex items-center justify-between gap-2 border-b border-line px-4 py-2 text-xs text-fg-muted">
+              <span>第 {page} / {pages} 页</span>
+              <div className="flex gap-1">
+                <Button
+                  size="icon-sm"
+                  className="h-11 w-11"
+                  variant="ghost"
+                  aria-label="顶部上一页"
+                  title="上一页"
+                  disabled={offset === 0}
+                  onClick={() => setOffset(Math.max(0, offset - limit))}
+                >
+                  <ChevronLeft className="h-4 w-4" />
+                </Button>
+                <Button
+                  size="icon-sm"
+                  className="h-11 w-11"
+                  variant="ghost"
+                  aria-label="顶部下一页"
+                  title="下一页"
+                  disabled={offset + limit >= total}
+                  onClick={() => setOffset(offset + limit)}
+                >
+                  <ChevronRight className="h-4 w-4" />
+                </Button>
+              </div>
+            </div>
+          ) : null}
           {entries.error ? (
             <div className="p-4">
               <ErrorState message={errorMessage(entries.error)} onRetry={() => void entries.refetch()} />
@@ -1569,7 +1623,52 @@ function ContentTab({
             <dt className="text-fg-muted">校验时间</dt>
             <dd className="text-fg">{selected.verified_at ? fmtDate(selected.verified_at) : "未知"}</dd>
             <dt className="text-fg-muted">分片数</dt>
-            <dd className="text-fg">{selected.part_count}</dd>
+            <dd className="text-fg">
+              {selected.storage
+                ? `${selected.storage.parts_stored}/${selected.storage.parts_expected} 已记录 · ${selected.storage.parts_verified} 已验证`
+                : selected.part_count}
+            </dd>
+            <dt className="text-fg-muted">分片覆盖</dt>
+            <dd className="text-fg">
+              {selected.storage
+                ? selected.storage.coverage === "complete"
+                  ? "连续完整覆盖"
+                  : selected.storage.coverage === "partial"
+                    ? "部分覆盖（仍有分片未记录）"
+                    : "尚无已记录分片"
+                : "未知"}
+            </dd>
+            <dt className="text-fg-muted">远端消息</dt>
+            <dd className="text-fg">
+              {selected.storage ? `${selected.storage.message_count} 条已记录` : "未知"}
+            </dd>
+            <dt className="text-fg-muted">校验方式</dt>
+            <dd className="text-fg">
+              {VERIFY_MODE_LABEL[selected.storage?.verify_mode || selected.verify_mode || ""] ?? "未知（旧记录未保存方式）"}
+            </dd>
+            <dt className="text-fg-muted">远端可用性</dt>
+            <dd className="text-fg">
+              {selected.storage?.remote_state === "verified"
+                ? "最近一次校验已确认"
+                : selected.storage?.remote_state === "partial"
+                  ? "最近一次校验仅部分确认"
+                  : "未检查（已发送不等于当前可读）"}
+            </dd>
+            <dt className="text-fg-muted">Manifest</dt>
+            <dd className="text-fg">
+              {MANIFEST_STATE_LABEL[selected.storage?.manifest_state || ""] ?? "未知"}
+            </dd>
+            <dt className="text-fg-muted">源清理</dt>
+            <dd className="text-fg">
+              {SOURCE_CLEANUP_LABEL[selected.storage?.source_cleanup_state || ""] ?? "未知"}
+              {selected.storage?.source_deleted_at ? ` · ${fmtDate(selected.storage.source_deleted_at)}` : ""}
+            </dd>
+            {selected.storage && selected.storage.superseded_parts_count > 0 ? (
+              <>
+                <dt className="text-fg-muted">历史版本证据</dt>
+                <dd className="text-fg">保留 {selected.storage.superseded_parts_count} 条旧分片记录（不自动删除）</dd>
+              </>
+            ) : null}
             <dt className="text-fg-muted">校验摘要</dt>
             <dd className="text-fg">{selected.checksum_available ? "已记录（不展示完整值）" : "未记录"}</dd>
             {selected.error_category ? (

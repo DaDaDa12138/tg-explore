@@ -345,6 +345,25 @@ async def replace_file_index(
         session.add(row)
         await session.flush()
     else:
+        existing_parts = (
+            await session.execute(
+                select(LibraryPart).where(LibraryPart.file_id == row.id).order_by(LibraryPart.idx)
+            )
+        ).scalars().all()
+        if existing_parts:
+            row.superseded_parts_json = [
+                {
+                    "idx": int(part.idx),
+                    "offset": int(part.offset),
+                    "length": int(part.length),
+                    "message_id": int(part.message_id or 0),
+                    "channel_id": int(part.channel_id or 0),
+                    "status": part.status,
+                    "send_random_id": part.send_random_id,
+                }
+                for part in existing_parts
+            ]
+            row.superseded_at = now()
         await session.execute(delete(LibraryPart).where(LibraryPart.file_id == row.id))
 
     row.job_id = job_id
@@ -375,8 +394,10 @@ async def replace_file_index(
     ]
     row.status = LIB_FILE_DONE
     row.error = ""
-    row.verified_at = now()
-    row.uploaded_at = row.verified_at
+    # A manifest/caption rebuild proves the index shape, not that the current
+    # remote bytes were re-hashed or that this deployment uploaded them.
+    row.verified_at = None
+    row.uploaded_at = None
     for part in file.parts:
         session.add(
             LibraryPart(

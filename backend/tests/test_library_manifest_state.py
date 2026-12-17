@@ -293,3 +293,45 @@ def test_job_source_ids_are_read_from_options_without_backfilling():
     assert out["source_id"] == 7
     assert out["watch_source_id"] == 8
     assert _job_out(SimpleNamespace(**{**row.__dict__, "options_json": None}))["source_id"] is None
+
+
+async def test_manifest_payload_does_not_expose_host_root(client):
+    import json
+    from pathlib import Path
+
+    library_id, job_id, account_id = _seed(client)
+    captured: list[str] = []
+
+    class Sender:
+        async def send_library_document(self, *args, **kwargs):
+            captured.append(str(args[1]))
+            return SimpleNamespace(id=558)
+
+    runtime = SimpleNamespace(account_id=account_id, sender=Sender())
+    worker = _worker(client, {account_id: runtime})
+    assert await worker._write_manifest(job_id, library_id, Path("/tmp")) is True
+    assert captured
+    payload = json.loads(Path(captured[0]).read_text(encoding="utf-8"))
+    assert "root" not in payload
+    assert payload["files"][0]["rel_path"] == "a.mkv"
+    Path(captured[0]).unlink(missing_ok=True)
+
+
+async def test_manifest_download_is_bounded_and_rejects_short_read(client):
+    import pytest
+
+    worker = _worker(client)
+
+    class Client:
+        def __init__(self, chunks):
+            self.chunks = chunks
+
+        async def iter_download(self, message, **kwargs):
+            for chunk in self.chunks:
+                yield chunk
+
+    with pytest.raises(ValueError):
+        await worker._download_manifest_bounded(Client([b"x" * 10]), object(), 20, 30)
+    with pytest.raises(ValueError):
+        await worker._download_manifest_bounded(Client([b"x" * 6]), object(), 5, 5)
+    assert await worker._download_manifest_bounded(Client([b"abc", b"de"]), object(), 5, 5) == b"abcde"

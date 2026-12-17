@@ -521,7 +521,27 @@ export interface LibraryFileRow {
   mime: string | null;
   verified_at: string | null;
   uploaded_at: string | null;
+  verify_mode?: string;
   created_at: string | null;
+  storage?: LibraryFileStorage;
+}
+
+export interface LibraryFileStorage {
+  parts_expected: number;
+  parts_stored: number;
+  parts_verified: number;
+  parts_rows: number;
+  covered_bytes: number;
+  coverage: "complete" | "partial" | "none";
+  message_count: number;
+  remote_state: "verified" | "partial" | "unchecked";
+  verified_at: string | null;
+  verify_mode: string;
+  manifest_state: string;
+  source_cleanup_state: string;
+  source_deleted_at: string | null;
+  superseded_parts_count: number;
+  superseded_at: string | null;
 }
 
 export interface LibraryDav {

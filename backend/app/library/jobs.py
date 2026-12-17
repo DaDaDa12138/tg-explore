@@ -38,6 +38,10 @@ from app.db.models import (
     LIB_JOB_RUNNING,
     LIB_JOB_SCANNING,
     LIB_PART_PENDING,
+    LIB_PART_SEND_PREPARED,
+    LIB_PART_SEND_SENDING,
+    LIB_PART_SEND_SENT,
+    LIB_PART_SEND_UNKNOWN,
     LIB_PART_SENT,
     LIB_PART_UPLOADING,
     LIB_PART_VERIFIED,
@@ -93,6 +97,38 @@ def source_matches(path: Path, size: int, mtime_ns: int) -> bool:
         int(stat_result.st_size) == int(size)
         and int(stat_result.st_mtime_ns) == int(mtime_ns)
     )
+
+
+def _message_channel_id(message) -> int:
+    peer = getattr(message, "peer_id", None)
+    channel_id = getattr(peer, "channel_id", None)
+    if channel_id:
+        return int(channel_id)
+    chat_id = getattr(message, "chat_id", None)
+    if chat_id is not None and int(chat_id) < 0:
+        return -int(chat_id)
+    return 0
+
+
+def _snapshot_parts(parts: list[LibraryPart], previous: list | None = None) -> list:
+    current = [
+        {
+            "idx": int(part.idx),
+            "offset": int(part.offset),
+            "length": int(part.length),
+            "message_id": int(part.message_id or 0),
+            "channel_id": int(part.channel_id or 0),
+            "status": part.status,
+        }
+        for part in parts
+        if part.message_id
+    ]
+    if not current:
+        return list(previous or [])
+    if previous:
+        # Keep one bounded previous layout; current layout is still in parts.
+        return list(previous)[-10000:] + current
+    return current
 
 
 def open_for_write(path: Path) -> bool:
@@ -1256,6 +1292,19 @@ class LibraryWorker:
                     else:
                         changed = row.size != item.size or row.mtime_ns != item.mtime_ns
                         if changed:
+                            old_parts = list(
+                                (
+                                    await session.execute(
+                                        select(LibraryPart)
+                                        .where(LibraryPart.file_id == row.id)
+                                        .order_by(LibraryPart.idx)
+                                    )
+                                ).scalars().all()
+                            )
+                            snapshot = _snapshot_parts(old_parts, row.superseded_parts_json)
+                            if snapshot:
+                                row.superseded_parts_json = snapshot[-10000:]
+                                row.superseded_at = now()
                             await session.execute(
                                 delete(LibraryPart).where(LibraryPart.file_id == row.id)
                             )
@@ -1372,6 +1421,7 @@ class LibraryWorker:
         token = sha or hashlib.sha256(
             f"{library.id}:{file_row.rel_path}:{stat.st_size}".encode("utf-8")
         ).hexdigest()
+        version = uploader.file_version(stat.st_size, stat.st_mtime_ns)
 
         part_bytes = uploader.choose_part_bytes(
             int(library.part_bytes or 0),
@@ -1405,14 +1455,56 @@ class LibraryWorker:
                 if part.message_id and part.status in {LIB_PART_SENT, LIB_PART_VERIFIED}:
                     continue
                 if part.status == LIB_PART_UPLOADING and not part.message_id:
-                    if await self._claim_part(runtime, peer, part, token, count, int(library.channel_id or 0)):
+                    if await self._claim_part(
+                        runtime,
+                        peer,
+                        part,
+                        token,
+                        count,
+                        int(library.channel_id or 0),
+                        file_row=file_row,
+                        file_size=int(stat.st_size),
+                        version=version,
+                    ):
                         continue
                 offset = idx * part_bytes
                 length = min(part_bytes, stat.st_size - offset)
+                if not await asyncio.to_thread(source_matches, path, int(stat.st_size), int(stat.st_mtime_ns)):
+                    raise RuntimeError("source file changed during upload")
+                random_id = await self._prepare_part_send(
+                    part.id,
+                    file_id=file_row.id,
+                    idx=idx,
+                    count=count,
+                    offset=offset,
+                    length=length,
+                    version=version,
+                    channel_id=int(library.channel_id or 0),
+                )
                 handle = None
                 message = None
+                claimed = False
                 for attempt in range(PART_ATTEMPTS):
                     try:
+                        if attempt:
+                            if await self._claim_part(
+                                runtime,
+                                peer,
+                                await self._part(file_id, idx),
+                                token,
+                                count,
+                                int(library.channel_id or 0),
+                                file_row=file_row,
+                                file_size=int(stat.st_size),
+                                version=version,
+                            ):
+                                claimed = True
+                                break
+                        if not await asyncio.to_thread(
+                            source_matches, path, int(stat.st_size), int(stat.st_mtime_ns)
+                        ):
+                            raise RuntimeError("source file changed during upload")
+                        await self._mark_part_sending(part.id)
                         await self._pace()
                         part_name = uploader.part_name(file_row.name, idx, count)
                         # A single-part video needs no .part001 suffix; its own
@@ -1430,7 +1522,7 @@ class LibraryWorker:
                             handle,
                             name=send_name,
                             caption=uploader.part_caption(
-                                file_row.rel_path, idx, count, length, token
+                                file_row.rel_path, idx, count, length, token, version
                             ),
                             mime=uploader.video_mime(file_row.ext)
                             if video_meta
@@ -1439,8 +1531,13 @@ class LibraryWorker:
                             duration=video_meta.duration if video_meta else 0,
                             width=video_meta.width if video_meta else 0,
                             height=video_meta.height if video_meta else 0,
+                            random_id=random_id,
                         )
                         break
+                    except errors.RandomIdDuplicateError as exc:
+                        await self._mark_part_unknown(part.id)
+                        log.warning("library part %s/%s random_id duplicate; reconciling", idx + 1, count)
+                        raise RetryLater("Telegram RANDOM_ID_DUPLICATE; awaiting reconciliation", delay=15) from exc
                     except errors.FloodError as exc:
                         # Telegram's deadline is authoritative. Sleeping here while
                         # holding the upload slot would block every other file for up
@@ -1457,10 +1554,15 @@ class LibraryWorker:
                         await runtime.note_flood(wait)
                         raise RetryLater(f"Telegram FloodWait {wait}s", delay=wait + 1) from exc
                     except (errors.RPCError, ConnectionError, TimeoutError, OSError) as exc:
+                        # The request may have reached Telegram before the error.
+                        # Record unknown so the next pass reconciles before re-sending.
+                        await self._mark_part_unknown(part.id)
                         if attempt + 1 >= PART_ATTEMPTS:
                             raise
                         await asyncio.sleep(min(30, 2 ** (attempt + 1)))
                         log.info("library part retry (%s)", exc)
+                if claimed:
+                    continue
                 if message is None:
                     raise RuntimeError(f"part {idx} was not stored")
                 await self._save_part(part.id, int(message.id), LIB_PART_SENT, int(library.channel_id or 0))
@@ -1561,6 +1663,13 @@ class LibraryWorker:
                 for index, row in enumerate(rows)
             )
             if not layout_ok:
+                file_row = await session.get(LibraryFile, file_id)
+                snapshot = _snapshot_parts(
+                    rows, file_row.superseded_parts_json if file_row is not None else None
+                )
+                if snapshot and file_row is not None:
+                    file_row.superseded_parts_json = snapshot[-10000:]
+                    file_row.superseded_at = now()
                 await session.execute(delete(LibraryPart).where(LibraryPart.file_id == file_id))
                 for index in range(count):
                     offset = index * part_bytes
@@ -1587,6 +1696,54 @@ class LibraryWorker:
                 )
             ).scalars().first()
 
+    async def _prepare_part_send(
+        self,
+        part_id: int,
+        *,
+        file_id: int,
+        idx: int,
+        count: int,
+        offset: int,
+        length: int,
+        version: str,
+        channel_id: int,
+    ) -> int:
+        """Persist the send intent before any network call; return random_id."""
+        fingerprint = uploader.part_fingerprint(
+            file_id, idx, count, offset, length, version, channel_id
+        )
+        async with self.db.write() as session:
+            part = await session.get(LibraryPart, part_id)
+            if part is None:
+                raise RuntimeError(f"part {idx} disappeared")
+            if (
+                part.send_random_id is None
+                or part.send_fingerprint != fingerprint
+                or not part.send_state
+            ):
+                part.send_fingerprint = fingerprint
+                part.send_random_id = uploader.part_random_id(
+                    file_id, idx, count, offset, length, version, channel_id
+                )
+                part.send_state = LIB_PART_SEND_PREPARED
+            part.status = LIB_PART_UPLOADING
+            part.error = ""
+            return int(part.send_random_id)
+
+    async def _mark_part_sending(self, part_id: int) -> None:
+        async with self.db.write() as session:
+            part = await session.get(LibraryPart, part_id)
+            if part is not None:
+                part.send_state = LIB_PART_SEND_SENDING
+                part.status = LIB_PART_UPLOADING
+
+    async def _mark_part_unknown(self, part_id: int) -> None:
+        async with self.db.write() as session:
+            part = await session.get(LibraryPart, part_id)
+            if part is not None and not part.message_id:
+                part.send_state = LIB_PART_SEND_UNKNOWN
+                part.status = LIB_PART_UPLOADING
+
     async def _save_part(
         self, part_id: int, message_id: int, status: str, channel_id: int = 0
     ) -> None:
@@ -1596,6 +1753,7 @@ class LibraryWorker:
                 part.message_id = int(message_id)
                 part.channel_id = int(channel_id or part.channel_id or 0)
                 part.status = status
+                part.send_state = LIB_PART_SEND_SENT
                 part.error = ""
 
     async def _sync_parts(self, file_id: int) -> None:
@@ -1626,21 +1784,76 @@ class LibraryWorker:
             file_row.part_count = len(parts)
 
     async def _claim_part(
-        self, runtime, peer, part: LibraryPart, token: str, count: int, channel_id: int
+        self,
+        runtime,
+        peer,
+        part: LibraryPart | None,
+        token: str,
+        count: int,
+        channel_id: int,
+        *,
+        file_row: LibraryFile,
+        file_size: int,
+        version: str,
     ) -> bool:
-        """Adopt a part whose send succeeded before the process died."""
+        """Adopt a part only when message identity is exact and unambiguous."""
+        if part is None or part.message_id:
+            return False
+        if not part.send_random_id:
+            # Pre-intent rows are only safe to adopt when a content hash proves
+            # the bytes; an empty hash is a path/size placeholder, not identity.
+            if not file_row.sha256 or file_row.sha256 != token:
+                return False
+        expected = uploader.part_caption(
+            file_row.rel_path, part.idx, count, int(part.length), token, version
+        )
+        legacy = uploader.part_caption(
+            file_row.rel_path, part.idx, count, int(part.length), token, None
+        )
         search = f"#tgcopy k={token[:16]} p={part.idx + 1}/{count}"
         try:
             messages = await runtime.client.get_messages(peer, search=search, limit=20)
         except Exception:
             return False
+        matches: dict[int, object] = {}
         for message in messages or []:
-            if getattr(message, "document", None) is not None:
-                await self._save_part(part.id, int(message.id), LIB_PART_SENT, channel_id)
-                await self._sync_parts(part.file_id)
-                log.info("library adopted part %s/%s as message %s", part.idx + 1, count, message.id)
-                return True
-        return False
+            document = getattr(message, "document", None)
+            if document is None:
+                continue
+            try:
+                remote_size = int(getattr(document, "size", 0) or 0)
+            except (TypeError, ValueError):
+                continue
+            if remote_size != int(part.length):
+                continue
+            if channel_id:
+                actual_channel = _message_channel_id(message)
+                if actual_channel != int(channel_id):
+                    continue
+            caption = str(getattr(message, "caption", "") or "")
+            if caption == expected:
+                pass
+            elif caption == legacy and part.send_random_id is None:
+                pass
+            else:
+                continue
+            matches[int(getattr(message, "id", 0) or 0)] = message
+        if len(matches) != 1:
+            if len(matches) > 1:
+                log.warning(
+                    "library part %s/%s has %d matching messages; refusing ambiguous adoption",
+                    part.idx + 1,
+                    count,
+                    len(matches),
+                )
+            return False
+        message_id, message = next(iter(matches.items()))
+        if message_id <= 0:
+            return False
+        await self._save_part(part.id, message_id, LIB_PART_SENT, channel_id)
+        await self._sync_parts(part.file_id)
+        log.info("library adopted part %s/%s as message %s", part.idx + 1, count, message_id)
+        return True
 
     async def _traffic(self, library_id: int, *, down: int = 0, up: int = 0) -> None:
         if down <= 0 and up <= 0:
@@ -1692,6 +1905,24 @@ class LibraryWorker:
             )
         if not parts or any(not part.message_id for part in parts):
             raise RuntimeError("not every part has a Telegram message")
+        # Every byte must be covered exactly once and in order. Duplicate remote
+        # message ids or overlapping ranges are evidence corruption, not success.
+        expected_offset = 0
+        seen_messages: set[int] = set()
+        for index, part in enumerate(parts):
+            if int(part.idx) != index:
+                raise RuntimeError(f"part index gap: expected {index}, got {part.idx}")
+            if int(part.offset) != expected_offset:
+                raise RuntimeError(f"part {part.idx} offset does not continue the previous range")
+            if int(part.length) <= 0:
+                raise RuntimeError(f"part {part.idx} has a non-positive length")
+            message_id = int(part.message_id)
+            if message_id in seen_messages:
+                raise RuntimeError(f"part {part.idx} reuses remote message {message_id}")
+            seen_messages.add(message_id)
+            expected_offset += int(part.length)
+        if expected_offset != int(file_row.size):
+            raise RuntimeError(f"part sizes add up to {expected_offset}, expected {file_row.size}")
         # The caller loaded this row before the last part was saved; keep the
         # in-memory view in sync so stream.hash_range does not use a stale
         # one-part parts_json for the tail sample.
@@ -1732,6 +1963,8 @@ class LibraryWorker:
                 raise RuntimeError(f"part {part.idx} document size does not match")
         options = (job.options_json if job is not None else None) or {}
         mode = str(options.get("verify_mode") or library.verify_mode or "sample")
+        if mode not in {"size", "sample", "full"}:
+            raise RuntimeError(f"unsupported verification mode: {mode}")
         down_bytes = 0
         if mode == "full":
             for part in parts:
@@ -1776,6 +2009,9 @@ class LibraryWorker:
                 row = await session.get(LibraryPart, part.id)
                 if row is not None:
                     row.status = LIB_PART_VERIFIED
+            file_db = await session.get(LibraryFile, file_row.id)
+            if file_db is not None:
+                file_db.verify_mode = mode
 
     async def _import_job(self, job: LibraryJob, library: Library, root: Path) -> None:
         """Rebuild DB rows from a channel's manifests or part captions."""
@@ -1851,6 +2087,27 @@ class LibraryWorker:
                 },
             )
 
+    async def _download_manifest_bounded(
+        self, client, message, declared: int, max_bytes: int
+    ) -> bytes:
+        """Read at most max_bytes from a manifest message, rejecting size lies."""
+        if declared <= 0 or declared > max_bytes:
+            raise ValueError("manifest size is outside the allowed bound")
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in client.iter_download(
+            message, request_size=64 * 1024, limit=max_bytes + 1
+        ):
+            if not isinstance(chunk, (bytes, bytearray)):
+                raise ValueError("manifest download returned a non-bytes chunk")
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError("manifest exceeded the byte limit while reading")
+            chunks.append(bytes(chunk))
+        if total != declared:
+            raise ValueError(f"manifest size mismatch: declared {declared}, read {total}")
+        return b"".join(chunks)
+
     async def _read_manifests(self, runtime, peer, job: LibraryJob) -> importer.ParsedImport:
         """Download every manifest message; the newest record for a path wins."""
         limit = max(1, int(self.settings.library_import_max_manifests or 1))
@@ -1865,13 +2122,14 @@ class LibraryWorker:
             if document is None:
                 continue
             found += 1
-            if int(getattr(document, "size", 0) or 0) > max_bytes:
-                errors.append(f"manifest message {message.id}: too large")
+            declared = int(getattr(document, "size", 0) or 0)
+            if declared <= 0 or declared > max_bytes:
+                errors.append(f"manifest message {message.id}: too large or missing size")
                 continue
             try:
-                payload = await runtime.client.download_media(message, bytes)
-                if not isinstance(payload, (bytes, bytearray)):
-                    raise ValueError("manifest download returned no bytes")
+                payload = await self._download_manifest_bounded(
+                    runtime.client, message, declared, max_bytes
+                )
                 parsed = importer.parse_manifest(
                     bytes(payload),
                     source_id=int(message.id),
@@ -1946,6 +2204,16 @@ class LibraryWorker:
                 return f"missing part message {part.message_id}"
             if int(getattr(document, "size", 0) or 0) != part.length:
                 return f"part {part.idx} has the wrong document size"
+            caption = str(getattr(message, "caption", "") or "")
+            if caption and not uploader.caption_identity_matches(
+                caption,
+                file.rel_path,
+                part.idx,
+                len(file.parts),
+                part.length,
+                file.sha256,
+            ):
+                return f"part {part.idx} caption does not match the manifest"
         return ""
 
     async def _reindex_job(self, job: LibraryJob, library: Library, root: Path) -> None:
@@ -2043,7 +2311,8 @@ class LibraryWorker:
             "library_id": library_id,
             "library_name": getattr(library, "name", ""),
             "job_id": job_id,
-            "root": str(root),
+            # Deliberately no host path: the manifest is an index, not a leak of
+            # the server's filesystem layout. Importers use rel_path only.
             "created_at": utc_iso(now()),
             "files": [
                 {
