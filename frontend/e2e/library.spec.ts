@@ -1077,7 +1077,7 @@ test("content search handles literal text, filters, sort and compact file detail
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto("/library");
   await page.getByRole("tab", { name: /内容/ }).click();
-  await expect(page.getByText("共 5 条")).toBeVisible();
+  await expect(page.getByText("共 5 条", { exact: true })).toBeVisible();
 
   const search = page.getByRole("textbox", { name: "搜索文件" });
   await search.fill("100%_done");
@@ -1096,7 +1096,7 @@ test("content search handles literal text, filters, sort and compact file detail
   await expect(page.getByText("Shows/Beta/a\\b.mkv")).toBeVisible();
 
   await page.getByRole("button", { name: "清空筛选" }).click();
-  await expect(page.getByText("共 5 条")).toBeVisible();
+  await expect(page.getByText("共 5 条", { exact: true })).toBeVisible();
   await page.getByLabel("按媒体类型筛选").selectOption("subtitle");
   await expect(page.getByText("匹配 1 条")).toBeVisible();
   await page.getByLabel("按媒体类型筛选").selectOption("video");
@@ -1121,7 +1121,7 @@ test("content search handles literal text, filters, sort and compact file detail
     await page.setViewportSize({ width, height: 900 });
     await page.goto("/library");
     await page.getByRole("tab", { name: /内容/ }).click();
-    await expect(page.getByText("共 5 条")).toBeVisible();
+    await expect(page.getByText("共 5 条", { exact: true })).toBeVisible();
     const overflow = await page.evaluate(
       () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
     );

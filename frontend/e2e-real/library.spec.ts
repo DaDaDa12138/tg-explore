@@ -57,7 +57,7 @@ test("real backend: content search, type filter and compact file detail", async 
   await expect(page.locator("#main").getByRole("heading", { name: "媒体库" })).toBeVisible({ timeout: 15_000 });
 
   await page.getByRole("tab", { name: /内容/ }).click();
-  await expect(page.getByText("共 160 条")).toBeVisible();
+  await expect(page.getByText("共 160 条", { exact: true })).toBeVisible();
   const search = page.getByRole("textbox", { name: "搜索文件" });
   await search.fill("video-23");
   await expect(page.getByText("匹配 1 条")).toBeVisible();
@@ -67,7 +67,7 @@ test("real backend: content search, type filter and compact file detail", async 
   await expect(page.getByText("匹配 0 条")).toBeVisible();
   await expect(page.getByText("没有匹配的文件")).toBeVisible();
   await page.getByRole("button", { name: "清空筛选" }).click();
-  await expect(page.getByText("共 160 条")).toBeVisible();
+  await expect(page.getByText("共 160 条", { exact: true })).toBeVisible();
   await page.getByLabel("按媒体类型筛选").selectOption("subtitle");
   await expect(page.getByText("匹配 0 条")).toBeVisible();
   await page.getByLabel("按媒体类型筛选").selectOption("video");
@@ -86,7 +86,7 @@ test("real backend: content search, type filter and compact file detail", async 
   await page.setViewportSize({ width: 390, height: 900 });
   await page.goto("/library");
   await page.getByRole("tab", { name: /内容/ }).click();
-  await expect(page.getByText("共 160 条")).toBeVisible();
+  await expect(page.getByText("共 160 条", { exact: true })).toBeVisible();
   const overflow = await page.evaluate(
     () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
   );
