@@ -2375,7 +2375,13 @@ class Sender:
             # send_file() accepts **kwargs but drops random_id, so a retried
             # manifest could be posted twice. Upload the small document first and
             # send it through the raw request, which carries the idempotency key.
-            handle = await self.client.upload_file(file)
+            # The library path already uploaded the byte range and passes an
+            # InputFile/InputFileBig handle. Uploading it again would send the
+            # wrong object and waste a second transfer; only paths need upload.
+            if isinstance(file, (types.InputFile, types.InputFileBig)):
+                handle = file
+            else:
+                handle = await self.client.upload_file(file)
             media = types.InputMediaUploadedDocument(
                 file=handle,
                 mime_type=mime or "application/octet-stream",

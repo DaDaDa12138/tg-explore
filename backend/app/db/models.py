@@ -582,6 +582,12 @@ LIB_PART_UPLOADING = "uploading"
 LIB_PART_SENT = "sent"
 LIB_PART_VERIFIED = "verified"
 LIB_PART_FAILED = "failed"
+# Durable send intent state for one part. The random_id is persisted before
+# the network call, so a retry after a timeout reuses the same logical send.
+LIB_PART_SEND_PREPARED = "prepared"
+LIB_PART_SEND_SENDING = "sending"
+LIB_PART_SEND_UNKNOWN = "unknown"
+LIB_PART_SEND_SENT = "sent"
 
 LIB_JOB_QUEUED = "queued"
 LIB_JOB_SCANNING = "scanning"
@@ -731,6 +737,15 @@ class LibraryFile(Base, TimestampMixin):
     mime: Mapped[str] = mapped_column(String(128), default="", nullable=False, server_default=text("''"))
     verified_at: Mapped[datetime | None] = mapped_column(DateTime)
     uploaded_at: Mapped[datetime | None] = mapped_column(DateTime)
+    # How the last successful verification was performed: size/sample/full.
+    # Older rows leave this empty and the UI reports it as unknown.
+    verify_mode: Mapped[str] = mapped_column(
+        String(16), default="", nullable=False, server_default=text("''")
+    )
+    # Old parts are never silently forgotten when a newer file version replaces
+    # the index: their message ids stay here as read-only recovery evidence.
+    superseded_parts_json: Mapped[list | None] = mapped_column(JSON(none_as_null=True))
+    superseded_at: Mapped[datetime | None] = mapped_column(DateTime)
     # Set when the file came from a LibraryWatchSource. rel_path is the logical
     # library path; source_path is the absolute external file to upload/delete.
     watch_source_id: Mapped[int | None] = mapped_column(
@@ -772,6 +787,15 @@ class LibraryPart(Base, TimestampMixin):
     sha256_local: Mapped[str] = mapped_column(String(64), default="", nullable=False, server_default=text("''"))
     sha256_remote: Mapped[str] = mapped_column(String(64), default="", nullable=False, server_default=text("''"))
     error: Mapped[str] = mapped_column(Text, default="", nullable=False, server_default=text("''"))
+    # Durable idempotency intent. A random_id is never minted at the network
+    # boundary: it is written with the part layout first and reused on retries.
+    send_random_id: Mapped[int | None] = mapped_column(BigInteger)
+    send_state: Mapped[str] = mapped_column(
+        String(16), default="", nullable=False, server_default=text("''")
+    )
+    send_fingerprint: Mapped[str] = mapped_column(
+        String(64), default="", nullable=False, server_default=text("''")
+    )
 
     __table_args__ = (UniqueConstraint("file_id", "idx", name="uq_library_parts_idx"),)
 

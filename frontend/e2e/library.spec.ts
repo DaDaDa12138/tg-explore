@@ -499,6 +499,24 @@ const ENTRIES = [
     verified_at: "2026-01-02T03:04:05Z",
     uploaded_at: "2026-01-02T03:03:05Z",
     created_at: "2026-01-02T03:00:00Z",
+    verify_mode: "sample",
+    storage: {
+      parts_expected: 1,
+      parts_stored: 1,
+      parts_verified: 1,
+      parts_rows: 1,
+      covered_bytes: 500,
+      coverage: "complete",
+      message_count: 1,
+      remote_state: "verified",
+      verified_at: "2026-01-02T03:04:05Z",
+      verify_mode: "sample",
+      manifest_state: "sent",
+      source_cleanup_state: "not_applicable",
+      source_deleted_at: null,
+      superseded_parts_count: 0,
+      superseded_at: null,
+    },
   },
   {
     id: 4,
@@ -1143,6 +1161,10 @@ test("content list stays compact on mobile with collapsible filters and bound de
   await expect(dialog).toContainText("第01集.ass");
   await expect(dialog).toContainText("校验摘要");
   await expect(dialog).toContainText("未记录");
+  await expect(dialog).toContainText("连续完整覆盖");
+  await expect(dialog).toContainText("抽样一致");
+  await expect(dialog).toContainText("最近一次校验已确认");
+  await expect(dialog).toContainText("已发送");
   await dialog.getByRole("button", { name: "关闭" }).click();
   await expect(page.getByRole("dialog")).toHaveCount(0);
 

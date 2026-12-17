@@ -53,6 +53,7 @@ def main() -> None:
     from app.config import Settings
     from app.db.models import (
         LIB_FILE_DONE,
+        LIB_PART_VERIFIED,
         Account,
         AdminUser,
         Delivery,
@@ -60,6 +61,7 @@ def main() -> None:
         Library,
         LibraryFile,
         LibraryJob,
+        LibraryPart,
         LibraryWatchSource,
         Route,
         Source,
@@ -228,21 +230,48 @@ def main() -> None:
                 session.add(job)
                 await session.flush()
                 for index in range(file_count):
+                    message_id = 900000 + job_id * 1000 + index
+                    row = LibraryFile(
+                        library_id=library.id,
+                        job_id=job_id,
+                        rel_path=f"Shows/TASK-{job_id}/video-{index}.mkv",
+                        name=f"video-{index}.mkv",
+                        ext=".mkv",
+                        media_kind="video",
+                        size=1048576,
+                        status=LIB_FILE_DONE,
+                        part_count=1,
+                        message_ids=[message_id],
+                        parts_json=[
+                            {
+                                "idx": 0,
+                                "offset": 0,
+                                "length": 1048576,
+                                "message_id": message_id,
+                                "channel_id": 9001,
+                                "status": LIB_PART_VERIFIED,
+                            }
+                        ],
+                        verify_mode="sample",
+                        verified_at=stamp,
+                        uploaded_at=stamp,
+                        watch_source_id=4 if job_id == 42 else source.id,
+                        source_path=str(
+                            (fail_dir if job_id == 42 else watch_root) / f"job-{job_id}-{index}.mkv"
+                        ),
+                        source_deleted_at=stamp,
+                    )
+                    session.add(row)
+                    await session.flush()
                     session.add(
-                        LibraryFile(
-                            library_id=library.id,
-                            job_id=job_id,
-                            rel_path=f"Shows/TASK-{job_id}/video-{index}.mkv",
-                            name=f"video-{index}.mkv",
-                            ext=".mkv",
-                            media_kind="video",
-                            size=1048576,
-                            status=LIB_FILE_DONE,
-                            watch_source_id=4 if job_id == 42 else source.id,
-                            source_path=str(
-                                (fail_dir if job_id == 42 else watch_root) / f"job-{job_id}-{index}.mkv"
-                            ),
-                            source_deleted_at=stamp,
+                        LibraryPart(
+                            file_id=row.id,
+                            idx=0,
+                            offset=0,
+                            length=1048576,
+                            message_id=message_id,
+                            channel_id=9001,
+                            status=LIB_PART_VERIFIED,
                         )
                     )
         await db.close()

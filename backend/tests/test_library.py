@@ -15,8 +15,12 @@ import pytest
 from app.api import routes_library
 from app.db.models import (
     LIB_FILE_DONE,
+    LIB_FILE_UPLOADING,
     LIB_JOB_DONE,
     LIB_JOB_QUEUED,
+    LIB_PART_SENT,
+    LIB_PART_UPLOADING,
+    LIB_PART_VERIFIED,
     Account,
     Destination,
     Library,
@@ -145,6 +149,29 @@ def test_part_sizing_respects_telegram_limits():
     caption = uploader.part_caption("Movies/" + "x" * 1200, 0, 2, 1234, "a" * 64)
     assert len(caption) <= 1024
     assert "#tgcopy k=" in caption and "p=1/2" in caption
+    versioned = uploader.part_caption("Movies/a.mp4", 0, 2, 5, "a" * 64, "abc123")
+    assert " v=abc123" in versioned
+    assert uploader.caption_identity_matches(versioned, "Movies/a.mp4", 0, 2, 5, "a" * 64)
+    assert not uploader.caption_identity_matches(versioned, "Movies/b.mp4", 0, 2, 5, "a" * 64)
+
+
+def test_part_sizing_rejects_an_impossible_upload_limit():
+    with pytest.raises(ValueError):
+        uploader.choose_part_bytes(0, premium=False, max_upload_bytes=1024 * 1024)
+    with pytest.raises(ValueError):
+        uploader.choose_part_bytes(1024 * 1024, premium=False, max_upload_bytes=2 * 1024**3)
+
+
+def test_hash_range_rejects_short_read_and_invalid_bounds(tmp_path):
+    path = tmp_path / "tiny.bin"
+    path.write_bytes(b"abc")
+    with pytest.raises(ValueError, match="exceeds file size|short read"):
+        uploader._hash_sync(str(path), 0, 100)
+    with pytest.raises(ValueError):
+        uploader._hash_sync(str(path), -1, 1)
+    with pytest.raises(ValueError):
+        uploader._hash_sync(str(path), 2, 2)
+    assert uploader._hash_sync(str(path), 1, 2) == hashlib.sha256(b"bc").hexdigest()
 
 
 async def test_chunk_cache_single_flight(tmp_path):
@@ -1857,8 +1884,9 @@ async def test_import_job_rebuilds_from_manifest(client, tmp_path):
         async def iter_messages(self, peer, **kwargs):
             yield manifest
 
-        async def download_media(self, message, file):
-            return payload
+        async def iter_download(self, message, **kwargs):
+            yield payload[:3]
+            yield payload[3:]
 
         async def get_messages(self, peer, ids):
             return [message for message in (part_a, part_b) if message.id in ids]
@@ -3369,3 +3397,367 @@ def test_archive_pending_queue_limit_does_not_add_inflight(tmp_path):
     finally:
         routes_library._ARCHIVE_CACHE.clear()
         routes_library._ARCHIVE_INFLIGHT.clear()
+
+
+async def test_claim_part_rejects_unrelated_caption_and_size(client):
+    library_id = _seed(client)
+    version = "ver-1"
+    token = "b" * 64
+
+    async def setup():
+        async with client.app.state.db.write() as session:
+            row = LibraryFile(
+                library_id=library_id,
+                rel_path="Movies/a.mp4",
+                name="a.mp4",
+                ext=".mp4",
+                media_kind="video",
+                size=10,
+                mtime_ns=123,
+                sha256=token,
+                status=LIB_FILE_UPLOADING,
+                part_count=2,
+            )
+            session.add(row)
+            await session.flush()
+            part = LibraryPart(
+                file_id=row.id,
+                idx=0,
+                offset=0,
+                length=5,
+                status=LIB_PART_UPLOADING,
+                send_random_id=7,
+                send_state="unknown",
+            )
+            session.add(part)
+            await session.flush()
+            return row.id, part.id
+
+    file_id, part_id = client.portal.call(setup)
+
+    class FakeClient:
+        def __init__(self, messages):
+            self.messages = messages
+
+        async def get_messages(self, peer, **kwargs):
+            return self.messages
+
+    async def run(messages):
+        worker = jobs.LibraryWorker(
+            settings=client.app.state.settings,
+            db=client.app.state.db,
+            runtimes=None,
+            streamer=None,
+            cache=None,
+        )
+        async with client.app.state.db.read() as session:
+            row = await session.get(LibraryFile, file_id)
+            part = await session.get(LibraryPart, part_id)
+        runtime = SimpleNamespace(client=FakeClient(messages))
+        return await worker._claim_part(
+            runtime,
+            "peer",
+            part,
+            token,
+            2,
+            0,
+            file_row=row,
+            file_size=10,
+            version=version,
+        )
+
+    unrelated = SimpleNamespace(
+        id=99,
+        document=SimpleNamespace(size=1),
+        caption="unrelated",
+        peer_id=SimpleNamespace(channel_id=1),
+    )
+    assert not client.portal.call(run, [unrelated])
+    exact = SimpleNamespace(
+        id=100,
+        document=SimpleNamespace(size=5),
+        caption=uploader.part_caption("Movies/a.mp4", 0, 2, 5, token, version),
+        peer_id=SimpleNamespace(channel_id=1),
+    )
+    assert client.portal.call(run, [exact])
+    async with client.app.state.db.read() as session:
+        part = await session.get(LibraryPart, part_id)
+    assert part.message_id == 100 and part.status == LIB_PART_SENT
+
+
+async def test_claim_part_refuses_ambiguous_matches(client):
+    library_id = _seed(client)
+    token = "c" * 64
+    version = "ver-2"
+
+    async def setup():
+        async with client.app.state.db.write() as session:
+            row = LibraryFile(
+                library_id=library_id,
+                rel_path="Movies/a.mp4",
+                name="a.mp4",
+                size=5,
+                mtime_ns=1,
+                sha256=token,
+                status=LIB_FILE_UPLOADING,
+                part_count=1,
+            )
+            session.add(row)
+            await session.flush()
+            part = LibraryPart(
+                file_id=row.id,
+                idx=0,
+                offset=0,
+                length=5,
+                status=LIB_PART_UPLOADING,
+                send_random_id=8,
+            )
+            session.add(part)
+            await session.flush()
+            return row.id, part.id
+
+    file_id, part_id = client.portal.call(setup)
+
+    class FakeClient:
+        async def get_messages(self, peer, **kwargs):
+            return [exact(101), exact(102)]
+
+    def exact(mid):
+        return SimpleNamespace(
+            id=mid,
+            document=SimpleNamespace(size=5),
+            caption=uploader.part_caption("Movies/a.mp4", 0, 1, 5, token, version),
+            peer_id=SimpleNamespace(channel_id=1),
+        )
+
+    async def run():
+        worker = jobs.LibraryWorker(
+            settings=client.app.state.settings,
+            db=client.app.state.db,
+            runtimes=None,
+            streamer=None,
+            cache=None,
+        )
+        async with client.app.state.db.read() as session:
+            row = await session.get(LibraryFile, file_id)
+            part = await session.get(LibraryPart, part_id)
+        return await worker._claim_part(
+            SimpleNamespace(client=FakeClient()),
+            "peer",
+            part,
+            token,
+            1,
+            0,
+            file_row=row,
+            file_size=5,
+            version=version,
+        )
+
+    assert not client.portal.call(run)
+    async with client.app.state.db.read() as session:
+        part = await session.get(LibraryPart, part_id)
+    assert part.message_id is None
+
+
+async def test_prepare_part_send_persists_random_id_and_reuses_it(client):
+    library_id = _seed(client)
+
+    async def setup():
+        async with client.app.state.db.write() as session:
+            row = LibraryFile(
+                library_id=library_id,
+                rel_path="Movies/a.mp4",
+                name="a.mp4",
+                size=10,
+                mtime_ns=1,
+                status=LIB_FILE_UPLOADING,
+                part_count=1,
+            )
+            session.add(row)
+            await session.flush()
+            part = LibraryPart(file_id=row.id, idx=0, offset=0, length=10)
+            session.add(part)
+            await session.flush()
+            return row.id, part.id
+
+    file_id, part_id = client.portal.call(setup)
+
+    async def run():
+        worker = jobs.LibraryWorker(
+            settings=client.app.state.settings,
+            db=client.app.state.db,
+            runtimes=None,
+            streamer=None,
+            cache=None,
+        )
+        first = await worker._prepare_part_send(
+            part_id,
+            file_id=file_id,
+            idx=0,
+            count=1,
+            offset=0,
+            length=10,
+            version="v1",
+            channel_id=0,
+        )
+        await worker._mark_part_sending(part_id)
+        await worker._mark_part_unknown(part_id)
+        second = await worker._prepare_part_send(
+            part_id,
+            file_id=file_id,
+            idx=0,
+            count=1,
+            offset=0,
+            length=10,
+            version="v1",
+            channel_id=0,
+        )
+        return first, second
+
+    first, second = client.portal.call(run)
+    assert first == second
+    assert first != 0
+
+
+async def test_file_detail_reports_storage_health_without_secrets(client, admin):
+    library_id = _seed(client)
+
+    async def setup():
+        async with client.app.state.db.write() as session:
+            row = LibraryFile(
+                library_id=library_id,
+                rel_path="Movies/a.mp4",
+                name="a.mp4",
+                size=10,
+                sha256="d" * 64,
+                status=LIB_FILE_DONE,
+                part_count=2,
+                verify_mode="sample",
+                verified_at=jobs.now(),
+                error="secret /host/path failure",
+            )
+            session.add(row)
+            await session.flush()
+            session.add_all(
+                [
+                    LibraryPart(
+                        file_id=row.id,
+                        idx=0,
+                        offset=0,
+                        length=5,
+                        message_id=10,
+                        status=LIB_PART_VERIFIED,
+                    ),
+                    LibraryPart(
+                        file_id=row.id,
+                        idx=1,
+                        offset=5,
+                        length=5,
+                        message_id=11,
+                        status=LIB_PART_VERIFIED,
+                    ),
+                ]
+            )
+            await session.flush()
+            return row.id
+
+    file_id = client.portal.call(setup)
+    response = client.get(
+        f"/api/library/entries/{file_id}?library_id={library_id}",
+        headers={"x-csrf-token": admin},
+    )
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["verify_mode"] == "sample"
+    assert data["storage"]["parts_stored"] == 2
+    assert data["storage"]["parts_verified"] == 2
+    assert data["storage"]["coverage"] == "complete"
+    assert data["storage"]["message_count"] == 2
+    assert data["storage"]["remote_state"] == "verified"
+    assert "sha256" not in data
+    assert "error" not in data
+    assert "secret" not in response.text
+
+
+async def test_process_file_reuses_random_id_after_lost_send_and_records_mode(client, tmp_path):
+    library_id = _seed(client)
+    root = tmp_path / "lib"
+    root.mkdir()
+    path = root / "Movies"
+    path.mkdir()
+    (path / "a.mp4").write_bytes(b"0123456789")
+
+    async def setup():
+        async with client.app.state.db.write() as session:
+            job = LibraryJob(
+                library_id=library_id,
+                kind="upload",
+                root=str(root),
+                options_json={"verify_mode": "size"},
+                status="done",
+            )
+            session.add(job)
+            await session.flush()
+            row = LibraryFile(
+                library_id=library_id,
+                job_id=job.id,
+                rel_path="Movies/a.mp4",
+                name="a.mp4",
+                ext=".mp4",
+                media_kind="video",
+                size=10,
+                mtime_ns=(root / "Movies/a.mp4").stat().st_mtime_ns,
+                status="pending",
+            )
+            session.add(row)
+            await session.flush()
+            return job.id, row.id, row.library_id
+
+    job_id, file_id, lib_id = client.portal.call(setup)
+
+    class Sender:
+        def __init__(self):
+            self.random_ids = []
+
+        async def upload_library_range(self, *args, **kwargs):
+            return SimpleNamespace(parts=1)
+
+        async def send_library_document(self, *args, **kwargs):
+            self.random_ids.append(int(kwargs["random_id"]))
+            if len(self.random_ids) == 1:
+                raise TimeoutError("response lost")
+            return SimpleNamespace(id=555, document=SimpleNamespace(size=10))
+
+    sender = Sender()
+
+    class Client:
+        async def get_messages(self, peer, **kwargs):
+            return []
+
+    runtime = SimpleNamespace(
+        account_id=1,
+        client=Client(),
+        sender=sender,
+        note_flood=lambda seconds: asyncio.sleep(0),
+    )
+    worker = jobs.LibraryWorker(
+        settings=client.app.state.settings,
+        db=client.app.state.db,
+        runtimes=SimpleNamespace(get=lambda account_id: runtime),
+        streamer=SimpleNamespace(),
+        cache=None,
+    )
+    # Keep the test deterministic: no video probe and one small part.
+    client.app.state.settings.library_hash_max_bytes = 0
+    result = await worker._process_file(file_id, job_id, lib_id, root)
+    assert result == {"status": "done", "bytes": 10}
+    assert len(sender.random_ids) == 2
+    assert sender.random_ids[0] == sender.random_ids[1]
+    async with client.app.state.db.read() as session:
+        row = await session.get(LibraryFile, file_id)
+        part = (await session.execute(select(LibraryPart).where(LibraryPart.file_id == file_id))).scalars().one()
+    assert row.status == LIB_FILE_DONE
+    assert row.verify_mode == "size"
+    assert part.message_id == 555
+    assert part.send_state == "sent"
+    assert part.send_random_id == sender.random_ids[0]

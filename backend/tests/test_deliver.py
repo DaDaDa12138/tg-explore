@@ -2058,3 +2058,37 @@ def test_a_wall_does_not_fade_while_the_datacenter_is_idle(monkeypatch):
     assert pacer._wall == pytest.approx(12.7 * pacing.PACER_WALL_RELAX_STEP), "one step, not forty"
     assert pacer.rate < 13.0, "the file after a quiet night must not open at 27 req/s"
 
+
+
+async def test_library_send_with_random_id_reuses_uploaded_handle(tmp_path):
+    class HandleClient:
+        def __init__(self):
+            self.uploaded = 0
+            self.requests = []
+
+        async def upload_file(self, file, **kwargs):
+            self.uploaded += 1
+            raise AssertionError("an already uploaded library handle must not be uploaded again")
+
+        async def __call__(self, request):
+            self.requests.append(request)
+            return pytypes.SimpleNamespace(
+                updates=[pytypes.SimpleNamespace(message=pytypes.SimpleNamespace(id=777))]
+            )
+
+    client = HandleClient()
+    sender = Sender(client, tmp_path)
+    handle = types.InputFile(id=123, parts=1, name="part.bin", md5_checksum="")
+    message = await sender.send_library_document(
+        "peer",
+        handle,
+        name="part.bin",
+        caption="caption",
+        mime="application/octet-stream",
+        random_id=42,
+    )
+    assert message.id == 777
+    assert client.uploaded == 0
+    request = client.requests[0]
+    assert request.random_id == 42
+    assert request.media.file is handle

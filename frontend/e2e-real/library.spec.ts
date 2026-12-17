@@ -58,6 +58,7 @@ test("real backend: content search, type filter and compact file detail", async 
 
   await page.getByRole("tab", { name: /内容/ }).click();
   await expect(page.getByText("共 160 条", { exact: true })).toBeVisible();
+  await expect(page.getByText("第 1 / 7 页").first()).toBeVisible();
   const search = page.getByRole("textbox", { name: "搜索文件" });
   await search.fill("video-23");
   await expect(page.getByText("匹配 1 条")).toBeVisible();
@@ -81,6 +82,9 @@ test("real backend: content search, type filter and compact file detail", async 
   await expect(dialog).toContainText("Shows/TASK-42/video-23.mkv");
   await expect(dialog).toContainText("Job #42");
   await expect(dialog).toContainText("只读详情");
+  await expect(dialog).toContainText("连续完整覆盖");
+  await expect(dialog).toContainText("抽样一致");
+  await expect(dialog).toContainText("最近一次校验已确认");
   await page.screenshot({ path: testInfo.outputPath("real-content-search-detail-1440.png"), fullPage: true });
 
   await page.setViewportSize({ width: 390, height: 900 });
