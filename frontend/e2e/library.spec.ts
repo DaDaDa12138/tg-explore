@@ -925,7 +925,7 @@ test("deep link opens a task outside page one and shows bounded qB origin", asyn
   await page.goto("/library?job=4242");
   await expect(page.getByText("已定位任务 #4242")).toBeVisible();
   await expect(page.getByText("qB 0123456789ab · SYNTH-001")).toBeVisible();
-  await expect(page.getByText("下载完成", { exact: true }).first()).toBeVisible();
+  await expect(page.getByText(/下载完成 \d{4}\//).first()).toBeVisible();
   await expect(page.getByText("清理记录 24/24 · 源已删除")).toBeVisible();
   await expect(page.getByText("生命周期时间线")).toBeVisible();
   await expect(page.getByText("快照新鲜")).toBeVisible();
