@@ -7,6 +7,7 @@ import json
 import os
 import struct
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -24,7 +25,7 @@ from app.db.models import (
     LibraryPart,
     LibraryWatchSource,
 )
-from app.library import importer, jobs, scanner, uploader
+from app.library import importer, jobs, scanner, source_roles, uploader
 from app.library.cache import ChunkCache
 from app.library.runtime import AccountMismatch, library_runtime
 from sqlalchemy import event, func, select, text
@@ -2442,6 +2443,7 @@ def test_archive_receipts_are_read_only_filterable_and_hide_paths(client, admin,
                     "ephemeral": True,
                     "source_id": fail_source.id,
                     "watch_source_id": fail_source.id,
+                    "source_snapshot": {"id": fail_source.id, "role": "fail"},
                     "cleanup_policy": {"delete_after_upload": True, "completion_mode": "atomic"},
                 },
                 created_at=stamp,
@@ -2475,6 +2477,7 @@ def test_archive_receipts_are_read_only_filterable_and_hide_paths(client, admin,
                     "ephemeral": True,
                     "source_id": finish_source.id,
                     "watch_source_id": finish_source.id,
+                    "source_snapshot": {"id": finish_source.id, "role": "finish"},
                     "cleanup_policy": {"delete_after_upload": True, "completion_mode": "marker"},
                 },
                 created_at=stamp,
@@ -2510,6 +2513,7 @@ def test_archive_receipts_are_read_only_filterable_and_hide_paths(client, admin,
                     "ephemeral": True,
                     "source_id": fail_source.id,
                     "watch_source_id": fail_source.id,
+                    "source_snapshot": {"id": fail_source.id, "role": "fail"},
                     "cleanup_policy": {"delete_after_upload": True, "completion_mode": "atomic"},
                 },
                 created_at=stamp,
@@ -2565,13 +2569,13 @@ def test_archive_receipts_are_read_only_filterable_and_hide_paths(client, admin,
     body = response.json()
     assert body["pending_files"] == 1
     assert body["pending_bytes"] == 10
-    assert body["pending_state"] == "known"
-    assert body["total"] == 3
+    assert body["pending_state"] == "complete"
+    assert body["pending_scan"]["state"] == "complete"
+    assert body["query_complete"] is True
+    assert body["total"] == 2
     by_id = {item["job"]["id"]: item for item in body["items"]}
     assert by_id[fail_job_id]["archive_state"] == "complete"
     assert by_id[fail_job_id]["job"]["cleanup"]["deleted"] == 1
-    assert by_id[legacy_job_id]["archive_state"] == "historical_unknown"
-    assert by_id[legacy_job_id]["job"]["cleanup"]["policy_unknown"] == 1
     assert by_id[failed_job_id]["archive_state"] == "failed"
     assert "/secret/host/path" not in response.text
     assert str(tmp_path) not in response.text
@@ -2591,16 +2595,405 @@ def test_archive_receipts_are_read_only_filterable_and_hide_paths(client, admin,
         f"/api/library/libraries/{library_id}/archive-receipts?category=unknown&hours=24&limit=50"
     )
     assert unknown.status_code == 200, unknown.text
-    assert [item["job"]["id"] for item in unknown.json()["items"]] == [orphan_job_id]
-    assert unknown.json()["items"][0]["source_exists"] is False
+    assert [item["job"]["id"] for item in unknown.json()["items"]] == [orphan_job_id, legacy_job_id]
+    unknown_items = {item["job"]["id"]: item for item in unknown.json()["items"]}
+    assert unknown_items[orphan_job_id]["source_exists"] is False
+    assert unknown_items[legacy_job_id]["archive_state"] == "historical_unknown"
+    assert unknown_items[legacy_job_id]["job"]["cleanup"]["policy_unknown"] == 1
 
     page = client.get(
         f"/api/library/libraries/{library_id}/archive-receipts?category=fail&hours=24&limit=1&offset=1"
     )
     assert page.status_code == 200, page.text
-    assert page.json()["total"] == 3
+    assert page.json()["total"] == 2
     assert page.json()["shown"] == 1
     assert page.json()["truncated"] is True
+    assert page.json()["has_more"] is False
+    first_page = client.get(
+        f"/api/library/libraries/{library_id}/archive-receipts?category=fail&hours=24&limit=1"
+    )
+    assert first_page.status_code == 200, first_page.text
+    first_body = first_page.json()
+    assert first_body["has_more"] is True
+    assert first_body["next_anchor_id"] == first_body["items"][0]["job"]["id"]
+    second_page = client.get(
+        f"/api/library/libraries/{library_id}/archive-receipts?category=fail&hours=24&limit=1"
+        f"&anchor_id={first_body['next_anchor_id']}"
+    )
+    assert second_page.status_code == 200, second_page.text
+    assert second_page.json()["items"][0]["job"]["id"] < first_body["items"][0]["job"]["id"]
 
     assert client.get(f"/api/library/libraries/{library_id}/archive-receipts?hours=0").status_code == 422
     assert client.get(f"/api/library/libraries/{library_id}/archive-receipts?limit=51").status_code == 422
+
+
+def _seed_lifecycle_job(client, library_id: int, *, options: dict, finished: bool = True) -> int:
+    stamp = jobs.now()
+
+    async def seed():
+        db = client.app.state.db
+        async with db.write() as session:
+            row = LibraryJob(
+                library_id=library_id,
+                kind="upload",
+                root="/private/root",
+                status=LIB_JOB_DONE if finished else LIB_JOB_QUEUED,
+                total=1,
+                done=1 if finished else 0,
+                manifest_state="sent" if finished else "pending",
+                manifest_message_id=901 if finished else None,
+                options_json=options,
+                created_at=stamp,
+                started_at=stamp,
+                finished_at=stamp if finished else None,
+                updated_at=stamp,
+            )
+            session.add(row)
+            await session.flush()
+            session.add(
+                LibraryFile(
+                    library_id=library_id,
+                    job_id=row.id,
+                    rel_path=f"Private/secret-name-{row.id}.mkv",
+                    name="secret-name.mkv",
+                    ext=".mkv",
+                    media_kind="video",
+                    size=10,
+                    status=LIB_FILE_DONE,
+                    source_path="/private/source/secret-name.mkv",
+                    source_deleted_at=stamp,
+                )
+            )
+            await session.flush()
+            return row.id
+
+    return client.portal.call(seed)
+
+
+def test_job_lifecycle_uses_same_generation_and_hides_private_fields(client, admin, tmp_path, monkeypatch):
+    library_id = _seed(client)
+    torrent_hash = "a" * 40
+    added_on = 1_700_000_000
+    job_id = _seed_lifecycle_job(
+        client,
+        library_id,
+        options={
+            "ephemeral": True,
+            "origin": {
+                "kind": "qb-handoff",
+                "torrent_hash": torrent_hash,
+                "torrent_hash_short": torrent_hash[:12],
+                "torrent_name": "secret-name.mkv",
+                "torrent_size": 10,
+                "added_on": added_on,
+                "completed_at": added_on + 100,
+                "handoff_at": added_on + 200,
+                "amane_task_id": 52035,
+                "amane_source_task_id": 52033,
+                "amane_library_id": 1,
+                "amane_task_finished_at": added_on + 150,
+            },
+            "cleanup_policy": {"delete_after_upload": True},
+        },
+    )
+    snapshot = tmp_path / "lifecycle.json"
+    snapshot.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "generated_at": int(time.time()),
+                "coverage_start": added_on,
+                "jobs": [
+                    {
+                        "job_id": job_id,
+                        "torrent_hash": torrent_hash,
+                        "torrent_hash_short": torrent_hash[:12],
+                        "generation": added_on,
+                        "accepted_at": added_on,
+                        "probe_at": added_on + 10,
+                        "completed_at": added_on + 100,
+                        "handoff_at": added_on + 200,
+                        "organize": {
+                            "state": "confirmed",
+                            "evidence": "amane-task-links",
+                            "at": added_on + 150,
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(routes_library, "LIFECYCLE_SNAPSHOT_PATH", snapshot)
+    response = client.get(f"/api/library/jobs/{job_id}/lifecycle")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["snapshot_state"] == "fresh"
+    assert body["origin"] == "qb-handoff"
+    assert body["hash_short"] == torrent_hash[:12]
+    assert torrent_hash not in response.text
+    assert "secret-name" not in response.text
+    assert "/private" not in response.text
+    stages = {stage["key"]: stage for stage in body["stages"]}
+    for key in (
+        "accepted",
+        "probe",
+        "completed",
+        "handoff",
+        "organize",
+        "job_created",
+        "upload",
+        "manifest",
+        "cleanup",
+    ):
+        assert stages[key]["state"] == "confirmed", (key, stages[key])
+    assert stages["accepted"]["evidence"] == "monitor-ledger"
+    assert stages["organize"]["evidence"] == "amane-task-links"
+
+
+def test_job_lifecycle_degrades_stale_missing_and_mismatched_generation(client, admin, tmp_path, monkeypatch):
+    library_id = _seed(client)
+    torrent_hash = "b" * 40
+    added_on = 1_700_000_100
+    job_id = _seed_lifecycle_job(
+        client,
+        library_id,
+        options={
+            "ephemeral": True,
+            "origin": {
+                "kind": "qb-handoff",
+                "torrent_hash": torrent_hash,
+                "torrent_hash_short": torrent_hash[:12],
+                "added_on": added_on,
+                "completed_at": added_on + 100,
+                "handoff_at": added_on + 200,
+                "amane_task_id": 52035,
+                "amane_source_task_id": 52033,
+            },
+        },
+    )
+    snapshot = tmp_path / "lifecycle.json"
+
+    def write(generation: int, generated_at: int) -> None:
+        snapshot.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "generated_at": generated_at,
+                    "coverage_start": added_on,
+                    "jobs": [
+                        {
+                            "job_id": job_id,
+                            "torrent_hash": torrent_hash,
+                            "torrent_hash_short": torrent_hash[:12],
+                            "generation": generation,
+                            "accepted_at": added_on,
+                            "probe_at": added_on + 10,
+                            "organize": {
+                                "state": "confirmed",
+                                "evidence": "amane-task-links",
+                                "at": added_on + 50,
+                            },
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    monkeypatch.setattr(routes_library, "LIFECYCLE_SNAPSHOT_PATH", snapshot)
+    write(added_on, int(time.time()) - 1000)
+    stale = client.get(f"/api/library/jobs/{job_id}/lifecycle").json()
+    assert stale["snapshot_state"] == "stale"
+    stale_stages = {stage["key"]: stage for stage in stale["stages"]}
+    assert stale_stages["accepted"]["state"] == "stale"
+    assert stale_stages["probe"]["state"] == "stale"
+    assert stale_stages["organize"]["state"] == "stale"
+    # Job-origin completion/handoff remain same-generation evidence even when
+    # the monitor snapshot is stale.
+    assert stale_stages["completed"]["state"] == "confirmed"
+    assert stale_stages["handoff"]["state"] == "confirmed"
+
+    write(added_on + 1, int(time.time()))
+    missing = client.get(f"/api/library/jobs/{job_id}/lifecycle").json()
+    assert missing["snapshot_state"] == "missing"
+    missing_stages = {stage["key"]: stage for stage in missing["stages"]}
+    assert missing_stages["accepted"]["state"] == "unknown"
+    assert missing_stages["probe"]["state"] == "unknown"
+    assert missing_stages["organize"]["state"] == "unknown"
+
+
+def test_job_lifecycle_ambiguous_and_ordinary_origins(client, admin, tmp_path, monkeypatch):
+    library_id = _seed(client)
+    monkeypatch.setattr(routes_library, "LIFECYCLE_SNAPSHOT_PATH", tmp_path / "absent.json")
+    ambiguous_id = _seed_lifecycle_job(
+        client, library_id, options={"origin": {"kind": "ambiguous", "count": 2}}
+    )
+    ordinary_id = _seed_lifecycle_job(client, library_id, options={"ephemeral": True})
+    ambiguous = client.get(f"/api/library/jobs/{ambiguous_id}/lifecycle").json()
+    assert ambiguous["snapshot_state"] == "not_applicable"
+    assert ambiguous["origin"] == "ambiguous"
+    assert {stage["key"]: stage["state"] for stage in ambiguous["stages"]}["accepted"] == "ambiguous"
+    ordinary = client.get(f"/api/library/jobs/{ordinary_id}/lifecycle").json()
+    assert ordinary["snapshot_state"] == "not_applicable"
+    assert ordinary["origin"] == "none"
+    ordinary_states = {stage["key"]: stage["state"] for stage in ordinary["stages"]}
+    assert ordinary_states["accepted"] == "not_applicable"
+    assert ordinary_states["organize"] == "not_applicable"
+    assert ordinary_states["upload"] == "confirmed"
+
+
+def test_job_lifecycle_requires_auth(client, admin):
+    response = client.get("/api/library/jobs/999999/lifecycle")
+    assert response.status_code == 404
+
+
+def test_scan_source_report_counts_non_media_entries_and_marks_truncated(tmp_path):
+    root = tmp_path / "fail"
+    root.mkdir()
+    (root / "movie.mp4").write_bytes(b"x" * 10)
+    for index in range(20):
+        (root / f"note-{index}.txt").write_text("not media")
+    outside = tmp_path / "outside.mp4"
+    outside.write_bytes(b"x" * 10)
+    (root / "link.mp4").symlink_to(outside)
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(root / "pipe.mp4")
+
+    bounded = scanner.scan_source_report(root, include_mode="video", max_entries=5)
+    assert bounded.entries_seen == 5
+    assert bounded.truncated is True
+    assert bounded.complete is False
+    assert len(bounded.items) <= 1
+
+    full = scanner.scan_source_report(root, include_mode="video", max_entries=100)
+    assert full.complete is True
+    assert full.truncated is False
+    assert full.entries_seen == 23
+    assert [item.rel_path for item in full.items] == ["movie.mp4"]
+
+    missing = scanner.scan_source_report(tmp_path / "absent", include_mode="video")
+    assert missing.root_state == "missing"
+    assert missing.complete is False
+    assert missing.items == ()
+
+
+def test_scan_source_report_file_limit_and_read_error(tmp_path, monkeypatch):
+    root = tmp_path / "fail"
+    root.mkdir()
+    (root / "one.mp4").write_bytes(b"x" * 10)
+    (root / "two.mp4").write_bytes(b"x" * 10)
+    limited = scanner.scan_source_report(root, include_mode="video", max_files=1)
+    assert len(limited.items) == 1
+    assert limited.truncated is True
+    assert limited.complete is False
+
+    real_scandir = os.scandir
+
+    def fail_for(directory):
+        if Path(directory).name == "broken":
+            raise PermissionError("denied")
+        return real_scandir(directory)
+
+    broken = root / "broken"
+    broken.mkdir()
+    monkeypatch.setattr(scanner.os, "scandir", fail_for)
+    report = scanner.scan_source_report(root, include_mode="video", max_entries=100)
+    assert report.errors >= 1
+    assert report.complete is False
+    assert report.root_state == "ok"
+
+
+def test_source_roles_are_exact_and_labels_are_sanitized():
+    assert source_roles.source_category("/mnt/gx/complete/fail") == "fail"
+    assert source_roles.source_category("/mnt/gx/complete/finish") == "finish"
+    assert source_roles.source_category("/mnt/gx/complete/failover") == "other"
+    assert source_roles.source_category("/mnt/gx/complete/finished") == "other"
+    assert source_roles.source_category("/mnt/gx/complete/other", label="失败") == "fail"
+    assert source_roles.source_category("/mnt/gx/complete/other", label="Scraper Finish") == "finish"
+    assert source_roles.safe_source_label("/secret/path", 4) == "自动源 #4"
+    assert source_roles.safe_source_label("magnet:?xt=urn:btih:abc", 5) == "自动源 #5"
+    assert source_roles.safe_source_label("line\nbreak", 6) == "line break"
+    assert len(source_roles.safe_source_label("x" * 200, 7)) <= 64
+    assert source_roles.safe_source_label("x" * 200, 7).endswith("…")
+
+
+def test_archive_receipts_paginate_beyond_500_with_db_filters(client, admin, tmp_path):
+    library_id = _seed(client)
+    fail_dir = tmp_path / "fail"
+    fail_dir.mkdir()
+    finish_dir = tmp_path / "finish"
+    finish_dir.mkdir()
+
+    async def seed():
+        db = client.app.state.db
+        async with db.write() as session:
+            stamp = jobs.now()
+            fail = LibraryWatchSource(
+                library_id=library_id,
+                path=str(fail_dir),
+                label="Fail",
+                target_prefix="Fail",
+                include_mode="video",
+                delete_after_upload=True,
+                completion_mode="atomic",
+            )
+            finish = LibraryWatchSource(
+                library_id=library_id,
+                path=str(finish_dir),
+                label="Finish",
+                target_prefix="Finish",
+                include_mode="video",
+                delete_after_upload=True,
+                completion_mode="marker",
+            )
+            session.add_all([fail, finish])
+            await session.flush()
+            rows = []
+            for index in range(520):
+                source = fail if index % 2 == 0 else finish
+                role = "fail" if index % 2 == 0 else "finish"
+                rows.append(
+                    LibraryJob(
+                        library_id=library_id,
+                        kind="upload",
+                        root=str(tmp_path),
+                        status=LIB_JOB_DONE,
+                        total=1,
+                        done=1,
+                        manifest_state="sent",
+                        options_json={
+                            "ephemeral": True,
+                            "source_id": source.id,
+                            "watch_source_id": source.id,
+                            "source_snapshot": {"id": source.id, "role": role},
+                        },
+                        created_at=stamp,
+                        updated_at=stamp,
+                    )
+                )
+            session.add_all(rows)
+            await session.flush()
+            return fail.id
+
+    fail_id = client.portal.call(seed)
+    first = client.get(
+        f"/api/library/libraries/{library_id}/archive-receipts?category=fail&hours=24&limit=50"
+    )
+    assert first.status_code == 200, first.text
+    body = first.json()
+    assert body["total"] == 260
+    assert body["shown"] == 50
+    assert body["has_more"] is True
+    assert body["query_complete"] is True
+    assert body["next_anchor_id"] is not None
+    second = client.get(
+        f"/api/library/libraries/{library_id}/archive-receipts?category=fail&hours=24&limit=50"
+        f"&anchor_id={body['next_anchor_id']}&source_id={fail_id}"
+    )
+    assert second.status_code == 200, second.text
+    second_body = second.json()
+    assert second_body["total"] == 260
+    assert all(item["source_id"] == fail_id for item in second_body["items"])
+    assert all(item["job"]["id"] < body["next_anchor_id"] for item in second_body["items"])
+    assert all(item["source_category"] == "fail" for item in second_body["items"])

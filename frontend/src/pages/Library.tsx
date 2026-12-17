@@ -34,6 +34,7 @@ import { PageHeader } from "../components/ui/page-header";
 import { ProgressBar } from "../components/ui/progress";
 import { ArchiveReceiptsCard } from "../components/archive-receipts-card";
 import { ReviewMediaCard } from "../components/review-media-card";
+import { JobLifecycleTimeline } from "../components/job-lifecycle";
 import { Switch } from "../components/ui/switch";
 import { Table, TableEmpty, Td, Th, Tr } from "../components/ui/table";
 import { Tabs } from "../components/ui/tabs";
@@ -2046,12 +2047,12 @@ function JobsTab({
                       <Tr className="bg-surface-2/30">
                         <Td colSpan={5} className="px-4 py-3">
                           <div className="grid gap-3 text-xs sm:grid-cols-2 lg:grid-cols-3">
-                            <div className="min-w-0">
+                            <div id={`job-${job.id}-origin`} className="min-w-0 scroll-mt-24">
                               <p className="text-fg-subtle">来源</p>
                               <p className="mt-0.5 break-words text-fg">{jobSourceLabel(job, sources)}</p>
                               <p className="mt-0.5 break-words text-[11px] text-fg-subtle">{originLabel(job)}</p>
                             </div>
-                            <div className="min-w-0">
+                            <div id={`job-${job.id}-manifest`} className="min-w-0 scroll-mt-24">
                               <p className="text-fg-subtle">Manifest</p>
                               <p className="mt-0.5 text-fg">
                                 {MANIFEST_LABEL[job.manifest_state_effective] ?? job.manifest_state_effective}
@@ -2079,7 +2080,7 @@ function JobsTab({
                                 {job.paths.length ? ` / ${job.paths.join("、")}` : "（整个根目录）"}
                               </p>
                             </div>
-                            <div className="min-w-0">
+                            <div id={`job-${job.id}-cleanup`} className="min-w-0 scroll-mt-24">
                               <p className="text-fg-subtle">清理 / 完成证据</p>
                               <p className="mt-0.5 leading-relaxed text-fg-muted">
                                 {cleanupLabel(job)}
@@ -2092,6 +2093,7 @@ function JobsTab({
                               </p>
                             </div>
                           </div>
+                          <JobLifecycleTimeline jobId={job.id} enabled={expanded === job.id} />
                           {job.error ? (
                             <p className="mt-3 rounded-control border border-danger/30 bg-danger/5 p-2.5 text-xs leading-relaxed text-danger">
                               {job.error}

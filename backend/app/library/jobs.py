@@ -52,6 +52,7 @@ from app.db.models import (
 )
 from app.library import importer, integrity, scanner, uploader
 from app.library.runtime import library_runtime
+from app.library.source_roles import source_category
 from app.utils import human_bytes, now, utc_iso
 
 log = logging.getLogger(__name__)
@@ -528,6 +529,10 @@ class LibraryWorker:
             added_on = int(claim.get("added_on") or 0)
             completed_at = int(claim.get("completed_at") or 0)
             handoff_at = float(claim.get("at") or 0)
+            amane_task_id = int(claim.get("task_id") or 0)
+            amane_source_task_id = int(claim.get("source_task_id") or 0)
+            amane_library_id = int(claim.get("library_id") or 0)
+            amane_task_finished_at = int(claim.get("task_finished_at") or 0)
         except (TypeError, ValueError):
             return None
         return {
@@ -539,6 +544,10 @@ class LibraryWorker:
             "added_on": max(0, added_on),
             "completed_at": max(0, completed_at),
             "handoff_at": max(0.0, handoff_at),
+            "amane_task_id": max(0, amane_task_id),
+            "amane_source_task_id": max(0, amane_source_task_id),
+            "amane_library_id": max(0, amane_library_id),
+            "amane_task_finished_at": max(0, amane_task_finished_at),
         }
 
     def _completion_ready(self, source_root: Path, item: scanner.ScanItem) -> bool:
@@ -833,6 +842,10 @@ class LibraryWorker:
                     "ephemeral": True,
                     "source_id": int(source.id),
                     "watch_source_id": int(source.id),
+                    "source_snapshot": {
+                        "id": int(source.id),
+                        "role": source_category(str(source.path or ""), str(source.label or ""), str(source.target_prefix or "")),
+                    },
                     "cleanup_policy": {
                         "delete_after_upload": bool(source.delete_after_upload),
                         "completion_mode": str(source.completion_mode or "settle"),

@@ -369,7 +369,15 @@ const ARCHIVE_SOURCES = [
     pending_files: 1,
     pending_bytes: 10,
     pending_unknown: false,
-    pending_state: "known",
+    pending_state: "complete",
+    pending_entries: 1,
+    pending_truncated: false,
+    pending_reason: null,
+    pending_as_of: null,
+    pending_cache_age_seconds: 0,
+    pending_complete: true,
+    queued_files: 0,
+    queued_bytes: 0,
     last_scan_at: null,
     last_error: null,
   },
@@ -384,6 +392,14 @@ const ARCHIVE_SOURCES = [
     pending_bytes: null,
     pending_unknown: false,
     pending_state: "not-applicable",
+    pending_entries: 0,
+    pending_truncated: false,
+    pending_reason: "category",
+    pending_as_of: null,
+    pending_cache_age_seconds: null,
+    pending_complete: false,
+    queued_files: 0,
+    queued_bytes: 0,
     last_scan_at: null,
     last_error: null,
   },
@@ -516,6 +532,59 @@ const ROUTE_DETAIL = {
   threads: { pending: 0, sending: 0 },
 };
 
+function lifecyclePayload(jobId: number) {
+  const at = "2026-01-02T03:00:00Z";
+  const confirmed = (key: string, evidence: string) => ({
+    key,
+    state: "confirmed",
+    at,
+    evidence,
+    detail: null,
+  });
+  if (jobId !== 4242) {
+    return {
+      job_id: jobId,
+      generated_at: at,
+      snapshot_at: null,
+      snapshot_state: "not_applicable",
+      origin: "none",
+      hash_short: null,
+      stages: [
+        { key: "accepted", state: "not_applicable", at: null, evidence: "ordinary-upload", detail: null },
+        { key: "probe", state: "not_applicable", at: null, evidence: "ordinary-upload", detail: null },
+        { key: "completed", state: "not_applicable", at: null, evidence: "ordinary-upload", detail: null },
+        { key: "handoff", state: "not_applicable", at: null, evidence: "ordinary-upload", detail: null },
+        { key: "organize", state: "not_applicable", at: null, evidence: "ordinary-upload", detail: null },
+        confirmed("job_created", "library-job"),
+        confirmed("upload", "library-files"),
+        confirmed("manifest", "manifest-sent"),
+        confirmed("cleanup", "cleanup-receipt"),
+      ],
+      notes: ["普通上传没有下载代次。"],
+    };
+  }
+  return {
+    job_id: jobId,
+    generated_at: at,
+    snapshot_at: at,
+    snapshot_state: "fresh",
+    origin: "qb-handoff",
+    hash_short: "0123456789ab",
+    stages: [
+      confirmed("accepted", "monitor-ledger"),
+      confirmed("probe", "monitor-ledger"),
+      confirmed("completed", "job-origin"),
+      confirmed("handoff", "job-origin"),
+      confirmed("organize", "amane-task-links"),
+      confirmed("job_created", "library-job"),
+      confirmed("upload", "library-files"),
+      confirmed("manifest", "manifest-sent"),
+      confirmed("cleanup", "cleanup-receipt"),
+    ],
+    notes: [],
+  };
+}
+
 async function installApi(page: Page) {
   await page.route("**/api/**", async (route) => {
     const request = route.request();
@@ -598,10 +667,28 @@ async function installApi(page: Page) {
         pending_files: pendingApplicable ? 1 : null,
         pending_bytes: pendingApplicable ? 10 : null,
         pending_unknown: false,
-        pending_state: pendingApplicable ? "known" : "unknown",
+        pending_state: pendingApplicable ? "complete" : "unknown",
         window_hours: hours,
         source_filter: sourceId ? Number(sourceId) : null,
         category_filter: category,
+        has_more: filtered.length > offset + items.length,
+        next_anchor_id:
+          filtered.length > offset + items.length && items.length
+            ? items[items.length - 1].job.id
+            : null,
+        query_complete: true,
+        pending_scan: {
+          state: pendingApplicable ? "complete" : "unknown",
+          entries_seen: pendingApplicable ? 1 : 0,
+          entry_budget: 4096,
+          source_limit: 8,
+          sources_scanned: pendingApplicable ? 1 : 0,
+          sources_skipped: 0,
+          cache_hits: 0,
+          max_cache_age_seconds: pendingApplicable ? 0 : null,
+          time_budget_ms: 1500,
+          truncated: false,
+        },
       });
     }
     if (path === "/api/library/jobs") {
@@ -646,6 +733,10 @@ async function installApi(page: Page) {
       return json(route, ROUTE_DETAIL);
     }
 
+    const lifecycleMatch = path.match(/^\/api\/library\/jobs\/(\d+)\/lifecycle$/);
+    if (lifecycleMatch) {
+      return json(route, lifecyclePayload(Number(lifecycleMatch[1])));
+    }
     const jobMatch = path.match(/^\/api\/library\/jobs\/(\d+)$/);
     if (jobMatch) {
       const id = Number(jobMatch[1]);
@@ -834,8 +925,12 @@ test("deep link opens a task outside page one and shows bounded qB origin", asyn
   await page.goto("/library?job=4242");
   await expect(page.getByText("已定位任务 #4242")).toBeVisible();
   await expect(page.getByText("qB 0123456789ab · SYNTH-001")).toBeVisible();
-  await expect(page.getByText("下载完成")).toBeVisible();
+  await expect(page.getByText(/下载完成 \d{4}\//).first()).toBeVisible();
   await expect(page.getByText("清理记录 24/24 · 源已删除")).toBeVisible();
+  await expect(page.getByText("生命周期时间线")).toBeVisible();
+  await expect(page.getByText("快照新鲜")).toBeVisible();
+  await expect(page.getByText("Amane 整理已确认", { exact: true })).toBeVisible();
+  await expect(page.getByText("已接单已确认", { exact: true })).toBeVisible();
   await page.screenshot({ path: testInfo.outputPath("deep-link-origin.png"), fullPage: true });
 });
 

@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "TG Copy",
-    "version": "0.1.25"
+    "version": "0.1.26"
   },
   "paths": {
     "/healthz": {
@@ -4665,6 +4665,23 @@
               "default": 0,
               "title": "Offset"
             }
+          },
+          {
+            "name": "anchor_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Anchor Id"
+            }
           }
         ],
         "responses": {
@@ -4880,6 +4897,48 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/LibraryJobOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/library/jobs/{job_id}/lifecycle": {
+      "get": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Get Job Lifecycle",
+        "operationId": "get_job_lifecycle_api_library_jobs__job_id__lifecycle_get",
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Job Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LibraryLifecycleOut"
                 }
               }
             }
@@ -8758,6 +8817,30 @@
               }
             ],
             "title": "Category Filter"
+          },
+          "has_more": {
+            "type": "boolean",
+            "title": "Has More",
+            "default": false
+          },
+          "next_anchor_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Anchor Id"
+          },
+          "query_complete": {
+            "type": "boolean",
+            "title": "Query Complete",
+            "default": true
+          },
+          "pending_scan": {
+            "$ref": "#/components/schemas/LibraryArchivePendingScanOut"
           }
         },
         "type": "object",
@@ -8775,9 +8858,72 @@
           "pending_state",
           "window_hours",
           "source_filter",
-          "category_filter"
+          "category_filter",
+          "pending_scan"
         ],
         "title": "LibraryArchiveOut"
+      },
+      "LibraryArchivePendingScanOut": {
+        "properties": {
+          "state": {
+            "type": "string",
+            "title": "State",
+            "default": "unknown"
+          },
+          "entries_seen": {
+            "type": "integer",
+            "title": "Entries Seen",
+            "default": 0
+          },
+          "entry_budget": {
+            "type": "integer",
+            "title": "Entry Budget",
+            "default": 0
+          },
+          "source_limit": {
+            "type": "integer",
+            "title": "Source Limit",
+            "default": 0
+          },
+          "sources_scanned": {
+            "type": "integer",
+            "title": "Sources Scanned",
+            "default": 0
+          },
+          "sources_skipped": {
+            "type": "integer",
+            "title": "Sources Skipped",
+            "default": 0
+          },
+          "cache_hits": {
+            "type": "integer",
+            "title": "Cache Hits",
+            "default": 0
+          },
+          "max_cache_age_seconds": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Cache Age Seconds"
+          },
+          "time_budget_ms": {
+            "type": "integer",
+            "title": "Time Budget Ms",
+            "default": 0
+          },
+          "truncated": {
+            "type": "boolean",
+            "title": "Truncated",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "LibraryArchivePendingScanOut"
       },
       "LibraryArchiveSourceOut": {
         "properties": {
@@ -8841,6 +8987,64 @@
             "type": "string",
             "title": "Pending State",
             "default": "not-applicable"
+          },
+          "pending_entries": {
+            "type": "integer",
+            "title": "Pending Entries",
+            "default": 0
+          },
+          "pending_truncated": {
+            "type": "boolean",
+            "title": "Pending Truncated",
+            "default": false
+          },
+          "pending_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pending Reason"
+          },
+          "pending_as_of": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pending As Of"
+          },
+          "pending_cache_age_seconds": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pending Cache Age Seconds"
+          },
+          "pending_complete": {
+            "type": "boolean",
+            "title": "Pending Complete",
+            "default": false
+          },
+          "queued_files": {
+            "type": "integer",
+            "title": "Queued Files",
+            "default": 0
+          },
+          "queued_bytes": {
+            "type": "integer",
+            "title": "Queued Bytes",
+            "default": 0
           },
           "last_scan_at": {
             "anyOf": [
@@ -9316,6 +9520,136 @@
           "offset"
         ],
         "title": "LibraryJobsOut"
+      },
+      "LibraryLifecycleOut": {
+        "properties": {
+          "job_id": {
+            "type": "integer",
+            "title": "Job Id"
+          },
+          "generated_at": {
+            "type": "string",
+            "title": "Generated At"
+          },
+          "snapshot_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Snapshot At"
+          },
+          "snapshot_state": {
+            "type": "string",
+            "enum": [
+              "fresh",
+              "stale",
+              "missing",
+              "invalid",
+              "not_applicable"
+            ],
+            "title": "Snapshot State"
+          },
+          "origin": {
+            "type": "string",
+            "enum": [
+              "qb-handoff",
+              "ambiguous",
+              "none"
+            ],
+            "title": "Origin"
+          },
+          "hash_short": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hash Short"
+          },
+          "stages": {
+            "items": {
+              "$ref": "#/components/schemas/LibraryLifecycleStageOut"
+            },
+            "type": "array",
+            "title": "Stages"
+          },
+          "notes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Notes"
+          }
+        },
+        "type": "object",
+        "required": [
+          "job_id",
+          "generated_at",
+          "snapshot_state",
+          "origin",
+          "stages"
+        ],
+        "title": "LibraryLifecycleOut"
+      },
+      "LibraryLifecycleStageOut": {
+        "properties": {
+          "key": {
+            "type": "string",
+            "title": "Key"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "confirmed",
+              "unknown",
+              "ambiguous",
+              "not_applicable",
+              "stale",
+              "failed"
+            ],
+            "title": "State"
+          },
+          "at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "At"
+          },
+          "evidence": {
+            "type": "string",
+            "title": "Evidence"
+          },
+          "detail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Detail"
+          }
+        },
+        "type": "object",
+        "required": [
+          "key",
+          "state",
+          "evidence"
+        ],
+        "title": "LibraryLifecycleStageOut"
       },
       "LibraryUpdate": {
         "properties": {

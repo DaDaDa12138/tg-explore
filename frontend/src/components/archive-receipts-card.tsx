@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router";
 import { Archive, ChevronRight } from "lucide-react";
 import { useLibraryArchiveReceipts } from "../data/queries";
-import type { LibraryArchiveItem } from "../types";
+import type { LibraryArchiveItem, LibraryArchiveSource } from "../types";
 import { Badge, type Tone } from "./ui/badge";
 import { Card, CardBody, CardHeader } from "./ui/card";
 import { fmtAgo, fmtBytes, fmtDate, fmtNumber } from "../lib/format";
@@ -69,6 +69,19 @@ function sourceCategoryLabel(category: string): string {
 
 function receiptTone(state: string): Tone {
   return ARCHIVE_TONE[state] ?? "warn";
+}
+
+function pendingLabel(source: Pick<LibraryArchiveSource, "pending_state" | "pending_files" | "pending_bytes" | "pending_complete">): string {
+  const files = source.pending_files ?? 0;
+  const bytes = source.pending_bytes ?? 0;
+  if (source.pending_state === "complete" || (source.pending_state === "known" && source.pending_complete !== false)) {
+    return `${fmtNumber(files)} 个 · ${fmtBytes(bytes)}`;
+  }
+  if (source.pending_state === "partial" || source.pending_state === "truncated") {
+    return `≥${fmtNumber(files)} 个 · ≥${fmtBytes(bytes)}`;
+  }
+  if (source.pending_state === "no-source" || source.pending_state === "not-applicable") return "不适用";
+  return "未知";
 }
 
 function JobReceipt({ item }: { item: LibraryArchiveItem }) {
@@ -147,11 +160,14 @@ function ArchiveDetails({ libraryId }: { libraryId: number | null }) {
   const [category, setCategory] = useState<string>("fail");
   const [sourceId, setSourceId] = useState<number | null>(null);
   const [hours, setHours] = useState(168);
+  const [anchors, setAnchors] = useState<Array<number | null>>([null]);
+  const anchorId = anchors[anchors.length - 1] ?? null;
   const query = useLibraryArchiveReceipts({
     libraryId,
     category: category === "all" ? undefined : category,
     sourceId,
     hours,
+    anchorId,
   });
   const payload = query.data ?? null;
   const sources = useMemo(() => payload?.sources ?? [], [payload]);
@@ -176,6 +192,7 @@ function ArchiveDetails({ libraryId }: { libraryId: number | null }) {
             onChange={(event) => {
               setCategory(event.target.value);
               setSourceId(null);
+              setAnchors([null]);
             }}
           >
             {CATEGORY_OPTIONS.map((key) => (
@@ -191,7 +208,10 @@ function ArchiveDetails({ libraryId }: { libraryId: number | null }) {
             aria-label="归档来源"
             className="max-w-52 rounded-control border border-line bg-surface px-2 py-1 text-xs text-fg"
             value={sourceId ?? ""}
-            onChange={(event) => setSourceId(event.target.value ? Number(event.target.value) : null)}
+            onChange={(event) => {
+              setSourceId(event.target.value ? Number(event.target.value) : null);
+              setAnchors([null]);
+            }}
           >
             <option value="">全部来源</option>
             {sources
@@ -209,7 +229,10 @@ function ArchiveDetails({ libraryId }: { libraryId: number | null }) {
             aria-label="归档时间范围"
             className="rounded-control border border-line bg-surface px-2 py-1 text-xs text-fg"
             value={hours}
-            onChange={(event) => setHours(Number(event.target.value))}
+            onChange={(event) => {
+              setHours(Number(event.target.value));
+              setAnchors([null]);
+            }}
           >
             <option value={24}>近 24 小时</option>
             <option value={168}>近 7 天</option>
@@ -231,18 +254,25 @@ function ArchiveDetails({ libraryId }: { libraryId: number | null }) {
               <Badge tone={source.enabled ? "success" : "neutral"}>{source.enabled ? "监听中" : "已停用"}</Badge>
               <span className="text-fg-muted">完成判定 {source.completion_mode}</span>
               <span className="text-fg-muted">
-                本地待归档{" "}
-                {source.pending_state === "known"
-                  ? `${fmtNumber(source.pending_files ?? 0)} 个 · ${fmtBytes(source.pending_bytes ?? 0)}`
-                  : source.pending_state === "truncated"
-                    ? `≥${fmtNumber(source.pending_files ?? 0)} 个 · ≥${fmtBytes(source.pending_bytes ?? 0)}`
-                    : "未知"}
+                本地待归档 {pendingLabel(source)}
               </span>
+              {source.queued_files ? (
+                <span className="text-fg-subtle">已入队 {fmtNumber(source.queued_files)} 个 · {fmtBytes(source.queued_bytes ?? 0)}</span>
+              ) : null}
               {source.last_error ? <Badge tone="warn">最近有错误</Badge> : null}
             </div>
           ))
         )}
       </div>
+
+      {payload?.pending_scan ? (
+        <p className="break-words text-[11px] leading-relaxed text-fg-subtle">
+          扫描 {payload.pending_scan.state} · 目录项 {fmtNumber(payload.pending_scan.entries_seen)}/{fmtNumber(payload.pending_scan.entry_budget)} · 来源 {payload.pending_scan.sources_scanned}/{payload.pending_scan.source_limit}
+          {payload.pending_scan.sources_skipped ? ` · 跳过 ${payload.pending_scan.sources_skipped}` : ""}
+          {payload.pending_scan.cache_hits ? ` · 缓存 ${payload.pending_scan.cache_hits}` : ""}
+          {payload.pending_scan.truncated ? " · 已达预算，数量为下限" : ""}
+        </p>
+      ) : null}
 
       {query.isError ? (
         <p className="break-words text-xs text-fg-muted">刷新失败，显示上次成功读取的回执；当前筛选结果可能已过期。</p>
@@ -264,10 +294,32 @@ function ArchiveDetails({ libraryId }: { libraryId: number | null }) {
           ))}
         </div>
       )}
-      {payload?.truncated ? (
-        <p className="break-words text-xs text-fg-muted">
-          仅展示筛选结果中的前 {fmtNumber(payload.shown)} 条，共至少 {fmtNumber(payload.total)} 条；未展示项不在此处推断。
-        </p>
+      {payload ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-fg-muted">
+          <span>
+            本页 {fmtNumber(payload.shown)} 条 · 共 {fmtNumber(payload.total)} 条 · 第 {anchors.length} 页
+          </span>
+          <span className="flex items-center gap-1.5">
+            <button
+              type="button"
+              className="rounded-control border border-line px-2 py-1 text-xs disabled:opacity-40"
+              disabled={anchors.length <= 1}
+              onClick={() => setAnchors((current) => (current.length > 1 ? current.slice(0, -1) : current))}
+            >
+              上一页
+            </button>
+            <button
+              type="button"
+              className="rounded-control border border-line px-2 py-1 text-xs disabled:opacity-40"
+              disabled={!payload.has_more || payload.next_anchor_id == null}
+              onClick={() => {
+                if (payload.next_anchor_id != null) setAnchors((current) => [...current, payload.next_anchor_id ?? null]);
+              }}
+            >
+              下一页
+            </button>
+          </span>
+        </div>
       ) : null}
       <p className="break-words text-xs leading-relaxed text-fg-subtle">
         归档成功不等于元数据恢复。归档字节是任务记录，清理计数来自文件记录；实际物理空间释放未独立证明时按未知处理。历史策略无快照的记录不按当前配置重解释。
@@ -287,12 +339,7 @@ export function ArchiveReceiptsCard({ libraryId }: { libraryId: number | null })
   const [open, setOpen] = useState(false);
   const query = useLibraryArchiveReceipts({ libraryId, category: "fail", hours: 168 });
   const payload = query.data;
-  const pending =
-    payload?.pending_state === "known"
-      ? `${fmtNumber(payload.pending_files ?? 0)} 个 · ${fmtBytes(payload.pending_bytes ?? 0)}`
-      : payload?.pending_state === "truncated"
-        ? `≥${fmtNumber(payload.pending_files ?? 0)} 个`
-        : "未知";
+  const pending = payload ? pendingLabel(payload) : "未知";
   const error = query.isError;
   return (
     <Card id="archive-receipts" data-testid="archive-receipts-card">

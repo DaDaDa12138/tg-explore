@@ -392,6 +392,14 @@ export interface LibraryArchiveSource {
   pending_bytes: number | null;
   pending_unknown: boolean;
   pending_state: string;
+  pending_entries?: number;
+  pending_truncated?: boolean;
+  pending_reason?: string | null;
+  pending_as_of?: string | null;
+  pending_cache_age_seconds?: number | null;
+  pending_complete?: boolean;
+  queued_files?: number;
+  queued_bytes?: number;
   last_scan_at: string | null;
   last_error: string | null;
 }
@@ -441,6 +449,42 @@ export interface LibraryArchiveReceipts {
   window_hours: number;
   source_filter: number | null;
   category_filter: string | null;
+  has_more?: boolean;
+  next_anchor_id?: number | null;
+  query_complete?: boolean;
+  pending_scan?: LibraryArchivePendingScan;
+}
+
+export interface LibraryArchivePendingScan {
+  state: string;
+  entries_seen: number;
+  entry_budget: number;
+  source_limit: number;
+  sources_scanned: number;
+  sources_skipped: number;
+  cache_hits: number;
+  max_cache_age_seconds: number | null;
+  time_budget_ms: number;
+  truncated: boolean;
+}
+
+export interface LibraryLifecycleStage {
+  key: string;
+  state: "confirmed" | "unknown" | "ambiguous" | "not_applicable" | "stale" | "failed";
+  at: string | null;
+  evidence: string;
+  detail: string | null;
+}
+
+export interface LibraryJobLifecycle {
+  job_id: number;
+  generated_at: string;
+  snapshot_at: string | null;
+  snapshot_state: "fresh" | "stale" | "missing" | "invalid" | "not_applicable";
+  origin: "qb-handoff" | "ambiguous" | "none";
+  hash_short: string | null;
+  stages: LibraryLifecycleStage[];
+  notes: string[];
 }
 
 export interface LibraryJobOrigin {

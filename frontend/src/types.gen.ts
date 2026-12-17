@@ -1785,6 +1785,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/library/jobs/{job_id}/lifecycle": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Job Lifecycle */
+        get: operations["get_job_lifecycle_api_library_jobs__job_id__lifecycle_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/library/jobs/{job_id}/pause": {
         parameters: {
             query?: never;
@@ -3208,6 +3225,69 @@ export interface components {
             source_filter: number | null;
             /** Category Filter */
             category_filter: string | null;
+            /**
+             * Has More
+             * @default false
+             */
+            has_more: boolean;
+            /** Next Anchor Id */
+            next_anchor_id?: number | null;
+            /**
+             * Query Complete
+             * @default true
+             */
+            query_complete: boolean;
+            pending_scan: components["schemas"]["LibraryArchivePendingScanOut"];
+        };
+        /** LibraryArchivePendingScanOut */
+        LibraryArchivePendingScanOut: {
+            /**
+             * State
+             * @default unknown
+             */
+            state: string;
+            /**
+             * Entries Seen
+             * @default 0
+             */
+            entries_seen: number;
+            /**
+             * Entry Budget
+             * @default 0
+             */
+            entry_budget: number;
+            /**
+             * Source Limit
+             * @default 0
+             */
+            source_limit: number;
+            /**
+             * Sources Scanned
+             * @default 0
+             */
+            sources_scanned: number;
+            /**
+             * Sources Skipped
+             * @default 0
+             */
+            sources_skipped: number;
+            /**
+             * Cache Hits
+             * @default 0
+             */
+            cache_hits: number;
+            /** Max Cache Age Seconds */
+            max_cache_age_seconds?: number | null;
+            /**
+             * Time Budget Ms
+             * @default 0
+             */
+            time_budget_ms: number;
+            /**
+             * Truncated
+             * @default false
+             */
+            truncated: boolean;
         };
         /** LibraryArchiveSourceOut */
         LibraryArchiveSourceOut: {
@@ -3240,6 +3320,37 @@ export interface components {
              * @default not-applicable
              */
             pending_state: string;
+            /**
+             * Pending Entries
+             * @default 0
+             */
+            pending_entries: number;
+            /**
+             * Pending Truncated
+             * @default false
+             */
+            pending_truncated: boolean;
+            /** Pending Reason */
+            pending_reason?: string | null;
+            /** Pending As Of */
+            pending_as_of?: string | null;
+            /** Pending Cache Age Seconds */
+            pending_cache_age_seconds?: number | null;
+            /**
+             * Pending Complete
+             * @default false
+             */
+            pending_complete: boolean;
+            /**
+             * Queued Files
+             * @default 0
+             */
+            queued_files: number;
+            /**
+             * Queued Bytes
+             * @default 0
+             */
+            queued_bytes: number;
             /** Last Scan At */
             last_scan_at?: string | null;
             /** Last Error */
@@ -3384,6 +3495,47 @@ export interface components {
             limit: number;
             /** Offset */
             offset: number;
+        };
+        /** LibraryLifecycleOut */
+        LibraryLifecycleOut: {
+            /** Job Id */
+            job_id: number;
+            /** Generated At */
+            generated_at: string;
+            /** Snapshot At */
+            snapshot_at?: string | null;
+            /**
+             * Snapshot State
+             * @enum {string}
+             */
+            snapshot_state: "fresh" | "stale" | "missing" | "invalid" | "not_applicable";
+            /**
+             * Origin
+             * @enum {string}
+             */
+            origin: "qb-handoff" | "ambiguous" | "none";
+            /** Hash Short */
+            hash_short?: string | null;
+            /** Stages */
+            stages: components["schemas"]["LibraryLifecycleStageOut"][];
+            /** Notes */
+            notes?: string[];
+        };
+        /** LibraryLifecycleStageOut */
+        LibraryLifecycleStageOut: {
+            /** Key */
+            key: string;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "confirmed" | "unknown" | "ambiguous" | "not_applicable" | "stale" | "failed";
+            /** At */
+            at?: string | null;
+            /** Evidence */
+            evidence: string;
+            /** Detail */
+            detail?: string | null;
         };
         /** LibraryUpdate */
         LibraryUpdate: {
@@ -8217,6 +8369,7 @@ export interface operations {
                 hours?: number;
                 limit?: number;
                 offset?: number;
+                anchor_id?: number | null;
             };
             header?: never;
             path: {
@@ -8333,6 +8486,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["LibraryJobOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_job_lifecycle_api_library_jobs__job_id__lifecycle_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LibraryLifecycleOut"];
                 };
             };
             /** @description Validation Error */
