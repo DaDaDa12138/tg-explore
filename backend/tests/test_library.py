@@ -389,12 +389,15 @@ def test_library_watch_tick_queues_settled_files(client, admin, tmp_path):
     assert len(rows) == 1
     assert rows[0].kind == "upload"
     assert rows[0].paths_json == ["Movies/note.md"]
-    assert rows[0].options_json == {
-        "source": "watch",
-        "ephemeral": True,
-        "source_id": 1,
-        "watch_source_id": 1,
-    }
+    options = rows[0].options_json
+    assert options["source"] == "watch"
+    assert options["ephemeral"] is True
+    assert options["source_id"] == 1
+    assert options["watch_source_id"] == 1
+    assert options["cleanup_policy"]["delete_after_upload"] is True
+    assert options["cleanup_policy"]["completion_mode"] == "settle"
+    assert options["cleanup_policy"]["watch_source_id"] == 1
+    assert isinstance(options["cleanup_policy"]["captured_at"], int)
 
 
 def test_library_watch_tick_scans_while_upload_job_active(client, admin, tmp_path):
@@ -1095,7 +1098,10 @@ def test_library_job_cleanup_receipt_is_read_only_and_bounded(client, admin, tmp
                 total=2,
                 done=2,
                 manifest_state="sent",
-                options_json={"ephemeral": True},
+                options_json={
+                    "ephemeral": True,
+                    "cleanup_policy": {"delete_after_upload": True, "completion_mode": "marker"},
+                },
                 created_at=stamp,
                 updated_at=stamp,
             )
@@ -1106,7 +1112,10 @@ def test_library_job_cleanup_receipt_is_read_only_and_bounded(client, admin, tmp
                 status="running",
                 total=4,
                 done=1,
-                options_json={"ephemeral": True},
+                options_json={
+                    "ephemeral": True,
+                    "cleanup_policy": {"delete_after_upload": True, "completion_mode": "marker"},
+                },
                 created_at=stamp,
                 updated_at=stamp,
             )
@@ -1184,6 +1193,7 @@ def test_library_job_cleanup_receipt_is_read_only_and_bounded(client, admin, tmp
         "unknown": 0,
         "no_source": 0,
         "retained": 0,
+        "policy_unknown": 0,
         "failed": 0,
         "state": "complete",
     }
@@ -1238,7 +1248,10 @@ def test_library_job_cleanup_receipt_has_mutually_exclusive_categories(client, a
                 status="running",
                 total=7,
                 done=2,
-                options_json={"ephemeral": True},
+                options_json={
+                    "ephemeral": True,
+                    "cleanup_policy": {"delete_after_upload": True, "completion_mode": "marker"},
+                },
                 created_at=stamp,
                 updated_at=stamp,
             )
@@ -1250,11 +1263,41 @@ def test_library_job_cleanup_receipt_has_mutually_exclusive_categories(client, a
                 total=1,
                 done=1,
                 manifest_state="sent",
+                options_json={
+                    "ephemeral": True,
+                    "cleanup_policy": {"delete_after_upload": True, "completion_mode": "marker"},
+                },
+                created_at=stamp,
+                updated_at=stamp,
+            )
+            kept = LibraryJob(
+                library_id=library_id,
+                kind="upload",
+                root=str(tmp_path),
+                status=LIB_JOB_DONE,
+                total=1,
+                done=1,
+                manifest_state="sent",
+                options_json={
+                    "ephemeral": True,
+                    "cleanup_policy": {"delete_after_upload": False, "completion_mode": "marker"},
+                },
+                created_at=stamp,
+                updated_at=stamp,
+            )
+            legacy = LibraryJob(
+                library_id=library_id,
+                kind="upload",
+                root=str(tmp_path),
+                status=LIB_JOB_DONE,
+                total=1,
+                done=1,
+                manifest_state="sent",
                 options_json={"ephemeral": True},
                 created_at=stamp,
                 updated_at=stamp,
             )
-            session.add_all([cross, settled])
+            session.add_all([cross, settled, kept, legacy])
             await session.flush()
 
             def row(rel: str, **extra):
@@ -1303,33 +1346,56 @@ def test_library_job_cleanup_receipt_has_mutually_exclusive_categories(client, a
                     row("untracked-unknown.mkv"),
                 ]
             )
-            session.add(
-                LibraryFile(
-                    library_id=library_id,
-                    job_id=settled.id,
-                    rel_path="Movies/settled-waiting.mkv",
-                    name="settled-waiting.mkv",
-                    size=10,
-                    status=LIB_FILE_DONE,
-                    watch_source_id=delete_source.id,
-                    source_path=str(tmp_path / "delete" / "settled-waiting.mkv"),
-                )
+            session.add_all(
+                [
+                    LibraryFile(
+                        library_id=library_id,
+                        job_id=settled.id,
+                        rel_path="Movies/settled-waiting.mkv",
+                        name="settled-waiting.mkv",
+                        size=10,
+                        status=LIB_FILE_DONE,
+                        watch_source_id=delete_source.id,
+                        source_path=str(tmp_path / "delete" / "settled-waiting.mkv"),
+                    ),
+                    LibraryFile(
+                        library_id=library_id,
+                        job_id=kept.id,
+                        rel_path="Movies/kept.mkv",
+                        name="kept.mkv",
+                        size=10,
+                        status=LIB_FILE_DONE,
+                        watch_source_id=keep_source.id,
+                        source_path=str(tmp_path / "keep" / "kept.mkv"),
+                    ),
+                    LibraryFile(
+                        library_id=library_id,
+                        job_id=legacy.id,
+                        rel_path="Movies/legacy.mkv",
+                        name="legacy.mkv",
+                        size=10,
+                        status=LIB_FILE_DONE,
+                        watch_source_id=delete_source.id,
+                        source_path=str(tmp_path / "delete" / "legacy.mkv"),
+                    ),
+                ]
             )
             await session.flush()
-            return cross.id, settled.id
+            return cross.id, settled.id, kept.id, legacy.id
 
-    cross_id, settled_id = client.portal.call(seed_cross)
+    cross_id, settled_id, kept_id, legacy_id = client.portal.call(seed_cross)
     response = client.get(f"/api/library/jobs/{cross_id}")
     assert response.status_code == 200, response.text
     receipt = response.json()["cleanup"]
     assert receipt == {
         "total": 7,
         "deleted": 2,
-        "waiting_verification": 1,
+        "waiting_verification": 2,
         "waiting_cleanup": 0,
         "unknown": 1,
         "no_source": 0,
-        "retained": 1,
+        "retained": 0,
+        "policy_unknown": 0,
         "failed": 2,
         "state": "failed",
     }
@@ -1342,6 +1408,7 @@ def test_library_job_cleanup_receipt_has_mutually_exclusive_categories(client, a
             "unknown",
             "no_source",
             "retained",
+            "policy_unknown",
             "failed",
         )
     ) == receipt["total"]
@@ -1351,6 +1418,17 @@ def test_library_job_cleanup_receipt_has_mutually_exclusive_categories(client, a
     assert settled.json()["cleanup"]["waiting_cleanup"] == 1
     assert settled.json()["cleanup"]["waiting_verification"] == 0
     assert settled.json()["cleanup"]["state"] == "waiting_cleanup"
+
+    kept = client.get(f"/api/library/jobs/{kept_id}")
+    assert kept.status_code == 200, kept.text
+    assert kept.json()["cleanup"]["retained"] == 1
+    assert kept.json()["cleanup"]["state"] == "retained"
+
+    legacy = client.get(f"/api/library/jobs/{legacy_id}")
+    assert legacy.status_code == 200, legacy.text
+    assert legacy.json()["cleanup"]["policy_unknown"] == 1
+    assert legacy.json()["cleanup"]["waiting_cleanup"] == 0
+    assert legacy.json()["cleanup"]["state"] == "historical_unknown"
 
 
 def test_libraries_are_filtered_by_account(client, admin):
@@ -2315,3 +2393,214 @@ def test_library_jobs_page_scale_1200(client, admin):
         f"PRODUCT-007 p50={p50 * 1000:.1f}ms p95={p95 * 1000:.1f}ms "
         f"bytes={response_bytes} queries={len(statements)} plan={plan_rows}"
     )
+
+
+def test_archive_receipts_are_read_only_filterable_and_hide_paths(client, admin, tmp_path):
+    library_id = _seed(client)
+    fail_dir = tmp_path / "fail"
+    (fail_dir / "PENDING-ONE").mkdir(parents=True)
+    (fail_dir / "PENDING-ONE" / "pending.mp4").write_bytes(b"x" * 10)
+    finish_dir = tmp_path / "finish"
+    finish_dir.mkdir()
+
+    async def seed_archive():
+        db = client.app.state.db
+        async with db.write() as session:
+            stamp = jobs.now()
+            fail_source = LibraryWatchSource(
+                library_id=library_id,
+                path=str(fail_dir),
+                label="Scraper Fail",
+                target_prefix="Fail",
+                include_mode="video",
+                recursive=True,
+                delete_after_upload=True,
+                completion_mode="atomic",
+                last_error="/secret/host/path error",
+            )
+            finish_source = LibraryWatchSource(
+                library_id=library_id,
+                path=str(finish_dir),
+                label="完成目录",
+                target_prefix="Finish",
+                include_mode="video",
+                recursive=True,
+                delete_after_upload=True,
+                completion_mode="marker",
+            )
+            session.add_all([fail_source, finish_source])
+            await session.flush()
+            fail_job = LibraryJob(
+                library_id=library_id,
+                kind="upload",
+                root=str(tmp_path),
+                status=LIB_JOB_DONE,
+                total=1,
+                done=1,
+                manifest_state="sent",
+                options_json={
+                    "ephemeral": True,
+                    "source_id": fail_source.id,
+                    "watch_source_id": fail_source.id,
+                    "cleanup_policy": {"delete_after_upload": True, "completion_mode": "atomic"},
+                },
+                created_at=stamp,
+                updated_at=stamp,
+            )
+            legacy_job = LibraryJob(
+                library_id=library_id,
+                kind="upload",
+                root=str(tmp_path),
+                status=LIB_JOB_DONE,
+                total=1,
+                done=1,
+                manifest_state="sent",
+                options_json={
+                    "ephemeral": True,
+                    "source_id": fail_source.id,
+                    "watch_source_id": fail_source.id,
+                },
+                created_at=stamp,
+                updated_at=stamp,
+            )
+            finish_job = LibraryJob(
+                library_id=library_id,
+                kind="upload",
+                root=str(tmp_path),
+                status=LIB_JOB_DONE,
+                total=1,
+                done=1,
+                manifest_state="sent",
+                options_json={
+                    "ephemeral": True,
+                    "source_id": finish_source.id,
+                    "watch_source_id": finish_source.id,
+                    "cleanup_policy": {"delete_after_upload": True, "completion_mode": "marker"},
+                },
+                created_at=stamp,
+                updated_at=stamp,
+            )
+            orphan_job = LibraryJob(
+                library_id=library_id,
+                kind="upload",
+                root=str(tmp_path),
+                status=LIB_JOB_DONE,
+                total=1,
+                done=1,
+                manifest_state="sent",
+                options_json={
+                    "ephemeral": True,
+                    "source_id": 999,
+                    "watch_source_id": 999,
+                    "cleanup_policy": {"delete_after_upload": True, "completion_mode": "marker"},
+                },
+                created_at=stamp,
+                updated_at=stamp,
+            )
+            failed_job = LibraryJob(
+                library_id=library_id,
+                kind="upload",
+                root=str(tmp_path),
+                status="failed",
+                total=1,
+                done=0,
+                failed=1,
+                manifest_state="none",
+                options_json={
+                    "ephemeral": True,
+                    "source_id": fail_source.id,
+                    "watch_source_id": fail_source.id,
+                    "cleanup_policy": {"delete_after_upload": True, "completion_mode": "atomic"},
+                },
+                created_at=stamp,
+                updated_at=stamp,
+            )
+            session.add_all([fail_job, legacy_job, finish_job, orphan_job, failed_job])
+            await session.flush()
+
+            def file(job_row, name, **extra):
+                return LibraryFile(
+                    library_id=library_id,
+                    job_id=job_row.id,
+                    rel_path=f"Fail/{name}",
+                    name=name,
+                    size=10,
+                    status=LIB_FILE_DONE,
+                    **extra,
+                )
+
+            session.add_all(
+                [
+                    file(
+                        fail_job,
+                        "done.mp4",
+                        watch_source_id=fail_source.id,
+                        source_path=str(fail_dir / "done.mp4"),
+                        source_deleted_at=stamp,
+                    ),
+                    file(
+                        legacy_job,
+                        "legacy.mp4",
+                        watch_source_id=fail_source.id,
+                        source_path=str(fail_dir / "legacy.mp4"),
+                    ),
+                    file(
+                        finish_job,
+                        "finish.mp4",
+                        watch_source_id=finish_source.id,
+                        source_path=str(finish_dir / "finish.mp4"),
+                        source_deleted_at=stamp,
+                    ),
+                    file(failed_job, "failed.mp4", watch_source_id=fail_source.id, cleanup_error="permission denied"),
+                ]
+            )
+            await session.flush()
+            return fail_job.id, legacy_job.id, finish_job.id, orphan_job.id, failed_job.id
+
+    fail_job_id, legacy_job_id, finish_job_id, orphan_job_id, failed_job_id = client.portal.call(seed_archive)
+    response = client.get(
+        f"/api/library/libraries/{library_id}/archive-receipts?category=fail&hours=24&limit=50"
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["pending_files"] == 1
+    assert body["pending_bytes"] == 10
+    assert body["pending_state"] == "known"
+    assert body["total"] == 3
+    by_id = {item["job"]["id"]: item for item in body["items"]}
+    assert by_id[fail_job_id]["archive_state"] == "complete"
+    assert by_id[fail_job_id]["job"]["cleanup"]["deleted"] == 1
+    assert by_id[legacy_job_id]["archive_state"] == "historical_unknown"
+    assert by_id[legacy_job_id]["job"]["cleanup"]["policy_unknown"] == 1
+    assert by_id[failed_job_id]["archive_state"] == "failed"
+    assert "/secret/host/path" not in response.text
+    assert str(tmp_path) not in response.text
+    assert "source_path" not in response.text
+
+    finish = client.get(
+        f"/api/library/libraries/{library_id}/archive-receipts?category=finish&hours=24&limit=50"
+    )
+    assert finish.status_code == 200, finish.text
+    finish_body = finish.json()
+    assert finish_body["total"] == 1
+    assert finish_body["items"][0]["job"]["id"] == finish_job_id
+    assert finish_body["pending_files"] is None
+    assert finish_body["pending_state"] == "unknown"
+
+    unknown = client.get(
+        f"/api/library/libraries/{library_id}/archive-receipts?category=unknown&hours=24&limit=50"
+    )
+    assert unknown.status_code == 200, unknown.text
+    assert [item["job"]["id"] for item in unknown.json()["items"]] == [orphan_job_id]
+    assert unknown.json()["items"][0]["source_exists"] is False
+
+    page = client.get(
+        f"/api/library/libraries/{library_id}/archive-receipts?category=fail&hours=24&limit=1&offset=1"
+    )
+    assert page.status_code == 200, page.text
+    assert page.json()["total"] == 3
+    assert page.json()["shown"] == 1
+    assert page.json()["truncated"] is True
+
+    assert client.get(f"/api/library/libraries/{library_id}/archive-receipts?hours=0").status_code == 422
+    assert client.get(f"/api/library/libraries/{library_id}/archive-receipts?limit=51").status_code == 422

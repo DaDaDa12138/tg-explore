@@ -18,6 +18,7 @@ qB's own queue from promoting them the moment a slot frees.
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import stat
@@ -475,6 +476,42 @@ def is_active(torrent: dict[str, Any]) -> bool:
     return str(torrent.get("state", "")) in ACTIVE_STATES
 
 
+def strict_nonnegative_int(value: Any) -> int | None:
+    """Parse a non-negative byte count without bool/NaN/Inf/overflow drift."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            return None
+        number = int(value)
+        return number if number >= 0 else None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text or not text.isdigit():
+            return None
+        try:
+            number = int(text)
+        except (ValueError, OverflowError):
+            return None
+        return number if number >= 0 else None
+    return None
+
+
+def strict_progress(value: Any) -> float | None:
+    """Parse qB progress only when it is a finite number in [0, 1]."""
+    if isinstance(value, bool) or value is None or value == "":
+        return None
+    try:
+        progress = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(progress) or progress < 0.0 or progress > 1.0:
+        return None
+    return progress
+
+
 def known_amount_left(torrent: dict[str, Any]) -> int | None:
     """Bytes still owed, or None when qB did not provide enough evidence.
 
@@ -484,24 +521,14 @@ def known_amount_left(torrent: dict[str, Any]) -> int | None:
     """
     raw = torrent.get("amount_left")
     if raw is not None and raw != "":
-        try:
-            left = int(raw)
-        except (TypeError, ValueError):
-            return None
-        if left >= 0:
-            return left
+        return strict_nonnegative_int(raw)
+    size = strict_nonnegative_int(torrent.get("size"))
+    if size is None:
+        size = strict_nonnegative_int(torrent.get("total_size"))
+    progress = strict_progress(torrent.get("progress"))
+    if size is None or size <= 0 or progress is None:
         return None
-    size = torrent_size(torrent)
-    raw_progress = torrent.get("progress")
-    if size <= 0 or raw_progress is None or raw_progress == "":
-        return None
-    try:
-        progress = float(raw_progress)
-    except (TypeError, ValueError):
-        return None
-    if progress != progress:
-        return None
-    return max(0, int(size * (1.0 - min(1.0, max(0.0, progress)))))
+    return max(0, int(size * (1.0 - progress)))
 
 
 def amount_left(torrent: dict[str, Any]) -> int:
@@ -700,6 +727,8 @@ def plan_admission(
         if fit is not None:
             entry["fit"] = fit
 
+    unknown_active = False
+    unknown_active_count = 0
     for torrent in torrents:
         hash_ = hash_of(torrent)
         if not hash_:
@@ -709,17 +738,34 @@ def plan_admission(
             continue
         if not is_active(torrent):
             continue
-        left = amount_left(torrent)
+        left = known_amount_left(torrent)
+        if left is None:
+            # An active task with unknown remaining bytes must still occupy a
+            # slot and keep capacity unknown.  Do not stop it, but do not let
+            # this cycle start another task on top of an unmeasured writer.
+            unknown_active = True
+            unknown_active_count += 1
+            note(
+                torrent,
+                decision="active",
+                reason="left-unknown",
+                fit=False,
+            )
+            continue
         if left <= 0:
             note(torrent, decision="active", reason="done")
             continue
-        if len(start) < slots and total + left <= room:
+        if len(start) + unknown_active_count < slots and total + left <= room:
             start.append(hash_)
             total += left
             note(torrent, decision="active", reason="active")
         else:
             stop.append(hash_)
-            note(torrent, decision="stop", reason="slot" if len(start) >= slots else "capacity")
+            note(
+                torrent,
+                decision="stop",
+                reason="slot" if len(start) + unknown_active_count >= slots else "capacity",
+            )
 
     def eligible_stopped(torrent: dict[str, Any]) -> bool:
         hash_ = hash_of(torrent)
@@ -727,7 +773,8 @@ def plan_admission(
             return False
         if hash_ in cold and hash_ not in cold_due:
             return False
-        if amount_left(torrent) <= 0:
+        left = known_amount_left(torrent)
+        if left is not None and left <= 0:
             return False
         if hash_ in pending_retry:
             return False
@@ -750,6 +797,10 @@ def plan_admission(
         left = known_amount_left(torrent)
         if hash_ in cold and hash_ not in cold_due:
             note(torrent, decision="skip", reason="cold")
+        elif hash_ in pending_retry:
+            note(torrent, decision="skip", reason="retry")
+        elif owned is not None and hash_ not in owned and hash_ not in resume and str(torrent.get("state", "")) not in {"queuedDL", "metaDL"}:
+            note(torrent, decision="skip", reason="protected")
         elif left is None:
             note(
                 torrent,
@@ -760,10 +811,6 @@ def plan_admission(
             )
         elif left <= 0:
             note(torrent, decision="skip", reason="done")
-        elif hash_ in pending_retry:
-            note(torrent, decision="skip", reason="retry")
-        elif owned is not None and hash_ not in owned and hash_ not in resume and str(torrent.get("state", "")) not in {"queuedDL", "metaDL"}:
-            note(torrent, decision="skip", reason="protected")
         else:
             staged_block = staged_over and left > FINISH_BYTES and hash_ not in resume
             note(
@@ -771,7 +818,7 @@ def plan_admission(
                 decision="skip",
                 reason="candidate",
                 candidate=True,
-                fit=left <= room and not staged_block,
+                fit=left <= room and not staged_block and not unknown_active,
             )
     if queue_since is None:
         queue_since = {}
@@ -816,7 +863,13 @@ def plan_admission(
             pool.sort(key=priority)
     for torrent in pool:
         hash_ = hash_of(torrent)
-        left = amount_left(torrent)
+        left = known_amount_left(torrent)
+        if left is None:
+            note(torrent, decision="skip", reason="left-unknown", candidate=True, fit=False)
+            continue
+        if unknown_active:
+            note(torrent, decision="skip", reason="capacity-unknown", candidate=True, fit=False)
+            continue
         if len(start) >= slots:
             note(torrent, decision="skip", reason="slot", candidate=True)
             continue
@@ -838,8 +891,8 @@ def plan_admission(
             continue
         if str(torrent.get("state", "")) in PAUSED_STATES:
             continue
-        left = amount_left(torrent)
-        if left > room and hash_ not in stop:
+        left = known_amount_left(torrent)
+        if left is not None and left > room and hash_ not in stop:
             stop.append(hash_)
             note(torrent, decision="stop", reason="parked")
 
@@ -847,10 +900,10 @@ def plan_admission(
 
 
 def torrent_size(torrent: dict[str, Any]) -> int:
-    try:
-        return max(0, int(torrent.get("size") or torrent.get("total_size") or 0))
-    except (TypeError, ValueError):
-        return 0
+    size = strict_nonnegative_int(torrent.get("size"))
+    if size is None:
+        size = strict_nonnegative_int(torrent.get("total_size"))
+    return size if size is not None else 0
 
 
 def pause_qb(client: QBClient, state: dict[str, Any]) -> None:

@@ -336,12 +336,95 @@ function job(
       unknown: 0,
       no_source: 0,
       retained: 0,
+      policy_unknown: 0,
       failed: 0,
       state: "complete",
     },
     created_at: "2026-01-02T03:00:00Z",
   };
 }
+
+function archiveJob(
+  id: number,
+  cleanup: Partial<ReturnType<typeof job>["cleanup"]>,
+  sourceId = 4,
+) {
+  const base = job(id);
+  return {
+    ...base,
+    source_id: sourceId,
+    watch_source_id: sourceId,
+    cleanup: { ...base.cleanup, ...cleanup },
+  };
+}
+
+const ARCHIVE_SOURCES = [
+  {
+    id: 4,
+    label: "Scraper Fail",
+    category: "fail",
+    enabled: true,
+    completion_mode: "atomic",
+    delete_after_upload: true,
+    pending_files: 1,
+    pending_bytes: 10,
+    pending_unknown: false,
+    pending_state: "known",
+    last_scan_at: null,
+    last_error: null,
+  },
+  {
+    id: 5,
+    label: "完成目录",
+    category: "finish",
+    enabled: true,
+    completion_mode: "marker",
+    delete_after_upload: true,
+    pending_files: null,
+    pending_bytes: null,
+    pending_unknown: false,
+    pending_state: "not-applicable",
+    last_scan_at: null,
+    last_error: null,
+  },
+];
+
+const ARCHIVE_ITEMS = [
+  {
+    job: archiveJob(9001, { deleted: 24, total: 24, state: "complete" }),
+    source_id: 4,
+    source_label: "Scraper Fail",
+    source_category: "fail",
+    source_exists: true,
+    archive_state: "complete",
+    state_reason: "complete",
+  },
+  {
+    job: archiveJob(9002, {
+      total: 1,
+      deleted: 0,
+      waiting_verification: 0,
+      waiting_cleanup: 0,
+      policy_unknown: 1,
+      state: "historical_unknown",
+    }),
+    source_id: 4,
+    source_label: "Scraper Fail",
+    source_category: "fail",
+    source_exists: true,
+    archive_state: "historical_unknown",
+    state_reason: "historical_unknown",
+  },
+  {
+    job: archiveJob(9003, { deleted: 1, total: 1, state: "complete" }, 5),
+    source_id: 5,
+    source_label: "完成目录",
+    source_category: "finish",
+    source_exists: true,
+    archive_state: "complete",
+    state_reason: "complete",
+  },
+];
 
 function matchingJobs(status: string, kind: string) {
   return Array.from({ length: TOTAL_JOBS }, (_, index) => TOTAL_JOBS - index)
@@ -491,6 +574,36 @@ async function installApi(page: Page) {
     }
     if (path === "/api/library/libraries/1/watch-sources") return json(route, { items: [] });
 
+    if (path === "/api/library/libraries/1/archive-receipts") {
+      const category = url.searchParams.get("category");
+      const sourceId = url.searchParams.get("source_id");
+      const hours = Number(url.searchParams.get("hours") ?? "168");
+      const limit = Number(url.searchParams.get("limit") ?? "20");
+      const offset = Number(url.searchParams.get("offset") ?? "0");
+      const filtered = ARCHIVE_ITEMS.filter(
+        (item) =>
+          (!category || item.source_category === category) &&
+          (!sourceId || item.source_id === Number(sourceId)),
+      );
+      const items = filtered.slice(offset, offset + limit);
+      const pendingApplicable = !category || category === "fail";
+      return json(route, {
+        library_id: 1,
+        generated_at: new Date().toISOString(),
+        items,
+        total: filtered.length,
+        shown: items.length,
+        truncated: filtered.length > offset + items.length,
+        sources: ARCHIVE_SOURCES,
+        pending_files: pendingApplicable ? 1 : null,
+        pending_bytes: pendingApplicable ? 10 : null,
+        pending_unknown: false,
+        pending_state: pendingApplicable ? "known" : "unknown",
+        window_hours: hours,
+        source_filter: sourceId ? Number(sourceId) : null,
+        category_filter: category,
+      });
+    }
     if (path === "/api/library/jobs") {
       state.jobsRequests.push(url.searchParams);
       const offset = Number(url.searchParams.get("offset") ?? "0");
@@ -552,6 +665,12 @@ async function installApi(page: Page) {
         );
       }
       if (id === 137) return json(route, job(137));
+      if (id === 9001) {
+        return json(
+          route,
+          archiveJob(9001, { deleted: 24, total: 24, state: "complete" }),
+        );
+      }
       return json(route, { detail: "job not found" }, 404);
     }
 
@@ -587,7 +706,7 @@ test("library review media card is compact, expandable and honest about unknown 
   await expect(card).toContainText("脱敏目录 ID；未绑定可操作媒体身份");
   await expect(card).toContainText("任务链已关联");
   await expect(card).toContainText("需要补充可靠元数据来源");
-  await expect(card).toContainText("仅诊断 · 源文件保留 · 未确认清理");
+  await expect(card).toContainText("仅诊断 · 当次扫描时源文件可见 · 未确认清理");
   await page.screenshot({ path: testInfo.outputPath("review-diagnostics-1440.png"), fullPage: true });
   await page.setViewportSize({ width: 390, height: 900 });
   const overflow = await page.evaluate(
@@ -604,7 +723,7 @@ test("library review media card is compact, expandable and honest about unknown 
   await page.screenshot({ path: testInfo.outputPath("review-diagnostics-320.png"), fullPage: true });
   await page.setViewportSize({ width: 390, height: 900 });
 
-  await card.getByRole("button", { name: /原因未定 2/ }).click();
+  await card.getByRole("button", { name: /原因未定 1/ }).click();
   await expect(card.locator("#review-item-r1b2c3d4e5f6a > summary")).toBeVisible();
   await expect(card.locator("#review-item-r0a1b2c3d4e5f")).toHaveCount(0);
   await page.screenshot({ path: testInfo.outputPath("review-filter-390.png"), fullPage: true });
@@ -634,19 +753,46 @@ test("library review media card is compact, expandable and honest about unknown 
   await page.screenshot({ path: testInfo.outputPath("review-media-partial-stale-390.png"), fullPage: true });
 });
 
+test("archive receipts stay compact, filter by source, and link to the real job", async ({ page }, testInfo) => {
+  await page.goto("/library");
+  const card = page.getByTestId("archive-receipts-card");
+  await expect(card).toContainText("本地待归档 1 个");
+  await card.getByText("查看失败媒体归档回执").click();
+  await expect(card).toContainText("job #9001");
+  await expect(card).toContainText("历史策略未知");
+  await page.screenshot({ path: testInfo.outputPath("archive-receipts-1440.png"), fullPage: true });
+
+  await page.setViewportSize({ width: 390, height: 900 });
+  const overflow = await page.evaluate(
+    () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+  );
+  expect(overflow).toBeLessThanOrEqual(1);
+  await card.getByLabel("归档来源类别").selectOption("finish");
+  await expect(card).toContainText("job #9003");
+  await expect(card).not.toContainText("job #9001");
+  await page.screenshot({ path: testInfo.outputPath("archive-filter-390.png"), fullPage: true });
+
+  await card.getByLabel("归档来源类别").selectOption("fail");
+  await expect(card).toContainText("job #9001");
+  await card.getByText("job #9001").click();
+  await card.getByRole("link", { name: "查看真实任务历史 #9001" }).click();
+  await expect(page.getByText("已定位任务 #9001")).toBeVisible();
+  await expect(page).toHaveURL(/job=9001/);
+});
+
 test("login form reaches the synthetic library", async ({ page }, testInfo) => {
   state.authenticated = false;
   await page.goto("/library");
   await expect(page.getByRole("heading", { name: "登录控制台" })).toBeVisible();
   await page.getByRole("textbox", { name: "密码" }).fill("correct-horse-battery");
   await page.getByRole("button", { name: /^登录$/ }).click();
-  await expect(page.getByRole("heading", { name: "媒体库" })).toBeVisible({ timeout: 15_000 });
+  await expect(page.locator("#main").getByRole("heading", { name: "媒体库" })).toBeVisible({ timeout: 15_000 });
   await page.screenshot({ path: testInfo.outputPath("login-to-library.png"), fullPage: true });
 });
 
 test("job pagination keeps a frozen anchor and reports the total", async ({ page }) => {
   await page.goto("/library");
-  await expect(page.getByRole("heading", { name: "媒体库" })).toBeVisible();
+  await expect(page.locator("#main").getByRole("heading", { name: "媒体库" })).toBeVisible();
   await page.getByRole("tab", { name: /任务/ }).click();
   await expect(page.getByText(/共 137 个任务.*第 1\/3 页/)).toBeVisible();
   await page.getByRole("button", { name: "下一页" }).click();
@@ -660,7 +806,7 @@ test("job pagination keeps a frozen anchor and reports the total", async ({ page
 
 test("job status and kind filters are URL state and clear back to the full list", async ({ page }, testInfo) => {
   await page.goto("/library?status=done&kind=upload");
-  await expect(page.getByRole("heading", { name: "媒体库" })).toBeVisible();
+  await expect(page.locator("#main").getByRole("heading", { name: "媒体库" })).toBeVisible();
   await page.getByRole("tab", { name: /任务/ }).click();
   await expect(page.getByText(/筛选后 11 个/)).toBeVisible();
   await expect(page.getByText(/筛选后共 11 个任务.*第 1\/1 页/)).toBeVisible();
@@ -706,7 +852,7 @@ test("library stays inside the viewport at four widths", async ({ page }, testIn
   for (const width of [320, 390, 768, 1440]) {
     await page.setViewportSize({ width, height: 900 });
     await page.goto("/library");
-    await expect(page.getByRole("heading", { name: "媒体库" })).toBeVisible();
+    await expect(page.locator("#main").getByRole("heading", { name: "媒体库" })).toBeVisible();
     await page.getByRole("tab", { name: /任务/ }).click();
     await expect(page.getByText(/共 137 个任务/)).toBeVisible();
     const overflow = await page.evaluate(

@@ -32,6 +32,7 @@ import { EmptyState, ErrorState, SkeletonList } from "../components/ui/feedback"
 import { Field, Input, Select } from "../components/ui/input";
 import { PageHeader } from "../components/ui/page-header";
 import { ProgressBar } from "../components/ui/progress";
+import { ArchiveReceiptsCard } from "../components/archive-receipts-card";
 import { ReviewMediaCard } from "../components/review-media-card";
 import { Switch } from "../components/ui/switch";
 import { Table, TableEmpty, Td, Th, Tr } from "../components/ui/table";
@@ -120,7 +121,8 @@ const CLEANUP_LABEL: Record<string, string> = {
   waiting_cleanup: "等待清理",
   unknown: "来源未记录",
   no_source: "无源文件",
-  retained: "当前策略保留（历史未证）",
+  retained: "按任务快照保留",
+  historical_unknown: "历史策略未知（无快照）",
   partial: "部分已清理",
   failed: "清理失败",
   empty: "无文件",
@@ -160,7 +162,8 @@ function cleanupLabel(job: LibraryJob): string {
   if (cleanup.waiting_cleanup) parts.push(`待清理 ${cleanup.waiting_cleanup}`);
   if (cleanup.unknown) parts.push(`来源未知 ${cleanup.unknown}`);
   if (cleanup.no_source) parts.push(`无来源 ${cleanup.no_source}`);
-  if (cleanup.retained) parts.push(`当前策略保留 ${cleanup.retained}`);
+  if (cleanup.retained) parts.push(`按任务快照保留 ${cleanup.retained}`);
+  if (cleanup.policy_unknown) parts.push(`历史策略未知 ${cleanup.policy_unknown}`);
   parts.push(CLEANUP_LABEL[cleanup.state] ?? cleanup.state);
   return parts.join(" · ");
 }
@@ -373,6 +376,26 @@ export default function LibraryPage() {
   const deepJobId = parseJobId(jobParam);
   const invalidJobLink = Boolean(jobParam) && !deepJobId;
   const appliedJobRef = useRef("");
+
+  useEffect(() => {
+    if (location.hash === "#watch-sources") {
+      setTab("upload");
+      const timer = window.setTimeout(() => {
+        document.getElementById("watch-sources")?.scrollIntoView({ block: "start" });
+      }, 120);
+      return () => window.clearTimeout(timer);
+    }
+    if (location.hash === "#review-media") {
+      const timer = window.setTimeout(() => {
+        document.getElementById("review-media")?.scrollIntoView({ block: "start" });
+      }, 120);
+      return () => window.clearTimeout(timer);
+    }
+  }, [location.hash, location.key]);
+
+  useEffect(() => {
+    if (jobStatus || jobKind) setTab("jobs");
+  }, [jobStatus, jobKind]);
   const [createOpen, setCreateOpen] = useState(false);
   const [token, setToken] = useState<{ token: string; url: string; username: string } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -629,8 +652,9 @@ export default function LibraryPage() {
               watchTotal={watchRows.length}
             />
           ) : null}
-          <div className="mb-4">
+          <div className="mb-4 space-y-4">
             <ReviewMediaCard />
+            <ArchiveReceiptsCard libraryId={activeLibraryId} />
           </div>
           <Tabs items={tabs} value={tab} onChange={(value) => setTab(value as TabKey)} className="mb-4" />
           {tab === "upload" ? (
@@ -1346,7 +1370,7 @@ function WatchSourcesCard({
   }
 
   return (
-    <Card>
+    <Card id="watch-sources" className="scroll-mt-24">
       <CardHeader
         title="自动上传源"
         description="监听 qBittorrent 或刮削器目录；文件稳定且上传校验成功后删除源文件。"
@@ -2062,8 +2086,8 @@ function JobsTab({
                               </p>
                               <p className="mt-0.5 text-[11px] text-fg-subtle">
                                 计数来自服务端文件记录；不等于已确认的物理空间回收字节。
-                                {job.cleanup?.retained
-                                  ? " “当前策略保留”只反映当前 watch 策略，历史保留原因未记录。"
+                                {job.cleanup?.policy_unknown
+                                  ? " 无任务策略快照的旧记录不按当前配置重解释。"
                                   : ""}
                               </p>
                             </div>

@@ -833,6 +833,12 @@ class LibraryWorker:
                     "ephemeral": True,
                     "source_id": int(source.id),
                     "watch_source_id": int(source.id),
+                    "cleanup_policy": {
+                        "delete_after_upload": bool(source.delete_after_upload),
+                        "completion_mode": str(source.completion_mode or "settle"),
+                        "watch_source_id": int(source.id),
+                        "captured_at": int(stamp.timestamp()),
+                    },
                     **(
                         {"origin": next(iter(origins.values()))}
                         if len(origins) == 1

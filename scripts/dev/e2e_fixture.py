@@ -35,6 +35,9 @@ def main() -> None:
     watch_root = data_dir / "watch"
     fixture_root.mkdir()
     watch_root.mkdir()
+    fail_dir = watch_root / "fail"
+    fail_dir.mkdir()
+    (fail_dir / "PENDING-FIXTURE.mp4").write_bytes(b"x" * 10)
 
     import asyncio
 
@@ -110,6 +113,20 @@ def main() -> None:
             )
             session.add(source)
             await session.flush()
+            fail_source = LibraryWatchSource(
+                id=4,
+                library_id=library.id,
+                path=str(fail_dir),
+                label="Scraper Fail",
+                target_prefix="Fail",
+                include_mode="video",
+                recursive=True,
+                delete_after_upload=True,
+                completion_mode="atomic",
+                enabled=True,
+            )
+            session.add(fail_source)
+            await session.flush()
             # PRODUCT-005 real-backend fixture: one failed delivery whose rule
             # exists, so the delivery drawer -> rule -> back path is exercised
             # against real API/SQLite rather than only the mock server.
@@ -161,13 +178,26 @@ def main() -> None:
                 file_count = 24 if job_id == 42 else 1
                 status = "done" if job_id == 42 else statuses[job_id % len(statuses)]
                 kind = "upload" if job_id == 42 else kinds[job_id % len(kinds)]
+                options = {"ephemeral": True, "source": "fixture", "source_id": 3}
+                if job_id == 42:
+                    options = {
+                        "ephemeral": True,
+                        "source_id": 4,
+                        "watch_source_id": 4,
+                        "cleanup_policy": {
+                            "delete_after_upload": True,
+                            "completion_mode": "atomic",
+                            "watch_source_id": 4,
+                            "captured_at": int(stamp.timestamp()),
+                        },
+                    }
                 job = LibraryJob(
                     id=job_id,
                     library_id=library.id,
                     kind=kind,
                     root=str(fixture_root),
                     paths_json=[],
-                    options_json={"ephemeral": True, "source": "fixture", "source_id": 3},
+                    options_json=options,
                     status=status,
                     total=file_count,
                     done=file_count if status == "done" else 0,
@@ -188,8 +218,10 @@ def main() -> None:
                             name=f"video-{index}.mkv",
                             size=1048576,
                             status=LIB_FILE_DONE,
-                            watch_source_id=source.id,
-                            source_path=str(watch_root / f"job-{job_id}-{index}.mkv"),
+                            watch_source_id=4 if job_id == 42 else source.id,
+                            source_path=str(
+                                (fail_dir if job_id == 42 else watch_root) / f"job-{job_id}-{index}.mkv"
+                            ),
                             source_deleted_at=stamp,
                         )
                     )

@@ -165,10 +165,33 @@ test("real backend: library review media card comes from the fixed snapshot", as
   }
   expect(overflow).toBeLessThanOrEqual(1);
   await page.screenshot({ path: testInfo.outputPath("real-review-diagnostics-390.png"), fullPage: true });
-  await card.getByRole("button", { name: /原因未定 2/ }).click();
+  await card.getByRole("button", { name: /原因未定 1/ }).click();
   await expect(card.locator("#review-item-r1b2c3d4e5f6a > summary")).toBeVisible();
   await expect(card.locator("#review-item-r0a1b2c3d4e5f")).toHaveCount(0);
   await page.screenshot({ path: testInfo.outputPath("real-review-filter-390.png"), fullPage: true });
+});
+
+test("real backend: archive receipts show real cleanup and filter by source", async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/library");
+  await page.getByRole("textbox", { name: "密码" }).fill("e2e-password");
+  await page.getByRole("button", { name: /^登录$/ }).click();
+  await expect(page.locator("#main").getByRole("heading", { name: "媒体库" })).toBeVisible({ timeout: 15_000 });
+  const card = page.getByTestId("archive-receipts-card");
+  await expect(card).toContainText("本地待归档 1 个");
+  await card.getByText("查看失败媒体归档回执").click();
+  await expect(card).toContainText("job #42");
+  await expect(card).toContainText("清理完成");
+  await page.screenshot({ path: testInfo.outputPath("real-archive-receipts-1440.png"), fullPage: true });
+
+  await page.setViewportSize({ width: 390, height: 900 });
+  const overflow = await page.evaluate(
+    () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+  );
+  expect(overflow).toBeLessThanOrEqual(1);
+  await card.getByLabel("归档来源类别").selectOption("finish");
+  await expect(card).toContainText("当前筛选下没有归档回执");
+  await page.screenshot({ path: testInfo.outputPath("real-archive-filter-390.png"), fullPage: true });
 });
 
 test("real backend: dashboard runtime summary comes from the host snapshot", async ({ page }, testInfo) => {

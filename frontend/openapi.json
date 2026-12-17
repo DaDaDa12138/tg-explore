@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "TG Copy",
-    "version": "0.1.24"
+    "version": "0.1.25"
   },
   "paths": {
     "/healthz": {
@@ -4574,6 +4574,123 @@
         }
       }
     },
+    "/api/library/libraries/{library_id}/archive-receipts": {
+      "get": {
+        "tags": [
+          "library"
+        ],
+        "summary": "List Archive Receipts",
+        "operationId": "list_archive_receipts_api_library_libraries__library_id__archive_receipts_get",
+        "parameters": [
+          {
+            "name": "library_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Library Id"
+            }
+          },
+          {
+            "name": "source_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Source Id"
+            }
+          },
+          {
+            "name": "category",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "fail",
+                    "finish",
+                    "other",
+                    "unknown"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Category"
+            }
+          },
+          {
+            "name": "hours",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 720,
+              "minimum": 1,
+              "default": 168,
+              "title": "Hours"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 50,
+              "minimum": 1,
+              "default": 20,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 1000,
+              "minimum": 0,
+              "default": 0,
+              "title": "Offset"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LibraryArchiveOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/library/jobs": {
       "post": {
         "tags": [
@@ -8365,6 +8482,400 @@
         ],
         "title": "JobCreate"
       },
+      "LibraryArchiveItemOut": {
+        "properties": {
+          "job": {
+            "$ref": "#/components/schemas/LibraryArchiveJobOut"
+          },
+          "source_id": {
+            "type": "integer",
+            "title": "Source Id"
+          },
+          "source_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Label"
+          },
+          "source_category": {
+            "type": "string",
+            "enum": [
+              "fail",
+              "finish",
+              "other",
+              "unknown"
+            ],
+            "title": "Source Category"
+          },
+          "source_exists": {
+            "type": "boolean",
+            "title": "Source Exists"
+          },
+          "archive_state": {
+            "type": "string",
+            "title": "Archive State"
+          },
+          "state_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "State Reason"
+          }
+        },
+        "type": "object",
+        "required": [
+          "job",
+          "source_id",
+          "source_category",
+          "source_exists",
+          "archive_state"
+        ],
+        "title": "LibraryArchiveItemOut"
+      },
+      "LibraryArchiveJobOut": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "library_id": {
+            "type": "integer",
+            "title": "Library Id"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "kind": {
+            "type": "string",
+            "title": "Kind"
+          },
+          "total": {
+            "type": "integer",
+            "title": "Total"
+          },
+          "done": {
+            "type": "integer",
+            "title": "Done"
+          },
+          "failed": {
+            "type": "integer",
+            "title": "Failed"
+          },
+          "bytes_total": {
+            "type": "integer",
+            "title": "Bytes Total"
+          },
+          "bytes_done": {
+            "type": "integer",
+            "title": "Bytes Done"
+          },
+          "manifest_state": {
+            "type": "string",
+            "title": "Manifest State"
+          },
+          "manifest_state_effective": {
+            "type": "string",
+            "title": "Manifest State Effective"
+          },
+          "manifest_message_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Manifest Message Id"
+          },
+          "cleanup": {
+            "$ref": "#/components/schemas/LibraryJobCleanup"
+          },
+          "source_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Id"
+          },
+          "watch_source_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Watch Source Id"
+          },
+          "created_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created At"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "library_id",
+          "status",
+          "kind",
+          "total",
+          "done",
+          "failed",
+          "bytes_total",
+          "bytes_done",
+          "manifest_state",
+          "manifest_state_effective",
+          "manifest_message_id",
+          "cleanup",
+          "created_at",
+          "finished_at"
+        ],
+        "title": "LibraryArchiveJobOut"
+      },
+      "LibraryArchiveOut": {
+        "properties": {
+          "library_id": {
+            "type": "integer",
+            "title": "Library Id"
+          },
+          "generated_at": {
+            "type": "string",
+            "title": "Generated At"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/LibraryArchiveItemOut"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "total": {
+            "type": "integer",
+            "title": "Total"
+          },
+          "shown": {
+            "type": "integer",
+            "title": "Shown"
+          },
+          "truncated": {
+            "type": "boolean",
+            "title": "Truncated"
+          },
+          "sources": {
+            "items": {
+              "$ref": "#/components/schemas/LibraryArchiveSourceOut"
+            },
+            "type": "array",
+            "title": "Sources"
+          },
+          "pending_files": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pending Files"
+          },
+          "pending_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pending Bytes"
+          },
+          "pending_unknown": {
+            "type": "boolean",
+            "title": "Pending Unknown"
+          },
+          "pending_state": {
+            "type": "string",
+            "title": "Pending State"
+          },
+          "window_hours": {
+            "type": "integer",
+            "title": "Window Hours"
+          },
+          "source_filter": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Filter"
+          },
+          "category_filter": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Category Filter"
+          }
+        },
+        "type": "object",
+        "required": [
+          "library_id",
+          "generated_at",
+          "items",
+          "total",
+          "shown",
+          "truncated",
+          "sources",
+          "pending_files",
+          "pending_bytes",
+          "pending_unknown",
+          "pending_state",
+          "window_hours",
+          "source_filter",
+          "category_filter"
+        ],
+        "title": "LibraryArchiveOut"
+      },
+      "LibraryArchiveSourceOut": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "label": {
+            "type": "string",
+            "title": "Label"
+          },
+          "category": {
+            "type": "string",
+            "enum": [
+              "fail",
+              "finish",
+              "other"
+            ],
+            "title": "Category"
+          },
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled"
+          },
+          "completion_mode": {
+            "type": "string",
+            "title": "Completion Mode"
+          },
+          "delete_after_upload": {
+            "type": "boolean",
+            "title": "Delete After Upload"
+          },
+          "pending_files": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pending Files"
+          },
+          "pending_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pending Bytes"
+          },
+          "pending_unknown": {
+            "type": "boolean",
+            "title": "Pending Unknown",
+            "default": false
+          },
+          "pending_state": {
+            "type": "string",
+            "title": "Pending State",
+            "default": "not-applicable"
+          },
+          "last_scan_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Scan At"
+          },
+          "last_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Error"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "label",
+          "category",
+          "enabled",
+          "completion_mode",
+          "delete_after_upload"
+        ],
+        "title": "LibraryArchiveSourceOut"
+      },
       "LibraryCreate": {
         "properties": {
           "name": {
@@ -8463,6 +8974,10 @@
             "type": "integer",
             "title": "Retained"
           },
+          "policy_unknown": {
+            "type": "integer",
+            "title": "Policy Unknown"
+          },
           "failed": {
             "type": "integer",
             "title": "Failed"
@@ -8481,6 +8996,7 @@
           "unknown",
           "no_source",
           "retained",
+          "policy_unknown",
           "failed",
           "state"
         ],

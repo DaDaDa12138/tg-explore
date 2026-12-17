@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import secrets
+from datetime import timedelta
 from pathlib import Path
 from typing import Literal
 
@@ -68,6 +69,7 @@ class LibraryJobCleanup(BaseModel):
     unknown: int
     no_source: int
     retained: int
+    policy_unknown: int
     failed: int
     state: str
 
@@ -116,6 +118,68 @@ class LibraryJobsOut(BaseModel):
     total: int
     limit: int
     offset: int
+
+
+class LibraryArchiveSourceOut(BaseModel):
+    id: int
+    label: str
+    category: Literal["fail", "finish", "other"]
+    enabled: bool
+    completion_mode: str
+    delete_after_upload: bool
+    pending_files: int | None = None
+    pending_bytes: int | None = None
+    pending_unknown: bool = False
+    pending_state: str = "not-applicable"
+    last_scan_at: str | None = None
+    last_error: str | None = None
+
+
+class LibraryArchiveJobOut(BaseModel):
+    id: int
+    library_id: int
+    status: str
+    kind: str
+    total: int
+    done: int
+    failed: int
+    bytes_total: int
+    bytes_done: int
+    manifest_state: str
+    manifest_state_effective: str
+    manifest_message_id: int | None
+    cleanup: LibraryJobCleanup
+    source_id: int | None = None
+    watch_source_id: int | None = None
+    created_at: str | None
+    finished_at: str | None
+
+
+class LibraryArchiveItemOut(BaseModel):
+    job: LibraryArchiveJobOut
+    source_id: int
+    source_label: str | None = None
+    source_category: Literal["fail", "finish", "other", "unknown"]
+    source_exists: bool
+    archive_state: str
+    state_reason: str | None = None
+
+
+class LibraryArchiveOut(BaseModel):
+    library_id: int
+    generated_at: str
+    items: list[LibraryArchiveItemOut]
+    total: int
+    shown: int
+    truncated: bool
+    sources: list[LibraryArchiveSourceOut]
+    pending_files: int | None
+    pending_bytes: int | None
+    pending_unknown: bool
+    pending_state: str
+    window_hours: int
+    source_filter: int | None
+    category_filter: str | None
 
 
 class LibraryCreate(BaseModel):
@@ -303,19 +367,34 @@ def _cleanup_query(job_ids: list[int]):
         LibraryFile.source_deleted_at.is_(None),
         func.trim(func.coalesce(LibraryFile.cleanup_error, "")) != "",
     )
+    # A historical cleanup decision must use the policy captured when the job
+    # was created, never the current WatchSource row.  Jobs predating the
+    # snapshot are explicitly policy-unknown instead of being reinterpreted.
+    policy_delete = func.json_extract(
+        LibraryJob.options_json, "$.cleanup_policy.delete_after_upload"
+    )
     retained = and_(
         LibraryFile.source_deleted_at.is_(None),
         ~failed,
-        LibraryWatchSource.delete_after_upload.is_(False),
+        policy_delete.is_not(None),
+        policy_delete == 0,
     )
     tracked = or_(
         LibraryFile.watch_source_id.is_not(None),
         func.trim(func.coalesce(LibraryFile.source_path, "")) != "",
     )
+    policy_unknown = and_(
+        LibraryFile.source_deleted_at.is_(None),
+        ~failed,
+        ~retained,
+        policy_delete.is_(None),
+        tracked,
+    )
     category = case(
         (LibraryFile.source_deleted_at.is_not(None), "deleted"),
         (failed, "failed"),
         (retained, "retained"),
+        (policy_unknown, "policy_unknown"),
         (tracked, "waiting"),
         else_="untracked",
     )
@@ -326,6 +405,7 @@ def _cleanup_query(job_ids: list[int]):
             func.sum(case((category == "deleted", 1), else_=0)).label("deleted"),
             func.sum(case((category == "failed", 1), else_=0)).label("failed"),
             func.sum(case((category == "retained", 1), else_=0)).label("retained"),
+            func.sum(case((category == "policy_unknown", 1), else_=0)).label("policy_unknown"),
             func.sum(case((category == "waiting", 1), else_=0)).label("waiting"),
             func.sum(case((category == "untracked", 1), else_=0)).label("untracked"),
         )
@@ -334,6 +414,7 @@ def _cleanup_query(job_ids: list[int]):
             LibraryWatchSource,
             LibraryWatchSource.id == LibraryFile.watch_source_id,
         )
+        .join(LibraryJob, LibraryJob.id == LibraryFile.job_id)
         .where(LibraryFile.job_id.in_(job_ids))
         .group_by(LibraryFile.job_id)
     )
@@ -345,6 +426,7 @@ def _cleanup_receipt(row: LibraryJob, counts: dict | None) -> dict:
     deleted = int(counts.get("deleted") or 0)
     failed = int(counts.get("failed") or 0)
     retained = int(counts.get("retained") or 0)
+    policy_unknown = int(counts.get("policy_unknown") or 0)
     waiting = int(counts.get("waiting") or 0)
     untracked = int(counts.get("untracked") or 0)
     options = getattr(row, "options_json", None)
@@ -365,6 +447,8 @@ def _cleanup_receipt(row: LibraryJob, counts: dict | None) -> dict:
         state = "waiting_verification"
     elif waiting_cleanup:
         state = "waiting_cleanup"
+    elif policy_unknown:
+        state = "historical_unknown"
     elif deleted == total:
         state = "complete"
     elif deleted:
@@ -385,6 +469,7 @@ def _cleanup_receipt(row: LibraryJob, counts: dict | None) -> dict:
         "unknown": unknown,
         "no_source": no_source,
         "retained": retained,
+        "policy_unknown": policy_unknown,
         "failed": failed,
         "state": state,
     }
@@ -1108,6 +1193,292 @@ def _root_for(db: Database, settings: Settings, library_id: int, rel: str, root_
         if (root / rel).exists():
             return root
     raise HTTPException(status.HTTP_400_BAD_REQUEST, "root_id is required for this library")
+
+
+def _archive_source_category(row: LibraryWatchSource) -> str:
+    path = str(row.path or "").replace("\\", "/").lower()
+    label = str(row.label or "").lower()
+    prefix = str(row.target_prefix or "").lower()
+    if (
+        "/fail" in path
+        or "fail" in label
+        or "失败" in label
+        or prefix.startswith("fail")
+    ):
+        return "fail"
+    if path.rstrip("/").endswith("/finish") or "finish" in label or "完成" in label:
+        return "finish"
+    return "other"
+
+
+async def _archive_pending(row: LibraryWatchSource, category: str) -> dict:
+    if category != "fail":
+        return {
+            "pending_files": None,
+            "pending_bytes": None,
+            "pending_unknown": False,
+            "pending_state": "not-applicable",
+        }
+    path = Path(row.path)
+    try:
+        exists = await asyncio.to_thread(path.is_dir)
+    except OSError:
+        exists = False
+    if not exists:
+        return {
+            "pending_files": None,
+            "pending_bytes": None,
+            "pending_unknown": True,
+            "pending_state": "unavailable",
+        }
+    try:
+        items = await asyncio.to_thread(
+            scanner.scan_source,
+            path,
+            include_mode=row.include_mode or "video",
+            recursive=bool(row.recursive),
+            max_files=501,
+        )
+    except OSError:
+        return {
+            "pending_files": None,
+            "pending_bytes": None,
+            "pending_unknown": True,
+            "pending_state": "unavailable",
+        }
+    if len(items) > 500:
+        lower = items[:500]
+        return {
+            "pending_files": 500,
+            "pending_bytes": sum(int(item.size) for item in lower),
+            "pending_unknown": True,
+            "pending_state": "truncated",
+        }
+    return {
+        "pending_files": len(items),
+        "pending_bytes": sum(int(item.size) for item in items),
+        "pending_unknown": False,
+        "pending_state": "known",
+    }
+
+
+def _archive_state(row: LibraryJob, cleanup: dict) -> tuple[str, str | None]:
+    status = str(row.status or "")
+    if status in ACTIVE_JOB_STATUSES:
+        if status == LIB_JOB_PAUSED:
+            return "paused", "job-paused"
+        if status == LIB_JOB_QUEUED:
+            return "queued", "job-queued"
+        if status == LIB_JOB_SCANNING:
+            return "scanning", "job-scanning"
+        return "uploading", "job-running"
+    if status == LIB_JOB_FAILED:
+        return "failed", "job-failed"
+    if status == LIB_JOB_CANCELLED:
+        return "cancelled", "job-cancelled"
+    if status != LIB_JOB_DONE:
+        return "unknown", "job-status-unknown"
+    manifest = _manifest_state_effective(row)
+    if manifest == "sent":
+        state = str(cleanup.get("state") or "unknown")
+        mapping = {
+            "complete": "complete",
+            "partial": "partial",
+            "waiting_cleanup": "waiting_cleanup",
+            "waiting_verification": "verifying",
+            "failed": "cleanup_failed",
+            "retained": "retained",
+            "historical_unknown": "historical_unknown",
+            "unknown": "unknown",
+            "no_source": "no_source",
+            "empty": "empty",
+            "mixed": "mixed",
+        }
+        return mapping.get(state, "unknown"), state
+    if manifest == "failed":
+        return "manifest_failed", "manifest-failed"
+    if manifest in {"none", "pending"}:
+        return "waiting_manifest", "manifest-" + manifest
+    if manifest == "legacy_recorded":
+        return "manifest_unknown", "manifest-legacy-recorded"
+    return "manifest_unknown", "manifest-" + manifest
+
+
+def _archive_job_out(row: LibraryJob, cleanup: dict) -> LibraryArchiveJobOut:
+    return LibraryArchiveJobOut(
+        id=row.id,
+        library_id=row.library_id,
+        status=row.status,
+        kind=row.kind,
+        total=int(row.total),
+        done=int(row.done),
+        failed=int(row.failed),
+        bytes_total=int(row.bytes_total),
+        bytes_done=int(row.bytes_done),
+        manifest_state=str(row.manifest_state or "none"),
+        manifest_state_effective=_manifest_state_effective(row),
+        manifest_message_id=row.manifest_message_id,
+        cleanup=LibraryJobCleanup(**cleanup),
+        source_id=_job_option_int(row, "source_id"),
+        watch_source_id=_job_option_int(row, "watch_source_id"),
+        created_at=utc_iso(row.created_at),
+        finished_at=utc_iso(row.finished_at),
+    )
+
+
+@router.get(
+    "/libraries/{library_id}/archive-receipts",
+    response_model=LibraryArchiveOut,
+)
+async def list_archive_receipts(
+    library_id: int,
+    source_id: int | None = Query(default=None, ge=1),
+    category: Literal["fail", "finish", "other", "unknown"] | None = None,
+    hours: int = Query(default=168, ge=1, le=720),
+    limit: int = Query(default=20, ge=1, le=50),
+    offset: int = Query(default=0, ge=0, le=1000),
+    db: Database = Depends(get_db),
+    _user=Depends(current_user),
+):
+    await _get_library(db, library_id)
+    async with db.read() as session:
+        source_rows = list(
+            (
+                await session.execute(
+                    select(LibraryWatchSource)
+                    .where(LibraryWatchSource.library_id == library_id)
+                    .order_by(LibraryWatchSource.id)
+                )
+            ).scalars().all()
+        )
+        job_rows = list(
+            (
+                await session.execute(
+                    select(LibraryJob)
+                    .where(LibraryJob.library_id == library_id)
+                    .order_by(LibraryJob.id.desc())
+                    .limit(500)
+                )
+            ).scalars().all()
+        )
+    sources: list[LibraryArchiveSourceOut] = []
+    source_map: dict[int, LibraryWatchSource] = {}
+    source_categories: dict[int, str] = {}
+    for row in source_rows:
+        source_map[int(row.id)] = row
+        source_category = _archive_source_category(row)
+        source_categories[int(row.id)] = source_category
+        pending = await _archive_pending(row, source_category)
+        sources.append(
+            LibraryArchiveSourceOut(
+                id=int(row.id),
+                label=str(row.label or f"自动源 #{row.id}"),
+                category=source_category,
+                enabled=bool(row.enabled),
+                completion_mode=str(row.completion_mode or "marker"),
+                delete_after_upload=bool(row.delete_after_upload),
+                pending_files=pending["pending_files"],
+                pending_bytes=pending["pending_bytes"],
+                pending_unknown=bool(pending["pending_unknown"]),
+                pending_state=str(pending["pending_state"]),
+                last_scan_at=utc_iso(row.last_scan_at),
+                # Never forward raw filesystem error text (it may contain host
+                # paths). The UI only needs to know that a source last errored.
+                last_error="error" if row.last_error else None,
+            )
+        )
+
+    cutoff = now() - timedelta(hours=hours)
+    selected: list[tuple[LibraryJob, int, dict]] = []
+    seen_jobs = 0
+    jobs_truncated = False
+    for row in job_rows:
+        sid = _job_option_int(row, "watch_source_id") or _job_option_int(row, "source_id")
+        if sid is None:
+            continue
+        if source_id is not None and sid != source_id:
+            continue
+        source = source_map.get(sid)
+        row_category = source_categories.get(sid, "unknown")
+        if category is not None and row_category != category:
+            continue
+        if row.created_at is None or row.created_at < cutoff:
+            continue
+        seen_jobs += 1
+        selected.append((row, sid, {"category": row_category}))
+    if len(job_rows) >= 500:
+        jobs_truncated = True
+
+    page = selected[offset : offset + limit]
+    cleanup_rows: dict[int, dict] = {}
+    if page:
+        async with db.read() as session:
+            result = await session.execute(_cleanup_query([row.id for row, _, _ in page]))
+            for raw in result.mappings():
+                cleanup_rows[int(raw["job_id"])] = dict(raw)
+
+    items: list[LibraryArchiveItemOut] = []
+    for row, sid, meta in page:
+        source = source_map.get(sid)
+        cleanup = _cleanup_receipt(row, cleanup_rows.get(int(row.id)))
+        state, reason = _archive_state(row, cleanup)
+        items.append(
+            LibraryArchiveItemOut(
+                job=_archive_job_out(row, cleanup),
+                source_id=sid,
+                source_label=str(source.label) if source is not None and source.label else None,
+                source_category=meta["category"],
+                source_exists=source is not None,
+                archive_state=state,
+                state_reason=reason,
+            )
+        )
+
+    pending_applicable = category in (None, "fail")
+    fail_sources = [
+        source
+        for source in sources
+        if source.category == "fail" and (source_id is None or source.id == source_id)
+    ]
+    if not pending_applicable:
+        pending_files = None
+        pending_bytes = None
+        pending_unknown = False
+        pending_state = "unknown"
+    elif not fail_sources:
+        pending_files = None
+        pending_bytes = None
+        pending_unknown = True
+        pending_state = "no-source"
+    else:
+        pending_known = [source for source in fail_sources if source.pending_files is not None]
+        pending_unknown = any(source.pending_unknown for source in fail_sources)
+        pending_files = sum(int(source.pending_files or 0) for source in pending_known)
+        pending_bytes = sum(int(source.pending_bytes or 0) for source in pending_known)
+        if pending_unknown:
+            pending_state = "unknown"
+        elif any(source.pending_state == "truncated" for source in fail_sources):
+            pending_state = "truncated"
+        elif len(pending_known) != len(fail_sources):
+            pending_state = "unknown"
+        else:
+            pending_state = "known"
+    return LibraryArchiveOut(
+        library_id=library_id,
+        generated_at=utc_iso(now()),
+        items=items,
+        total=seen_jobs,
+        shown=len(items),
+        truncated=jobs_truncated or seen_jobs > len(items),
+        sources=sources,
+        pending_files=pending_files,
+        pending_bytes=pending_bytes,
+        pending_unknown=pending_unknown,
+        pending_state=pending_state,
+        window_hours=hours,
+        source_filter=source_id,
+        category_filter=category,
+    )
 
 
 @router.post("/jobs", status_code=status.HTTP_201_CREATED)

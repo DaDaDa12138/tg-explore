@@ -701,6 +701,7 @@ CAPACITY_REASONS = {
     "parked",
     "blocked",
     "left-unknown",
+    "capacity-unknown",
 }
 
 
@@ -1451,7 +1452,7 @@ def _review_task_evidence(
         task_rows = grouped.get(code) or []
         if not task_rows:
             evidence[code] = {
-                "ambiguous": True,
+                "ambiguous": False,
                 "task_id": None,
                 "task_type": None,
                 "task_status": None,
@@ -1524,6 +1525,24 @@ def _review_task_evidence(
         error = "truncated"
     elif links_truncated:
         error = "truncated"
+    if error is not None:
+        # A bounded query that ran out of rows/links/payload cannot prove a
+        # unique task chain.  Degrade every affected code to ambiguous rather
+        # than letting an older FAILED row look like the current terminal state.
+        evidence = {
+            code: {
+                "ambiguous": True,
+                "task_id": None,
+                "task_type": None,
+                "task_status": None,
+                "task_finished_at": None,
+                "task_root_id": None,
+                "task_chain_state": "ambiguous",
+                "category": "unknown",
+                "recovery_condition": "insufficient-evidence",
+            }
+            for code in codes
+        }
     return evidence, error
 
 
@@ -1655,7 +1674,7 @@ def review_snapshot(now: int) -> tuple[dict[str, Any], dict[str, Any]]:
                             continue
                         if Path(file_entry.name).suffix.lower() not in REVIEW_VIDEO_SUFFIXES:
                             continue
-                        if media_files >= REVIEW_MAX_FILES:
+                        if media_files + files >= REVIEW_MAX_FILES:
                             partial = True
                             reasons.append("truncated")
                             stop_scan = True
@@ -1664,7 +1683,8 @@ def review_snapshot(now: int) -> tuple[dict[str, Any], dict[str, Any]]:
                             file_entry.name,
                             os.O_RDONLY
                             | getattr(os, "O_NOFOLLOW", 0)
-                            | getattr(os, "O_CLOEXEC", 0),
+                            | getattr(os, "O_CLOEXEC", 0)
+                            | getattr(os, "O_NONBLOCK", 0),
                             dir_fd=child_fd,
                         )
                         try:
@@ -1678,7 +1698,6 @@ def review_snapshot(now: int) -> tuple[dict[str, Any], dict[str, Any]]:
                         reasons.append("unreadable-file")
                         continue
                     files += 1
-                    media_files += 1
                     size += max(0, int(info.st_size))
         except OSError:
             partial = True
@@ -1688,15 +1707,16 @@ def review_snapshot(now: int) -> tuple[dict[str, Any], dict[str, Any]]:
         os.close(child_fd)
         if files <= 0:
             continue
+        media_files += files
         total_for_scan += 1
         total_logical += size
         meta = categories_map.get(_normalize_review_code(name)) if categories_map is not None else None
         evidence = "none"
         if isinstance(meta, dict):
-            if meta.get("task_id") is None:
-                evidence = "none"
-            elif meta.get("ambiguous"):
+            if meta.get("ambiguous"):
                 evidence = "ambiguous"
+            elif meta.get("task_id") is None:
+                evidence = "none"
             elif meta.get("task_finished_at") and mtime and 0 <= mtime - int(meta["task_finished_at"]) <= 600:
                 evidence = "task-chain"
             else:

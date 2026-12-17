@@ -41,6 +41,7 @@
   "GET /api/library/jobs": "LibraryJobsOut",
   "GET /api/library/jobs/{job_id}": "LibraryJobOut",
   "GET /api/library/libraries": null,
+  "GET /api/library/libraries/{library_id}/archive-receipts": "LibraryArchiveOut",
   "GET /api/library/libraries/{library_id}/stats": null,
   "GET /api/library/libraries/{library_id}/watch-sources": null,
   "GET /api/library/roots": null,

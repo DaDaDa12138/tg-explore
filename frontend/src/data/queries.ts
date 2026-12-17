@@ -11,6 +11,7 @@ import type {
   DeliveryReasons,
   Destination,
   FolderInfo,
+  LibraryArchiveReceipts,
   Route as RouteModel,
   RouteDetail,
   RoutePreview,
@@ -280,5 +281,38 @@ export function useCompare(params: Record<string, string | number | undefined>, 
     queryFn: ({ signal }) => api<CompareResult>("/api/debug/compare", { query: params, signal, timeoutMs: 120_000 }),
     enabled,
     retry: false,
+  });
+}
+
+
+export function useLibraryArchiveReceipts(params: {
+  libraryId: number | null;
+  category?: string;
+  sourceId?: number | null;
+  hours: number;
+}) {
+  return useQuery({
+    queryKey: [
+      "library-archive",
+      params.libraryId,
+      params.category ?? null,
+      params.sourceId ?? null,
+      params.hours,
+    ],
+    queryFn: ({ signal }) =>
+      api<LibraryArchiveReceipts>(
+        `/api/library/libraries/${params.libraryId}/archive-receipts`,
+        {
+          query: {
+            category: params.category,
+            source_id: params.sourceId ?? undefined,
+            hours: params.hours,
+            limit: 20,
+          },
+          signal,
+        },
+      ),
+    enabled: Boolean(params.libraryId),
+    refetchInterval: 15000,
   });
 }

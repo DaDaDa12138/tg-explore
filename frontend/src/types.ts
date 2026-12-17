@@ -376,8 +376,71 @@ export interface LibraryJobCleanup {
   unknown: number;
   no_source: number;
   retained: number;
+  policy_unknown: number;
   failed: number;
   state: string;
+}
+
+export interface LibraryArchiveSource {
+  id: number;
+  label: string;
+  category: "fail" | "finish" | "other";
+  enabled: boolean;
+  completion_mode: string;
+  delete_after_upload: boolean;
+  pending_files: number | null;
+  pending_bytes: number | null;
+  pending_unknown: boolean;
+  pending_state: string;
+  last_scan_at: string | null;
+  last_error: string | null;
+}
+
+export interface LibraryArchiveJob {
+  id: number;
+  library_id: number;
+  status: string;
+  kind: string;
+  total: number;
+  done: number;
+  failed: number;
+  bytes_total: number;
+  bytes_done: number;
+  manifest_state: string;
+  manifest_state_effective: string;
+  manifest_message_id: number | null;
+  cleanup: LibraryJobCleanup;
+  source_id: number | null;
+  watch_source_id: number | null;
+  created_at: string | null;
+  finished_at: string | null;
+}
+
+export interface LibraryArchiveItem {
+  job: LibraryArchiveJob;
+  source_id: number;
+  source_label: string | null;
+  source_category: "fail" | "finish" | "other" | "unknown";
+  source_exists: boolean;
+  archive_state: string;
+  state_reason: string | null;
+}
+
+export interface LibraryArchiveReceipts {
+  library_id: number;
+  generated_at: string;
+  items: LibraryArchiveItem[];
+  total: number;
+  shown: number;
+  truncated: boolean;
+  sources: LibraryArchiveSource[];
+  pending_files: number | null;
+  pending_bytes: number | null;
+  pending_unknown: boolean;
+  pending_state: string;
+  window_hours: number;
+  source_filter: number | null;
+  category_filter: string | null;
 }
 
 export interface LibraryJobOrigin {

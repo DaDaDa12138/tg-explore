@@ -123,6 +123,7 @@ _WAIT_REASONS = {
 _CAPACITY_REASONS = {
     "slot", "capacity", "staged", "cold", "retry", "protected", "parked", "blocked",
     "left-unknown",
+    "capacity-unknown",
 }
 
 _QB_FIELDS = (
