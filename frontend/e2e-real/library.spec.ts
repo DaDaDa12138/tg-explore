@@ -36,7 +36,7 @@ test("real backend: login, jobs pagination, deep link receipt and 404", async ({
   await expect(page.getByText("快照新鲜")).toBeVisible();
   await expect(page.getByText(/^Amane 整理/).first()).toBeVisible();
   await page.getByText("查看各阶段证据").click();
-  await expect(page.getByText("monitor-ledger").first()).toBeVisible();
+  await expect(page.getByText("监控事件账本").first()).toBeVisible();
   await page.screenshot({ path: testInfo.outputPath("real-lifecycle-1440.png"), fullPage: true });
 
   await page.goto("/library?job=abc");
@@ -66,7 +66,7 @@ test("real backend: content search, type filter and compact file detail", async 
   await search.fill("%");
   await expect(page.getByText("匹配 0 条")).toBeVisible();
   await expect(page.getByText("没有匹配的文件")).toBeVisible();
-  await page.getByRole("button", { name: "清空筛选" }).click();
+  await page.getByRole("button", { name: "清空筛选" }).first().click();
   await expect(page.getByText("共 160 条", { exact: true })).toBeVisible();
   await page.getByLabel("按媒体类型筛选").selectOption("subtitle");
   await expect(page.getByText("匹配 0 条")).toBeVisible();
