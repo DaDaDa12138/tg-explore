@@ -286,3 +286,33 @@ async def test_the_account_gate_caps_parts_across_files(tmp_path):
     )
     assert capped.peak <= 2
     assert len(capped.requests) == len(free.requests)
+
+
+async def test_big_upload_window_is_bounded():
+    active = 0
+    peak = 0
+
+    async def send_part(index: int) -> None:
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0)
+        active -= 1
+
+    await uploader._run_part_tasks(200, 3, send_part)
+    assert peak <= 3
+    assert active == 0
+
+
+async def test_big_upload_window_cancels_pending_on_failure():
+    started: list[int] = []
+
+    async def send_part(index: int) -> None:
+        started.append(index)
+        if index == 1:
+            raise RuntimeError("boom")
+        await asyncio.sleep(10)
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await uploader._run_part_tasks(20, 4, send_part)
+    assert max(started) < 20

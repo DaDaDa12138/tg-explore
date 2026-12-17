@@ -8740,6 +8740,8 @@ export interface operations {
     verify_entry_api_library_entries__file_id__verify_post: {
         parameters: {
             query?: {
+                library_id?: number | null;
+                verify_mode?: string;
                 root_id?: string | null;
             };
             header?: never;

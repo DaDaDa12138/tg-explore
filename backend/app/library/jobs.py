@@ -190,6 +190,66 @@ class RetryLater(RuntimeError):
         self.delay = max(1.0, float(delay))
 
 
+def _verify_error_category(exc: BaseException) -> str:
+    """Classify a verification failure without exposing provider details."""
+    if isinstance(exc, errors.FloodError):
+        return "rate_limit"
+    text = str(exc).lower()
+    if "local source unavailable" in text:
+        return "local_source"
+    if "source file changed" in text:
+        return "source_changed"
+    if "path escapes" in text:
+        return "path"
+    if "timeout" in text or "timed out" in text:
+        return "timeout"
+    if "rate limit" in text or "flood" in text:
+        return "rate_limit"
+    if "permission" in text or "forbidden" in text or "admin" in text:
+        return "permission"
+    if "not connected" in text or "account is" in text:
+        return "account"
+    if "another channel" in text or "belongs" in text:
+        return "channel"
+    if "mismatch" in text or "does not match" in text:
+        return "integrity"
+    if any(
+        token in text
+        for token in (
+            "not every part",
+            "part index",
+            "part sizes",
+            "part ",
+            "reuses remote",
+            "unsupported verification",
+        )
+    ):
+        return "parts"
+    if "metadata" in text or "document size" in text:
+        return "metadata"
+    return "unknown"
+
+
+def _safe_verify_error(exc: BaseException) -> str:
+    """Return a stable, safe error string stored on the file row."""
+    category = _verify_error_category(exc)
+    messages = {
+        "local_source": "本地源不存在，无法进行内容校验；可改用远端元数据检查",
+        "source_changed": "本地源在校验期间发生变化，已停止本次校验",
+        "path": "库内路径无效，无法定位本地源",
+        "timeout": "远端校验超时，稍后重试",
+        "rate_limit": "Telegram 限流，稍后重试",
+        "permission": "缺少读取该频道消息的权限",
+        "account": "账号未连接，稍后重试",
+        "channel": "远端消息与当前频道不匹配",
+        "integrity": "内容校验不一致，远端分片可能需要修复",
+        "parts": "分片索引不完整或存在冲突，无法确认远端内容",
+        "metadata": "远端消息元数据无法确认",
+        "unknown": "校验未完成，无法确认远端内容",
+    }
+    return f"verify:{category}:{messages[category]}"
+
+
 class LibraryWorker:
     def __init__(self, *, settings, db, runtimes, streamer, cache) -> None:
         self.settings = settings
@@ -1467,6 +1527,8 @@ class LibraryWorker:
                         version=version,
                     ):
                         continue
+                    if part.send_state == LIB_PART_SEND_UNKNOWN:
+                        raise RetryLater("part send outcome is ambiguous; awaiting reconciliation", delay=15)
                 offset = idx * part_bytes
                 length = min(part_bytes, stat.st_size - offset)
                 if not await asyncio.to_thread(source_matches, path, int(stat.st_size), int(stat.st_mtime_ns)):
@@ -1500,6 +1562,9 @@ class LibraryWorker:
                             ):
                                 claimed = True
                                 break
+                            current = await self._part(file_id, idx)
+                            if current is not None and current.send_state == LIB_PART_SEND_UNKNOWN:
+                                raise RetryLater("part send outcome is ambiguous; awaiting reconciliation", delay=15)
                         if not await asyncio.to_thread(
                             source_matches, path, int(stat.st_size), int(stat.st_mtime_ns)
                         ):
@@ -1810,11 +1875,19 @@ class LibraryWorker:
         legacy = uploader.part_caption(
             file_row.rel_path, part.idx, count, int(part.length), token, None
         )
-        search = f"#tgcopy k={token[:16]} p={part.idx + 1}/{count}"
-        try:
-            messages = await runtime.client.get_messages(peer, search=search, limit=20)
-        except Exception:
+        if int(part.offset) < 0 or int(part.length) <= 0:
             return False
+        if file_size and int(part.offset) + int(part.length) > int(file_size):
+            return False
+        search = f"#tgcopy k={token[:16]} p={part.idx + 1}/{count}"
+        limit = 20
+        try:
+            messages = await runtime.client.get_messages(peer, search=search, limit=limit)
+        except Exception as exc:
+            # A failed search proves nothing about whether the earlier send
+            # landed.  Sending again here would create a duplicate; defer and
+            # reconcile instead.
+            raise RetryLater("Telegram part search failed; cannot prove the part was not sent") from exc
         matches: dict[int, object] = {}
         for message in messages or []:
             document = getattr(message, "document", None)
@@ -1830,7 +1903,12 @@ class LibraryWorker:
                 actual_channel = _message_channel_id(message)
                 if actual_channel != int(channel_id):
                     continue
-            caption = str(getattr(message, "caption", "") or "")
+            caption = str(
+                getattr(message, "caption", None)
+                or getattr(message, "message", None)
+                or getattr(message, "text", None)
+                or ""
+            )
             if caption == expected:
                 pass
             elif caption == legacy and part.send_random_id is None:
@@ -1839,13 +1917,30 @@ class LibraryWorker:
                 continue
             matches[int(getattr(message, "id", 0) or 0)] = message
         if len(matches) != 1:
-            if len(matches) > 1:
+            if len(matches) > 1 or len(messages or []) >= limit:
+                # Ambiguous or truncated search results are not "not sent".
+                # Mark the intent unknown so the caller defers instead of
+                # sending a duplicate.
+                await self._mark_part_unknown(part.id)
+                part.send_state = LIB_PART_SEND_UNKNOWN
                 log.warning(
-                    "library part %s/%s has %d matching messages; refusing ambiguous adoption",
+                    "library part %s/%s has %d matching messages (%d searched); refusing ambiguous adoption",
                     part.idx + 1,
                     count,
                     len(matches),
+                    len(messages or []),
                 )
+            elif not matches and part.send_state == LIB_PART_SEND_UNKNOWN:
+                # The exact search completed and found nothing.  The earlier
+                # response may have been lost, but this is a retry of the same
+                # persistent intent (same random_id), not a second send.  Let
+                # the caller resend it; Telegram's random_id still deduplicates
+                # a message that arrives late.
+                async with self.db.write() as session:
+                    row = await session.get(LibraryPart, part.id)
+                    if row is not None and not row.message_id:
+                        row.send_state = LIB_PART_SEND_PREPARED
+                part.send_state = LIB_PART_SEND_PREPARED
             return False
         message_id, message = next(iter(matches.items()))
         if message_id <= 0:
@@ -1946,25 +2041,37 @@ class LibraryWorker:
         if runtime is None:
             raise RetryLater("account is not connected")
         log.info("library %s verify %s (%d part(s))", library.id, file_row.rel_path, len(parts))
-        known_messages = known_messages or {}
+        version = uploader.file_version(int(file_row.size), int(file_row.mtime_ns))
         for part in parts:
-            message = known_messages.get(int(part.message_id))
-            if message is None:
-                try:
-                    async with asyncio.timeout(VERIFY_TIMEOUT):
-                        message = await self.streamer.messages.get(
-                            runtime, library, int(part.message_id)
-                        )
-                except TimeoutError as exc:
-                    raise RuntimeError(f"part {part.idx} metadata timed out") from exc
+            # Explicit verification always asks for fresh remote metadata.  A
+            # cached message from an earlier read must not refresh verified_at.
+            try:
+                async with asyncio.timeout(VERIFY_TIMEOUT):
+                    message = await self.streamer.messages.get(
+                        runtime,
+                        library,
+                        int(part.message_id),
+                        version=version,
+                        channel_id=int(part.channel_id or 0),
+                        document_size=int(part.length),
+                        force=True,
+                    )
+            except TimeoutError as exc:
+                raise RuntimeError(f"part {part.idx} metadata timed out") from exc
             document = getattr(message, "document", None)
             remote_size = getattr(document, "size", None) if document is not None else None
             if remote_size is None or int(remote_size) != int(part.length):
                 raise RuntimeError(f"part {part.idx} document size does not match")
+            if library.channel_id and int(getattr(message, "chat_id", 0) or 0) not in {0, int(library.channel_id)}:
+                raise RuntimeError(f"part {part.idx} message belongs to another channel")
         options = (job.options_json if job is not None else None) or {}
         mode = str(options.get("verify_mode") or library.verify_mode or "sample")
         if mode not in {"size", "sample", "full"}:
             raise RuntimeError(f"unsupported verification mode: {mode}")
+        if mode in {"sample", "full"} and not await asyncio.to_thread(path.is_file):
+            # No local bytes means no content comparison.  The remote copy is
+            # not declared corrupt and no parts are marked verified.
+            raise RuntimeError("local source unavailable for content verification")
         down_bytes = 0
         if mode == "full":
             for part in parts:
@@ -2005,13 +2112,18 @@ class LibraryWorker:
         if down_bytes:
             await self._traffic(library.id, down=down_bytes)
         async with self.db.write() as session:
+            file_db = await session.get(LibraryFile, file_row.id)
+            if file_db is None:
+                raise RuntimeError("file disappeared during verification")
+            current_version = uploader.file_version(int(file_db.size), int(file_db.mtime_ns))
+            if current_version != version:
+                raise RuntimeError("source file changed during verification")
             for part in parts:
                 row = await session.get(LibraryPart, part.id)
                 if row is not None:
                     row.status = LIB_PART_VERIFIED
-            file_db = await session.get(LibraryFile, file_row.id)
-            if file_db is not None:
-                file_db.verify_mode = mode
+            file_db.verify_mode = mode
+            file_db.verified_at = now()
 
     async def _import_job(self, job: LibraryJob, library: Library, root: Path) -> None:
         """Rebuild DB rows from a channel's manifests or part captions."""
@@ -2243,18 +2355,26 @@ class LibraryWorker:
         for row in rows:
             path = (root / row.rel_path).resolve()
             if not uploader.ensure_under_root(root, path):
-                await self._fail_file(row.id, "path escapes the library root")
+                await self._fail_file(
+                    row.id,
+                    _safe_verify_error(RuntimeError("path escapes the library root")),
+                )
                 await self._bump(job.id, {"status": "failed", "bytes": 0})
                 continue
             await self._set_file(row.id, status=LIB_FILE_VERIFYING)
             try:
                 await self._verify_file(row, library, path, job.id)
-                await self._set_file(
-                    row.id, status=LIB_FILE_DONE, verified_at=now(), error=""
-                )
+                await self._set_file(row.id, status=LIB_FILE_DONE, error="")
                 await self._bump(job.id, {"status": "done", "bytes": 0})
+            except errors.FloodError as exc:
+                await self._fail_file(row.id, _safe_verify_error(exc))
+                await self._bump(job.id, {"status": "failed", "bytes": 0})
+                raise RetryLater(
+                    f"Telegram FloodWait {int(getattr(exc, 'seconds', 0) or 0)}s",
+                    delay=int(getattr(exc, "seconds", 0) or 0) + 1,
+                ) from exc
             except Exception as exc:
-                await self._fail_file(row.id, str(exc))
+                await self._fail_file(row.id, _safe_verify_error(exc))
                 await self._bump(job.id, {"status": "failed", "bytes": 0})
 
     async def _cleanup_job(self, job: LibraryJob, library: Library) -> None:

@@ -535,13 +535,23 @@ export interface LibraryFileStorage {
   coverage: "complete" | "partial" | "none";
   message_count: number;
   remote_state: "verified" | "partial" | "unchecked";
+  content_state: "size_match" | "sample_match" | "full_match" | "partial" | "unknown";
   verified_at: string | null;
   verify_mode: string;
+  source_available: boolean;
+  available_verify_modes: string[];
   manifest_state: string;
   source_cleanup_state: string;
   source_deleted_at: string | null;
   superseded_parts_count: number;
   superseded_at: string | null;
+  verify_job_id: number | null;
+  verify_job_status: string | null;
+  verify_job_done: number | null;
+  verify_job_failed: number | null;
+  verify_job_created_at: string | null;
+  verify_job_finished_at: string | null;
+  verify_job_next_run_at: string | null;
 }
 
 export interface LibraryDav {

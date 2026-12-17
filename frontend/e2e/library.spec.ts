@@ -37,6 +37,7 @@ const ACCOUNT = {
 type MockState = {
   authenticated: boolean;
   jobsRequests: URLSearchParams[];
+  verifyRequests: URLSearchParams[];
   failed24h: number;
   accountStatus: string;
   runtimeMode: "fresh" | "blocked" | "stale" | "invalid" | "unavailable" | "error";
@@ -45,6 +46,7 @@ type MockState = {
 const state: MockState = {
   authenticated: true,
   jobsRequests: [],
+  verifyRequests: [],
   failed24h: 0,
   accountStatus: "online",
   runtimeMode: "fresh",
@@ -509,13 +511,23 @@ const ENTRIES = [
       coverage: "complete",
       message_count: 1,
       remote_state: "verified",
+      content_state: "sample_match",
       verified_at: "2026-01-02T03:04:05Z",
       verify_mode: "sample",
+      source_available: true,
+      available_verify_modes: ["size", "sample", "full"],
       manifest_state: "sent",
       source_cleanup_state: "not_applicable",
       source_deleted_at: null,
       superseded_parts_count: 0,
       superseded_at: null,
+      verify_job_id: 4343,
+      verify_job_status: "done",
+      verify_job_done: 1,
+      verify_job_failed: 0,
+      verify_job_created_at: "2026-01-02T03:04:00Z",
+      verify_job_finished_at: "2026-01-02T03:04:05Z",
+      verify_job_next_run_at: null,
     },
   },
   {
@@ -831,7 +843,10 @@ async function installApi(page: Page) {
       });
     }
     const entryVerify = path.match(/^\/api\/library\/entries\/(\d+)\/verify$/);
-    if (entryVerify && request.method() === "POST") return json(route, job(4242));
+    if (entryVerify && request.method() === "POST") {
+      state.verifyRequests.push(url.searchParams);
+      return json(route, job(4242));
+    }
     const entryMatch = path.match(/^\/api\/library\/entries\/(\d+)$/);
     if (entryMatch) {
       const id = Number(entryMatch[1]);
@@ -1165,6 +1180,10 @@ test("content list stays compact on mobile with collapsible filters and bound de
   await expect(dialog).toContainText("抽样一致");
   await expect(dialog).toContainText("最近一次校验已确认");
   await expect(dialog).toContainText("已发送");
+  await dialog.locator("select").selectOption("sample");
+  await dialog.getByRole("button", { name: "检查远端" }).click();
+  await expect.poll(() => state.verifyRequests.at(-1)?.get("verify_mode")).toBe("sample");
+  expect(state.verifyRequests.at(-1)?.get("library_id")).toBe("1");
   await dialog.getByRole("button", { name: "关闭" }).click();
   await expect(page.getByRole("dialog")).toHaveCount(0);
 

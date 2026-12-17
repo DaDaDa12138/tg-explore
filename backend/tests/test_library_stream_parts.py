@@ -19,8 +19,25 @@ class FakeCache:
     def __init__(self) -> None:
         self.blocks: dict[tuple[int, int], bytes] = {}
 
-    async def get(self, *, library_id, sha256, part_idx, chunk_idx, loader, expected=None):
-        key = (int(part_idx), int(chunk_idx))
+    async def get(
+        self,
+        *,
+        library_id,
+        sha256,
+        part_idx,
+        chunk_idx,
+        loader,
+        expected=None,
+        **identity,
+    ):
+        key = (
+            int(part_idx),
+            int(chunk_idx),
+            int(identity.get("message_id", 0)),
+            int(identity.get("channel_id", 0)),
+            str(identity.get("version", "")),
+            int(identity.get("offset", 0)),
+        )
         if key not in self.blocks:
             self.blocks[key] = await loader()
         return self.blocks[key]
@@ -30,7 +47,7 @@ class FakeMessages:
     def __init__(self, payload: dict[int, bytes]) -> None:
         self.payload = payload
 
-    async def get(self, runtime, library, message_id):
+    async def get(self, runtime, library, message_id, **kwargs):
         return self.payload[int(message_id)]
 
 
@@ -170,3 +187,38 @@ def test_parts_of_rejects_zero_length_parts():
     row = SimpleNamespace(parts_json=[{"idx": 0, "offset": 0, "length": 0, "message_id": 1}])
     with pytest.raises(MissingPart):
         parts_of(row)
+
+
+@pytest.mark.asyncio
+async def test_read_exact_trims_an_overreading_transport():
+    class OverreadingSender(FakeSender):
+        async def read_range(self, message, offset, length):
+            return message[offset : offset + int(length) + 8]
+
+    streamer, library, row, runtime = make_streamer(contiguous(parts=1, length=100))
+    runtime.sender = OverreadingSender()
+    data = await streamer.read_exact(library, row, 10, 50)
+    assert data == (bytes(range(256)) * 4)[10:60]
+
+
+@pytest.mark.asyncio
+async def test_stream_passes_document_version_to_the_cache():
+    seen = []
+
+    class RecordingCache(FakeCache):
+        async def get(self, **kwargs):
+            seen.append(kwargs)
+            return await super().get(**kwargs)
+
+    streamer, library, row, _ = make_streamer(contiguous(parts=1, length=100))
+    streamer.cache = RecordingCache()
+    row.mtime_ns = 123456789
+    row.tg_file_id = "document-1"
+    out = bytearray()
+    async for chunk in streamer.iter_range(library, row, 0, 10):
+        out.extend(chunk)
+    assert len(out) == 10
+    assert seen
+    assert seen[0]["version"]
+    assert seen[0]["document_id"] == "document-1"
+    assert seen[0]["part_length"] == 100

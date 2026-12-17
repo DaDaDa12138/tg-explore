@@ -580,6 +580,11 @@ def _file_error_category(row: LibraryFile) -> str | None:
         return "cleanup"
     if not row.error:
         return None
+    if row.error.startswith("verify:"):
+        parts = row.error.split(":", 2)
+        if len(parts) >= 2 and parts[1]:
+            return parts[1]
+        return "unknown"
     if row.status in {"failed", "pending", "hashing", "uploading", "verifying"}:
         return "upload"
     return "other"
@@ -618,8 +623,26 @@ def _source_cleanup_state(row: LibraryFile) -> str:
     return "not_applicable"
 
 
-async def _entry_storage(session, row: LibraryFile) -> dict:
+async def _entry_source_available(library: Library, row: LibraryFile, settings: Settings) -> bool:
+    root: Path | None = None
+    if library.root:
+        root = Path(library.root)
+    elif settings.library_roots:
+        root = settings.library_roots[0]
+    if root is None:
+        return False
+    try:
+        path = (root / row.rel_path).resolve()
+        if not uploader.ensure_under_root(root, path):
+            return False
+        return await asyncio.to_thread(path.is_file)
+    except OSError:
+        return False
+
+
+async def _entry_storage(session, row: LibraryFile, settings: Settings) -> dict:
     """Read-only storage health; only reported facts, never host paths/secrets."""
+    library = await session.get(Library, row.library_id)
     parts = list(
         (
             await session.execute(
@@ -658,11 +681,44 @@ async def _entry_storage(session, row: LibraryFile) -> dict:
         remote_state = "partial"
     else:
         remote_state = "unchecked"
+    mode = row.verify_mode or ""
+    if remote_state == "verified":
+        content_state = {
+            "size": "size_match",
+            "sample": "sample_match",
+            "full": "full_match",
+        }.get(mode, "unknown")
+    elif remote_state == "partial":
+        content_state = "partial"
+    else:
+        content_state = "unknown"
+    source_available = (
+        await _entry_source_available(library, row, settings) if library is not None else False
+    )
     manifest_state = "unknown"
     if row.job_id is not None:
         job = await session.get(LibraryJob, row.job_id)
         if job is not None and job.library_id == row.library_id:
             manifest_state = _manifest_state_effective(job)
+    verify_job = None
+    if library is not None:
+        recent = list(
+            (
+                await session.execute(
+                    select(LibraryJob)
+                    .where(
+                        LibraryJob.library_id == library.id,
+                        LibraryJob.kind == "verify",
+                    )
+                    .order_by(LibraryJob.id.desc())
+                    .limit(32)
+                )
+            ).scalars().all()
+        )
+        for candidate in recent:
+            if row.rel_path in [str(item) for item in (candidate.paths_json or [])]:
+                verify_job = candidate
+                break
     return {
         "parts_expected": expected,
         "parts_stored": len(stored),
@@ -672,13 +728,23 @@ async def _entry_storage(session, row: LibraryFile) -> dict:
         "coverage": coverage,
         "message_count": len({int(part.message_id) for part in stored}),
         "remote_state": remote_state,
+        "content_state": content_state,
         "verified_at": utc_iso(row.verified_at),
-        "verify_mode": row.verify_mode or "",
+        "verify_mode": mode,
+        "source_available": source_available,
+        "available_verify_modes": ["size", "sample", "full"] if source_available else ["size"],
         "manifest_state": manifest_state,
         "source_cleanup_state": _source_cleanup_state(row),
         "source_deleted_at": utc_iso(row.source_deleted_at),
         "superseded_parts_count": len(row.superseded_parts_json or []),
         "superseded_at": utc_iso(row.superseded_at),
+        "verify_job_id": verify_job.id if verify_job is not None else None,
+        "verify_job_status": verify_job.status if verify_job is not None else None,
+        "verify_job_done": int(verify_job.done) if verify_job is not None else None,
+        "verify_job_failed": int(verify_job.failed) if verify_job is not None else None,
+        "verify_job_created_at": utc_iso(verify_job.created_at) if verify_job is not None else None,
+        "verify_job_finished_at": utc_iso(verify_job.finished_at) if verify_job is not None else None,
+        "verify_job_next_run_at": utc_iso(verify_job.next_run_at) if verify_job is not None else None,
     }
 
 
@@ -2875,6 +2941,7 @@ async def list_entries(
 async def get_entry(
     file_id: int,
     library_id: int = Query(..., ge=1),
+    settings: Settings = Depends(get_app_config),
     db: Database = Depends(get_db),
     _user=Depends(current_user),
 ):
@@ -2886,7 +2953,7 @@ async def get_entry(
         if library is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "library not found")
         valid_jobs = await _entry_job_ids(session, row.library_id, [row])
-        storage = await _entry_storage(session, row)
+        storage = await _entry_storage(session, row, settings)
     result = _file_out(row, job_id=row.job_id if row.job_id in valid_jobs else None)
     result["storage"] = storage
     return result
@@ -2895,27 +2962,52 @@ async def get_entry(
 @router.post("/entries/{file_id}/verify")
 async def verify_entry(
     file_id: int,
+    library_id: int | None = Query(None, ge=1),
+    verify_mode: str = Query("size"),
     root_id: str | None = None,
     settings: Settings = Depends(get_app_config),
     db: Database = Depends(get_db),
     _user=Depends(current_user),
 ):
+    mode = (verify_mode or "size").strip().lower()
+    if mode not in VERIFY_MODES:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "verify_mode must be size, sample or full")
     async with db.read() as session:
         row = await session.get(LibraryFile, file_id)
-        library = await session.get(Library, row.library_id) if row is not None else None
-    if row is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "entry not found")
-    if library is not None and library.root and Path(library.root).is_dir():
+        if (
+            row is None
+            or row.deleted_at is not None
+            or (library_id is not None and row.library_id != library_id)
+        ):
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "entry not found")
+        library = await session.get(Library, row.library_id)
+    if library is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "library not found")
+    source_available = await _entry_source_available(library, row, settings)
+    if mode in {"sample", "full"} and not source_available:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "本地源不可用，仅支持远端元数据检查",
+        )
+    root: Path
+    if library.root:
         root = Path(library.root)
+    elif root_id:
+        try:
+            root = scanner.find_root(settings.library_roots, root_id)
+        except scanner.PathError as exc:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+    elif settings.library_roots:
+        root = settings.library_roots[0]
     else:
-        root = _root_for(db, settings, row.library_id, row.rel_path, root_id)
+        root = Path(".")
     async with db.write() as session:
         job = LibraryJob(
             library_id=row.library_id,
             kind="verify",
             root=str(root),
             paths_json=[row.rel_path],
-            options_json=None,
+            options_json={"verify_mode": mode},
             status=LIB_JOB_QUEUED,
             next_run_at=now(),
         )

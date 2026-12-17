@@ -64,6 +64,18 @@ const ERROR_CATEGORY_LABEL: Record<string, string> = {
   upload: "上传或校验失败",
   cleanup: "清理未完成",
   other: "处理异常",
+  local_source: "本地源不可用",
+  source_changed: "本地源在校验期间发生变化",
+  path: "库内路径无效",
+  timeout: "远端校验超时",
+  rate_limit: "Telegram 限流，等待重试",
+  permission: "缺少频道读取权限",
+  account: "账号未连接",
+  channel: "远端消息与频道不匹配",
+  integrity: "内容校验不一致",
+  parts: "分片索引不完整或冲突",
+  metadata: "远端元数据无法确认",
+  unknown: "校验未完成",
 };
 
 type TabKey = "upload" | "content" | "access" | "jobs";
@@ -1136,6 +1148,14 @@ const VERIFY_MODE_LABEL: Record<string, string> = {
   "": "未知（旧记录未保存方式）",
 };
 
+const CONTENT_STATE_LABEL: Record<string, string> = {
+  size_match: "大小一致（未读取内容）",
+  sample_match: "抽样一致（未覆盖全部内容）",
+  full_match: "完整哈希一致",
+  partial: "仅部分确认",
+  unknown: "无法确认（无历史校验或方式未知）",
+};
+
 const MANIFEST_STATE_LABEL: Record<string, string> = {
   sent: "已发送",
   legacy_recorded: "仅旧记录，发送时间未知",
@@ -1171,6 +1191,7 @@ function ContentTab({
   const [queryInput, setQueryInput] = useState(queryParam);
   const [offset, setOffset] = useState(0);
   const [busy, setBusy] = useState<number | null>(null);
+  const [verifyMode, setVerifyMode] = useState<"size" | "sample" | "full">("size");
   const [filtersOpen, setFiltersOpen] = useState(false);
   const scrollRef = useRef(0);
   const limit = 25;
@@ -1235,11 +1256,25 @@ function ContentTab({
   const page = Math.floor(offset / limit) + 1;
   const pages = Math.max(1, Math.ceil(total / limit));
 
-  async function verify(row: LibraryFileRow) {
+  useEffect(() => {
+    const storage = selected?.storage;
+    if (storage && !storage.available_verify_modes.includes(verifyMode)) {
+      setVerifyMode("size");
+    }
+  }, [selected?.id, selected?.storage, verifyMode]);
+
+  async function verify(row: LibraryFileRow, mode: "size" | "sample" | "full" = "size") {
     setBusy(row.id);
     try {
-      await api<LibraryJob>(`/api/library/entries/${row.id}/verify`, { method: "POST" });
-      toast.success("已加入校验队列", { description: row.rel_path });
+      await api<LibraryJob>(`/api/library/entries/${row.id}/verify`, {
+        method: "POST",
+        query: { library_id: library?.id ?? row.library_id, verify_mode: mode },
+      });
+      toast.success("已加入校验队列", {
+        description: `${row.rel_path} · ${
+          mode === "size" ? "仅检查远端元数据" : mode === "sample" ? "抽样内容校验" : "完整哈希校验"
+        }`,
+      });
       await onChanged();
     } catch (error) {
       toast.error(errorMessage(error));
@@ -1485,10 +1520,10 @@ function ContentTab({
                             variant="ghost"
                             className="h-11"
                             loading={busy === row.id}
-                            onClick={() => void verify(row)}
+                            onClick={() => void verify(row, "size")}
                           >
                             <RefreshCw className="h-4 w-4" />
-                            校验
+                            检查远端
                           </Button>
                           <Button
                             size="sm"
@@ -1551,7 +1586,7 @@ function ContentTab({
                                 <Button size="icon-sm" className="h-11 w-11 sm:h-8 sm:w-8" variant="ghost" title="文件详情" onClick={() => openFile(row)}>
                                   <ChevronRight className="h-4 w-4" />
                                 </Button>
-                                <Button size="icon-sm" className="h-11 w-11 sm:h-8 sm:w-8" variant="ghost" title="校验" loading={busy === row.id} onClick={() => void verify(row)}>
+                                <Button size="icon-sm" className="h-11 w-11 sm:h-8 sm:w-8" variant="ghost" title="检查远端元数据" loading={busy === row.id} onClick={() => void verify(row, "size")}>
                                   <RefreshCw className="h-4 w-4" />
                                 </Button>
                                 <Button size="icon-sm" className="h-11 w-11 sm:h-8 sm:w-8" variant="ghost" title="删除索引" loading={busy === row.id} onClick={() => void remove(row)}>
@@ -1603,6 +1638,7 @@ function ContentTab({
         ) : detail.error && !selected ? (
           <ErrorState message={errorMessage(detail.error)} onRetry={() => void detail.refetch()} />
         ) : selected ? (
+          <>
           <dl className="grid grid-cols-[auto,minmax(0,1fr)] gap-x-3 gap-y-2 text-xs">
             <dt className="text-fg-muted">文件名</dt>
             <dd className="break-words text-fg">{selected.name}</dd>
@@ -1646,6 +1682,16 @@ function ContentTab({
             <dd className="text-fg">
               {VERIFY_MODE_LABEL[selected.storage?.verify_mode || selected.verify_mode || ""] ?? "未知（旧记录未保存方式）"}
             </dd>
+            <dt className="text-fg-muted">内容校验</dt>
+            <dd className="text-fg">
+              {CONTENT_STATE_LABEL[selected.storage?.content_state || "unknown"] ?? "无法确认"}
+            </dd>
+            <dt className="text-fg-muted">本地源</dt>
+            <dd className="text-fg">
+              {selected.storage?.source_available
+                ? "可用（可抽样或全量校验）"
+                : "不可用（仅支持远端元数据检查）"}
+            </dd>
             <dt className="text-fg-muted">远端可用性</dt>
             <dd className="text-fg">
               {selected.storage?.remote_state === "verified"
@@ -1654,6 +1700,28 @@ function ContentTab({
                   ? "最近一次校验仅部分确认"
                   : "未检查（已发送不等于当前可读）"}
             </dd>
+            {selected.storage?.verify_job_id ? (
+              <>
+                <dt className="text-fg-muted">最近校验 Job</dt>
+                <dd className="text-fg">
+                  <Link
+                    className="text-primary underline"
+                    to={`/library?job=${selected.storage.verify_job_id}`}
+                    onClick={() => setFileParam("")}
+                  >
+                    Job #{selected.storage.verify_job_id}
+                  </Link>
+                  {" · "}
+                  {labelFor(selected.storage.verify_job_status ?? "")}
+                  {selected.storage.verify_job_failed
+                    ? `（失败 ${selected.storage.verify_job_failed}）`
+                    : ""}
+                  {selected.storage.verify_job_next_run_at
+                    ? ` · 下次重试 ${fmtDate(selected.storage.verify_job_next_run_at)}`
+                    : ""}
+                </dd>
+              </>
+            ) : null}
             <dt className="text-fg-muted">Manifest</dt>
             <dd className="text-fg">
               {MANIFEST_STATE_LABEL[selected.storage?.manifest_state || ""] ?? "未知"}
@@ -1688,6 +1756,43 @@ function ContentTab({
               )}
             </dd>
           </dl>
+          <div className="mt-4 flex flex-wrap items-end gap-2 border-t border-line pt-3">
+            <label className="min-w-0 flex-1 text-xs text-fg-muted">
+              <span className="mb-1 block">检查方式</span>
+              <Select
+                className="h-11 w-full sm:h-9"
+                value={verifyMode}
+                onChange={(event) => setVerifyMode(event.target.value as "size" | "sample" | "full")}
+              >
+                <option value="size">仅远端元数据（默认，不读取内容）</option>
+                <option
+                  value="sample"
+                  disabled={!selected.storage?.available_verify_modes.includes("sample")}
+                >
+                  抽样内容校验（首/中/尾，需要本地源）
+                </option>
+                <option
+                  value="full"
+                  disabled={!selected.storage?.available_verify_modes.includes("full")}
+                >
+                  完整哈希校验（全部分片，需要本地源）
+                </option>
+              </Select>
+            </label>
+            <Button
+              size="sm"
+              className="h-11"
+              loading={busy === selected.id}
+              onClick={() => void verify(selected, verifyMode)}
+            >
+              <RefreshCw className="h-4 w-4" />
+              检查远端
+            </Button>
+          </div>
+          <p className="mt-2 text-xs text-fg-muted">
+            显式检查才会访问 Telegram；不会自动扫描其他文件，也不会删除或重传。
+          </p>
+          </>
         ) : (
           <p className="text-sm text-fg-muted">未找到该文件，可能已被删除或不属于当前媒体库。</p>
         )}

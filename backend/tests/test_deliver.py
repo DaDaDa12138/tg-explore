@@ -1736,6 +1736,29 @@ def test_an_expired_file_reference_is_renewed_not_restarted(tmp_path):
     assert client.refreshed == [(111, [1])]
 
 
+
+
+
+def test_reference_cache_is_ttl_bound(tmp_path):
+    client = FakeClient()
+    sender = Sender(client, tmp_path)
+    _free_pacers(sender)
+    message = _message(1, size=4096)
+
+    client.expire_times = 1
+    asyncio.run(sender._chunk(message, 0, 4096))
+    assert client.refreshed == [(111, [1])]
+
+    key = sender._reference_identity(message)
+    stored_at, fresh = sender._refreshed[key]
+    sender._refreshed[key] = (
+        stored_at - deliver_module.REFERENCE_TTL - 1,
+        fresh,
+    )
+    client.expire_times = 1
+    asyncio.run(sender._chunk(message, 0, 4096))
+    assert len(client.refreshed) == 2
+
 def test_a_reference_that_keeps_expiring_gives_the_delivery_up(tmp_path):
     client = FakeClient()
     client.expire_times = 99
@@ -2092,3 +2115,62 @@ async def test_library_send_with_random_id_reuses_uploaded_handle(tmp_path):
     request = client.requests[0]
     assert request.random_id == 42
     assert request.media.file is handle
+
+
+class _OverreadingClient:
+    """Telethon may return a whole transport chunk for a shorter request."""
+
+    def __init__(self, payload: bytes):
+        self.payload = payload
+        self.calls: list[tuple[int, int]] = []
+
+    def iter_download(self, message, offset=0, stride=None, request_size=None, limit=None):
+        async def generate():
+            self.calls.append((int(offset), int(request_size or 0)))
+            # Deliberately return one transport-sized chunk even for a 100 byte ask.
+            yield self.payload[int(offset) : int(offset) + 4096]
+
+        return generate()
+
+
+def test_fetch_range_trims_oversized_transport_chunks():
+    payload = bytes(range(256)) * 40
+    client = _OverreadingClient(payload)
+    got = asyncio.run(deliver_module.fetch_range(client, object(), 100, 100))
+    assert got == payload[100:200]
+    assert client.calls == [(100, 4096)]
+
+
+def test_fetch_range_loops_until_exact_range_is_covered():
+    payload = bytes(range(256)) * 40
+    client = _OverreadingClient(payload)
+    got = asyncio.run(deliver_module.fetch_range(client, object(), 0, 5000))
+    assert got == payload[:5000]
+    assert sum(size for _offset, size in client.calls) >= 5000
+    assert all(offset % size == 0 for offset, size in client.calls)
+
+
+def test_fetch_range_empty_and_invalid_requests():
+    client = _OverreadingClient(b"abcdef")
+    assert asyncio.run(deliver_module.fetch_range(client, object(), 0, 0)) == b""
+    assert asyncio.run(deliver_module.fetch_range(client, object(), 2, 3)) == b"cde"
+    with pytest.raises(ValueError):
+        asyncio.run(deliver_module.fetch_range(client, object(), -1, 3))
+
+
+def test_fetch_range_rejects_a_short_transport_reply():
+    class _Short:
+        def __init__(self):
+            self.calls = 0
+
+        def iter_download(self, message, offset=0, stride=None, request_size=None, limit=None):
+            async def generate():
+                self.calls += 1
+                if self.calls == 1:
+                    yield b"x"
+                # Later requests return nothing, so the range cannot complete.
+
+            return generate()
+
+    with pytest.raises(OSError, match="short read"):
+        asyncio.run(deliver_module.fetch_range(_Short(), object(), 0, 100))

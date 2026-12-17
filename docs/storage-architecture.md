@@ -1,7 +1,7 @@
 # Storage architecture review (tg-copy)
 
 - Date: 2026-12-17
-- App version: 0.1.29 (iteration 050)
+- App version: 0.1.30 (iteration 051)
 - Scope: compare Telegram-backed file storage designs and record the evolution decision for tg-copy. No production migration, new account, purchase, or upload destination was introduced.
 
 ## Current tg-copy shape
@@ -37,12 +37,20 @@ Reasons:
 2. **Immutable file versions and part maps**: new versions complete before the active index switches; old message ids remain in `superseded_parts_json` as read-only evidence. Automatic remote deletion of superseded objects remains disabled.
 3. **Durable send intent**: `LibraryPart.send_random_id/send_state/send_fingerprint` and migration `0011` are the first step. A future iteration can add a generic outbox if other senders need the same guarantee.
 4. **Manifest and recovery**: manifests omit the host root and are read with hard bounds. A recovery drill must use a temporary database and synthetic manifest, never the production database.
-5. **Read path**: audit Range 206/416, cross-part seek, short reads, disconnect behavior, single-flight cache fills, LRU disk budget and cold/hot TTFB before changing cache policy. This round records the checklist; it does not claim a cache benchmark.
+5. **Read path (051 evidence)**: `fetch_range` now returns the exact requested bytes; `stream`/`cache` use versioned identity keys; references have a TTL and document identity. A synthetic 8 MiB fixture (`scripts/dev/bench_read_path.py`, no network) measured: 64 KiB chunks cold 128 RPC, 512 KiB/1 MiB/4 MiB cold 16 RPC; hot reads 0 RPC; cold 4 KiB tail seek 3/3/6/16 RPC for those chunk sizes. These are local mock numbers, not production TTFB or bandwidth.
 6. **Optional future work**: client-side encryption, S3/independent backup, or per-library channels are candidates only after key backup, recovery, permission and cost analysis. No automatic migration or purchase.
+
+## 051 architecture evidence
+
+- **Retain SQLite + Telethon + WebDAV/rclone.** The read-path defects were correctness and identity issues, not evidence of a SQLite throughput limit.
+- **Versioned cache before policy tuning.** Chunk identity includes the file version, channel/document and part layout; message cache includes account/channel/document identity. This prevents a new file version from reading an old chunk even when a library has no full SHA.
+- **Reference lifetime is explicit.** `file_reference` values are treated as expiring handles (300 s TTL in-process, identity checked on reuse/refresh), consistent with the official rule that they must be refreshed from the source message. TDLib/tdesktop both keep reference-bearing remote locations and invalidate/refresh them rather than treating them as permanent ids.
+- **rclone VFS comparison.** rclone full cache tracks sparse downloaded ranges and has size/age/min-free budgets; its fingerprint is size+mtime+hash and `--vfs-fast-fingerprint` is explicitly less accurate. tg-copy keeps its own per-chunk versioned cache and guard reserve, and does not adopt rclone cache modes or fingerprint policy. The 4 MiB baseline reduced RPC count versus 64 KiB but did not prove a production throughput win; no production parameter was changed.
+- **Bounded upload tasks.** The uploader uses a sliding window instead of one task per 512 KiB part; this bounds memory for 3.9 GiB files.
 
 ## Open questions / next round
 
-- Measure real read amplification, RPC count, effective MiB/s, cache hit rate and cold/hot TTFB with synthetic local fixtures before changing cache sizing.
+- Measure real read amplification, effective MiB/s, cache hit rate and cold/hot TTFB with a bounded test channel only if authorized; the synthetic fixture above is the current baseline.
 - Compare TDLib/gotd/GramJS on maintenance, resource use and migration cost only if Telethon becomes a measured bottleneck.
 - Decide whether a generic send outbox is needed beyond `LibraryPart`; do not generalize before a second sender needs it.
 - Keep the P0 historical source-cleanup state and Guard/Reaper thresholds untouched.
