@@ -61,7 +61,7 @@ test("real backend: content search, type filter and compact file detail", async 
   const search = page.getByRole("textbox", { name: "搜索文件" });
   await search.fill("video-23");
   await expect(page.getByText("匹配 1 条")).toBeVisible();
-  await expect(page.getByText("Shows/TASK-42/video-23.mkv")).toBeVisible();
+  await expect(page.locator("table").getByText("Shows/TASK-42/video-23.mkv")).toBeVisible();
 
   await search.fill("%");
   await expect(page.getByText("匹配 0 条")).toBeVisible();

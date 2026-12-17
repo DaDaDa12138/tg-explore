@@ -1082,7 +1082,7 @@ test("content search handles literal text, filters, sort and compact file detail
   const search = page.getByRole("textbox", { name: "搜索文件" });
   await search.fill("100%_done");
   await expect(page.getByText("匹配 1 条")).toBeVisible();
-  await expect(page.getByText("Shows/Alpha/100%_done.mkv")).toBeVisible();
+  await expect(page.locator("table").getByText("Shows/Alpha/100%_done.mkv")).toBeVisible();
 
   await search.fill("%");
   await expect(page.getByText("匹配 1 条")).toBeVisible();
@@ -1090,10 +1090,10 @@ test("content search handles literal text, filters, sort and compact file detail
   await expect(page.getByText("匹配 2 条")).toBeVisible();
   await search.fill("第01集");
   await expect(page.getByText("匹配 1 条")).toBeVisible();
-  await expect(page.getByText("Shows/中文/第01集.ass")).toBeVisible();
+  await expect(page.locator("table").getByText("Shows/中文/第01集.ass")).toBeVisible();
   await search.fill("a\\b");
   await expect(page.getByText("匹配 1 条")).toBeVisible();
-  await expect(page.getByText("Shows/Beta/a\\b.mkv")).toBeVisible();
+  await expect(page.locator("table").getByText("Shows/Beta/a\\b.mkv")).toBeVisible();
 
   await page.getByRole("button", { name: "清空筛选" }).click();
   await expect(page.getByText("共 5 条", { exact: true })).toBeVisible();
