@@ -31,6 +31,7 @@ class SourceSnapshot:
     st_mtime_ns: int
     st_ino: int
     st_dev: int
+    st_ctime_ns: int = 0
 
     def matches_row(self, row: LibraryFile) -> bool:
         if getattr(row, "source_deleted_at", None) is not None:
@@ -44,6 +45,9 @@ class SourceSnapshot:
         if ino and ino != int(self.st_ino):
             return False
         if dev and dev != int(self.st_dev):
+            return False
+        ctime = int(getattr(row, "source_ctime_ns", 0) or 0)
+        if ctime and self.st_ctime_ns and ctime != int(self.st_ctime_ns):
             return False
         return True
 
@@ -312,4 +316,5 @@ async def resolve_source(
         st_mtime_ns=int(st.st_mtime_ns),
         st_ino=int(st.st_ino),
         st_dev=int(st.st_dev),
+        st_ctime_ns=int(st.st_ctime_ns),
     )

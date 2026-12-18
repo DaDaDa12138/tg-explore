@@ -620,7 +620,15 @@ class WebDAVApp:
                 kind="upload",
                 root=str(root),
                 paths_json=[rel],
-                options_json={"source": "webdav", "ephemeral": True},
+                options_json={
+                    "source": "webdav",
+                    "ephemeral": True,
+                    "cleanup_policy": {
+                        "delete_after_upload": True,
+                        "verify_mode": str(getattr(library, "verify_mode", "") or ""),
+                        "captured_at": int(now().timestamp()),
+                    },
+                },
                 status=LIB_JOB_QUEUED,
                 next_run_at=now(),
             )

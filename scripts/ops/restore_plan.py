@@ -25,10 +25,20 @@ def load_existing(db_path: Path, library_id: int) -> list[importer.ExistingFile]
     connection.row_factory = sqlite3.Row
     try:
         rows = connection.execute(
-            "select rel_path, size, sha256, status, deleted_at, version_uuid, hash_provenance "
+            "select id, rel_path, size, sha256, status, deleted_at, version_uuid, hash_provenance "
             "from library_files where library_id = ? order by id",
             (int(library_id),),
         ).fetchall()
+        versions: dict[int, list[str]] = {}
+        try:
+            for version in connection.execute(
+                "select v.file_id, v.version_uuid from library_file_versions v "
+                "join library_files f on f.id = v.file_id where f.library_id = ?",
+                (int(library_id),),
+            ):
+                versions.setdefault(int(version[0]), []).append(str(version[1] or ""))
+        except sqlite3.OperationalError:
+            versions = {}
     finally:
         connection.close()
     return [
@@ -40,6 +50,7 @@ def load_existing(db_path: Path, library_id: int) -> list[importer.ExistingFile]
             deleted_at=row["deleted_at"],
             version_uuid=str(row["version_uuid"] or ""),
             hash_provenance=str(row["hash_provenance"] or ""),
+            versions=tuple(versions.get(int(row["id"]), [])),
         )
         for row in rows
     ]
@@ -50,7 +61,21 @@ def build_plan(manifest_path: Path, *, db_path: Path | None, library_id: int) ->
     existing = load_existing(db_path, library_id) if db_path is not None else []
     return {
         "manifest_errors": parsed.errors,
-        "plan": importer.plan_restore(parsed.files, existing).as_dict(),
+        "manifest": {
+            "manifest_uuid": parsed.manifest_uuid,
+            "generation": parsed.generation,
+            "library_id": parsed.library_id,
+            "account_id": parsed.account_id,
+            "channel_id": parsed.channel_id,
+            "source_hash": parsed.source_hash,
+            "tombstones": list(parsed.tombstones),
+        },
+        "plan": importer.plan_restore(
+            parsed.files,
+            existing,
+            duplicate_paths=parsed.duplicate_paths,
+            tombstones=parsed.tombstones,
+        ).as_dict(),
     }
 
 

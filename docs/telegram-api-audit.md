@@ -1,11 +1,12 @@
 # Telegram API audit (tg-copy)
 
 - Date: 2026-12-18
-- App version: 0.1.36 (iteration 054 cleanup gate, immutable versions and trusted recovery)
+- App version: 0.1.37 (iteration 055 cleanup gate R2, per-version parts and recovery consistency)
 - Library: Telethon 1.45.0 (`uv.lock`; installed in `.venv`)
-- Telegram API layer observed in official docs: 225
+- Telegram API layer observed in official docs: 225; installed Telethon 1.45.0 reports TL layer 229 (verified locally with telethon.tl.alltlobjects.LAYER)
 - Scope: library upload, part send/adoption, manifest download, verification and the errors that can change durable state. This is an audit of the paths touched in this iteration, not a claim that every Telegram method used by the product is verified.
 
+- v0.1.37: versioned part maps keep candidate parts out of the current reader; cleanup requires the manifest generation ledger receipt and captured policy, and treats missing paths as `external_missing`. No new Telegram API guarantee is claimed: `messages.sendMedia` ack, `getMessages` identity and `getFile` range semantics remain mock/source verified, with real production evidence limited to the observed samples.
 - v0.1.36: import validation now checks the observed message channel, document id/DC, account and size against the manifest before indexing; duplicate remote messages are rejected. Restore dry-run is a read-only SQLite/manifest CLI.
 
 ## Official references checked

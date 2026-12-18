@@ -782,6 +782,7 @@ class LibraryFile(Base, TimestampMixin):
     # same-mtime replacement is still detectable.
     source_ino: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False, server_default=text("0"))
     source_dev: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False, server_default=text("0"))
+    source_ctime_ns: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False, server_default=text("0"))
     cleanup_error: Mapped[str] = mapped_column(Text, default="", nullable=False, server_default=text("''"))
     # Cleanup is a separate state machine from upload/verify.  ``retained`` is
     # the fail-closed default; a row only becomes ``eligible`` after a receipt
@@ -816,6 +817,11 @@ class LibraryPart(Base, TimestampMixin):
         ForeignKey("library_files.id", ondelete="CASCADE"), index=True, nullable=False
     )
     idx: Mapped[int] = mapped_column(Integer, nullable=False)
+    # Immutable generation this part belongs to.  Legacy rows are backfilled
+    # with the file's current version_uuid; empty means a pre-version row.
+    version_uuid: Mapped[str] = mapped_column(
+        String(64), default="", nullable=False, server_default=text("''")
+    )
     offset: Mapped[int] = mapped_column(BigInteger, nullable=False)
     length: Mapped[int] = mapped_column(BigInteger, nullable=False)
     message_id: Mapped[int | None] = mapped_column(Integer)
@@ -844,7 +850,9 @@ class LibraryPart(Base, TimestampMixin):
     document_dc_id: Mapped[int | None] = mapped_column(Integer)
     document_size: Mapped[int | None] = mapped_column(BigInteger)
 
-    __table_args__ = (UniqueConstraint("file_id", "idx", name="uq_library_parts_idx"),)
+    __table_args__ = (
+        UniqueConstraint("file_id", "version_uuid", "idx", name="uq_library_parts_version_idx"),
+    )
 
 
 class LibraryFileCheck(Base, TimestampMixin):
@@ -889,6 +897,7 @@ class LibraryFileCheck(Base, TimestampMixin):
     source_mtime_ns: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False, server_default=text("0"))
     source_ino: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False, server_default=text("0"))
     source_dev: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False, server_default=text("0"))
+    source_ctime_ns: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False, server_default=text("0"))
     started_at: Mapped[datetime | None] = mapped_column(DateTime)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime)
 
@@ -966,6 +975,7 @@ class LibrarySourceCleanup(Base, TimestampMixin):
     source_mtime_ns: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False, server_default=text("0"))
     source_ino: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False, server_default=text("0"))
     source_dev: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False, server_default=text("0"))
+    source_ctime_ns: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False, server_default=text("0"))
     state: Mapped[str] = mapped_column(String(16), default="eligible", nullable=False, server_default=text("'eligible'"))
     reason: Mapped[str] = mapped_column(String(255), default="", nullable=False, server_default=text("''"))
 
@@ -1002,6 +1012,31 @@ class LibraryManifestGeneration(Base, TimestampMixin):
     )
 
 
+class LibraryManifestEvent(Base, TimestampMixin):
+    """Append-only state event for a manifest generation.
+
+    The generation row is the current pointer/receipt; events preserve the
+    pending -> sending -> unknown/sent/failed transitions for recovery.
+    """
+
+    __tablename__ = "library_manifest_events"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    job_id: Mapped[int] = mapped_column(
+        ForeignKey("library_jobs.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    generation: Mapped[int] = mapped_column(Integer, nullable=False)
+    state: Mapped[str] = mapped_column(String(16), default="", nullable=False, server_default=text("''"))
+    uuid: Mapped[str] = mapped_column(String(64), default="", nullable=False, server_default=text("''"))
+    random_id: Mapped[int | None] = mapped_column(BigInteger)
+    message_id: Mapped[int | None] = mapped_column(Integer)
+    document_id: Mapped[int | None] = mapped_column(BigInteger)
+    sha256: Mapped[str] = mapped_column(String(64), default="", nullable=False, server_default=text("''"))
+    size: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False, server_default=text("0"))
+    source_hash: Mapped[str] = mapped_column(String(64), default="", nullable=False, server_default=text("''"))
+    error: Mapped[str] = mapped_column(Text, default="", nullable=False, server_default=text("''"))
+
+
 class LibraryFileVersion(Base, TimestampMixin):
     """Immutable per-generation evidence for a logical library file.
 
@@ -1016,8 +1051,12 @@ class LibraryFileVersion(Base, TimestampMixin):
         ForeignKey("library_files.id", ondelete="CASCADE"), index=True, nullable=False
     )
     version_uuid: Mapped[str] = mapped_column(String(64), nullable=False)
+    job_id: Mapped[int] = mapped_column(Integer, default=0, nullable=False, server_default=text("0"))
     size: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False, server_default=text("0"))
     mtime_ns: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False, server_default=text("0"))
+    source_ino: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False, server_default=text("0"))
+    source_dev: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False, server_default=text("0"))
+    source_ctime_ns: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False, server_default=text("0"))
     sha256: Mapped[str] = mapped_column(String(64), default="", nullable=False, server_default=text("''"))
     hash_provenance: Mapped[str] = mapped_column(
         String(32), default="legacy_unknown", nullable=False, server_default=text("'legacy_unknown'")

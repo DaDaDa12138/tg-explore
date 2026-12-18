@@ -65,12 +65,27 @@ class ImportFile:
     mime: str
     parts: tuple[ImportPart, ...]
     source_id: int = 0
+    version_uuid: str = ""
+    generation: int = 0
+    hash_provenance: str = ""
+    manifest_uuid: str = ""
+    source_hash: str = ""
+    parent_version_uuid: str = ""
+    tombstone: bool = False
 
 
 @dataclass
 class ParsedImport:
     files: list[ImportFile] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    duplicate_paths: list[str] = field(default_factory=list)
+    tombstones: list[str] = field(default_factory=list)
+    manifest_uuid: str = ""
+    generation: int = 0
+    library_id: int = 0
+    account_id: int = 0
+    channel_id: int = 0
+    source_hash: str = ""
 
 
 def _clean_rel(value: Any) -> str:
@@ -189,6 +204,12 @@ def parse_manifest(
         raise ImportError("manifest is not an object")
     if data.get("format") != MANIFEST_FORMAT:
         raise ImportError("unsupported manifest format")
+    parsed.manifest_uuid = str(data.get("manifest_uuid") or "")
+    parsed.generation = int(data.get("generation") or 0)
+    parsed.library_id = int(data.get("library_id") or 0)
+    parsed.account_id = int(data.get("account_id") or 0)
+    parsed.channel_id = int(data.get("channel_id") or 0)
+    parsed.source_hash = str(data.get("source_hash") or "")
     raw_files = data.get("files")
     if not isinstance(raw_files, list):
         raise ImportError("manifest has no files list")
@@ -208,8 +229,13 @@ def parse_manifest(
             continue
         if rel_path in seen:
             parsed.errors.append(f"{rel_path}: duplicate path in manifest")
+            if rel_path not in parsed.duplicate_paths:
+                parsed.duplicate_paths.append(rel_path)
             continue
         seen.add(rel_path)
+        if bool(item.get("tombstone")):
+            parsed.tombstones.append(rel_path)
+            continue
         try:
             size = int(item.get("size") or 0)
             raw_parts = item.get("parts")
@@ -247,6 +273,13 @@ def parse_manifest(
                 mime=str(item.get("mime") or "")[:128],
                 parts=_normalise_parts(parts, size),
                 source_id=source_id,
+                version_uuid=str(item.get("version_uuid") or ""),
+                generation=int(item.get("generation") or parsed.generation or 0),
+                hash_provenance=str(item.get("hash_provenance") or "")
+                or ("import_claim_unverified" if str(item.get("sha256") or "") else "absent"),
+                manifest_uuid=parsed.manifest_uuid,
+                source_hash=parsed.source_hash,
+                parent_version_uuid=str(item.get("parent_version_uuid") or ""),
             )
         except (ImportError, TypeError, ValueError) as exc:
             parsed.errors.append(f"{rel_path}: {exc}")
@@ -475,7 +508,7 @@ async def replace_file_index(
     row.size = file.size
     row.sha256 = file.sha256
     row.hash_provenance = "import_claim_unverified" if file.sha256 else "absent"
-    row.version_uuid = uuid.uuid4().hex
+    row.version_uuid = file.version_uuid or uuid.uuid4().hex
     row.mime = file.mime
     if error:
         row.part_count = 0
@@ -522,6 +555,7 @@ async def replace_file_index(
         LibraryFileVersion(
             file_id=row.id,
             version_uuid=row.version_uuid,
+            job_id=int(row.job_id or 0),
             size=int(file.size),
             mtime_ns=0,
             sha256=str(file.sha256 or ""),
@@ -535,6 +569,7 @@ async def replace_file_index(
             LibraryPart(
                 file_id=row.id,
                 idx=part.idx,
+                version_uuid=row.version_uuid,
                 offset=part.offset,
                 length=part.length,
                 message_id=part.message_id,
@@ -560,6 +595,7 @@ class ExistingFile:
     deleted_at: object | None = None
     version_uuid: str = ""
     hash_provenance: str = ""
+    versions: tuple[str, ...] = ()
 
 
 @dataclass
@@ -585,7 +621,11 @@ class RestorePlan:
 
 
 def plan_restore(
-    files: Iterable[ImportFile], existing: Iterable[ExistingFile]
+    files: Iterable[ImportFile],
+    existing: Iterable[ExistingFile],
+    *,
+    duplicate_paths: Iterable[str] = (),
+    tombstones: Iterable[str] = (),
 ) -> RestorePlan:
     """Classify a restore manifest without changing the database.
 
@@ -598,6 +638,14 @@ def plan_restore(
     for row in existing:
         by_path.setdefault(row.rel_path, []).append(row)
     seen: set[str] = set()
+    for path in duplicate_paths:
+        if path and path not in plan.conflicts:
+            plan.conflicts.append(path)
+        seen.add(path)
+    for path in tombstones:
+        if path and path not in plan.deleted_markers:
+            plan.deleted_markers.append(path)
+        seen.add(path)
     counts: dict[str, int] = {}
     files = list(files)
     for file in files:
@@ -633,6 +681,23 @@ def plan_restore(
             plan.conflicts.append(path)
             continue
         row = live[0]
+        if (
+            str(file.version_uuid or "")
+            and str(row.version_uuid or "")
+            and str(file.version_uuid) != str(row.version_uuid)
+        ):
+            plan.conflicts.append(path)
+            continue
+        if (
+            str(file.version_uuid or "")
+            and row.versions
+            and str(file.version_uuid) not in row.versions
+        ):
+            plan.conflicts.append(path)
+            continue
+        if not str(file.sha256 or ""):
+            plan.unknown.append(path)
+            continue
         if int(row.size or 0) == int(file.size) and str(row.sha256 or "") == str(
             file.sha256 or ""
         ):

@@ -16,6 +16,8 @@
 
 - **v0.1.28 移动端媒体管理与来源身份加固**：内容页在窄屏切换为紧凑列表（文件名/类型/大小/状态/详情/校验与删除确认），桌面保留表格；搜索常显，高级筛选折叠并显示已选与清空，筛选/排序/库切换纠正分页。URL 增加库与文件绑定，任务深链优先于文件深链并清除冲突参数；详情按 library_id 校验并只返回脱敏字段（异常类别与校验摘要可用性，不返回完整摘要/原始错误），关闭后恢复滚动位置。来源链严格校验 40 位 hash、数值上界、文件相对路径与身份、重复路径/覆盖一致性，Amane marker 即使没有 qB origin 也保留独立身份，ready 扫描按条目/根/时间限额并为截断/竞态 fail closed。同步生产 handoff 与 Amane marker 脚本并记录源码哈希与回滚路径。无数据库迁移。
 
+- **v0.1.37 归档安全热修与真正版本隔离（iteration 055）**：清理 gate 现在要求 manifest 代次 ledger 的 sent 回执与 canonical payload 精确匹配、上传时捕获的 cleanup policy/ephemeral 来源，并读取同版本全部检查；较新的 failed/interrupted/rate_limit/queued/running 反证会阻断历史成功，不同版本故障不污染旧版。自动源删除改为“gate → 写入 deleting 回执 → 同目录隔离 rename → 复核被移动对象身份/writer/integrity → unlink”，缺失源记为 `external_missing` 终态而非 `deleted`，重复回执幂等。候选版本使用独立 UUID 与 per-version parts，上传/校验失败保留旧 current 可读；`_publish_file_version` 单事务切 current 指针。manifest ledger 增加追加事件，恢复 dry-run 读取版本/分片/墓碑/ledger 并报告冲突与未知；导入校验频道/文档/DC/账号/重复消息；校验 CAS 绑定版本、布局与源 ctime/inode 快照。迁移 0015。
+
 # tg-explore：qBittorrent → Amane → Telegram → OpenList / Jellyfin
 
 一套可复现的自托管媒体流水线：

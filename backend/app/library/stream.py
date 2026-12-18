@@ -148,14 +148,29 @@ async def load_parts(db, file_row: LibraryFile) -> list[dict]:
     """
     if db is None:
         return parts_of(file_row)
+    version_uuid = str(getattr(file_row, "version_uuid", "") or "")
     async with db.read() as session:
         parts = (
             await session.execute(
                 select(LibraryPart)
-                .where(LibraryPart.file_id == file_row.id)
+                .where(
+                    LibraryPart.file_id == file_row.id,
+                    LibraryPart.version_uuid == version_uuid,
+                )
                 .order_by(LibraryPart.idx)
             )
         ).scalars().all()
+        if not parts and version_uuid:
+            parts = (
+                await session.execute(
+                    select(LibraryPart)
+                    .where(
+                        LibraryPart.file_id == file_row.id,
+                        LibraryPart.version_uuid == "",
+                    )
+                    .order_by(LibraryPart.idx)
+                )
+            ).scalars().all()
     if not parts:
         return parts_of(file_row)
     out = []
