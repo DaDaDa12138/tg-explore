@@ -4025,6 +4025,8 @@ class LibraryWorker:
                     current.job_id = int(job_id)
             if current is None:
                 raise RuntimeError(f"file version {version_uuid} is missing")
+            if job_id is not None and int(row.job_id or 0) not in (0, int(job_id)):
+                raise RuntimeError(f"file {file_id} belongs to another job")
             if current.state == "superseded":
                 raise RuntimeError(f"file version {version_uuid} is already superseded")
             if current.state not in {"staging", "verified", "current"}:
@@ -4956,6 +4958,7 @@ class LibraryWorker:
                         .where(
                             LibraryFileVersion.job_id == job_id,
                             LibraryFileVersion.state == "verified",
+                            LibraryFile.job_id == job_id,
                             LibraryFile.deleted_at.is_(None),
                         )
                         .order_by(LibraryFileVersion.id)
