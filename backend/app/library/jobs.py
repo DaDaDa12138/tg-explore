@@ -3611,6 +3611,12 @@ class LibraryWorker:
             cleanup_error="",
             deleted_at=getattr(row, "deleted_at", None),
             part_count=len(version.parts_json or []),
+            parts_json=list(version.parts_json or []),
+            message_ids=[
+                int(item.get("message_id") or 0)
+                for item in (version.parts_json or [])
+                if isinstance(item, dict) and item.get("message_id")
+            ],
         )
 
     async def _version_row(
