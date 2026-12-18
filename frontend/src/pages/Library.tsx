@@ -1188,6 +1188,7 @@ const HASH_PROVENANCE_LABEL: Record<string, string> = {
 const VERSION_STATE_LABEL: Record<string, string> = {
   current: "当前可读版本",
   staging: "正在上传/校验的候选版本",
+  verified: "候选版本已校验，等待 Manifest 发布",
   failed: "候选版本失败（旧版仍可读）",
   superseded: "历史版本",
 };

@@ -19,6 +19,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -2707,35 +2708,57 @@ class LibraryWorker:
             # is an independent evidence record and must not decide whether the
             # file is DONE, nor change attempts/watch/cleanup state.
             await self._sync_parts(file_id, version_uuid)
-            await self._publish_file_version(file_id, version_uuid, job_id=job_id)
+            # The candidate is verified before it becomes current.  A failed
+            # candidate, a crash or a missing manifest leaves the previous
+            # current version readable and the source retained.
             async with self.db.read() as session:
-                published = await session.get(LibraryFile, file_id)
-            if published is None:
-                raise RuntimeError("published file row disappeared")
-            await self._set_library(library.id, last_upload_at=now())
-            await self._verify_file(
-                published, library, path, job_id, known_messages=sent_messages
-            )
-            cleanup = ""
-            if ephemeral and delete_source:
-                if source is not None:
-                    if source.delete_after_upload:
-                        cleanup = await self._delete_watch_source(file_row, source)
-                else:
-                    cleanup = await self._remove_source(
-                        root,
-                        file_row.rel_path,
-                        keep=Path(library.watch_dir) if library.watch_dir else None,
-                        file_row=file_row,
-                        library=library,
+                row_after_upload = await session.get(LibraryFile, file_id)
+                version_after_upload = (
+                    await session.execute(
+                        select(LibraryFileVersion).where(
+                            LibraryFileVersion.file_id == file_id,
+                            LibraryFileVersion.version_uuid == version_uuid,
+                        )
                     )
+                ).scalars().first()
+            if row_after_upload is None or version_after_upload is None:
+                raise RuntimeError("candidate version row disappeared")
+            await self._verify_file(
+                self._version_view(row_after_upload, version_after_upload),
+                library,
+                path,
+                job_id,
+                known_messages=sent_messages,
+                version_uuid=version_uuid,
+            )
+            async with self.db.read() as session:
+                verified_check = (
+                    await session.execute(
+                        select(LibraryFileCheck)
+                        .where(
+                            LibraryFileCheck.job_id == job_id,
+                            LibraryFileCheck.file_id == file_id,
+                            LibraryFileCheck.version_uuid == version_uuid,
+                        )
+                        .order_by(LibraryFileCheck.id.desc())
+                        .limit(1)
+                    )
+                ).scalars().first()
+            if verified_check is None or verified_check.result != LIB_CHECK_OK:
+                await self._fail_file(
+                    file_id, "candidate verification failed", version_uuid=version_uuid
+                )
+                return {"status": "failed", "bytes": 0}
+            await self._touch_file_version(
+                file_id, version_uuid, job_id=job_id, state="verified"
+            )
+            await self._set_library(library.id, last_upload_at=now())
             log.info(
-                "library %s stored %s (%s, %d parts%s)",
+                "library %s stored %s (%s, %d parts)",
                 library.id,
                 file_row.rel_path,
                 human_bytes(stat.st_size),
                 count,
-                f", source {cleanup}" if cleanup else "",
             )
             return {"status": "done", "bytes": int(stat.st_size)}
         except RetryLater:
@@ -3301,6 +3324,7 @@ class LibraryWorker:
         job_id: int,
         *,
         known_messages: dict[int, types.Message] | None = None,
+        version_uuid: str | None = None,
     ) -> None:
         """Verify a just-uploaded part set and commit its upload-side evidence.
 
@@ -3314,6 +3338,12 @@ class LibraryWorker:
             fresh = await session.get(LibraryFile, file_row.id)
         if fresh is not None:
             file_row = fresh
+        candidate_version = None
+        if version_uuid and str(file_row.version_uuid or "") != version_uuid:
+            candidate_version = await self._version_row(file_row.id, version_uuid)
+            if candidate_version is None or candidate_version.state not in {"staging", "verified"}:
+                raise RuntimeError("candidate version is missing or not inspectable")
+            file_row = self._version_view(file_row, candidate_version)
         options = await self._job_options(job_id)
         mode = str(options.get("verify_mode") or getattr(library, "verify_mode", "") or "sample")
         try:
@@ -3339,6 +3369,7 @@ class LibraryWorker:
                 file_row, library, source, job_id, mode=mode, known_messages=known_messages
             )
             version = uploader.file_version(int(file_row.size), int(file_row.mtime_ns))
+            effective_version = str(file_row.version_uuid or "")
             async with self.db.read() as session:
                 parts = list(
                     (
@@ -3346,13 +3377,17 @@ class LibraryWorker:
                             select(LibraryPart)
                             .where(
                                 LibraryPart.file_id == file_row.id,
-                                LibraryPart.version_uuid == str(file_row.version_uuid or ""),
+                                LibraryPart.version_uuid == effective_version,
                             )
                             .order_by(LibraryPart.idx)
                         )
                     ).scalars().all()
                 )
-                if not parts and str(file_row.version_uuid or ""):
+                if (
+                    not parts
+                    and effective_version
+                    and effective_version == str(fresh.version_uuid or "")
+                ):
                     parts = list(
                         (
                             await session.execute(
@@ -3375,38 +3410,72 @@ class LibraryWorker:
                     current is None
                     or current.deleted_at is not None
                     or current_library is None
-                    or uploader.file_version(int(current.size), int(current.mtime_ns)) != version
-                    or str(current.version_uuid or "") != str(file_row.version_uuid or "")
                     or int(current_library.account_id) != int(library.account_id)
                     or int(current_library.channel_id or 0) != int(library.channel_id or 0)
                 ):
                     raise RuntimeError("source file changed during verification")
-                current_parts = list(
-                    (
-                        await session.execute(
-                            select(LibraryPart)
-                            .where(
-                                LibraryPart.file_id == file_row.id,
-                                LibraryPart.version_uuid == str(current.version_uuid or ""),
-                            )
-                            .order_by(LibraryPart.idx)
-                        )
-                    ).scalars().all()
-                )
-                if not current_parts and str(current.version_uuid or ""):
+                if effective_version == str(current.version_uuid or ""):
+                    if uploader.file_version(int(current.size), int(current.mtime_ns)) != version:
+                        raise RuntimeError("source file changed during verification")
                     current_parts = list(
                         (
                             await session.execute(
                                 select(LibraryPart)
                                 .where(
                                     LibraryPart.file_id == file_row.id,
-                                    LibraryPart.version_uuid == "",
+                                    LibraryPart.version_uuid == effective_version,
                                 )
                                 .order_by(LibraryPart.idx)
                             )
                         ).scalars().all()
                     )
-                verification.check_layout(current, current_parts, current_library)
+                    if not current_parts and effective_version:
+                        current_parts = list(
+                            (
+                                await session.execute(
+                                    select(LibraryPart)
+                                    .where(
+                                        LibraryPart.file_id == file_row.id,
+                                        LibraryPart.version_uuid == "",
+                                    )
+                                    .order_by(LibraryPart.idx)
+                                )
+                            ).scalars().all()
+                        )
+                    check_view = current
+                else:
+                    version_row = (
+                        await session.execute(
+                            select(LibraryFileVersion).where(
+                                LibraryFileVersion.file_id == file_row.id,
+                                LibraryFileVersion.version_uuid == effective_version,
+                            )
+                        )
+                    ).scalars().first()
+                    if (
+                        version_row is None
+                        or version_row.state not in {"staging", "verified"}
+                        or int(version_row.size or 0) != int(file_row.size or 0)
+                        or int(version_row.mtime_ns or 0) != int(file_row.mtime_ns or 0)
+                        or str(version_row.sha256 or "") != str(getattr(file_row, "sha256", "") or "")
+                        or str(version_row.hash_provenance or "legacy_unknown")
+                        != str(getattr(file_row, "hash_provenance", "legacy_unknown") or "legacy_unknown")
+                    ):
+                        raise RuntimeError("source file changed during verification")
+                    current_parts = list(
+                        (
+                            await session.execute(
+                                select(LibraryPart)
+                                .where(
+                                    LibraryPart.file_id == file_row.id,
+                                    LibraryPart.version_uuid == effective_version,
+                                )
+                                .order_by(LibraryPart.idx)
+                            )
+                        ).scalars().all()
+                    )
+                    check_view = file_row
+                verification.check_layout(check_view, current_parts, current_library)
                 current_digest = verification.layout_hash(
                     current.id,
                     version,
@@ -3418,11 +3487,14 @@ class LibraryWorker:
                     raise RuntimeError("layout changed during verification")
                 await session.execute(
                     update(LibraryPart)
-                    .where(LibraryPart.file_id == file_row.id)
+                    .where(
+                        LibraryPart.file_id == file_row.id,
+                        LibraryPart.version_uuid == effective_version,
+                    )
                     .values(status=LIB_PART_VERIFIED)
                 )
                 rank = {"": 0, "size": 1, "sample": 2, "full": 3}
-                if rank.get(str(current.verify_mode or ""), 0) <= rank.get(mode, 0):
+                if candidate_version is None and rank.get(str(current.verify_mode or ""), 0) <= rank.get(mode, 0):
                     current.verify_mode = mode
                     current.verified_at = now()
             await self._record_upload_check(job_id, file_row, library, mode, inspected)
@@ -3501,6 +3573,58 @@ class LibraryWorker:
                     ).scalars().all()
                 )
             return parts
+
+    @staticmethod
+    def _version_view(row: LibraryFile, version: LibraryFileVersion) -> SimpleNamespace:
+        """A detached view of one immutable version used by verification.
+
+        The live ``LibraryFile`` row is the current pointer and must not be
+        mutated while a candidate is being inspected or published.
+        """
+        return SimpleNamespace(
+            id=int(row.id),
+            library_id=int(row.library_id),
+            rel_path=str(row.rel_path or ""),
+            name=str(row.name or ""),
+            ext=str(row.ext or ""),
+            media_kind=str(row.media_kind or ""),
+            mime=str(row.mime or ""),
+            size=int(version.size or 0),
+            mtime_ns=int(version.mtime_ns or 0),
+            sha256=str(version.sha256 or ""),
+            hash_provenance=str(version.hash_provenance or "legacy_unknown"),
+            version_uuid=str(version.version_uuid or ""),
+            source_ino=int(getattr(version, "source_ino", 0) or 0),
+            source_dev=int(getattr(version, "source_dev", 0) or 0),
+            source_ctime_ns=int(getattr(version, "source_ctime_ns", 0) or 0),
+            source_path=getattr(row, "source_path", None),
+            watch_source_id=getattr(row, "watch_source_id", None),
+            source_deleted_at=None,
+            job_id=getattr(row, "job_id", None),
+            status=LIB_FILE_DONE,
+            verify_mode="",
+            verified_at=None,
+            cleanup_state="retained",
+            cleanup_reason="",
+            cleanup_receipt=None,
+            cleanup_checked_at=None,
+            cleanup_error="",
+            deleted_at=getattr(row, "deleted_at", None),
+            part_count=len(version.parts_json or []),
+        )
+
+    async def _version_row(
+        self, file_id: int, version_uuid: str
+    ) -> LibraryFileVersion | None:
+        async with self.db.read() as session:
+            return (
+                await session.execute(
+                    select(LibraryFileVersion).where(
+                        LibraryFileVersion.file_id == file_id,
+                        LibraryFileVersion.version_uuid == version_uuid,
+                    )
+                )
+            ).scalars().first()
 
     async def _inspect_file(
         self,
@@ -3701,6 +3825,7 @@ class LibraryWorker:
 
         # CAS pre-check: the caller will repeat this inside its evidence
         # transaction.  Doing it here keeps the returned result self-contained.
+        effective_version = str(file_row.version_uuid or "")
         async with self.db.read() as session:
             current = await session.get(LibraryFile, file_row.id)
             current_library = await session.get(Library, file_row.library_id)
@@ -3712,13 +3837,17 @@ class LibraryWorker:
                             select(LibraryPart)
                             .where(
                                 LibraryPart.file_id == file_row.id,
-                                LibraryPart.version_uuid == str(current.version_uuid or ""),
+                                LibraryPart.version_uuid == effective_version,
                             )
                             .order_by(LibraryPart.idx)
                         )
                     ).scalars().all()
                 )
-                if not current_parts and str(current.version_uuid or ""):
+                if (
+                    not current_parts
+                    and effective_version
+                    and effective_version == str(current.version_uuid or "")
+                ):
                     current_parts = list(
                         (
                             await session.execute(
@@ -3731,12 +3860,32 @@ class LibraryWorker:
                             )
                         ).scalars().all()
                     )
+            candidate_version = None
+            if current is not None and effective_version != str(current.version_uuid or ""):
+                candidate_version = (
+                    await session.execute(
+                        select(LibraryFileVersion).where(
+                            LibraryFileVersion.file_id == file_row.id,
+                            LibraryFileVersion.version_uuid == effective_version,
+                        )
+                    )
+                ).scalars().first()
         if current is None or current.deleted_at is not None:
             raise RuntimeError("source file changed during verification")
-        if str(current.version_uuid or "") != str(file_row.version_uuid or ""):
-            raise RuntimeError("source file changed during verification")
-        if uploader.file_version(int(current.size), int(current.mtime_ns)) != version:
-            raise RuntimeError("source file changed during verification")
+        if effective_version == str(current.version_uuid or ""):
+            if uploader.file_version(int(current.size), int(current.mtime_ns)) != version:
+                raise RuntimeError("source file changed during verification")
+        else:
+            if (
+                candidate_version is None
+                or candidate_version.state not in {"staging", "verified"}
+                or int(candidate_version.size or 0) != int(file_row.size or 0)
+                or int(candidate_version.mtime_ns or 0) != int(file_row.mtime_ns or 0)
+                or str(candidate_version.sha256 or "") != str(getattr(file_row, "sha256", "") or "")
+                or str(candidate_version.hash_provenance or "legacy_unknown")
+                != str(getattr(file_row, "hash_provenance", "legacy_unknown") or "legacy_unknown")
+            ):
+                raise RuntimeError("source file changed during verification")
         if current_library is None or int(current_library.account_id) != int(library.account_id):
             raise RuntimeError("library binding changed during verification")
         if int(current_library.channel_id or 0) != int(expected_channel):
@@ -3808,7 +3957,22 @@ class LibraryWorker:
                 session.add(version)
             if job_id is not None and int(version.job_id or 0) == 0:
                 version.job_id = int(job_id)
-            if version.state in {"current", "superseded"} and state == "staging":
+            if version.state in {"current", "superseded"} and (
+                (state and state != version.state)
+                or any(
+                    value is not None
+                    for value in (
+                        size,
+                        mtime_ns,
+                        source_ino,
+                        source_dev,
+                        source_ctime_ns,
+                        sha256,
+                        hash_provenance,
+                        parts_json,
+                    )
+                )
+            ):
                 raise RuntimeError(f"published version {version_uuid} is immutable")
             if size is not None:
                 version.size = int(size)
@@ -3848,12 +4012,17 @@ class LibraryWorker:
                 ).scalars().all()
             )
             current = next((v for v in versions if v.version_uuid == version_uuid), None)
-            if current is not None and job_id is not None and int(current.job_id or 0) == 0:
-                current.job_id = int(job_id)
+            if current is not None and job_id is not None:
+                if int(current.job_id or 0) not in (0, int(job_id)):
+                    raise RuntimeError(f"file version {version_uuid} belongs to another job")
+                if int(current.job_id or 0) == 0:
+                    current.job_id = int(job_id)
             if current is None:
                 raise RuntimeError(f"file version {version_uuid} is missing")
             if current.state == "superseded":
                 raise RuntimeError(f"file version {version_uuid} is already superseded")
+            if current.state not in {"staging", "verified", "current"}:
+                raise RuntimeError(f"file version {version_uuid} is not publishable")
             if current.state == "current" and str(row.version_uuid or "") == version_uuid:
                 return
             parts = list(
@@ -3868,7 +4037,11 @@ class LibraryWorker:
                     )
                 ).scalars().all()
             )
-            if not parts and version_uuid:
+            if (
+                not parts
+                and version_uuid
+                and version_uuid == str(row.version_uuid or "")
+            ):
                 parts = list(
                     (
                         await session.execute(
@@ -3882,6 +4055,12 @@ class LibraryWorker:
                     ).scalars().all()
                 )
             stored = [part for part in parts if part.message_id]
+            if (
+                not parts
+                or len(stored) != len(parts)
+                or sum(int(part.length or 0) for part in parts) != int(current.size or 0)
+            ):
+                raise RuntimeError(f"file version {version_uuid} is incomplete")
             parts_json = [
                 {
                     "idx": part.idx,
@@ -4128,21 +4307,38 @@ class LibraryWorker:
                 return False
             current = await session.get(LibraryFile, file_row.id)
             current_library = await session.get(Library, library.id)
+            effective_version = str(file_row.version_uuid or "")
             current_parts = []
+            version_row = None
+            check_view = current
             if current is not None:
+                if effective_version != str(current.version_uuid or ""):
+                    version_row = (
+                        await session.execute(
+                            select(LibraryFileVersion).where(
+                                LibraryFileVersion.file_id == file_row.id,
+                                LibraryFileVersion.version_uuid == effective_version,
+                            )
+                        )
+                    ).scalars().first()
+                    check_view = file_row
                 current_parts = list(
                     (
                         await session.execute(
                             select(LibraryPart)
                             .where(
                                 LibraryPart.file_id == file_row.id,
-                                LibraryPart.version_uuid == str(current.version_uuid or ""),
+                                LibraryPart.version_uuid == effective_version,
                             )
                             .order_by(LibraryPart.idx)
                         )
                     ).scalars().all()
                 )
-                if not current_parts and str(current.version_uuid or ""):
+                if (
+                    not current_parts
+                    and effective_version
+                    and effective_version == str(current.version_uuid or "")
+                ):
                     current_parts = list(
                         (
                             await session.execute(
@@ -4162,15 +4358,26 @@ class LibraryWorker:
                 or current_library is None
                 or int(current_library.account_id) != int(library.account_id)
                 or int(current_library.channel_id or 0) != int(library.channel_id or 0)
-                or str(current.version_uuid or "") != str(file_row.version_uuid or "")
-                or uploader.file_version(int(current.size), int(current.mtime_ns)) != inspected.version
             ):
                 stale_error = "source file changed during verification"
-            elif inspected.source is not None and not inspected.source.matches_row(current):
+            elif effective_version == str(current.version_uuid or ""):
+                if uploader.file_version(int(current.size), int(current.mtime_ns)) != inspected.version:
+                    stale_error = "source file changed during verification"
+            elif (
+                version_row is None
+                or version_row.state not in {"staging", "verified"}
+                or uploader.file_version(int(version_row.size), int(version_row.mtime_ns))
+                != inspected.version
+                or str(version_row.sha256 or "") != str(getattr(file_row, "sha256", "") or "")
+                or str(version_row.hash_provenance or "legacy_unknown")
+                != str(getattr(file_row, "hash_provenance", "legacy_unknown") or "legacy_unknown")
+            ):
+                stale_error = "source file changed during verification"
+            elif inspected.source is not None and not inspected.source.matches_row(check_view):
                 stale_error = "source file changed during verification"
             else:
                 try:
-                    verification.check_layout(current, current_parts, current_library)
+                    verification.check_layout(check_view, current_parts, current_library)
                     digest = verification.layout_hash(
                         current.id,
                         inspected.version,
@@ -4199,7 +4406,7 @@ class LibraryWorker:
             row.content_sha256 = inspected.content_sha256
             row.hash_provenance = inspected.hash_provenance
             row.layout_version = CLEANUP_LAYOUT_VERSION
-            row.version_uuid = str(current.version_uuid or "")
+            row.version_uuid = effective_version
             if inspected.source is not None:
                 row.source_size = int(inspected.source.st_size)
                 row.source_mtime_ns = int(inspected.source.st_mtime_ns)
@@ -4732,6 +4939,28 @@ class LibraryWorker:
                 )
             return row
 
+    async def _publish_job_candidates(self, job_id: int) -> None:
+        """Promote verified candidates only after their manifest was sent."""
+        async with self.db.read() as session:
+            versions = list(
+                (
+                    await session.execute(
+                        select(LibraryFileVersion)
+                        .join(LibraryFile, LibraryFile.id == LibraryFileVersion.file_id)
+                        .where(
+                            LibraryFileVersion.job_id == job_id,
+                            LibraryFileVersion.state == "verified",
+                            LibraryFile.deleted_at.is_(None),
+                        )
+                        .order_by(LibraryFileVersion.id)
+                    )
+                ).scalars().all()
+            )
+        for version in versions:
+            await self._publish_file_version(
+                int(version.file_id), str(version.version_uuid), job_id=job_id
+            )
+
     async def _write_manifest(self, job_id: int, library_id: int, root: Path) -> bool:
         """Publish one immutable manifest generation, reusing its exact bytes."""
         async with self.db.read() as session:
@@ -4768,16 +4997,39 @@ class LibraryWorker:
                         (job.options_json or {}).get("manifest_document_size") or 0
                     ),
                 )
+                try:
+                    await self._publish_job_candidates(job_id)
+                except Exception as exc:  # pragma: no cover - defensive
+                    log.error("manifest %s already sent but publish failed: %s", job_id, exc)
+                    await self._set_job(
+                        job_id, error=f"candidate publish pending: {exc}"[:2000]
+                    )
+                    return False
                 return bool(published_id)
             rows = list(
                 (
                     await session.execute(
                         select(LibraryFile)
-                        .where(LibraryFile.job_id == job_id, LibraryFile.status == LIB_FILE_DONE)
+                        .where(
+                            LibraryFile.job_id == job_id,
+                            LibraryFile.deleted_at.is_(None),
+                        )
                         .order_by(LibraryFile.rel_path)
                     )
                 ).scalars().all()
             )
+            versions = list(
+                (
+                    await session.execute(
+                        select(LibraryFileVersion)
+                        .where(
+                            LibraryFileVersion.file_id.in_([row.id for row in rows]),
+                            LibraryFileVersion.job_id == job_id,
+                        )
+                        .order_by(LibraryFileVersion.id)
+                    )
+                ).scalars().all()
+            ) if rows else []
             parts = list(
                 (
                     await session.execute(
@@ -4787,6 +5039,22 @@ class LibraryWorker:
                     )
                 ).scalars().all()
             ) if rows else []
+            versions_by_file: dict[int, list[LibraryFileVersion]] = {}
+            for version in versions:
+                versions_by_file.setdefault(int(version.file_id), []).append(version)
+            manifest_rows: list[LibraryFile | SimpleNamespace] = []
+            for row in rows:
+                candidates = versions_by_file.get(int(row.id), [])
+                verified = [item for item in candidates if item.state == "verified"]
+                if verified:
+                    manifest_rows.append(self._version_view(row, verified[-1]))
+                elif candidates:
+                    # A failed or still-staging candidate must never fall back
+                    # to publishing the previous current version in this job.
+                    continue
+                elif row.status == LIB_FILE_DONE:
+                    manifest_rows.append(row)
+            rows = manifest_rows
             existing_payload = str(job.manifest_payload or "")
             existing_digest = str(job.manifest_sha256 or "")
             existing_source = str(job.manifest_source_hash or "")
@@ -4935,6 +5203,17 @@ class LibraryWorker:
             if needs_reconcile:
                 try:
                     if await self._reconcile_manifest(runtime, peer, library, job_id):
+                        try:
+                            await self._publish_job_candidates(job_id)
+                        except Exception as exc:  # pragma: no cover - defensive
+                            log.error(
+                                "manifest %s reconciled but publish failed: %s", job_id, exc
+                            )
+                            await self._set_job(
+                                job_id,
+                                error=f"candidate publish pending: {exc}"[:2000],
+                            )
+                            return False
                         return True
                 except RetryLater as exc:
                     await self._set_job(
@@ -4993,6 +5272,14 @@ class LibraryWorker:
                 document_dc_id=document_dc_id,
                 document_size=document_size,
             )
+            try:
+                await self._publish_job_candidates(job_id)
+            except Exception as exc:  # pragma: no cover - defensive
+                log.error("manifest %s sent but candidate publish failed: %s", job_id, exc)
+                await self._set_job(
+                    job_id, error=f"candidate publish pending: {exc}"[:2000]
+                )
+                return False
             return True
         except errors.FloodError as exc:
             wait = max(1, int(getattr(exc, "seconds", 0) or 5))
@@ -5235,12 +5522,14 @@ class LibraryWorker:
                         )
                     )
                 ).scalars().first()
-                if version is not None and version.state == "staging":
+                if version is not None and version.state in {"staging", "verified"}:
                     version.state = "failed"
             if has_current:
                 # A failed candidate must never take the old readable version
                 # offline.  The candidate row in library_file_versions keeps
                 # the error evidence; the live pointer stays DONE.
+                row.cleanup_state = "retained"
+                row.cleanup_reason = "candidate version failed; old version remains readable"
                 return
             row.status = LIB_FILE_FAILED
             row.error = str(error)[:2000]
@@ -5255,7 +5544,7 @@ class LibraryWorker:
                         )
                     )
                 ).scalars().first()
-                if version is not None and version.state == "staging":
+                if version is not None and version.state in {"staging", "verified"}:
                     version.state = "failed"
 
     async def _bump(self, job_id: int, result: dict) -> None:
