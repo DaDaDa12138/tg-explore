@@ -96,6 +96,14 @@ TRUSTED_HASH_PROVENANCE = frozenset({"original_local_bound", "trusted_authentica
 VERIFY_RANK = {"": 0, "size": 1, "sample": 2, "full": 3}
 
 
+class DocumentIdentityMismatch(RuntimeError):
+    """The remote document id differs from the immutable part identity."""
+
+
+class DocumentIdentityMissing(RuntimeError):
+    """A content read needed a document id but the response had none."""
+
+
 def source_matches(
     path: Path, size: int, mtime_ns: int, *, ino: int = 0, dev: int = 0
 ) -> bool:
@@ -375,6 +383,10 @@ def _verify_error_category(exc: BaseException) -> str:
     """Classify a verification failure without exposing provider details."""
     if isinstance(exc, errors.FloodError):
         return "rate_limit"
+    if isinstance(exc, DocumentIdentityMismatch):
+        return "integrity"
+    if isinstance(exc, DocumentIdentityMissing):
+        return "metadata"
     text = str(exc).lower()
     if "hash provenance" in text:
         return "provenance"
@@ -2790,7 +2802,7 @@ class LibraryWorker:
             log.warning("library upload verification failed for file %s: %s", file_row.id, exc)
             failure = InspectionResult(
                 identity_state="mismatch"
-                if "identity mismatch" in str(exc).lower()
+                if isinstance(exc, DocumentIdentityMismatch)
                 else ""
             )
             try:
@@ -2885,14 +2897,14 @@ class LibraryWorker:
             remote_doc_id = int(getattr(document, "id", 0) or 0) if document is not None else 0
             if expected_doc:
                 if not remote_doc_id:
-                    raise RuntimeError(f"part {part.idx} response has no document identity")
+                    raise DocumentIdentityMissing(f"part {part.idx} response has no document identity")
                 if remote_doc_id != expected_doc:
-                    raise RuntimeError(f"part {part.idx} document identity mismatch")
+                    raise DocumentIdentityMismatch(f"part {part.idx} document identity mismatch")
             if remote_doc_id:
                 observed.append(remote_doc_id)
                 observed_by_idx[int(part.idx)] = remote_doc_id
             elif mode in {"sample", "full"}:
-                raise RuntimeError(f"part {part.idx} response has no document identity")
+                raise DocumentIdentityMissing(f"part {part.idx} response has no document identity")
 
         identity_state = _identity_state(ordered)
         if identity_state == "confirmed" and any(
@@ -3400,7 +3412,17 @@ class LibraryWorker:
         else:
             check = existing
         if error is not None:
-            await self._finish_check(check.id, result=LIB_CHECK_FAILED, error=error)
+            await self._finish_check(
+                check.id,
+                result=LIB_CHECK_FAILED,
+                error=error,
+                identity_state=inspected.identity_state,
+                observed_document_ids=inspected.observed_document_ids,
+                hash_source=inspected.hash_source,
+                content_sha256=inspected.content_sha256,
+                hash_provenance=inspected.hash_provenance,
+                source=inspected.source,
+            )
             return
         if not await self._commit_check_success(check.id, file_row, library, mode, inspected):
             log.warning("upload check evidence became stale for file %s", file_row.id)
@@ -3718,7 +3740,9 @@ class LibraryWorker:
                 # Verification is evidence only.  It must not call _fail_file:
                 # an upload that is done stays done, a pending upload stays
                 # pending, and watch cleanup/manifest state are untouched.
-                identity_state = "mismatch" if "identity mismatch" in str(exc) else ""
+                identity_state = (
+                    "mismatch" if isinstance(exc, DocumentIdentityMismatch) else ""
+                )
                 await self._finish_check(
                     check.id, result=LIB_CHECK_FAILED, error=exc, identity_state=identity_state
                 )
