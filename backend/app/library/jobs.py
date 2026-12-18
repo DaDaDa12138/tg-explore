@@ -3508,6 +3508,10 @@ class LibraryWorker:
             )
 
     async def _fail_job(self, job_id: int, exc: BaseException) -> None:
+        # A verify job creates its evidence row before the worker validates the
+        # root/account.  If the job dies here the row must not stay queued and
+        # block every later verification of the same file.
+        await self._fail_job_check(job_id, exc)
         async with self.db.write() as session:
             job = await session.get(LibraryJob, job_id)
             if job is None:
