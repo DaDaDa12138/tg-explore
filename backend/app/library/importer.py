@@ -95,6 +95,7 @@ def _normalise_parts(parts: Iterable[ImportPart], size: int) -> tuple[ImportPart
         raise ImportError("file has no parts")
     normalised: list[ImportPart] = []
     expected = 0
+    seen_messages: set[tuple[int, int]] = set()
     for index, part in enumerate(ordered):
         if part.offset != expected:
             raise ImportError("parts are not contiguous")
@@ -103,6 +104,10 @@ def _normalise_parts(parts: Iterable[ImportPart], size: int) -> tuple[ImportPart
         channel_id = int(part.channel_id or 0)
         if channel_id < 0:
             raise ImportError("part channel must be a raw channel id")
+        message_key = (channel_id, int(part.message_id))
+        if message_key in seen_messages:
+            raise ImportError("parts reference the same remote message")
+        seen_messages.add(message_key)
         document_id = part.document_id
         document_size = part.document_size
         document_dc_id = part.document_dc_id

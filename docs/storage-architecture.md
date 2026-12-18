@@ -1,9 +1,10 @@
 # Storage architecture review (tg-copy)
 
 - Date: 2026-12-18
-- App version: 0.1.35 (iteration 054 cleanup gate, immutable versions and trusted recovery)
+- App version: 0.1.36 (iteration 054 cleanup gate, immutable versions and trusted recovery)
 - Scope: compare Telegram-backed file storage designs and record the evolution decision for tg-copy. No production migration, new account, purchase, or upload destination was introduced.
 
+- v0.1.36 adds a read-only restore dry-run CLI (`scripts/ops/restore_plan.py`), rejects duplicate remote messages in manifests, validates import part channel/document/DC/account identity, and keeps the staging version provenance aligned after hashing. No schema change.
 - v0.1.35 (iteration 054) makes source cleanup a separate, fail-closed decision. Upload DONE, a verified part and a sent manifest are necessary but never sufficient: deletion requires the exact immutable version UUID, trusted digest provenance, a matching successful verification receipt under the library policy, the fixed manifest generation/digest/source hash, the source inode/device/size/mtime snapshot and the completion claim. Legacy rows without this evidence stay retained; they are not backfilled as verified.
 - v0.1.35 also separates logical files from immutable versions (`library_file_versions`, current/staging/failed/superseded), records digest provenance (`original_local_bound`, `trusted_authenticated_backup`, `import_claim_unverified`, `legacy_unknown`, `absent`), and stores each manifest publish intent in `library_manifest_generations` (append-only; payload/UUID/random_id/source hash immutable). Migration 0014 is additive.
 - v0.1.34 is a verification hotfix: manual verification of watch-sourced files now uses the configured library root as `job.root` (not the external watch inbox), and a job that fails before the file loop closes its queued check evidence. No schema change beyond 0013.

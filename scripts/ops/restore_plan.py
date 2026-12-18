@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""Read-only restore dry-run: compare a manifest with library_files.
+
+Never writes to the database and never deletes remote or local data.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sqlite3
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT / "backend") not in sys.path:
+    sys.path.insert(0, str(ROOT / "backend"))
+
+from app.library import importer
+
+
+def load_existing(db_path: Path, library_id: int) -> list[importer.ExistingFile]:
+    uri = f"file:{db_path.resolve()}?mode=ro"
+    connection = sqlite3.connect(uri, uri=True)
+    connection.row_factory = sqlite3.Row
+    try:
+        rows = connection.execute(
+            "select rel_path, size, sha256, status, deleted_at, version_uuid, hash_provenance "
+            "from library_files where library_id = ? order by id",
+            (int(library_id),),
+        ).fetchall()
+    finally:
+        connection.close()
+    return [
+        importer.ExistingFile(
+            rel_path=str(row["rel_path"] or ""),
+            size=int(row["size"] or 0),
+            sha256=str(row["sha256"] or ""),
+            status=str(row["status"] or ""),
+            deleted_at=row["deleted_at"],
+            version_uuid=str(row["version_uuid"] or ""),
+            hash_provenance=str(row["hash_provenance"] or ""),
+        )
+        for row in rows
+    ]
+
+
+def build_plan(manifest_path: Path, *, db_path: Path | None, library_id: int) -> dict:
+    parsed = importer.parse_manifest(manifest_path.read_bytes())
+    existing = load_existing(db_path, library_id) if db_path is not None else []
+    return {
+        "manifest_errors": parsed.errors,
+        "plan": importer.plan_restore(parsed.files, existing).as_dict(),
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--manifest", required=True, type=Path, help="manifest JSON file")
+    parser.add_argument("--db", type=Path, help="SQLite database (read-only)")
+    parser.add_argument("--library-id", type=int, default=0, help="library id for --db")
+    args = parser.parse_args(argv)
+    if args.db is not None and args.library_id <= 0:
+        parser.error("--library-id is required with --db")
+    result = build_plan(
+        args.manifest,
+        db_path=args.db,
+        library_id=args.library_id,
+    )
+    print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+    return 2 if result["manifest_errors"] else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

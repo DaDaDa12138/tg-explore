@@ -2036,6 +2036,10 @@ class LibraryWorker:
             part_count=count,
             attempts=int(file_row.attempts or 0) + 1,
         )
+        # Keep the staging version row aligned with the freshly computed
+        # provenance before any upload starts, so the UI never shows the
+        # candidate as legacy_unknown after a trusted local hash was taken.
+        await self._touch_file_version(file_id, version_uuid, state="staging")
         try:
             peer = await self._peer(runtime, library)
             sent_messages: dict[int, types.Message] = {}
@@ -3483,7 +3487,7 @@ class LibraryWorker:
         for file in files:
             error = ""
             if verify_parts:
-                error = await self._check_import_parts(runtime.client, peer, file)
+                error = await self._check_import_parts(runtime.client, peer, file, library)
             async with self.db.write() as session:
                 outcome = await importer.replace_file_index(
                     session,
@@ -3601,8 +3605,10 @@ class LibraryWorker:
             f"({sample}); they would be missing from the restored index"
         ]
 
-    async def _check_import_parts(self, client, peer, file: importer.ImportFile) -> str:
-        """Verify that every referenced document still exists with the right size."""
+    async def _check_import_parts(
+        self, client, peer, file: importer.ImportFile, library: Library | None = None
+    ) -> str:
+        """Verify every referenced document, channel and account before import."""
         ids = [part.message_id for part in file.parts]
         found: dict[int, object] = {}
         for start in range(0, len(ids), 100):
@@ -3615,13 +3621,32 @@ class LibraryWorker:
             for message in messages:
                 if message is not None:
                     found[int(getattr(message, "id", 0) or 0)] = message
+        expected_channel = (
+            canonical_channel_id(int(getattr(library, "channel_id", 0) or 0))
+            if library is not None
+            else 0
+        )
         for part in file.parts:
             message = found.get(part.message_id)
             document = getattr(message, "document", None) if message is not None else None
             if document is None:
                 return f"missing part message {part.message_id}"
+            if expected_channel and not message_matches_channel(message, expected_channel):
+                return f"part {part.idx} belongs to another channel"
             if int(getattr(document, "size", 0) or 0) != part.length:
                 return f"part {part.idx} has the wrong document size"
+            remote_document_id = int(getattr(document, "id", 0) or 0)
+            if part.document_id is not None and remote_document_id != int(part.document_id):
+                return f"part {part.idx} document identity mismatch"
+            remote_dc_id = int(getattr(document, "dc_id", 0) or 0)
+            if part.document_dc_id is not None and remote_dc_id and remote_dc_id != int(part.document_dc_id):
+                return f"part {part.idx} document DC mismatch"
+            if (
+                part.remote_account_id is not None
+                and library is not None
+                and int(part.remote_account_id) != int(library.account_id)
+            ):
+                return f"part {part.idx} belongs to another account"
             caption = str(getattr(message, "caption", "") or "")
             if caption and not uploader.caption_identity_matches(
                 caption,
