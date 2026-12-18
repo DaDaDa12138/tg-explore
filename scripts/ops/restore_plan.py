@@ -91,11 +91,81 @@ def load_existing(db_path: Path, library_id: int) -> list[importer.ExistingFile]
     ]
 
 
+def load_scope(db_path: Path, library_id: int) -> dict:
+    """Read the library identity used to validate a manifest's declared scope."""
+    uri = f"file:{db_path.resolve()}?mode=ro"
+    connection = sqlite3.connect(uri, uri=True)
+    connection.row_factory = sqlite3.Row
+    try:
+        row = connection.execute(
+            "select id, account_id, channel_id from libraries where id = ?",
+            (int(library_id),),
+        ).fetchone()
+        if row is None:
+            return {}
+        return {
+            "library_id": int(row["id"] or 0),
+            "account_id": int(row["account_id"] or 0),
+            "channel_id": int(row["channel_id"] or 0),
+        }
+    except sqlite3.OperationalError:
+        return {}
+    finally:
+        connection.close()
+
+
+def load_sent_ledger(db_path: Path, library_id: int) -> list[dict]:
+    """Read sent manifest receipts; never returns payload bodies."""
+    uri = f"file:{db_path.resolve()}?mode=ro"
+    connection = sqlite3.connect(uri, uri=True)
+    connection.row_factory = sqlite3.Row
+    try:
+        rows = connection.execute(
+            "select g.generation, g.uuid, g.sha256, g.size, g.message_id, "
+            "g.document_id, g.peer_id, g.document_dc_id, g.document_size "
+            "from library_manifest_generations g "
+            "join library_jobs j on j.id = g.job_id "
+            "where j.library_id = ? and g.state = 'sent' order by g.generation, g.id",
+            (int(library_id),),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return []
+    finally:
+        connection.close()
+    return [
+        {
+            "generation": int(row["generation"] or 0),
+            "uuid": str(row["uuid"] or ""),
+            "sha256": str(row["sha256"] or ""),
+            "size": int(row["size"] or 0),
+            "message_id": int(row["message_id"] or 0),
+            "document_id": int(row["document_id"] or 0),
+            "peer_id": int(row["peer_id"] or 0),
+            "document_dc_id": int(row["document_dc_id"] or 0),
+            "document_size": int(row["document_size"] or 0),
+        }
+        for row in rows
+    ]
+
+
 def build_plan(manifest_path: Path, *, db_path: Path | None, library_id: int) -> dict:
     parsed = importer.parse_manifest(manifest_path.read_bytes())
     existing = load_existing(db_path, library_id) if db_path is not None else []
+    errors = list(parsed.errors)
+    if parsed.library_id and library_id and parsed.library_id != library_id:
+        errors.append(
+            f"manifest library_id {parsed.library_id} does not match --library-id {library_id}"
+        )
+    if db_path is not None:
+        scope = load_scope(db_path, library_id)
+        if parsed.library_id and scope.get("library_id") and parsed.library_id != scope["library_id"]:
+            errors.append("manifest library_id does not match the database library")
+        if parsed.account_id and scope.get("account_id") and parsed.account_id != scope["account_id"]:
+            errors.append("manifest account_id does not match the database library")
+        if parsed.channel_id and scope.get("channel_id") and parsed.channel_id != scope["channel_id"]:
+            errors.append("manifest channel_id does not match the database library")
     return {
-        "manifest_errors": parsed.errors,
+        "manifest_errors": errors,
         "manifest": {
             "manifest_uuid": parsed.manifest_uuid,
             "generation": parsed.generation,
@@ -105,6 +175,7 @@ def build_plan(manifest_path: Path, *, db_path: Path | None, library_id: int) ->
             "source_hash": parsed.source_hash,
             "tombstones": list(parsed.tombstones),
         },
+        "manifest_ledger": load_sent_ledger(db_path, library_id) if db_path is not None else [],
         "plan": importer.plan_restore(
             parsed.files,
             existing,
