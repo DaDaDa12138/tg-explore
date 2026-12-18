@@ -149,8 +149,9 @@ def test_restore_dry_run_cli_reads_db_read_only(tmp_path):
         text=True,
         check=False,
     )
-    assert result.returncode == 0, result.stderr
+    assert result.returncode == 3, result.stderr
     output = json.loads(result.stdout)
+    assert output["exit"] == {"code": 3, "state": "conflicts"}
     assert output["manifest_errors"] == []
     assert output["plan"]["added"] == ["new.bin"]
     assert output["plan"]["conflicts"] == ["changed.bin"]

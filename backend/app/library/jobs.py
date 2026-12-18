@@ -1179,6 +1179,9 @@ class LibraryWorker:
                     continue
                 if str(check.identity_state or "") != "confirmed":
                     continue
+                observed = getattr(check, "observed_document_ids", None)
+                if not observed:
+                    continue
                 if str(getattr(check, "hash_provenance", "") or "") not in TRUSTED_HASH_PROVENANCE:
                     continue
                 mode = str(check.mode or "")

@@ -114,6 +114,20 @@ def build_plan(manifest_path: Path, *, db_path: Path | None, library_id: int) ->
     }
 
 
+def exit_status(result: dict) -> tuple[int, str]:
+    """Stable exit states: parse errors, conflicts, unknown, missing, clean."""
+    if result["manifest_errors"]:
+        return 2, "manifest_errors"
+    plan = result["plan"]
+    if plan.get("conflicts"):
+        return 3, "conflicts"
+    if plan.get("unknown"):
+        return 4, "unknown"
+    if plan.get("missing"):
+        return 5, "missing"
+    return 0, "clean"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", required=True, type=Path, help="manifest JSON file")
@@ -127,8 +141,10 @@ def main(argv: list[str] | None = None) -> int:
         db_path=args.db,
         library_id=args.library_id,
     )
+    code, state = exit_status(result)
+    result["exit"] = {"code": code, "state": state}
     print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
-    return 2 if result["manifest_errors"] else 0
+    return code
 
 
 if __name__ == "__main__":
