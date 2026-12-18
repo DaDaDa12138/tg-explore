@@ -1,9 +1,11 @@
 # Storage architecture review (tg-copy)
 
 - Date: 2026-12-18
-- App version: 0.1.34 (iteration 053 remote identity + verification root hotfix)
+- App version: 0.1.35 (iteration 054 cleanup gate, immutable versions and trusted recovery)
 - Scope: compare Telegram-backed file storage designs and record the evolution decision for tg-copy. No production migration, new account, purchase, or upload destination was introduced.
 
+- v0.1.35 (iteration 054) makes source cleanup a separate, fail-closed decision. Upload DONE, a verified part and a sent manifest are necessary but never sufficient: deletion requires the exact immutable version UUID, trusted digest provenance, a matching successful verification receipt under the library policy, the fixed manifest generation/digest/source hash, the source inode/device/size/mtime snapshot and the completion claim. Legacy rows without this evidence stay retained; they are not backfilled as verified.
+- v0.1.35 also separates logical files from immutable versions (`library_file_versions`, current/staging/failed/superseded), records digest provenance (`original_local_bound`, `trusted_authenticated_backup`, `import_claim_unverified`, `legacy_unknown`, `absent`), and stores each manifest publish intent in `library_manifest_generations` (append-only; payload/UUID/random_id/source hash immutable). Migration 0014 is additive.
 - v0.1.34 is a verification hotfix: manual verification of watch-sourced files now uses the configured library root as `job.root` (not the external watch inbox), and a job that fails before the file loop closes its queued check evidence. No schema change beyond 0013.
 - v0.1.33 (iteration 053) adds per-part remote document identity, an authoritative child part map, source snapshots bound to inode/device/mtime, atomic check evidence, fixed manifest publish intents, and strict cache namespaces. Migration 0013 is additive; legacy rows remain `legacy_unknown` and are not backfilled.
 
@@ -111,3 +113,62 @@ All runs kept 4,099-byte unaligned seek, 2-part cross-read, version isolation, w
 - Compare TDLib/gotd/GramJS on maintenance, resource use and migration cost only if Telethon becomes a measured bottleneck.
 - Decide whether a generic send outbox is needed beyond `LibraryPart`; do not generalize before a second sender needs it.
 - Keep the P0 historical source-cleanup state and Guard/Reaper thresholds untouched.
+
+## Iteration 054: cleanup gate, immutable versions and recovery (v0.1.35)
+
+### Cleanup is a separate decision
+
+- `LibraryFile.status == DONE` and `manifest_state == sent` only mean the remote bytes were sent and the manifest was published. They do not authorize deletion of the local source.
+- Every deletion path (`_cleanup_source`, `_delete_watch_source`, `_delete_job_sources`, `_remove_source`) calls `LibraryWorker._cleanup_gate` before unlinking. The gate is fail-closed and checks:
+  - the file's immutable `version_uuid` and a trusted `hash_provenance` (`original_local_bound` or `trusted_authenticated_backup`);
+  - the job is not failed/cancelled/paused, the manifest is `sent` with message id, payload, digest, size, UUID, generation and source hash;
+  - `_manifest_source_hash` still equals the job's stored source hash for the exact file/part generations;
+  - a successful `LibraryFileCheck` with `layout_version == 2`, the same version UUID, file version, layout hash, account/channel, `identity_state == confirmed`, a mode at least as strong as the library's verify policy, and a trusted hash source;
+  - for full checks, `content_sha256 == row.sha256`; for local-source checks, the check's source size/mtime/inode/device match the row;
+  - the current path is inside the declared library/watch root, the source inode/device/size/mtime still match, and watch completion is proven by the claim/integrity rules.
+- A rejected gate records `cleanup_state=retained` with the reason and keeps the source. A passed gate writes a durable `LibrarySourceCleanup` intent (`deleting`) before unlink and a `deleted`/`failed` receipt after. A source that disappears before unlink is recorded as `already_missing`, not treated as a successful deletion of a changed file.
+- Legacy rows with missing version, provenance, check, manifest generation or source identity are retained. There is no bulk backfill and no reinterpretation of old `verified_at`.
+
+### Versions and provenance
+
+- `library_files` remains the logical file/current pointer. `library_file_versions` stores immutable candidates: `staging`, `current`, `failed`, `superseded`. A new upload creates/updates a staging version; publishing happens only after all parts are stored. A failed candidate never replaces the readable current version.
+- Digest provenance is persisted with the file and version. Only `original_local_bound` and `trusted_authenticated_backup` can support source-free full verification or cleanup. `import_claim_unverified` (a SHA supplied by an imported manifest) is not trusted evidence; `legacy_unknown` and `absent` remain unknown.
+- Upload hashing and range upload are still separate file opens. The worker re-checks `source_matches` (size/mtime/inode/device) and re-hashes the source after all parts are sent; a change fails the candidate. A stable-fd upload path remains future work.
+- `LibraryFileCheck` rows carry `layout_version`, `version_uuid`, `content_sha256` and `hash_provenance`; a successful automatic check and the inspected snapshot are committed in one transaction, while a failed check is evidence only and never changes upload DONE or source cleanup state.
+
+### Manifest generations
+
+- Each publish intent is appended to `library_manifest_generations` keyed by `(job_id, generation)`. Payload, SHA-256, UUID, random id, size, created time and source hash are immutable once written.
+- A retry reuses the exact payload and random id; `unknown`, `pending` and `sending` states are reconciled by searching the target channel and matching channel/document/caption/size/generation/digest before any resend. A full search page or multiple matches keeps the intent unknown rather than minting a new random id.
+- A changed source creates a new generation; the old generation remains recorded for audit/recovery. Source cleanup requires the current sent generation and its exact source hash.
+
+### Read identity and recovery
+
+- For legacy parts without a stored document id, a read observes the current message/document identity once, validates the remote account and part map, and locks that identity for the whole read; the message cache is keyed by the observed identity. Empty identities are never used as a cache key.
+- `importer.plan_restore` is a read-only dry-run planner: it reports added/conflicts/deleted_markers/unknown/missing/unchanged for a manifest against existing rows without writing the database. Tombstones are markers for recovery only; no remote deletion is automatic.
+
+### Migration 0014
+
+`0014_cleanup_gate_versions` adds the provenance/version/cleanup columns to `library_files`, the evidence columns to `library_file_checks`, and creates `library_source_cleanups`, `library_manifest_generations` and `library_file_versions`. It is additive; downgrade drops only these new objects.
+
+
+### Iteration 054 synthetic read benchmark (per-process runs)
+
+Command (one process per chunk size, sequential; seed 53; 8 MiB synthetic payload):
+
+```bash
+for size in 65536 524288 1048576 4194304; do
+  PYTHONPATH=backend .venv/bin/python scripts/dev/bench_read_path.py \
+    --scratch .tmp/bench-054 --chunk-sizes $size \
+    --out .tmp/bench-054/read-bench-$size.json > /dev/null
+done
+```
+
+| Chunk | Cold RPC | Random 25 reads RPC / wire | TTFB p50 / p95 (mock ms) | Cache files | Peak RSS KiB | CPU s |
+|---|---:|---:|---:|---:|---:|---:|
+| 64 KiB | 128 | 107 / 6.69 MiB | 0.288 / 1.503 | 248 | 128,960 | 0.7287 |
+| 512 KiB | 16 | 15 / 7.50 MiB | 0.311 / 0.835 | 44 | 130,016 | 0.5475 |
+| 1 MiB | 16 | 16 / 8 MiB | 0.700 / 3.616 | 29 | 130,004 | 0.5265 |
+| 4 MiB | 16 | 16 / 8 MiB | 1.081 / 4.561 | 16 | 137,836 | 0.5613 |
+
+All tiers had hot-cache 0 RPC, one upstream load for 8 concurrent readers, zero cache bytes on low disk, and zero metadata requests. Raw JSON and environment/command metadata are packaged in the iteration 054 source review ZIP. These are mock read-path numbers, not a production latency claim; production defaults were not changed in this iteration.

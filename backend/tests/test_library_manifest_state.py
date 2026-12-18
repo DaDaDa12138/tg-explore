@@ -500,3 +500,92 @@ async def test_manifest_content_change_creates_a_new_generation(client):
     assert job.manifest_uuid != first_uuid
     assert int((job.options_json or {})["manifest_random_id"]) != first_random
     assert job.manifest_message_id == 558
+
+
+async def test_manifest_generations_are_immutable_and_old_unknown_is_kept(client):
+    from pathlib import Path
+
+    from app.db.models import LibraryFileVersion, LibraryManifestGeneration
+    from app.telegram.send_ack import SendAckUnknownError
+    from sqlalchemy import select
+
+    library_id, job_id, account_id = _seed(client)
+
+    class Sender:
+        def __init__(self):
+            self.calls = 0
+
+        async def send_library_document(self, *args, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                raise SendAckUnknownError("response lost after send")
+            return SimpleNamespace(id=700, document=SimpleNamespace(id=701))
+
+    runtime = SimpleNamespace(account_id=account_id, sender=Sender())
+    worker = _worker(client, {account_id: runtime})
+    assert await worker._write_manifest(job_id, library_id, Path("/tmp")) is False
+    async with client.app.state.db.read() as session:
+        job = await session.get(LibraryJob, job_id)
+        first_generation = int(job.manifest_generation)
+        first_uuid = str(job.manifest_uuid)
+        first_payload = str(job.manifest_payload)
+        first_random = int(job.manifest_random_id)
+        old = (
+            await session.execute(
+                select(LibraryManifestGeneration).where(
+                    LibraryManifestGeneration.job_id == job_id,
+                    LibraryManifestGeneration.generation == first_generation,
+                )
+            )
+        ).scalars().one()
+        assert old.state == "unknown"
+        assert old.uuid == first_uuid
+
+        row = (
+            await session.execute(
+                select(LibraryFile).where(LibraryFile.job_id == job_id)
+            )
+        ).scalars().one()
+        row.size = 2
+        row.version_uuid = "v2"
+        session.add(
+            LibraryFileVersion(
+                file_id=row.id,
+                version_uuid="v2",
+                size=2,
+                mtime_ns=1,
+                sha256="",
+                hash_provenance="absent",
+                state="staging",
+            )
+        )
+        await session.commit()
+
+    assert await worker._write_manifest(job_id, library_id, Path("/tmp")) is True
+    async with client.app.state.db.read() as session:
+        job = await session.get(LibraryJob, job_id)
+        assert int(job.manifest_generation) == first_generation + 1
+        assert job.manifest_state == "sent"
+        rows = list(
+            (
+                await session.execute(
+                    select(LibraryManifestGeneration)
+                    .where(LibraryManifestGeneration.job_id == job_id)
+                    .order_by(LibraryManifestGeneration.generation)
+                )
+            ).scalars().all()
+        )
+        assert [int(row.generation) for row in rows] == [first_generation, first_generation + 1]
+        assert rows[0].uuid == first_uuid
+        assert rows[0].payload == first_payload
+        assert int(rows[0].random_id) == first_random
+        assert rows[0].state == "unknown"
+        assert rows[1].state == "sent"
+        assert rows[1].message_id == 700
+
+    with pytest.raises(RuntimeError, match="immutable"):
+        await worker._manifest_generation(
+            job_id,
+            first_generation,
+            payload="tampered",
+        )

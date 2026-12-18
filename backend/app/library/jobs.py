@@ -56,8 +56,11 @@ from app.db.models import (
     LibraryCleanup,
     LibraryFile,
     LibraryFileCheck,
+    LibraryFileVersion,
     LibraryJob,
+    LibraryManifestGeneration,
     LibraryPart,
+    LibrarySourceCleanup,
     LibraryTraffic,
     LibraryWatchSource,
 )
@@ -88,13 +91,19 @@ ACTIVE_FILE_STATUSES = {
 }
 
 
-def source_matches(path: Path, size: int, mtime_ns: int) -> bool:
+CLEANUP_LAYOUT_VERSION = 2
+TRUSTED_HASH_PROVENANCE = frozenset({"original_local_bound", "trusted_authenticated_backup"})
+VERIFY_RANK = {"": 0, "size": 1, "sample": 2, "full": 3}
+
+
+def source_matches(
+    path: Path, size: int, mtime_ns: int, *, ino: int = 0, dev: int = 0
+) -> bool:
     """Return True when the source still matches the uploaded file row.
 
-    A watch source can be rewritten by Amane or another downloader between
-    upload and cleanup.  Unlinking the path unconditionally would delete that
-    newer file, so compare size and mtime before removing it.  A missing path
-    is already deleted and counts as a match.
+    Size and mtime alone are not an identity: a replacement can preserve both.
+    Compare device/inode when the row recorded them, and treat a missing path
+    as already gone.  The cleanup gate still records a receipt before unlinking.
     """
     try:
         stat_result = path.stat()
@@ -102,10 +111,16 @@ def source_matches(path: Path, size: int, mtime_ns: int) -> bool:
         return True
     except OSError:
         return False
-    return (
-        int(stat_result.st_size) == int(size)
-        and int(stat_result.st_mtime_ns) == int(mtime_ns)
-    )
+    if (
+        int(stat_result.st_size) != int(size)
+        or int(stat_result.st_mtime_ns) != int(mtime_ns)
+    ):
+        return False
+    if ino and int(stat_result.st_ino) != int(ino):
+        return False
+    if dev and int(stat_result.st_dev) != int(dev):
+        return False
+    return True
 
 
 def _message_channel_id(message) -> int:
@@ -127,6 +142,8 @@ class InspectionResult:
     source: verification.SourceSnapshot | None = None
     version: str = ""
     layout_hash: str = ""
+    content_sha256: str = ""
+    hash_provenance: str = ""
 
 
 def _message_identity(message, expected_size: int) -> tuple[int, int, int] | None:
@@ -149,7 +166,101 @@ def _trusted_file_hash(row: LibraryFile) -> str:
     value = str(getattr(row, "sha256", "") or "").strip().lower()
     if len(value) != 64 or any(ch not in "0123456789abcdef" for ch in value):
         return ""
+    if str(getattr(row, "hash_provenance", "") or "") not in TRUSTED_HASH_PROVENANCE:
+        return ""
     return value
+
+
+def _manifest_source_hash(library: Library, rows: list[LibraryFile], parts: list[LibraryPart]) -> str:
+    """Hash the exact logical files, versions and remote part map of a job."""
+    by_file: dict[int, list[dict]] = {}
+    for part in parts:
+        by_file.setdefault(int(part.file_id), []).append(
+            {
+                "idx": int(part.idx),
+                "offset": int(part.offset),
+                "length": int(part.length),
+                "message_id": int(part.message_id or 0),
+                "channel_id": int(part.channel_id or 0),
+                "document_id": int(getattr(part, "document_id", 0) or 0),
+                "document_dc_id": int(getattr(part, "document_dc_id", 0) or 0),
+                "document_size": int(getattr(part, "document_size", 0) or 0),
+                "remote_account_id": int(getattr(part, "remote_account_id", 0) or 0),
+                "status": part.status,
+            }
+        )
+    source_files = [
+        {
+            "rel_path": row.rel_path,
+            "size": int(row.size),
+            "sha256": row.sha256,
+            "hash_provenance": str(getattr(row, "hash_provenance", "") or "legacy_unknown"),
+            "version_uuid": str(getattr(row, "version_uuid", "") or ""),
+            "mime": row.mime,
+            "part_count": int(row.part_count),
+            "parts": by_file.get(int(row.id), []),
+        }
+        for row in rows
+    ]
+    return hashlib.sha256(
+        json.dumps(
+            {
+                "library_id": int(library.id),
+                "library_name": str(getattr(library, "name", "")),
+                "account_id": int(getattr(library, "account_id", 0) or 0),
+                "channel_id": int(getattr(library, "channel_id", 0) or 0),
+                "files": source_files,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+def _manifest_source_hash_legacy(library: Library, rows: list[LibraryFile], parts: list[LibraryPart]) -> str:
+    """Pre-054 source hash, kept so an old unknown manifest is not abandoned."""
+    by_file: dict[int, list[dict]] = {}
+    for part in parts:
+        by_file.setdefault(int(part.file_id), []).append(
+            {
+                "idx": int(part.idx),
+                "offset": int(part.offset),
+                "length": int(part.length),
+                "message_id": int(part.message_id or 0),
+                "channel_id": int(part.channel_id or 0),
+                "document_id": int(getattr(part, "document_id", 0) or 0),
+                "document_dc_id": int(getattr(part, "document_dc_id", 0) or 0),
+                "document_size": int(getattr(part, "document_size", 0) or 0),
+                "remote_account_id": int(getattr(part, "remote_account_id", 0) or 0),
+                "status": part.status,
+            }
+        )
+    source_files = [
+        {
+            "rel_path": row.rel_path,
+            "size": int(row.size),
+            "sha256": row.sha256,
+            "mime": row.mime,
+            "part_count": int(row.part_count),
+            "parts": by_file.get(int(row.id), []),
+        }
+        for row in rows
+    ]
+    return hashlib.sha256(
+        json.dumps(
+            {
+                "library_id": int(library.id),
+                "library_name": str(getattr(library, "name", "")),
+                "account_id": int(getattr(library, "account_id", 0) or 0),
+                "channel_id": int(getattr(library, "channel_id", 0) or 0),
+                "files": source_files,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
 
 
 def _identity_state(parts: list[LibraryPart]) -> str:
@@ -265,6 +376,8 @@ def _verify_error_category(exc: BaseException) -> str:
     if isinstance(exc, errors.FloodError):
         return "rate_limit"
     text = str(exc).lower()
+    if "hash provenance" in text:
+        return "provenance"
     if "local source unavailable" in text:
         return "local_source"
     if "source file changed" in text or "layout changed" in text:
@@ -307,6 +420,7 @@ def _safe_verify_error(exc: BaseException) -> str:
     category = _verify_error_category(exc)
     messages = {
         "local_source": "本地源不存在，无法进行内容校验；可改用远端元数据检查",
+        "provenance": "可信哈希来源不可用，无法进行无源内容校验",
         "source_changed": "本地源或分片布局在校验期间发生变化，已停止本次校验",
         "binding": "文件所属账号或频道已变化，无法把本次结果记为当前版本",
         "path": "库内路径无效，无法定位本地源",
@@ -698,6 +812,253 @@ class LibraryWorker:
             for key, value in fields.items():
                 setattr(row, key, value)
 
+    async def _cleanup_gate(
+        self,
+        file_row: LibraryFile,
+        library: Library | None,
+        *,
+        path: Path,
+        source: LibraryWatchSource | None,
+    ) -> tuple[bool, str, dict]:
+        """Return whether a local source may be deleted, with a durable receipt.
+
+        This is deliberately fail-closed.  Upload DONE, a verified part or a
+        sent manifest alone never grants deletion: the exact version/layout,
+        a trusted content check under the library policy, the immutable
+        manifest generation and the source identity must all agree.
+        """
+        async with self.db.read() as session:
+            row = await session.get(LibraryFile, file_row.id)
+            lib = await session.get(Library, file_row.library_id)
+            job = await session.get(LibraryJob, file_row.job_id) if file_row.job_id else None
+            if row is None or lib is None or job is None:
+                return False, "file, library or job is missing", {}
+            if library is not None and int(lib.id) != int(library.id):
+                return False, "library binding changed", {}
+            if row.deleted_at is not None:
+                return False, "file is deleted", {}
+            if row.source_deleted_at is not None:
+                return False, "source already deleted", {}
+            if row.status != LIB_FILE_DONE:
+                return False, "upload is not complete", {}
+            if not str(row.version_uuid or ""):
+                return False, "legacy version is unknown", {}
+            if str(row.hash_provenance or "legacy_unknown") not in TRUSTED_HASH_PROVENANCE:
+                return False, "digest provenance is not trusted", {}
+            if job.status in {LIB_JOB_FAILED, LIB_JOB_CANCELLED, LIB_JOB_PAUSED}:
+                return False, "job is not in a publishable state", {}
+            if job.manifest_state != "sent" or not job.manifest_message_id:
+                return False, "manifest is not published", {}
+            if not (
+                job.manifest_payload
+                and job.manifest_sha256
+                and job.manifest_size
+                and job.manifest_uuid
+                and int(job.manifest_generation or 0) > 0
+            ):
+                return False, "manifest receipt is incomplete", {}
+            payload_bytes = str(job.manifest_payload).encode("utf-8")
+            if hashlib.sha256(payload_bytes).hexdigest() != str(job.manifest_sha256):
+                return False, "manifest payload digest does not match", {}
+            if len(payload_bytes) != int(job.manifest_size):
+                return False, "manifest payload size does not match", {}
+            rows = list(
+                (
+                    await session.execute(
+                        select(LibraryFile)
+                        .where(
+                            LibraryFile.job_id == job.id,
+                            LibraryFile.status == LIB_FILE_DONE,
+                        )
+                        .order_by(LibraryFile.rel_path)
+                    )
+                ).scalars().all()
+            )
+            parts = list(
+                (
+                    await session.execute(
+                        select(LibraryPart)
+                        .where(LibraryPart.file_id.in_([r.id for r in rows]))
+                        .order_by(LibraryPart.file_id, LibraryPart.idx)
+                    )
+                ).scalars().all()
+            ) if rows else []
+            if _manifest_source_hash(lib, rows, parts) != str(job.manifest_source_hash):
+                return False, "manifest does not match the current file generations", {}
+            file_parts = [part for part in parts if int(part.file_id) == int(row.id)]
+            try:
+                verification.check_layout(row, file_parts, lib)
+                version = uploader.file_version(int(row.size), int(row.mtime_ns))
+                digest = verification.layout_hash(
+                    row.id, version, int(lib.account_id), int(lib.channel_id or 0), file_parts
+                )
+            except Exception as exc:
+                return False, f"layout is not verifiable: {exc}"[:255], {}
+            expected_channel = canonical_channel_id(int(lib.channel_id or 0))
+            if not expected_channel:
+                return False, "library channel is missing", {}
+            required_mode = str(getattr(lib, "verify_mode", "") or "sample")
+            required_rank = VERIFY_RANK.get(required_mode, 0)
+            if required_rank <= 0:
+                return False, "library verification policy is unknown", {}
+            checks = list(
+                (
+                    await session.execute(
+                        select(LibraryFileCheck)
+                        .where(
+                            LibraryFileCheck.file_id == row.id,
+                            LibraryFileCheck.result == LIB_CHECK_OK,
+                        )
+                        .order_by(LibraryFileCheck.id.desc())
+                    )
+                ).scalars().all()
+            )
+            chosen = None
+            for check in checks:
+                if int(getattr(check, "layout_version", 0) or 0) != CLEANUP_LAYOUT_VERSION:
+                    continue
+                if str(getattr(check, "version_uuid", "") or "") != str(row.version_uuid):
+                    continue
+                if str(check.file_version or "") != version:
+                    continue
+                if str(check.layout_hash or "") != digest:
+                    continue
+                if int(check.account_id or 0) != int(lib.account_id):
+                    continue
+                if int(check.channel_id or 0) != int(expected_channel):
+                    continue
+                if str(check.identity_state or "") != "confirmed":
+                    continue
+                if VERIFY_RANK.get(str(check.mode or ""), 0) < required_rank:
+                    continue
+                if str(check.hash_source or "") not in {
+                    "local_source_vs_remote",
+                    "trusted_hash_vs_remote",
+                }:
+                    continue
+                if int(check.bytes_checked or 0) <= 0:
+                    continue
+                if str(check.mode or "") == "full":
+                    content = str(getattr(check, "content_sha256", "") or "").lower()
+                    if len(content) != 64 or any(c not in "0123456789abcdef" for c in content):
+                        continue
+                    if str(row.sha256 or "").lower() != content:
+                        continue
+                if str(check.mode or "") in {"sample", "full"} and str(check.hash_source or "") == "local_source_vs_remote":
+                    if int(check.source_size or 0) != int(row.size):
+                        continue
+                    if int(check.source_mtime_ns or 0) != int(row.mtime_ns):
+                        continue
+                    if int(check.source_ino or 0) != int(row.source_ino or 0):
+                        continue
+                    if int(check.source_dev or 0) != int(row.source_dev or 0):
+                        continue
+                    if not int(row.source_ino or 0) or not int(row.source_dev or 0):
+                        continue
+                chosen = check
+                break
+            if chosen is None:
+                return False, "no matching trusted verification receipt", {}
+
+        if source is not None:
+            if not source.delete_after_upload:
+                return False, "source cleanup is disabled", {}
+            if int(row.watch_source_id or 0) != int(source.id):
+                return False, "watch source binding changed", {}
+            try:
+                source_root = Path(source.path).expanduser().resolve()
+                if not uploader.ensure_under_root(source_root, path):
+                    return False, "source path escapes watch root", {}
+            except OSError:
+                return False, "source root is invalid", {}
+        else:
+            if row.watch_source_id:
+                return False, "watch source row has no source object", {}
+            try:
+                if not uploader.ensure_under_root(Path(lib.root).expanduser().resolve(), path):
+                    return False, "source path escapes library root", {}
+            except OSError:
+                return False, "library root is invalid", {}
+
+        try:
+            stat_result = await asyncio.to_thread(path.stat)
+        except FileNotFoundError:
+            stat_result = None
+        except OSError:
+            return False, "source cannot be inspected", {}
+        if stat_result is not None:
+            if (
+                int(stat_result.st_size) != int(row.size)
+                or int(stat_result.st_mtime_ns) != int(row.mtime_ns)
+                or int(stat_result.st_ino) != int(row.source_ino or 0)
+                or int(stat_result.st_dev) != int(row.source_dev or 0)
+                or not int(row.source_ino or 0)
+                or not int(row.source_dev or 0)
+            ):
+                return False, "source identity changed after verification", {}
+        receipt = {
+            "file_id": int(row.id),
+            "library_id": int(lib.id),
+            "job_id": int(job.id),
+            "version_uuid": str(row.version_uuid),
+            "file_version": version,
+            "layout_hash": digest,
+            "check_id": int(chosen.id),
+            "manifest_generation": int(job.manifest_generation or 0),
+            "manifest_sha256": str(job.manifest_sha256),
+            "manifest_message_id": int(job.manifest_message_id or 0),
+            "source_path": str(path),
+            "source_size": int(row.size),
+            "source_mtime_ns": int(row.mtime_ns),
+            "source_ino": int(row.source_ino or 0),
+            "source_dev": int(row.source_dev or 0),
+            "source_present": stat_result is not None,
+            "required_mode": required_mode,
+            "check_mode": str(chosen.mode or ""),
+            "check_hash_source": str(chosen.hash_source or ""),
+        }
+        return True, "eligible", receipt
+
+    async def _record_cleanup_receipt(
+        self,
+        file_row: LibraryFile,
+        library: Library,
+        receipt: dict,
+        *,
+        state: str,
+        reason: str = "",
+    ) -> None:
+        """Persist a cleanup intent/result before and after the unlink."""
+        stamp = now()
+        async with self.db.write() as session:
+            row = await session.get(LibraryFile, file_row.id)
+            if row is not None:
+                row.cleanup_state = state
+                row.cleanup_reason = reason[:255]
+                row.cleanup_receipt = receipt
+                row.cleanup_checked_at = stamp
+            entry = LibrarySourceCleanup(
+                file_id=int(receipt.get("file_id", file_row.id)),
+                library_id=int(
+                    receipt.get("library_id")
+                    or (library.id if library is not None else 0)
+                ),
+                job_id=receipt.get("job_id"),
+                version_uuid=str(receipt.get("version_uuid", "")),
+                layout_hash=str(receipt.get("layout_hash", "")),
+                check_id=receipt.get("check_id"),
+                manifest_generation=int(receipt.get("manifest_generation", 0) or 0),
+                manifest_sha256=str(receipt.get("manifest_sha256", "")),
+                source_path=str(receipt.get("source_path", "")),
+                source_size=int(receipt.get("source_size", 0) or 0),
+                source_mtime_ns=int(receipt.get("source_mtime_ns", 0) or 0),
+                source_ino=int(receipt.get("source_ino", 0) or 0),
+                source_dev=int(receipt.get("source_dev", 0) or 0),
+                state=state,
+                reason=reason[:255],
+            )
+            session.add(entry)
+
     async def _cleanup_source(self, source: LibraryWatchSource) -> None:
         """Retry deletions of already-verified files from one source."""
         async with self.db.read() as session:
@@ -732,6 +1093,9 @@ class LibraryWorker:
         """
         if not source.delete_after_upload or not file_row.source_path:
             return "skipped"
+        if getattr(file_row, "source_deleted_at", None) is not None:
+            # A repeated pass must not record a second deletion receipt.
+            return "already_missing"
         try:
             source_root = Path(source.path).expanduser().resolve()
             path = Path(file_row.source_path).expanduser().resolve()
@@ -743,13 +1107,36 @@ class LibraryWorker:
             return "failed"
         expected_size = int(file_row.size or 0)
         expected_mtime = int(file_row.mtime_ns or 0)
-        if not await asyncio.to_thread(source_matches, path, expected_size, expected_mtime):
+        eligible, reason, receipt = await self._cleanup_gate(
+            file_row, None, path=path, source=source
+        )
+        if not eligible:
             await self._set_file(
                 file_row.id,
+                cleanup_state="retained",
+                cleanup_reason=reason,
+                cleanup_error=f"{reason}; refusing to delete",
+            )
+            return "changed" if "changed" in reason else "skipped"
+        if not await asyncio.to_thread(
+            source_matches,
+            path,
+            expected_size,
+            expected_mtime,
+            ino=int(file_row.source_ino or 0),
+            dev=int(file_row.source_dev or 0),
+        ):
+            await self._set_file(
+                file_row.id,
+                cleanup_state="retained",
+                cleanup_reason="source changed after upload",
                 cleanup_error="source changed after upload; refusing to delete",
             )
             return "changed"
         if not await asyncio.to_thread(path.exists):
+            await self._record_cleanup_receipt(
+                file_row, None, receipt, state="deleted", reason="source already missing"
+            )
             await asyncio.to_thread(
                 self._cleanup_consumed_missing_claim,
                 source_root,
@@ -825,6 +1212,9 @@ class LibraryWorker:
                 cleanup_error=f"integrity: {reason}; source kept",
             )
             return "integrity"
+        await self._record_cleanup_receipt(
+            file_row, None, receipt, state="deleting", reason="cleanup gate passed"
+        )
         try:
             await asyncio.to_thread(path.unlink)
             # The completion claim belongs to the file it describes. Leaving it
@@ -836,9 +1226,15 @@ class LibraryWorker:
             except OSError:
                 pass
         except FileNotFoundError:
+            await self._record_cleanup_receipt(
+                file_row, None, receipt, state="deleted", reason="source disappeared before unlink"
+            )
             return "already_missing"
         except OSError as exc:
             log.warning("library source %s could not be removed: %s", path, exc)
+            await self._record_cleanup_receipt(
+                file_row, None, receipt, state="failed", reason=str(exc)
+            )
             await self._set_file(file_row.id, cleanup_error=str(exc))
             return "failed"
         parent = path.parent
@@ -848,7 +1244,16 @@ class LibraryWorker:
             except OSError:
                 break
             parent = parent.parent
-        await self._set_file(file_row.id, source_deleted_at=now(), cleanup_error="")
+        await self._record_cleanup_receipt(
+            file_row, None, receipt, state="deleted", reason="source removed after gate"
+        )
+        await self._set_file(
+            file_row.id,
+            source_deleted_at=now(),
+            cleanup_error="",
+            cleanup_state="cleaned",
+            cleanup_reason="",
+        )
         return "deleted"
 
     def _target_rel(self, source: LibraryWatchSource, rel_path: str) -> str:
@@ -1384,7 +1789,9 @@ class LibraryWorker:
                     ):
                         await self._delete_watch_source(row, source)
                 else:
-                    await self._remove_source(root, row.rel_path, keep=keep)
+                    await self._remove_source(
+                        root, row.rel_path, keep=keep, file_row=row, library=library
+                    )
             except Exception as exc:
                 log.warning(
                     "library %s: could not clean up source %s: %s",
@@ -1542,6 +1949,15 @@ class LibraryWorker:
         ):
             return {"status": "skipped", "bytes": 0}
 
+        same_version = (
+            int(file_row.size or 0) == int(stat.st_size)
+            and int(file_row.mtime_ns or 0) == int(stat.st_mtime_ns)
+        )
+        version_uuid = (
+            str(file_row.version_uuid or "")
+            if same_version and str(file_row.version_uuid or "")
+            else uuid.uuid4().hex
+        )
         await self._set_file(
             file_id,
             status=LIB_FILE_HASHING,
@@ -1549,14 +1965,39 @@ class LibraryWorker:
             mtime_ns=int(stat.st_mtime_ns),
             source_ino=int(stat.st_ino),
             source_dev=int(stat.st_dev),
+            version_uuid=version_uuid,
+            hash_provenance="legacy_unknown",
             error="",
         )
+        await self._touch_file_version(file_id, version_uuid, state="staging")
         sha = ""
         limit = int(self.settings.library_hash_max_bytes or 0)
-        if file_row.sha256 and file_row.size == stat.st_size and file_row.mtime_ns == stat.st_mtime_ns:
+        reusable = (
+            same_version
+            and bool(file_row.sha256)
+            and str(file_row.version_uuid or "") == version_uuid
+            and str(file_row.hash_provenance or "") in TRUSTED_HASH_PROVENANCE
+        )
+        if reusable:
             sha = file_row.sha256
         elif limit <= 0 or stat.st_size <= limit:
             sha = await uploader.sha256_file(str(path))
+        if sha and not await asyncio.to_thread(
+            source_matches,
+            path,
+            int(stat.st_size),
+            int(stat.st_mtime_ns),
+            ino=int(stat.st_ino),
+            dev=int(stat.st_dev),
+        ):
+            await self._fail_file(file_id, "source changed while hashing")
+            return {"status": "failed", "bytes": 0}
+        if reusable and sha:
+            provenance = str(file_row.hash_provenance or "")
+        elif sha:
+            provenance = "original_local_bound"
+        else:
+            provenance = "absent"
         token = sha or hashlib.sha256(
             f"{library.id}:{file_row.rel_path}:{stat.st_size}".encode("utf-8")
         ).hexdigest()
@@ -1579,6 +2020,7 @@ class LibraryWorker:
             file_id,
             status=LIB_FILE_UPLOADING,
             sha256=sha,
+            hash_provenance=provenance,
             part_count=count,
             attempts=int(file_row.attempts or 0) + 1,
         )
@@ -1611,7 +2053,14 @@ class LibraryWorker:
                         raise RetryLater("part send outcome is ambiguous; awaiting reconciliation", delay=15)
                 offset = idx * part_bytes
                 length = min(part_bytes, stat.st_size - offset)
-                if not await asyncio.to_thread(source_matches, path, int(stat.st_size), int(stat.st_mtime_ns)):
+                if not await asyncio.to_thread(
+                    source_matches,
+                    path,
+                    int(stat.st_size),
+                    int(stat.st_mtime_ns),
+                    ino=int(stat.st_ino),
+                    dev=int(stat.st_dev),
+                ):
                     raise RuntimeError("source file changed during upload")
                 random_id = await self._prepare_part_send(
                     part.id,
@@ -1647,7 +2096,12 @@ class LibraryWorker:
                             if current is not None and current.send_state == LIB_PART_SEND_UNKNOWN:
                                 raise RetryLater("part send outcome is ambiguous; awaiting reconciliation", delay=15)
                         if not await asyncio.to_thread(
-                            source_matches, path, int(stat.st_size), int(stat.st_mtime_ns)
+                            source_matches,
+                            path,
+                            int(stat.st_size),
+                            int(stat.st_mtime_ns),
+                            ino=int(stat.st_ino),
+                            dev=int(stat.st_dev),
                         ):
                             raise RuntimeError("source file changed during upload")
                         await self._mark_part_sending(part.id)
@@ -1735,6 +2189,19 @@ class LibraryWorker:
                 )
                 await self._sync_parts(file_id)
                 sent_messages[int(message.id)] = message
+            if not await asyncio.to_thread(
+                source_matches,
+                path,
+                int(stat.st_size),
+                int(stat.st_mtime_ns),
+                ino=int(stat.st_ino),
+                dev=int(stat.st_dev),
+            ):
+                raise RuntimeError("source file changed during upload")
+            if sha:
+                post_sha = await uploader.sha256_file(str(path))
+                if post_sha != sha:
+                    raise RuntimeError("source file content changed during upload")
             await self._traffic(library.id, up=int(stat.st_size))
             # The upload is complete once every part is stored.  Verification
             # is an independent evidence record and must not decide whether the
@@ -1746,6 +2213,7 @@ class LibraryWorker:
                 next_attempt_at=None,
             )
             await self._sync_parts(file_id)
+            await self._publish_file_version(file_id, version_uuid)
             await self._set_library(library.id, last_upload_at=now())
             await self._verify_file(
                 file_row, library, path, job_id, known_messages=sent_messages
@@ -1760,6 +2228,8 @@ class LibraryWorker:
                         root,
                         file_row.rel_path,
                         keep=Path(library.watch_dir) if library.watch_dir else None,
+                        file_row=file_row,
+                        library=library,
                     )
             log.info(
                 "library %s stored %s (%s, %d parts%s)",
@@ -1778,27 +2248,80 @@ class LibraryWorker:
             return {"status": "failed", "bytes": 0}
 
     async def _remove_source(
-        self, root: Path, rel_path: str, *, keep: Path | None = None
+        self,
+        root: Path,
+        rel_path: str,
+        *,
+        keep: Path | None = None,
+        file_row: LibraryFile | None = None,
+        library: Library | None = None,
     ) -> str:
-        """Delete a WebDAV-uploaded source after Telegram verification.
+        """Delete a WebDAV-uploaded source after the shared cleanup gate.
 
         Only the WebDAV/OpenList path sets `ephemeral`; importing an existing
-        server folder leaves the operator's files alone. Returns "deleted",
-        "already_missing" or "failed".
+        server folder leaves the operator's files alone.  A missing file row
+        is retained (fail closed), never unlinked on a path-only guess.
         """
+        if file_row is None or library is None:
+            return "skipped"
         try:
             path = (root / rel_path).resolve()
         except OSError:
             return "failed"
         if not uploader.ensure_under_root(root, path):
             return "failed"
+        eligible, reason, receipt = await self._cleanup_gate(
+            file_row, library, path=path, source=None
+        )
+        if not eligible:
+            await self._set_file(
+                file_row.id,
+                cleanup_state="retained",
+                cleanup_reason=reason,
+                cleanup_error=f"{reason}; source kept",
+            )
+            return "skipped"
+        if not await asyncio.to_thread(
+            source_matches,
+            path,
+            int(file_row.size or 0),
+            int(file_row.mtime_ns or 0),
+            ino=int(file_row.source_ino or 0),
+            dev=int(file_row.source_dev or 0),
+        ):
+            await self._set_file(
+                file_row.id,
+                cleanup_state="retained",
+                cleanup_reason="source changed after upload",
+                cleanup_error="source changed after upload; refusing to delete",
+            )
+            return "changed"
+        await self._record_cleanup_receipt(
+            file_row, library, receipt, state="deleting", reason="cleanup gate passed"
+        )
         try:
             await asyncio.to_thread(path.unlink)
         except FileNotFoundError:
+            await self._record_cleanup_receipt(
+                file_row, library, receipt, state="deleted", reason="source already missing"
+            )
             return "already_missing"
         except OSError as exc:
             log.warning("library %s could not remove source %s: %s", root, rel_path, exc)
+            await self._record_cleanup_receipt(
+                file_row, library, receipt, state="failed", reason=str(exc)
+            )
             return "failed"
+        await self._record_cleanup_receipt(
+            file_row, library, receipt, state="deleted", reason="source removed after gate"
+        )
+        await self._set_file(
+            file_row.id,
+            source_deleted_at=now(),
+            cleanup_error="",
+            cleanup_state="cleaned",
+            cleanup_reason="",
+        )
         # Remove empty parent directories, but never the library root itself or
         # the configured watch folder: the inbox must survive to receive more files.
         try:
@@ -2324,6 +2847,7 @@ class LibraryWorker:
         log.info("library %s verify %s (%d part(s), %s)", library.id, file_row.rel_path, len(ordered), mode)
 
         observed: list[int] = []
+        observed_by_idx: dict[int, int] = {}
         for part in ordered:
             expected_doc = int(getattr(part, "document_id", 0) or 0)
             message = (known_messages or {}).get(int(part.message_id))
@@ -2366,6 +2890,9 @@ class LibraryWorker:
                     raise RuntimeError(f"part {part.idx} document identity mismatch")
             if remote_doc_id:
                 observed.append(remote_doc_id)
+                observed_by_idx[int(part.idx)] = remote_doc_id
+            elif mode in {"sample", "full"}:
+                raise RuntimeError(f"part {part.idx} response has no document identity")
 
         identity_state = _identity_state(ordered)
         if identity_state == "confirmed" and any(
@@ -2389,23 +2916,80 @@ class LibraryWorker:
                 points.append((last, size - last))
             return points
 
+        stream_parts = []
+        for part in ordered:
+            doc_id = int(getattr(part, "document_id", 0) or 0) or observed_by_idx.get(
+                int(part.idx), 0
+            )
+            if doc_id <= 0:
+                continue
+            stream_parts.append(
+                {
+                    "idx": int(part.idx),
+                    "offset": int(part.offset),
+                    "length": int(part.length),
+                    "message_id": int(part.message_id),
+                    "channel_id": int(part.channel_id or expected_channel),
+                    "document_id": doc_id,
+                    "document_size": int(part.length),
+                    "remote_account_id": int(
+                        getattr(part, "remote_account_id", 0)
+                        or getattr(library, "account_id", 0)
+                        or 0
+                    ),
+                }
+            )
+        content_sha256 = ""
         if mode == "full" and source_snapshot is None:
             trusted = str(file_row.sha256 or "").strip().lower()
             if len(trusted) != 64 or any(ch not in "0123456789abcdef" for ch in trusted):
                 raise RuntimeError("trusted hash unavailable for remote full verification")
+            if str(getattr(file_row, "hash_provenance", "") or "") not in TRUSTED_HASH_PROVENANCE:
+                raise RuntimeError("trusted hash provenance unavailable for remote full verification")
             timeout = max(VERIFY_TIMEOUT, int(file_row.size) / VERIFY_MIN_RATE + 60)
             try:
                 async with asyncio.timeout(timeout):
                     remote = await self.streamer.hash_range(
-                        library, file_row, 0, int(file_row.size), force=True
+                        library, file_row, 0, int(file_row.size), force=True,
+                        parts=stream_parts,
                     )
             except TimeoutError as exc:
                 raise RuntimeError("remote full content hash timed out") from exc
             if remote != trusted:
                 raise RuntimeError("remote content hash mismatch")
+            content_sha256 = remote
             bytes_checked = int(file_row.size)
             hash_source = "trusted_hash_vs_remote"
-        elif mode in {"sample", "full"}:
+        elif mode == "full":
+            if source_snapshot is None:
+                raise RuntimeError("local source unavailable for content verification")
+            if not source_snapshot.matches_row(file_row):
+                raise RuntimeError("local source changed during verification")
+            timeout = max(VERIFY_TIMEOUT, int(file_row.size) / VERIFY_MIN_RATE + 60)
+            with source_snapshot.open() as handle:
+                local = await asyncio.to_thread(handle.sha256_range, 0, int(file_row.size))
+                try:
+                    async with asyncio.timeout(timeout):
+                        remote = await self.streamer.hash_range(
+                            library, file_row, 0, int(file_row.size), force=True,
+                            parts=stream_parts,
+                        )
+                except TimeoutError as exc:
+                    raise RuntimeError("remote full content hash timed out") from exc
+                if local != remote:
+                    raise RuntimeError("content hash mismatch over full file")
+                trusted = str(file_row.sha256 or "").strip().lower()
+                if (
+                    str(getattr(file_row, "hash_provenance", "") or "") in TRUSTED_HASH_PROVENANCE
+                    and len(trusted) == 64
+                    and trusted != remote
+                ):
+                    raise RuntimeError("remote content hash differs from trusted original")
+                handle.verify_unchanged()
+            content_sha256 = remote
+            bytes_checked = int(file_row.size)
+            hash_source = "local_source_vs_remote"
+        elif mode == "sample":
             if source_snapshot is None:
                 raise RuntimeError("local source unavailable for content verification")
             if not source_snapshot.matches_row(file_row):
@@ -2418,7 +3002,8 @@ class LibraryWorker:
                     try:
                         async with asyncio.timeout(timeout):
                             remote = await self.streamer.hash_range(
-                                library, file_row, offset, length, force=True
+                                library, file_row, offset, length, force=True,
+                                parts=stream_parts,
                             )
                     except TimeoutError as exc:
                         raise RuntimeError(f"remote content hash timed out at {offset}") from exc
@@ -2464,7 +3049,74 @@ class LibraryWorker:
             source=source_snapshot,
             version=version,
             layout_hash=expected_digest,
+            content_sha256=content_sha256,
+            hash_provenance=str(getattr(file_row, "hash_provenance", "") or "legacy_unknown"),
         )
+
+    async def _touch_file_version(
+        self, file_id: int, version_uuid: str, *, state: str = "staging"
+    ) -> None:
+        if not version_uuid:
+            return
+        async with self.db.write() as session:
+            row = await session.get(LibraryFile, file_id)
+            if row is None:
+                return
+            version = (
+                await session.execute(
+                    select(LibraryFileVersion).where(
+                        LibraryFileVersion.file_id == file_id,
+                        LibraryFileVersion.version_uuid == version_uuid,
+                    )
+                )
+            ).scalars().first()
+            if version is None:
+                version = LibraryFileVersion(
+                    file_id=file_id,
+                    version_uuid=version_uuid,
+                    size=int(row.size),
+                    mtime_ns=int(row.mtime_ns),
+                    state=state,
+                )
+                session.add(version)
+            version.size = int(row.size)
+            version.mtime_ns = int(row.mtime_ns)
+            version.sha256 = str(row.sha256 or "")
+            version.hash_provenance = str(row.hash_provenance or "legacy_unknown")
+            version.parts_json = row.parts_json
+            if state:
+                version.state = state
+            if state == "current":
+                version.published_at = now()
+
+    async def _publish_file_version(self, file_id: int, version_uuid: str) -> None:
+        if not version_uuid:
+            return
+        async with self.db.write() as session:
+            row = await session.get(LibraryFile, file_id)
+            if row is None:
+                return
+            versions = list(
+                (
+                    await session.execute(
+                        select(LibraryFileVersion).where(LibraryFileVersion.file_id == file_id)
+                    )
+                ).scalars().all()
+            )
+            for version in versions:
+                if version.version_uuid != version_uuid and version.state == "current":
+                    version.state = "superseded"
+            current = next((v for v in versions if v.version_uuid == version_uuid), None)
+            if current is None:
+                current = LibraryFileVersion(file_id=file_id, version_uuid=version_uuid)
+                session.add(current)
+            current.size = int(row.size)
+            current.mtime_ns = int(row.mtime_ns)
+            current.sha256 = str(row.sha256 or "")
+            current.hash_provenance = str(row.hash_provenance or "legacy_unknown")
+            current.parts_json = row.parts_json
+            current.state = "current"
+            current.published_at = now()
 
     async def _fail_job_check(self, job_id: int, error: BaseException) -> None:
         """Close the active check row belonging to this job, if any."""
@@ -2558,6 +3210,10 @@ class LibraryWorker:
                     channel_id=int(library.channel_id or 0),
                     file_version=bound_version,
                     layout_hash=bound_layout,
+                    layout_version=CLEANUP_LAYOUT_VERSION,
+                    version_uuid=str(file_row.version_uuid or ""),
+                    content_sha256="",
+                    hash_provenance=str(file_row.hash_provenance or "legacy_unknown"),
                     mode=mode,
                     result=LIB_CHECK_QUEUED,
                 )
@@ -2572,6 +3228,10 @@ class LibraryWorker:
                     channel_id=int(library.channel_id or 0),
                     file_version=bound_version,
                     layout_hash=bound_layout,
+                    layout_version=CLEANUP_LAYOUT_VERSION,
+                    version_uuid=str(file_row.version_uuid or ""),
+                    content_sha256="",
+                    hash_provenance=str(file_row.hash_provenance or "legacy_unknown"),
                     mode=mode,
                     result=LIB_CHECK_QUEUED,
                 )
@@ -2592,6 +3252,10 @@ class LibraryWorker:
         observed_document_ids: list[int] | None = None,
         hash_source: str = "",
         source: verification.SourceSnapshot | None = None,
+        content_sha256: str = "",
+        hash_provenance: str = "",
+        layout_version: int = 0,
+        version_uuid: str = "",
     ) -> None:
         stamp = now()
         async with self.db.write() as session:
@@ -2606,6 +3270,14 @@ class LibraryWorker:
                 row.observed_document_ids = [int(item) for item in observed_document_ids]
             if hash_source:
                 row.hash_source = hash_source
+            if content_sha256:
+                row.content_sha256 = content_sha256
+            if hash_provenance:
+                row.hash_provenance = hash_provenance
+            if layout_version:
+                row.layout_version = int(layout_version)
+            if version_uuid:
+                row.version_uuid = version_uuid
             if source is not None:
                 row.source_size = int(source.st_size)
                 row.source_mtime_ns = int(source.st_mtime_ns)
@@ -2689,6 +3361,10 @@ class LibraryWorker:
             row.identity_state = inspected.identity_state
             row.observed_document_ids = [int(item) for item in inspected.observed_document_ids]
             row.hash_source = inspected.hash_source
+            row.content_sha256 = inspected.content_sha256
+            row.hash_provenance = inspected.hash_provenance
+            row.layout_version = CLEANUP_LAYOUT_VERSION
+            row.version_uuid = str(current.version_uuid or "")
             if inspected.source is not None:
                 row.source_size = int(inspected.source.st_size)
                 row.source_mtime_ns = int(inspected.source.st_mtime_ns)
@@ -3012,6 +3688,11 @@ class LibraryWorker:
                 if mode == "sample" and source is None:
                     raise RuntimeError("local source unavailable for content verification")
                 if mode == "full" and source is None and not _trusted_file_hash(row):
+                    raw = str(row.sha256 or "").strip().lower()
+                    if len(raw) == 64 and all(ch in "0123456789abcdef" for ch in raw):
+                        raise RuntimeError(
+                            "trusted hash provenance unavailable for remote full verification"
+                        )
                     raise RuntimeError("local source unavailable for content verification")
                 # Metadata checks use fresh Telegram replies.  Content checks
                 # call hash_range -> read_exact, which bypasses the chunk cache
@@ -3048,6 +3729,72 @@ class LibraryWorker:
         # last-resort recovery path, and an accidental cleanup must be reversible.
         await self._set_job(job.id, done=0, failed=0, skipped=0)
 
+    async def _manifest_generation(
+        self,
+        job_id: int,
+        generation: int,
+        *,
+        manifest_uuid: str = "",
+        payload: str = "",
+        sha256: str = "",
+        size: int = 0,
+        source_hash: str = "",
+        created_at=None,
+        random_id: int = 0,
+        state: str = "",
+        message_id: int | None = None,
+        document_id: int | None = None,
+        error: str = "",
+    ) -> LibraryManifestGeneration:
+        """Append-only manifest generation ledger; never rewrite an old intent."""
+        async with self.db.write() as session:
+            row = (
+                await session.execute(
+                    select(LibraryManifestGeneration).where(
+                        LibraryManifestGeneration.job_id == job_id,
+                        LibraryManifestGeneration.generation == int(generation),
+                    )
+                )
+            ).scalars().first()
+            if row is None:
+                row = LibraryManifestGeneration(
+                    job_id=job_id,
+                    generation=int(generation),
+                    uuid=manifest_uuid,
+                    payload=payload,
+                    sha256=sha256,
+                    size=int(size),
+                    source_hash=source_hash,
+                    manifest_created_at=created_at,
+                    random_id=int(random_id),
+                    state=state or "pending",
+                    message_id=message_id,
+                    document_id=document_id,
+                    error=error,
+                )
+                session.add(row)
+                await session.flush()
+                return row
+            # An existing generation is immutable.  Refuse a different byte
+            # stream under the same generation instead of overwriting history.
+            if (
+                (manifest_uuid and str(row.uuid or "") != manifest_uuid)
+                or (payload and str(row.payload or "") != payload)
+                or (sha256 and str(row.sha256 or "") != sha256)
+                or (source_hash and str(row.source_hash or "") != source_hash)
+                or (random_id and int(row.random_id or 0) != int(random_id))
+            ):
+                raise RuntimeError(f"manifest generation {generation} is immutable")
+            if state:
+                row.state = state
+            if message_id is not None:
+                row.message_id = int(message_id)
+            if document_id is not None:
+                row.document_id = int(document_id)
+            if error:
+                row.error = error[:2000]
+            return row
+
     async def _write_manifest(self, job_id: int, library_id: int, root: Path) -> bool:
         """Publish one immutable manifest generation, reusing its exact bytes."""
         async with self.db.read() as session:
@@ -3060,6 +3807,23 @@ class LibraryWorker:
                 # crash must not post a second manifest for the same job.
                 published_id = int(job.manifest_message_id)
                 await self._set_job(job_id, manifest_state="sent", error="")
+                await self._manifest_generation(
+                    job_id,
+                    int(job.manifest_generation or 1),
+                    manifest_uuid=str(job.manifest_uuid or ""),
+                    payload=str(job.manifest_payload or ""),
+                    sha256=str(job.manifest_sha256 or ""),
+                    size=int(job.manifest_size or 0),
+                    source_hash=str(job.manifest_source_hash or ""),
+                    created_at=job.manifest_created_at,
+                    random_id=int(job.manifest_random_id or 0),
+                    state="sent",
+                    message_id=published_id,
+                    document_id=int(
+                        (job.options_json or {}).get("manifest_document_id") or 0
+                    )
+                    or None,
+                )
                 return bool(published_id)
             rows = list(
                 (
@@ -3083,12 +3847,14 @@ class LibraryWorker:
             existing_digest = str(job.manifest_sha256 or "")
             existing_source = str(job.manifest_source_hash or "")
             generation = int(job.manifest_generation or 0)
+            old_generation = generation
             old_uuid = str(job.manifest_uuid or "")
             old_caption = str(job.manifest_caption or "")
             old_random_id = job.manifest_random_id
             old_created_at = job.manifest_created_at
             old_options = dict(job.options_json or {})
             old_state = str(job.manifest_state or "")
+            old_message_id = job.manifest_message_id
         by_file: dict[int, list[dict]] = {}
         for part in parts:
             by_file.setdefault(int(part.file_id), []).append(
@@ -3110,33 +3876,27 @@ class LibraryWorker:
                 "rel_path": row.rel_path,
                 "size": int(row.size),
                 "sha256": row.sha256,
+                "hash_provenance": str(
+                    getattr(row, "hash_provenance", "") or "legacy_unknown"
+                ),
+                "version_uuid": str(getattr(row, "version_uuid", "") or ""),
                 "mime": row.mime,
                 "part_count": int(row.part_count),
                 "parts": by_file.get(int(row.id), []),
             }
             for row in rows
         ]
-        source_hash = hashlib.sha256(
-            json.dumps(
-                {
-                    "library_id": int(library_id),
-                    "library_name": str(getattr(library, "name", "")),
-                    "account_id": int(getattr(library, "account_id", 0) or 0),
-                    "channel_id": int(getattr(library, "channel_id", 0) or 0),
-                    "files": source_files,
-                },
-                ensure_ascii=False,
-                sort_keys=True,
-                separators=(",", ":"),
-            ).encode("utf-8")
-        ).hexdigest()
-        was_unknown = (
-            old_state == "unknown"
-            and bool(existing_payload)
-            and bool(existing_digest)
-            and existing_source == source_hash
+        source_hash = _manifest_source_hash(library, rows, parts)
+        legacy_source_hash = _manifest_source_hash_legacy(library, rows, parts)
+        existing_matches = bool(
+            existing_payload
+            and existing_digest
+            and existing_source in {source_hash, legacy_source_hash}
         )
-        if existing_payload and existing_digest and existing_source == source_hash:
+        needs_reconcile = (
+            old_state in {"unknown", "pending", "sending"} and existing_matches
+        )
+        if existing_matches:
             text = existing_payload
             digest = existing_digest
             size = len(text.encode("utf-8"))
@@ -3178,6 +3938,23 @@ class LibraryWorker:
             text = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True)
             digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
             size = len(text.encode("utf-8"))
+        if not existing_matches and existing_payload and existing_digest and old_generation:
+            # Keep the previous unknown/failed generation addressable even
+            # though the job row now points at the newly staged generation.
+            await self._manifest_generation(
+                job_id,
+                old_generation,
+                manifest_uuid=old_uuid,
+                payload=existing_payload,
+                sha256=existing_digest,
+                size=len(existing_payload.encode("utf-8")),
+                source_hash=existing_source,
+                created_at=old_created_at,
+                random_id=int(old_random_id or 0),
+                state=old_state or "unknown",
+                message_id=old_message_id,
+                document_id=int(old_options.get("manifest_document_id") or 0) or None,
+            )
         path = self.settings.library_manifest_dir / f"tgcopy-manifest-{library_id}-{job_id}.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(path.name + f".{manifest_uuid[:8]}.tmp")
@@ -3191,7 +3968,7 @@ class LibraryWorker:
             manifest_created_at=created_at,
             manifest_random_id=int(random_id),
             manifest_generation=int(generation),
-            manifest_source_hash=source_hash,
+            manifest_source_hash=existing_source if existing_matches else source_hash,
             manifest_uuid=manifest_uuid,
             manifest_caption=caption,
             manifest_state="pending",
@@ -3199,15 +3976,30 @@ class LibraryWorker:
             options_json={**old_options, "manifest_random_id": int(random_id)},
             error="",
         )
+        await self._manifest_generation(
+            job_id,
+            generation,
+            manifest_uuid=manifest_uuid,
+            payload=text,
+            sha256=digest,
+            size=int(size),
+            source_hash=existing_source if existing_matches else source_hash,
+            created_at=created_at,
+            random_id=int(random_id),
+            state="pending",
+        )
         runtime = library_runtime(self.runtimes, int(getattr(library, "account_id", 0)))
         if runtime is None or runtime.sender is None:
             message = "manifest was written but no account is online to send it"
             log.warning("manifest %s: %s", path, message)
             await self._set_job(job_id, manifest_state="failed", error=message)
+            await self._manifest_generation(
+                job_id, generation, state="failed", error=message
+            )
             return False
         try:
             peer = await self._peer(runtime, library)
-            if was_unknown:
+            if needs_reconcile:
                 try:
                     if await self._reconcile_manifest(runtime, peer, library, job_id):
                         return True
@@ -3217,7 +4009,15 @@ class LibraryWorker:
                         manifest_state="unknown",
                         error=f"manifest outcome remains unknown: {exc}"[:2000],
                     )
+                    await self._manifest_generation(
+                        job_id,
+                        generation,
+                        state="unknown",
+                        error=f"manifest outcome remains unknown: {exc}",
+                    )
                     raise
+            await self._set_job(job_id, manifest_state="sending", error="")
+            await self._manifest_generation(job_id, generation, state="sending")
             timeout = float(getattr(self.settings, "library_manifest_send_timeout", 120.0) or 0)
             send = runtime.sender.send_library_document(
                 peer,
@@ -3244,6 +4044,15 @@ class LibraryWorker:
                     ),
                 },
             )
+            await self._manifest_generation(
+                job_id,
+                generation,
+                state="sent",
+                message_id=int(message.id),
+                document_id=int(
+                    getattr(getattr(message, "document", None), "id", 0) or 0
+                ),
+            )
             return True
         except errors.FloodError as exc:
             wait = max(1, int(getattr(exc, "seconds", 0) or 5))
@@ -3254,17 +4063,29 @@ class LibraryWorker:
                 manifest_state="pending",
                 error=f"Telegram FloodWait {wait}s; manifest intent is preserved",
             )
+            await self._manifest_generation(
+                job_id, generation, state="pending", error=f"Telegram FloodWait {wait}s"
+            )
             raise RetryLater(f"Telegram FloodWait {wait}s", delay=wait + 1) from exc
-        except RetryLater:
+        except RetryLater as exc:
             # Reconciliation already persisted manifest_state="unknown".
             # A retry must keep that state instead of turning it into a
             # terminal "failed" manifest and minting a new generation later.
+            await self._manifest_generation(
+                job_id, generation, state="unknown", error=str(exc)
+            )
             raise
         except TimeoutError:
             log.error("manifest %s send timed out; retry will reuse random_id", path)
             await self._set_job(
                 job_id,
                 manifest_state="unknown",
+                error="manifest send timed out; retry will reuse the same random_id",
+            )
+            await self._manifest_generation(
+                job_id,
+                generation,
+                state="unknown",
                 error="manifest send timed out; retry will reuse the same random_id",
             )
             return False
@@ -3275,6 +4096,12 @@ class LibraryWorker:
                 manifest_state="unknown",
                 error="manifest send acknowledgement unknown; retry reuses the same random_id",
             )
+            await self._manifest_generation(
+                job_id,
+                generation,
+                state="unknown",
+                error="manifest send acknowledgement unknown; retry reuses the same random_id",
+            )
             return False
         except Exception as exc:
             log.error("manifest %s was written but not sent: %s", path, exc)
@@ -3282,6 +4109,12 @@ class LibraryWorker:
                 job_id,
                 manifest_state="failed",
                 error=f"manifest was not sent: {exc}"[:2000],
+            )
+            await self._manifest_generation(
+                job_id,
+                generation,
+                state="failed",
+                error=f"manifest was not sent: {exc}",
             )
             return False
 
@@ -3386,6 +4219,13 @@ class LibraryWorker:
                 "manifest_document_id": document_id,
             },
         )
+        await self._manifest_generation(
+            job_id,
+            generation,
+            state="sent",
+            message_id=int(message.id),
+            document_id=document_id,
+        )
         log.info("library adopted manifest message %s for job %s", message.id, job_id)
         return True
 
@@ -3432,6 +4272,17 @@ class LibraryWorker:
             row.error = str(error)[:2000]
             row.attempts = int(row.attempts or 0) + 1
             row.next_attempt_at = now() + timedelta(seconds=min(1800, 30 * (2 ** min(6, row.attempts))))
+            if row.version_uuid:
+                version = (
+                    await session.execute(
+                        select(LibraryFileVersion).where(
+                            LibraryFileVersion.file_id == file_id,
+                            LibraryFileVersion.version_uuid == row.version_uuid,
+                        )
+                    )
+                ).scalars().first()
+                if version is not None and version.state == "staging":
+                    version.state = "failed"
 
     async def _bump(self, job_id: int, result: dict) -> None:
         status = result.get("status")

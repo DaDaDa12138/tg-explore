@@ -1452,3 +1452,98 @@ test("delivery detail opens its rule and returns with filters", async ({ page },
   await expect(page.locator("#main").getByRole("heading", { name: "投递记录" })).toBeVisible();
   await page.screenshot({ path: testInfo.outputPath("rule-return-delivery.png"), fullPage: true });
 });
+
+test("version history keeps the old readable version while a candidate fails and the source stays retained", async ({ page }, testInfo) => {
+  state.entry3Storage = {
+    source_available: false,
+    available_verify_modes: ["size"],
+    hash_provenance: "original_local_bound",
+    current_version_uuid: "11111111-2222-4333-8444-555555555555",
+    versions: [
+      {
+        version_uuid: "11111111-2222-4333-8444-555555555555",
+        state: "current",
+        size: 1500,
+        sha256: "a".repeat(64),
+        hash_provenance: "original_local_bound",
+        part_count: 2,
+        published_at: "2026-01-02T03:00:00Z",
+        created_at: "2026-01-02T02:59:00Z",
+      },
+      {
+        version_uuid: "66666666-7777-4888-8999-aaaaaaaaaaaa",
+        state: "staging",
+        size: 1600,
+        sha256: "b".repeat(64),
+        hash_provenance: "original_local_bound",
+        part_count: 2,
+        published_at: null,
+        created_at: "2026-01-03T03:00:00Z",
+      },
+      {
+        version_uuid: "cccccccc-dddd-4eee-8fff-000000000000",
+        state: "failed",
+        size: 1600,
+        sha256: "c".repeat(64),
+        hash_provenance: "legacy_unknown",
+        part_count: 2,
+        published_at: null,
+        created_at: "2026-01-01T03:00:00Z",
+      },
+    ],
+    cleanup: {
+      state: "retained",
+      reason: "no matching trusted verification receipt",
+      checked_at: "2026-01-03T03:05:00Z",
+      receipt: null,
+    },
+    latest_check: {
+      ...VERIFIED_CHECK,
+      id: 4347,
+      result: "failed",
+      mode: "sample",
+      error_category: "integrity",
+      error_message: "内容校验不一致，远端分片可能需要修复",
+      bytes_checked: 500,
+      finished_at: "2026-01-03T03:04:05Z",
+    },
+  };
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/library?lib=1&file=3");
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("版本与源保留");
+  await expect(dialog).toContainText("11111111-222");
+  await expect(dialog).toContainText("正在上传/校验；旧版本保持可读");
+  await expect(dialog).toContainText("候选版本失败（旧版仍可读）");
+  await expect(dialog).toContainText("远端数据已发送，源文件保留，待重新校验");
+  await expect(dialog).toContainText("源文件保留");
+  await expect(dialog).toContainText("no matching trusted verification receipt");
+  await page.screenshot({
+    path: testInfo.outputPath("content-version-retained-390.png"),
+    fullPage: true,
+  });
+});
+
+test("a legacy row without trusted hash or source cannot be promoted to a remote full check", async ({ page }) => {
+  state.entry3Storage = {
+    source_available: false,
+    trusted_hash_available: false,
+    hash_provenance: "legacy_unknown",
+    available_verify_modes: ["size"],
+    current_version_uuid: null,
+    versions: [],
+    cleanup: {
+      state: "not_recorded",
+      reason: null,
+      checked_at: null,
+      receipt: null,
+    },
+  };
+  await page.setViewportSize({ width: 320, height: 760 });
+  await page.goto("/library?lib=1&file=3");
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("尚未记录不可变版本");
+  await expect(dialog).toContainText("历史记录，来源未知");
+  await expect(dialog.locator('option[value="full"]')).toBeDisabled();
+  expect(await dialog.locator("select").inputValue()).toBe("size");
+});

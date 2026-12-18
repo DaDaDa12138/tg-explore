@@ -51,6 +51,7 @@ from app.db.models import (
     LibraryDir,
     LibraryFile,
     LibraryFileCheck,
+    LibraryFileVersion,
     LibraryJob,
     LibraryPart,
     LibraryTraffic,
@@ -621,6 +622,13 @@ def _file_out(row: LibraryFile, *, job_id: int | None = None) -> dict:
 def _source_cleanup_state(row: LibraryFile) -> str:
     if row.source_deleted_at is not None:
         return "deleted"
+    state = str(getattr(row, "cleanup_state", "") or "")
+    if state == "cleaned":
+        return "deleted"
+    if state in {"retained", "deleting", "failed", "eligible"} and (
+        row.cleanup_reason or row.cleanup_receipt or row.cleanup_error
+    ):
+        return state
     if row.cleanup_error:
         return "failed"
     if row.watch_source_id is not None:
@@ -628,19 +636,24 @@ def _source_cleanup_state(row: LibraryFile) -> str:
     return "not_applicable"
 
 
-async def _entry_source_available(
+async def _entry_source_snapshot(
     session, library: Library, row: LibraryFile, settings: Settings
-) -> bool:
-    return (
-        await verification.resolve_source(session, library, row, settings)
-        is not None
-    )
+):
+    """Resolve a source and report whether the recorded snapshot still matches."""
+    return await verification.resolve_source(session, library, row, settings)
+
+
+_TRUSTED_HASH_PROVENANCE = frozenset(
+    {"original_local_bound", "trusted_authenticated_backup"}
+)
 
 
 def _trusted_hash(row: LibraryFile) -> str:
-    """Only a full 64-hex hash recorded for this file can prove remote content."""
+    """A hash is trusted only when its provenance proves those exact bytes."""
     value = str(getattr(row, "sha256", "") or "").strip().lower()
     if len(value) != 64 or any(ch not in "0123456789abcdef" for ch in value):
+        return ""
+    if str(getattr(row, "hash_provenance", "") or "") not in _TRUSTED_HASH_PROVENANCE:
         return ""
     return value
 
@@ -684,6 +697,16 @@ async def _entry_storage(session, row: LibraryFile, settings: Settings) -> dict:
                 select(LibraryPart)
                 .where(LibraryPart.file_id == row.id)
                 .order_by(LibraryPart.idx)
+            )
+        ).scalars().all()
+    )
+    versions = list(
+        (
+            await session.execute(
+                select(LibraryFileVersion)
+                .where(LibraryFileVersion.file_id == row.id)
+                .order_by(LibraryFileVersion.id.desc())
+                .limit(20)
             )
         ).scalars().all()
     )
@@ -831,11 +854,13 @@ async def _entry_storage(session, row: LibraryFile, settings: Settings) -> dict:
     # The old columns are kept for compatibility and migration display only;
     # new evidence comes exclusively from library_file_checks.
     legacy_mode = row.verify_mode or ""
-    source_available = (
-        await _entry_source_available(session, library, row, settings)
+    source_snapshot = (
+        await _entry_source_snapshot(session, library, row, settings)
         if library is not None
-        else False
+        else None
     )
+    source_available = bool(source_snapshot is not None and source_snapshot.matches_row(row))
+    source_changed = bool(source_snapshot is not None and not source_available)
     manifest_state = "unknown"
     manifest_receipt = None
     if row.job_id is not None:
@@ -885,7 +910,9 @@ async def _entry_storage(session, row: LibraryFile, settings: Settings) -> dict:
         "verified_at": utc_iso(row.verified_at),
         "verify_mode": legacy_mode,
         "source_available": source_available,
+        "source_changed": source_changed,
         "trusted_hash_available": bool(trusted_hash),
+        "hash_provenance": str(getattr(row, "hash_provenance", "") or "legacy_unknown"),
         "identity_state": identity_state,
         "hash_source": (
             (latest.hash_source if latest is not None and latest_current else "")
@@ -901,7 +928,27 @@ async def _entry_storage(session, row: LibraryFile, settings: Settings) -> dict:
         ],
         "manifest_state": manifest_state,
         "manifest": manifest_receipt,
+        "current_version_uuid": str(getattr(row, "version_uuid", "") or "") or None,
+        "versions": [
+            {
+                "version_uuid": item.version_uuid,
+                "state": item.state,
+                "size": int(item.size or 0),
+                "sha256": item.sha256 or None,
+                "hash_provenance": item.hash_provenance or "legacy_unknown",
+                "part_count": len(item.parts_json or []),
+                "published_at": utc_iso(item.published_at),
+                "created_at": utc_iso(item.created_at),
+            }
+            for item in versions
+        ],
         "source_cleanup_state": _source_cleanup_state(row),
+        "cleanup": {
+            "state": _source_cleanup_state(row),
+            "reason": row.cleanup_reason or row.cleanup_error or None,
+            "checked_at": utc_iso(row.cleanup_checked_at),
+            "receipt": row.cleanup_receipt or None,
+        },
         "source_deleted_at": utc_iso(row.source_deleted_at),
         "superseded_parts_count": len(row.superseded_parts_json or []),
         "superseded_at": utc_iso(row.superseded_at),

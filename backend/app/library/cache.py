@@ -582,7 +582,11 @@ class MessageCache:
             document_id=document_id,
             document_size=document_size,
         )
-        cached = None if force else self._rows.get(key)
+        # A legacy row has no per-part document identity.  Never reuse a
+        # cached message under an empty namespace: an equal-length replacement
+        # could otherwise be served from the old document.  Fetch once, then
+        # key the cache by the identity actually observed.
+        cached = None if force or not document_id else self._rows.get(key)
         if cached is not None:
             document = self._document(cached)
             expected_channel = canonical_channel_id(channel_id or 0)
@@ -613,13 +617,25 @@ class MessageCache:
         if int(getattr(message, "id", 0) or 0) != int(message_id):
             raise MissingPart(f"Telegram returned message {getattr(message, 'id', None)} for {message_id}")
         document = message.document
-        if document_id and str(getattr(document, "id", "")) != str(document_id):
+        observed_document_id = str(getattr(document, "id", "") or "")
+        if not observed_document_id:
+            raise MissingPart(f"message {message_id} has no document identity")
+        if document_id and observed_document_id != str(document_id):
             raise MissingPart(f"message {message_id} no longer holds the expected document")
         if document_size and int(getattr(document, "size", 0) or 0) != int(document_size):
             raise MissingPart(f"message {message_id} document size changed")
         expected_channel = canonical_channel_id(channel_id or int(getattr(library, "channel_id", 0) or 0))
         if expected_channel and not message_matches_channel(message, expected_channel):
             raise MissingPart(f"message {message_id} belongs to another channel")
+        if not document_id:
+            key = self._key(
+                library,
+                message_id,
+                version=version,
+                channel_id=channel_id,
+                document_id=observed_document_id,
+                document_size=document_size,
+            )
         self._rows[key] = message
         while len(self._rows) > self.capacity:
             self._rows.popitem(last=False)

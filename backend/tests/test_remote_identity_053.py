@@ -231,6 +231,8 @@ def _seed_remote_full(client, tmp_path):
                 size=10,
                 mtime_ns=1,
                 sha256="a" * 64,
+                hash_provenance="original_local_bound",
+                version_uuid="v-remote-full",
                 status=LIB_FILE_DONE,
                 part_count=1,
                 parts_json=parts_json,
@@ -274,7 +276,9 @@ async def test_remote_full_uses_trusted_hash_without_local_source(client, tmp_pa
     class Streamer:
         messages = Messages()
 
-        async def hash_range(self, library, row, offset, length, *, force=False):
+        async def hash_range(
+                self, library, row, offset, length, *, force=False, parts=None
+            ):
             calls.append((int(offset), int(length), bool(force)))
             return "a" * 64
 
@@ -466,3 +470,105 @@ async def test_verify_file_failure_is_evidence_only(client, tmp_path, monkeypatc
     assert check.result == LIB_CHECK_FAILED
     assert check.error_category == "integrity"
     assert check.identity_state == ""
+
+
+def test_message_cache_never_reuses_an_empty_legacy_identity():
+    class Client:
+        def __init__(self):
+            self.calls = 0
+            self.document_id = 100
+
+        async def get_messages(self, peer, ids):
+            self.calls += 1
+            return SimpleNamespace(
+                id=int(ids),
+                peer_id=types.PeerChannel(777001),
+                chat_id=-1000000000777001,
+                document=SimpleNamespace(id=self.document_id, size=10),
+            )
+
+    client = Client()
+    cache = MessageCache()
+    runtime = SimpleNamespace(client=client)
+    library = SimpleNamespace(id=1, account_id=1, channel_id=777001, channel_access_hash=1)
+
+    async def read():
+        first = await cache.get(
+            runtime,
+            library,
+            10,
+            version="v",
+            channel_id=777001,
+            document_id="",
+            document_size=10,
+        )
+        client.document_id = 200
+        second = await cache.get(
+            runtime,
+            library,
+            10,
+            version="v",
+            channel_id=777001,
+            document_id="",
+            document_size=10,
+        )
+        return first, second
+
+    first, second = asyncio.run(read())
+    assert first.document.id == 100
+    assert second.document.id == 200
+    assert client.calls == 2
+
+
+async def test_remote_full_rejects_an_import_claim_as_a_trusted_hash(client, tmp_path):
+    library_id, job_id, file_id, account_id = _seed_remote_full(client, tmp_path)
+
+    async def mark_import():
+        async with client.app.state.db.write() as session:
+            row = await session.get(LibraryFile, file_id)
+            row.hash_provenance = "import_claim_unverified"
+
+    client.portal.call(mark_import)
+
+    class Messages:
+        async def get(self, runtime, library, message_id, **kwargs):
+            return SimpleNamespace(
+                id=10,
+                peer_id=types.PeerChannel(777553),
+                chat_id=-1000000000777553,
+                document=SimpleNamespace(id=555, size=10),
+            )
+
+    class Streamer:
+        messages = Messages()
+
+        async def hash_range(self, *args, **kwargs):
+            raise AssertionError("an unverified import must not be read as trusted bytes")
+
+    runtime = SimpleNamespace(account_id=account_id, client=object())
+    worker = jobs.LibraryWorker(
+        settings=client.app.state.settings,
+        db=client.app.state.db,
+        runtimes={account_id: runtime},
+        streamer=Streamer(),
+        cache=None,
+    )
+    async def run():
+        async with client.app.state.db.read() as session:
+            library = await session.get(Library, library_id)
+            job = await session.get(LibraryJob, job_id)
+        await worker._verify_job(job, library, tmp_path)
+
+    await run()
+    async with client.app.state.db.read() as session:
+        check = (
+            await session.execute(
+                LibraryFileCheck.__table__.select().where(LibraryFileCheck.job_id == job_id)
+            )
+        ).first()
+        row = await session.get(LibraryFile, file_id)
+    assert check is not None
+    assert check.result == LIB_CHECK_FAILED
+    assert check.error_category == "provenance"
+    assert "可信哈希来源" in (check.error_message or "")
+    assert row.status == LIB_FILE_DONE

@@ -78,7 +78,7 @@ async def test_a_fresh_database_is_created_by_the_initial_revision(tmp_path):
     database = Database(f"sqlite+aiosqlite:///{tmp_path}/fresh.db")
     try:
         await database.migrate()
-        assert await _revision(database) == "0013"
+        assert await _revision(database) == "0014"
         assert set(Base.metadata.tables) <= await _tables(database)
     finally:
         await database.close()
@@ -98,7 +98,7 @@ async def test_a_pre_alembic_database_keeps_its_rows_and_is_stamped(tmp_path):
 
         await database.migrate()
 
-        assert await _revision(database) == "0013"
+        assert await _revision(database) == "0014"
         async with database.read() as session:
             user = (await session.scalars(select(AdminUser))).one()
         assert user.username == "admin"
@@ -117,7 +117,7 @@ async def test_restarting_does_not_replay_the_initial_revision(tmp_path):
         await database.migrate()
         async with database.read() as session:
             assert len((await session.scalars(select(Account))).all()) == 1
-        assert await _revision(database) == "0013"
+        assert await _revision(database) == "0014"
     finally:
         await database.close()
 
@@ -130,7 +130,7 @@ async def test_the_initial_revision_can_be_rolled_back(tmp_path):
         assert set(Base.metadata.tables).isdisjoint(await _tables(database))
         await database.migrate()
         assert set(Base.metadata.tables) <= await _tables(database)
-        assert await _revision(database) == "0013"
+        assert await _revision(database) == "0014"
     finally:
         await database.close()
 
@@ -152,3 +152,48 @@ async def test_the_initial_revision_matches_the_models(tmp_path):
     # Autogenerate only proves what it saw at generation time; this catches a model that
     # is added later without a revision, which would otherwise fail in production only.
     assert _snapshot(tmp_path / "migrated.db") == _snapshot(tmp_path / "models.db")
+
+
+async def test_0014_preserves_0013_rows_and_rolls_back(tmp_path):
+    database = Database(f"sqlite+aiosqlite:///{tmp_path}/upgrade0014.db")
+    try:
+        await database.migrate()
+        await asyncio.to_thread(command.downgrade, database._alembic_config(), "0013")
+        assert await _revision(database) == "0013"
+        async with database.engine.begin() as conn:
+            await conn.exec_driver_sql(
+                "INSERT INTO accounts (phone, status, created_at, updated_at)"
+                " VALUES ('+100001', 'offline', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+            )
+            await conn.exec_driver_sql(
+                "INSERT INTO libraries (name, account_id, channel_id, created_at, updated_at)"
+                " VALUES ('Legacy', 1, 777001, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+            )
+            await conn.exec_driver_sql(
+                "INSERT INTO library_files (library_id, rel_path, name, created_at, updated_at)"
+                " VALUES (1, 'legacy.mkv', 'legacy.mkv', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+            )
+
+        await database.migrate()
+        assert await _revision(database) == "0014"
+        async with database.engine.connect() as conn:
+            row = (
+                await conn.exec_driver_sql(
+                    "SELECT hash_provenance, version_uuid, cleanup_state FROM library_files"
+                )
+            ).one()
+        assert tuple(row) == ("legacy_unknown", "", "retained")
+        tables = await _tables(database)
+        assert {"library_file_versions", "library_manifest_generations", "library_source_cleanups"} <= tables
+
+        await asyncio.to_thread(command.downgrade, database._alembic_config(), "0013")
+        assert await _revision(database) == "0013"
+        assert not ({"library_file_versions", "library_manifest_generations", "library_source_cleanups"} & await _tables(database))
+        async with database.engine.connect() as conn:
+            count = (await conn.exec_driver_sql("SELECT count(*) FROM library_files")).scalar()
+        assert count == 1
+
+        await database.migrate()
+        assert await _revision(database) == "0014"
+    finally:
+        await database.close()

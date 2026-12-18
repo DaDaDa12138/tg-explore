@@ -1,7 +1,7 @@
 # Telegram API audit (tg-copy)
 
 - Date: 2026-12-18
-- App version: 0.1.34 (iteration 053 remote identity + verification root hotfix)
+- App version: 0.1.35 (iteration 054 cleanup gate, immutable versions and trusted recovery)
 - Library: Telethon 1.45.0 (`uv.lock`; installed in `.venv`)
 - Telegram API layer observed in official docs: 225
 - Scope: library upload, part send/adoption, manifest download, verification and the errors that can change durable state. This is an audit of the paths touched in this iteration, not a claim that every Telegram method used by the product is verified.
@@ -107,3 +107,19 @@ Status vocabulary: **doc checked** = official page read; **source checked** = lo
 - Complete runtime/account/session, delete/history and channel-peer audits; add mock tests for `SLOWMODE_WAIT`, `FILE_MIGRATE_X`, and FloodWait deadline sharing across workers.
 - Record actual layer from the installed Telethon schema and compare against official layer 225.
 - If an authorized test channel is provided, run a small upload/download/reconcile drill and label it real-sample evidence; do not use production channels for fault injection.
+
+## Findings and changes in iteration 054
+
+- **Cleanup is not implied by send success.** `messages.sendMedia` acknowledgement only proves the remote bytes were sent. Source deletion now requires an independent successful verification receipt, the immutable file version/layout, trusted digest provenance, the exact manifest generation/source hash and a matching local source snapshot. Upload DONE and manifest sent remain necessary but never sufficient.
+- **Manifest generations are immutable.** Each publish intent is stored in `library_manifest_generations` keyed by `(job_id, generation)`; payload, digest, UUID, random id and source hash cannot be changed in place. `unknown`, `pending` and `sending` intents are reconciled against the target channel before any resend; a full search page or ambiguous match stays unknown rather than posting a new random id.
+- **Legacy part reads observe identity once.** For parts without a stored document id, the reader fetches the message once, validates the document identity/account/part map and locks that observation for the whole range read. The chunk/message cache is keyed by the observed identity; an empty identity is never a cache key and a missing identity fails the read.
+- **Upload hash and upload bytes are cross-checked.** Hashing and range upload still use separate opens; after all parts are sent, the worker re-checks the source stat identity and re-hashes the file, failing the candidate on a change. A stable-fd upload path remains future work, so this is not claimed as a single atomic file descriptor.
+- **Import claims are not trusted hashes.** A SHA-256 supplied by an imported manifest is recorded as `import_claim_unverified`; source-free full verification and cleanup require `original_local_bound` or `trusted_authenticated_backup`.
+- **FloodWait during verification is surfaced.** `_verify_job`/`_verify_file` record a rate-limit failure, note the account flood window and return `RetryLater`; `_refresh_reference` no longer swallows `FloodError` as an expired reference.
+
+## Explicitly not verified in iteration 054
+
+- No real Telegram test channel or live upload/download/reconciliation drill was performed for the 054 paths. Cleanup gate, manifest generations, read identity and verification errors are source/mock-verified; production natural evidence is reported separately and any missing live sample is PARTIAL.
+- The source identity check is a post-upload re-stat/re-hash, not a stable-fd upload. A malicious writer that changes and restores identical bytes within the window is not claimed to be detected.
+- Real FloodWait deadlines, `SLOWMODE_WAIT`, `FILE_MIGRATE_X` and multi-worker account pacing were not exercised end-to-end.
+- The 0014 migration was exercised on temporary SQLite databases; no production migration was performed in this iteration's test pass.
