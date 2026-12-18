@@ -325,3 +325,26 @@ def test_webdav_range_reads_the_current_version_not_a_failed_candidate(client, a
     assert part.content == b"dat"
     assert part.headers["content-range"] == "bytes 2-4/6"
     assert seen and set(seen) == {"v1"}
+
+
+async def test_failed_candidate_keeps_the_current_version_readable(db, tmp_path):
+    row_id, _, _ = await _seed(db, tmp_path)
+    worker = _worker(db)
+    await worker._fail_file(row_id, "candidate verification failed", version_uuid="v2")
+    async with db.read() as session:
+        row = await session.get(LibraryFile, row_id)
+        versions = {
+            version.version_uuid: version.state
+            for version in (
+                await session.execute(
+                    select(LibraryFileVersion).where(LibraryFileVersion.file_id == row_id)
+                )
+            ).scalars().all()
+        }
+        current = await stream.load_parts(db, row)
+    assert row.status == LIB_FILE_DONE
+    assert row.version_uuid == "v1"
+    assert row.size == 10
+    assert row.cleanup_state == "retained"
+    assert versions == {"v1": "current", "v2": "failed"}
+    assert [part["message_id"] for part in current] == [100]

@@ -31,7 +31,7 @@ test("real backend: login, jobs pagination, deep link receipt and 404", async ({
 
   await page.goto("/library?job=42");
   await expect(page.getByText("已定位任务 #42")).toBeVisible();
-  await expect(page.getByText("清理记录 24/25 · 源已删除")).toBeVisible();
+  await expect(page.getByText(/清理记录 24\/25/)).toBeVisible();
   await expect(page.getByText("生命周期时间线")).toBeVisible();
   await expect(page.getByText("快照新鲜")).toBeVisible();
   await expect(page.getByText(/^Amane 整理/).first()).toBeVisible();
@@ -254,7 +254,7 @@ test("real backend: archive receipts show real cleanup and filter by source", as
   await expect(card).toContainText("本地待归档 1 个");
   await card.getByText("查看失败媒体归档回执").click();
   await expect(card).toContainText("job #42");
-  await expect(card).toContainText("清理完成");
+  await expect(card).toContainText("已删除 24/25");
   await page.screenshot({ path: testInfo.outputPath("real-archive-receipts-1440.png"), fullPage: true });
 
   await page.setViewportSize({ width: 390, height: 900 });

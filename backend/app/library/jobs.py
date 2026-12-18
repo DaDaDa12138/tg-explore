@@ -5067,22 +5067,6 @@ class LibraryWorker:
             old_options = dict(job.options_json or {})
             old_state = str(job.manifest_state or "")
             old_message_id = job.manifest_message_id
-        by_file: dict[int, list[dict]] = {}
-        for part in parts:
-            by_file.setdefault(int(part.file_id), []).append(
-                {
-                    "idx": int(part.idx),
-                    "offset": int(part.offset),
-                    "length": int(part.length),
-                    "message_id": int(part.message_id or 0),
-                    "channel_id": int(part.channel_id or 0),
-                    "document_id": int(getattr(part, "document_id", 0) or 0),
-                    "document_dc_id": int(getattr(part, "document_dc_id", 0) or 0),
-                    "document_size": int(getattr(part, "document_size", 0) or 0),
-                    "remote_account_id": int(getattr(part, "remote_account_id", 0) or 0),
-                    "status": part.status,
-                }
-            )
         source_files = _manifest_files_projection(rows, parts)
         source_hash = _manifest_source_hash(library, rows, parts)
         legacy_source_hash = _manifest_source_hash_legacy(library, rows, parts)
