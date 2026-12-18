@@ -31,7 +31,7 @@ test("real backend: login, jobs pagination, deep link receipt and 404", async ({
 
   await page.goto("/library?job=42");
   await expect(page.getByText("已定位任务 #42")).toBeVisible();
-  await expect(page.getByText("清理记录 24/24 · 源已删除")).toBeVisible();
+  await expect(page.getByText("清理记录 24/25 · 源已删除")).toBeVisible();
   await expect(page.getByText("生命周期时间线")).toBeVisible();
   await expect(page.getByText("快照新鲜")).toBeVisible();
   await expect(page.getByText(/^Amane 整理/).first()).toBeVisible();

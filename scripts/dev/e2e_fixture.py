@@ -265,7 +265,7 @@ def main() -> None:
                         if versioned
                         else "",
                         cleanup_checked_at=stamp if versioned else None,
-                        watch_source_id=4 if job_id == 42 else source.id,
+                        watch_source_id=None if versioned else (4 if job_id == 42 else source.id),
                         source_path=str(
                             (fail_dir if job_id == 42 else watch_root)
                             / ("versioned.mkv" if versioned else f"job-{job_id}-{index}.mkv")
