@@ -1738,6 +1738,12 @@ class LibraryWorker:
                         and row.parts_json
                     )
                     row.job_id = None
+                    row.source_deleted_at = None
+                    row.cleanup_state = "retained"
+                    row.cleanup_reason = "new source generation pending"
+                    row.cleanup_error = ""
+                    row.cleanup_receipt = None
+                    row.cleanup_checked_at = None
                     row.watch_source_id = source.id
                     row.source_path = str(item.abs_path)
                     row.name = Path(target).name
@@ -2338,6 +2344,17 @@ class LibraryWorker:
         state = await self._job_state(job_id)
         if state in {LIB_JOB_PAUSED, LIB_JOB_CANCELLED}:
             return {"status": "paused", "bytes": 0}
+        if file_row.status == LIB_FILE_DONE and file_row.parts_json:
+            probe = (
+                Path(file_row.source_path)
+                if source is not None and file_row.source_path
+                else (root / file_row.rel_path)
+            )
+            try:
+                if not probe.exists():
+                    return {"status": "skipped", "bytes": 0}
+            except OSError:
+                pass
         runtime = library_runtime(self.runtimes, library.account_id)
         if runtime is None or runtime.client is None or runtime.sender is None or account.paused:
             raise RetryLater("account is not connected")
@@ -3324,6 +3341,19 @@ class LibraryWorker:
                         )
                     ).scalars().all()
                 )
+                if not parts and str(file_row.version_uuid or ""):
+                    parts = list(
+                        (
+                            await session.execute(
+                                select(LibraryPart)
+                                .where(
+                                    LibraryPart.file_id == file_row.id,
+                                    LibraryPart.version_uuid == "",
+                                )
+                                .order_by(LibraryPart.idx)
+                            )
+                        ).scalars().all()
+                    )
             digest = verification.layout_hash(
                 file_row.id, version, int(library.account_id), int(library.channel_id or 0), parts
             )
@@ -3352,6 +3382,19 @@ class LibraryWorker:
                         )
                     ).scalars().all()
                 )
+                if not current_parts and str(current.version_uuid or ""):
+                    current_parts = list(
+                        (
+                            await session.execute(
+                                select(LibraryPart)
+                                .where(
+                                    LibraryPart.file_id == file_row.id,
+                                    LibraryPart.version_uuid == "",
+                                )
+                                .order_by(LibraryPart.idx)
+                            )
+                        ).scalars().all()
+                    )
                 verification.check_layout(current, current_parts, current_library)
                 current_digest = verification.layout_hash(
                     current.id,
@@ -3664,6 +3707,19 @@ class LibraryWorker:
                         )
                     ).scalars().all()
                 )
+                if not current_parts and str(current.version_uuid or ""):
+                    current_parts = list(
+                        (
+                            await session.execute(
+                                select(LibraryPart)
+                                .where(
+                                    LibraryPart.file_id == file_row.id,
+                                    LibraryPart.version_uuid == "",
+                                )
+                                .order_by(LibraryPart.idx)
+                            )
+                        ).scalars().all()
+                    )
         if current is None or current.deleted_at is not None:
             raise RuntimeError("source file changed during verification")
         if str(current.version_uuid or "") != str(file_row.version_uuid or ""):
@@ -3801,6 +3857,19 @@ class LibraryWorker:
                     )
                 ).scalars().all()
             )
+            if not parts and version_uuid:
+                parts = list(
+                    (
+                        await session.execute(
+                            select(LibraryPart)
+                            .where(
+                                LibraryPart.file_id == file_id,
+                                LibraryPart.version_uuid == "",
+                            )
+                            .order_by(LibraryPart.idx)
+                        )
+                    ).scalars().all()
+                )
             stored = [part for part in parts if part.message_id]
             parts_json = [
                 {
@@ -4062,6 +4131,19 @@ class LibraryWorker:
                         )
                     ).scalars().all()
                 )
+                if not current_parts and str(current.version_uuid or ""):
+                    current_parts = list(
+                        (
+                            await session.execute(
+                                select(LibraryPart)
+                                .where(
+                                    LibraryPart.file_id == file_row.id,
+                                    LibraryPart.version_uuid == "",
+                                )
+                                .order_by(LibraryPart.idx)
+                            )
+                        ).scalars().all()
+                    )
             stale_error: str = ""
             if (
                 current is None

@@ -135,7 +135,7 @@ async def test_candidate_parts_do_not_leak_into_the_current_reader(db, tmp_path)
         )
         current = await stream.load_parts(db, row)
     assert [part["message_id"] for part in current] == [100]
-    assert [part["message_id"] for part in jobs._parts_for_version(row, parts)] == [100]
+    assert [part.message_id for part in jobs._parts_for_version(row, parts)] == [100]
     projected = jobs._manifest_files_projection([row], parts)
     assert projected[0]["parts"][0]["message_id"] == 100
     assert "status" not in projected[0]["parts"][0]

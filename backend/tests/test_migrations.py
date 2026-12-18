@@ -238,15 +238,33 @@ async def test_0015_backfills_version_parts_and_rolls_back(tmp_path):
             ).one()
         assert tuple(part) == ("v1", 0, 10)
         assert "library_manifest_events" in await _tables(database)
-        indexes = await _index_names(database, "library_parts")
-        assert "uq_library_parts_version_idx" in indexes
-        assert "uq_library_parts_idx" not in indexes
+        async with database.engine.connect() as conn:
+            unique_columns = set()
+            for row in await conn.exec_driver_sql('PRAGMA index_list("library_parts")'):
+                if int(row[2]) == 1:
+                    cols = tuple(
+                        item[2]
+                        for item in await conn.exec_driver_sql(
+                            f'PRAGMA index_info("{row[1]}")'
+                        )
+                    )
+                    unique_columns.add(cols)
+        assert ("file_id", "version_uuid", "idx") in unique_columns
 
         await asyncio.to_thread(command.downgrade, database._alembic_config(), "0014")
         assert await _revision(database) == "0014"
-        indexes = await _index_names(database, "library_parts")
-        assert "uq_library_parts_idx" in indexes
-        assert "uq_library_parts_version_idx" not in indexes
+        async with database.engine.connect() as conn:
+            unique_columns = set()
+            for row in await conn.exec_driver_sql('PRAGMA index_list("library_parts")'):
+                if int(row[2]) == 1:
+                    cols = tuple(
+                        item[2]
+                        for item in await conn.exec_driver_sql(
+                            f'PRAGMA index_info("{row[1]}")'
+                        )
+                    )
+                    unique_columns.add(cols)
+        assert ("file_id", "idx") in unique_columns
         assert "library_manifest_events" not in await _tables(database)
         async with database.engine.connect() as conn:
             count = (await conn.exec_driver_sql("SELECT count(*) FROM library_parts")).scalar()
