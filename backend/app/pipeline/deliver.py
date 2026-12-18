@@ -2145,6 +2145,11 @@ class Sender:
             await self.download_pacer.wait()
             try:
                 found = await self.client.get_messages(int(peer), ids=[int(message_id)])
+            except errors.FloodError:
+                # A FloodWait is an account-level deadline, not a broken file
+                # reference.  Returning None here used to turn it into a
+                # retryable FILE_REFERENCE_EXPIRED and hid the server window.
+                raise
             except Exception as exc:  # a failed renewal just fails the delivery
                 log.debug("download %s: could not renew the file reference (%s)", message_id, exc)
                 return None

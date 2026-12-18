@@ -1,7 +1,7 @@
 # Telegram API audit (tg-copy)
 
 - Date: 2026-12-18
-- App version: 0.1.32 (iteration 052 hotfix)
+- App version: 0.1.33 (iteration 053 remote identity)
 - Library: Telethon 1.45.0 (`uv.lock`; installed in `.venv`)
 - Telegram API layer observed in official docs: 225
 - Scope: library upload, part send/adoption, manifest download, verification and the errors that can change durable state. This is an audit of the paths touched in this iteration, not a claim that every Telegram method used by the product is verified.
@@ -84,6 +84,23 @@ Status vocabulary: **doc checked** = official page read; **source checked** = lo
 - No real Telegram test channel, real `UpdateMessageID` response, expired `file_reference`, DC migration, or real `channel_id=0` history was exercised. Those rows remain mock/source evidence and are not marked PASS for real traffic.
 - The cache benchmark is a local 8 MiB synthetic read path with a fake `iter_download`; it records RPC/wire/logical bytes and local CPU/RSS, not Telegram latency, bandwidth or TTFB. Multi-process cache budget coordination remains PARTIAL.
 - The official layer 225 page is not a claim that the installed Telethon schema has been exhaustively diffed; only the listed constructors/methods and the local signatures used here were checked.
+
+
+## Findings and changes in iteration 053
+
+- **Remote identity is explicit and immutable.** A part can now carry `document_id`, `document_dc_id`, `document_size` and `remote_account_id` (migration 0013). Send acknowledgements and trusted claim matches must resolve the document identity before persistence; an observation that differs from the stored identity makes the part `unknown` instead of rewriting it. Historical rows without identity stay `legacy_unknown`.
+- **The child part map is authoritative.** `stream.load_parts` reads the `LibraryPart` child rows first and validates the JSON projection; missing required keys, duplicate `(channel, message)` pairs, gaps/overlaps, mismatched counts/totals or mismatched document identity are rejected. A file-level `tg_file_id` is only a single-part legacy fallback.
+- **Verification snapshots the local source.** `SourceSnapshot` captures size/mtime/inode/device; `SourceHandle` opens with `O_NOFOLLOW`, validates `fstat`, reads with `pread`, and rechecks both path and descriptor after hashing. Same-path replacement is a local-source change, not evidence that the remote object vanished.
+- **Verification evidence is atomic with a layout/version CAS.** The success check is committed in a transaction that re-reads file, library and parts and compares version, account, channel and layout digest. Failures only add a check row (with safe error category); they do not change upload status/attempts/next-attempt time.
+- **Remote-only full verification requires a trusted hash.** `size` uses fresh metadata; `sample` needs a local source; `full` needs a local source or a trusted 64-hex `LibraryFile.sha256`, in which case the entire remote stream is hashed with `force=True` and compared (`trusted_hash_vs_remote`). Metadata-only checks never claim content equality.
+- **Manifest send is a fixed durable intent.** `LibraryJob` stores exact payload bytes, SHA-256, size, creation time, UUID, caption, random id, generation and source hash before sending. Retries reuse them; changed source creates a new generation. `FloodError` is respected as `RetryLater`; timeout, lost response and duplicate random id become `unknown` and are reconciled without minting a new id. Payloads omit host paths.
+- **MessageCache verifies the response id.** A cached/fresh `messages.getMessages` result must have `message.id == requested id` in addition to channel/document/size checks; a mismatched response is rejected rather than cached.
+
+## Explicitly not verified in iteration 053
+
+- No real Telegram test channel or live RPC was used; the 053 additions are source/mock-verified only. Real `UpdateMessageID`, `file_reference` expiry, DC migration, `RANDOM_ID_DUPLICATE` reconciliation and `channel_id=0` history remain PARTIAL.
+- No real WebDAV/rclone/Jellyfin read was used for the new remote-identity paths; the benchmark is local synthetic.
+- Telethon 1.45.0 local signatures were reused from the earlier audit; no exhaustive schema diff against layer 225 was performed.
 
 ## Next round
 

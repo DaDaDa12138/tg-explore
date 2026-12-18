@@ -33,6 +33,8 @@ MIN_FREE_BYTES = 1024 * 1024 * 1024
 # amortised check bounded while still enforcing the cap shortly after growth.
 EVICT_INTERVAL = 256
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_CHUNK_RE = re.compile(r"^\d+\.bin$")
+_NAMESPACE_RE = re.compile(r"^[0-9a-f]{32}$")
 
 
 class MissingPart(RuntimeError):
@@ -165,20 +167,25 @@ class ChunkCache:
             account_id=account_id,
             channel_access_hash=channel_access_hash,
         )
-        if path.exists():
-            try:
-                data = await asyncio.to_thread(path.read_bytes)
-                # A chunk left by an older version, a crashed write or a
-                # changed chunk size is not a hit: serving it short would end
-                # the HTTP body before its declared Content-Length.
-                if expected is not None and len(data) != expected:
-                    await asyncio.to_thread(path.unlink)
-                else:
-                    await asyncio.to_thread(os.utime, path, None)
-                    self.hits += 1
-                    return data
-            except OSError:
-                pass
+        if path.exists() or path.is_symlink():
+            # Never read a symlink, a foreign file or a malformed namespace,
+            # even if its name happens to equal our deterministic cache path.
+            if self._valid_cache_path(path):
+                try:
+                    data = await asyncio.to_thread(path.read_bytes)
+                    # A chunk left by an older version, a crashed write or a
+                    # changed chunk size is not a hit: serving it short would end
+                    # the HTTP body before its declared Content-Length.
+                    if expected is not None and len(data) != expected:
+                        await asyncio.to_thread(path.unlink)
+                    else:
+                        await asyncio.to_thread(os.utime, path, None)
+                        if self._index is not None:
+                            self._index[path] = (time.time_ns(), len(data))
+                        self.hits += 1
+                        return data
+                except OSError:
+                    pass
         if not self.root.exists():
             try:
                 await asyncio.to_thread(self.root.mkdir, parents=True, exist_ok=True)
@@ -188,7 +195,8 @@ class ChunkCache:
         if self._disk_is_low(int(expected or 0)):
             # A cache that fills the disk takes the database down with it. Drop
             # disposable chunks first; a read from Telegram is slower, not fatal.
-            await asyncio.to_thread(self.evict_until_free)
+            async with self._budget_lock:
+                await asyncio.to_thread(self.evict_until_free)
             self.bypasses += 1
             return self._checked(await loader(), expected)
         key = str(path)
@@ -311,21 +319,56 @@ class ChunkCache:
                 rows.append((stat.st_mtime_ns, stat.st_size, path))
         return rows
 
+    def _valid_cache_path(self, path: Path) -> bool:
+        """Only paths created by ``path_for`` may ever be evicted."""
+        if not _CHUNK_RE.match(path.name):
+            return False
+        try:
+            rel = path.relative_to(self.root)
+            parts = rel.parts
+        except ValueError:
+            return False
+        if len(parts) != 5:
+            return False
+        library, prefix, digest, namespace, _chunk = parts
+        if not library.isdigit():
+            return False
+        if not _NAMESPACE_RE.match(namespace):
+            return False
+        if not (digest == "nohash" or _SHA_RE.match(digest)):
+            return False
+        if digest == "nohash":
+            if prefix != "no":
+                return False
+        elif prefix != digest[:2]:
+            return False
+        try:
+            if path.is_symlink() or not path.is_file():
+                return False
+            # The resolved path must still live under the resolved root.
+            root = self.root.resolve()
+            resolved = path.resolve()
+            resolved.relative_to(root)
+        except (OSError, ValueError):
+            return False
+        return True
+
     def _valid_files(self) -> list[tuple[int, int, Path]]:
         """Only committed chunk files; never temporary or foreign files."""
         rows: list[tuple[int, int, Path]] = []
         if not self.root.exists():
             return rows
-        for directory, _dirs, names in os.walk(self.root):
+        for directory, dirs, names in os.walk(self.root, followlinks=False):
+            dirs[:] = [d for d in dirs if not (Path(directory) / d).is_symlink()]
             for name in names:
                 if name.startswith(".") or not name.endswith(".bin"):
                     continue
                 path = Path(directory) / name
+                if not self._valid_cache_path(path):
+                    continue
                 try:
                     stat = path.stat()
                 except OSError:
-                    continue
-                if not path.is_file():
                     continue
                 rows.append((stat.st_mtime_ns, stat.st_size, path))
         return rows
@@ -419,12 +462,17 @@ class ChunkCache:
         target = self.min_free_bytes + 512 * 1024 * 1024
         if usage.free >= target:
             return 0
-        rows = self._valid_files()
-        total = sum(size for _mtime, size, _path in rows)
+        if self._index is None:
+            self._rebuild_index()
+        assert self._index is not None
+        total = sum(size for _mtime, size in self._index.values())
         removed = 0
-        for _mtime, size, path in sorted(rows):
+        for path, (_mtime, size) in sorted(
+            list(self._index.items()), key=lambda item: item[1][0]
+        ):
             try:
                 path.unlink()
+                self._index.pop(path, None)
                 total -= size
                 removed += 1
             except OSError:
@@ -540,6 +588,7 @@ class MessageCache:
             expected_channel = canonical_channel_id(channel_id or 0)
             if (
                 document is not None
+                and int(getattr(cached, "id", 0) or 0) == int(message_id)
                 and (not document_id or str(getattr(document, "id", "")) == str(document_id))
                 and (not document_size or int(getattr(document, "size", 0) or 0) == int(document_size))
                 and (not expected_channel or message_matches_channel(cached, expected_channel))
@@ -561,6 +610,8 @@ class MessageCache:
             message = await client.get_messages(self._peer(library), ids=int(message_id))
         if message is None or getattr(message, "document", None) is None:
             raise MissingPart(f"message {message_id} has no document")
+        if int(getattr(message, "id", 0) or 0) != int(message_id):
+            raise MissingPart(f"Telegram returned message {getattr(message, 'id', None)} for {message_id}")
         document = message.document
         if document_id and str(getattr(document, "id", "")) != str(document_id):
             raise MissingPart(f"message {message_id} no longer holds the expected document")

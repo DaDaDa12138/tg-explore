@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import random
 import resource
 import tempfile
 import time
@@ -61,6 +62,7 @@ async def read_through_cache(
     part_length: int = FILE_BYTES,
     part_idx: int = 0,
     channel_id: int = 100,
+    on_first_chunk=None,
 ):
     """Read exactly [offset, offset+length) in cache-sized slices.
 
@@ -71,6 +73,7 @@ async def read_through_cache(
     end = offset + length
     cursor = offset
     logical = 0
+    first = True
     while cursor < end:
         chunk_idx = cursor // cache.chunk_bytes
         local_start = chunk_idx * cache.chunk_bytes
@@ -96,6 +99,10 @@ async def read_through_cache(
             offset=part_offset,
             part_length=part_length,
         )
+        if first:
+            first = False
+            if on_first_chunk is not None:
+                on_first_chunk()
         out.extend(data[within:within + want])
         logical += want
         cursor += want
@@ -178,6 +185,50 @@ async def one_case(chunk_bytes: int, scratch: str) -> dict:
             assert got == payload[offset:offset + 4096]
         alt_rpc = alt_client.rpc_calls - before[0]
         alt_wire = alt_client.wire_bytes - before[1]
+
+        # Deterministic random offset/length reads, including EOF, with local
+        # first-byte latency percentiles.  These are local cache/transport
+        # timings, not Telegram or WebDAV TTFB.
+        rng = random.Random(53)
+        random_cache, random_client = make_cache("random")
+        ttfb_ms: list[float] = []
+        random_rpc_before = random_client.rpc_calls
+        random_wire_before = random_client.wire_bytes
+        lengths = [4096, 512 * 1024, 1024 * 1024]
+        for index in range(24):
+            length = lengths[index % len(lengths)]
+            offset = rng.randrange(0, FILE_BYTES - length + 1)
+            started = time.perf_counter()
+            first_at = [0.0]
+
+            def first_chunk(started=started, first_at=first_at):
+                first_at[0] = (time.perf_counter() - started) * 1000.0
+
+            got = await read_through_cache(
+                random_cache, random_client, message, offset, length,
+                cache_dir=root, part_length=FILE_BYTES, on_first_chunk=first_chunk,
+            )
+            assert got == payload[offset:offset + length]
+            ttfb_ms.append(first_at[0])
+        eof_cache, eof_client = make_cache("eof")
+        eof_offset = FILE_BYTES - 4096
+        started = time.perf_counter()
+        eof_first = [0.0]
+
+        def eof_first_chunk():
+            eof_first[0] = (time.perf_counter() - started) * 1000.0
+
+        eof_data = await read_through_cache(
+            eof_cache, eof_client, message, eof_offset, 4096,
+            cache_dir=root, part_length=FILE_BYTES, on_first_chunk=eof_first_chunk,
+        )
+        assert eof_data == payload[eof_offset:]
+        ttfb_ms.append(eof_first[0])
+        ttfb_ms.sort()
+
+        def percentile(values: list[float], fraction: float) -> float:
+            position = min(len(values) - 1, max(0, int(round((len(values) - 1) * fraction))))
+            return round(values[position], 3)
 
         # Two application parts (two documents), read across the boundary.
         cross_cache, cross_client = make_cache("cross")
@@ -305,6 +356,14 @@ async def one_case(chunk_bytes: int, scratch: str) -> dict:
             "short_seek_read_amplification": round(short_wire / 4099, 2),
             "alternate_rpc_calls": alt_rpc,
             "alternate_wire_bytes": alt_wire,
+            "random_read_seed": 53,
+            "random_read_count": 25,
+            "random_read_rpc_calls": random_client.rpc_calls - random_rpc_before,
+            "random_read_wire_bytes": random_client.wire_bytes - random_wire_before,
+            "random_read_ttfb_p50_ms": percentile(ttfb_ms, 0.50),
+            "random_read_ttfb_p95_ms": percentile(ttfb_ms, 0.95),
+            "eof_requested_bytes": 4096,
+            "eof_rpc_calls": eof_client.rpc_calls,
             "cross_part_rpc_calls": cross_rpc,
             "cross_part_wire_bytes": cross_wire,
             "cross_part_requested_bytes": 4096,

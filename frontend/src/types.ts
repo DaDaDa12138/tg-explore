@@ -538,6 +538,9 @@ export interface LibraryFileCheck {
   error_category: string | null;
   error_message: string | null;
   bytes_checked: number;
+  identity_state?: string | null;
+  hash_source?: string | null;
+  observed_document_count?: number;
   created_at: string | null;
   started_at: string | null;
   finished_at: string | null;
@@ -557,8 +560,20 @@ export interface LibraryFileStorage {
   verified_at: string | null;
   verify_mode: string;
   source_available: boolean;
+  trusted_hash_available: boolean;
+  identity_state: "confirmed" | "legacy_unknown" | "mismatch" | string;
+  hash_source: string | null;
   available_verify_modes: string[];
   manifest_state: string;
+  manifest: {
+    state: string;
+    generation: number | null;
+    uuid: string | null;
+    size: number | null;
+    created_at: string | null;
+    message_id: number | null;
+    document_id: number | null;
+  } | null;
   source_cleanup_state: string;
   source_deleted_at: string | null;
   superseded_parts_count: number;

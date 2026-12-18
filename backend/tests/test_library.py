@@ -3543,7 +3543,7 @@ async def test_claim_part_rejects_unrelated_caption_and_size(client):
     assert not client.portal.call(run, [unrelated])
     exact = SimpleNamespace(
         id=100,
-        document=SimpleNamespace(size=5),
+        document=SimpleNamespace(id=1001, size=5),
         caption=uploader.part_caption("Movies/a.mp4", 0, 2, 5, token, version),
         peer_id=SimpleNamespace(channel_id=1),
     )
@@ -3551,6 +3551,7 @@ async def test_claim_part_rejects_unrelated_caption_and_size(client):
     async with client.app.state.db.read() as session:
         part = await session.get(LibraryPart, part_id)
     assert part.message_id == 100 and part.status == LIB_PART_SENT
+    assert part.document_id == 1001 and part.document_size == 5
 
 
 async def test_claim_part_refuses_ambiguous_matches(client):
@@ -3593,7 +3594,7 @@ async def test_claim_part_refuses_ambiguous_matches(client):
     def exact(mid):
         return SimpleNamespace(
             id=mid,
-            document=SimpleNamespace(size=5),
+            document=SimpleNamespace(id=1000 + mid, size=5),
             caption=uploader.part_caption("Movies/a.mp4", 0, 1, 5, token, version),
             peer_id=SimpleNamespace(channel_id=1),
         )
@@ -3811,7 +3812,7 @@ async def test_process_file_reuses_random_id_after_lost_send_and_records_mode(cl
             self.random_ids.append(int(kwargs["random_id"]))
             if len(self.random_ids) == 1:
                 raise TimeoutError("response lost")
-            return SimpleNamespace(id=555, document=SimpleNamespace(size=10))
+            return SimpleNamespace(id=555, document=SimpleNamespace(id=555, size=10))
 
     sender = Sender()
 
@@ -3853,6 +3854,8 @@ async def test_process_file_reuses_random_id_after_lost_send_and_records_mode(cl
     assert row.status == LIB_FILE_DONE
     assert row.verify_mode == "size"
     assert part.message_id == 555
+    assert part.document_id == 555 and part.document_size == 10
+    assert part.remote_account_id == 1
     assert part.send_state == "sent"
     assert part.send_random_id == sender.random_ids[0]
 
@@ -3972,6 +3975,104 @@ async def test_verify_job_records_evidence_without_touching_upload_state(client,
     assert checks[0].result == LIB_CHECK_OK
     assert checks[0].mode == "size"
     assert checks[0].bytes_checked == 0
+
+
+async def test_verify_job_honours_floodwait_without_touching_upload_state(client, tmp_path):
+    from telethon import errors as tg_errors
+
+    library_id = _seed(client)
+    root = tmp_path / "lib"
+    root.mkdir()
+    (root / "Movies").mkdir()
+    (root / "Movies" / "a.mkv").write_bytes(b"x" * 10)
+
+    async def setup():
+        async with client.app.state.db.write() as session:
+            job = LibraryJob(
+                library_id=library_id,
+                kind="verify",
+                root=str(root),
+                options_json={"verify_mode": "size"},
+                paths_json=["Movies/a.mkv"],
+                status="queued",
+            )
+            session.add(job)
+            await session.flush()
+            row = LibraryFile(
+                library_id=library_id,
+                job_id=job.id,
+                rel_path="Movies/a.mkv",
+                name="a.mkv",
+                size=10,
+                part_count=1,
+                parts_json=[
+                    {"idx": 0, "offset": 0, "length": 10, "message_id": 10, "channel_id": 777001}
+                ],
+                status=LIB_FILE_DONE,
+            )
+            session.add(row)
+            await session.flush()
+            session.add(
+                LibraryPart(
+                    file_id=row.id,
+                    idx=0,
+                    offset=0,
+                    length=10,
+                    message_id=10,
+                    channel_id=777001,
+                    status=LIB_PART_VERIFIED,
+                )
+            )
+            await session.flush()
+            return job.id, row.id
+
+    job_id, file_id = client.portal.call(setup)
+    waits: list[int] = []
+
+    class Messages:
+        async def get(self, runtime, library, message_id, **kwargs):
+            raise tg_errors.FloodWaitError(request=None, capture=42)
+
+    async def note_flood(seconds: int):
+        waits.append(int(seconds))
+
+    runtime = SimpleNamespace(account_id=1, client=SimpleNamespace(), note_flood=note_flood)
+    worker = jobs.LibraryWorker(
+        settings=client.app.state.settings,
+        db=client.app.state.db,
+        runtimes=SimpleNamespace(get=lambda account_id: runtime),
+        streamer=SimpleNamespace(messages=Messages()),
+        cache=None,
+    )
+
+    async def run():
+        async with client.app.state.db.read() as session:
+            job = await session.get(LibraryJob, job_id)
+            library = await session.get(Library, library_id)
+            row = await session.get(LibraryFile, file_id)
+            before_status = row.status
+            before_attempts = row.attempts
+        with pytest.raises(jobs.RetryLater) as caught:
+            await worker._verify_job(job, library, root)
+        async with client.app.state.db.read() as session:
+            row = await session.get(LibraryFile, file_id)
+            checks = list(
+                (
+                    await session.execute(
+                        select(LibraryFileCheck).where(LibraryFileCheck.file_id == file_id)
+                    )
+                ).scalars().all()
+            )
+        return caught.value.delay, before_status, before_attempts, row.status, row.attempts, checks
+
+    delay, before_status, before_attempts, status, attempts, checks = client.portal.call(run)
+    assert delay == 43
+    assert waits == [42]
+    assert status == before_status
+    assert attempts == before_attempts
+    assert len(checks) == 1
+    assert checks[0].result == LIB_CHECK_FAILED
+    assert checks[0].error_category == "rate_limit"
 
 
 async def test_verify_entry_defaults_to_metadata_and_requires_source_for_content(

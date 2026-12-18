@@ -462,6 +462,9 @@ const VERIFIED_CHECK = {
   started_at: "2026-01-02T03:04:01Z",
   finished_at: "2026-01-02T03:04:05Z",
   stale: false,
+  identity_state: "confirmed",
+  observed_document_count: 1,
+  hash_source: "local_source_vs_remote",
 };
 
 const ENTRIES = [
@@ -553,6 +556,18 @@ const ENTRIES = [
       latest_metadata_success: VERIFIED_CHECK,
       latest_content_success: VERIFIED_CHECK,
       current_content_success: VERIFIED_CHECK,
+      identity_state: "confirmed",
+      trusted_hash_available: false,
+      hash_source: "local_source_vs_remote",
+      manifest: {
+        state: "sent",
+        generation: 1,
+        uuid: "12345678-1234-4234-8234-123456789abc",
+        size: 1200,
+        created_at: "2026-01-02T03:03:00Z",
+        message_id: 900002,
+        document_id: 900102,
+      },
     },
   },
   {
@@ -1233,6 +1248,65 @@ test("verification detail keeps historical full evidence after a later failure a
   expect(state.verifyRequests.at(-1)?.get("library_id")).toBe("1");
   await page.screenshot({
     path: testInfo.outputPath("content-verify-failed-history-320.png"),
+    fullPage: true,
+  });
+});
+
+test("remote identity and trusted hash keep remote full available after source removal", async ({ page }, testInfo) => {
+  state.entry3Storage = {
+    remote_state: "checked_failed",
+    content_state: "full_match",
+    source_available: false,
+    trusted_hash_available: true,
+    identity_state: "confirmed",
+    hash_source: "trusted_hash_vs_remote",
+    available_verify_modes: ["size", "full"],
+    manifest_state: "sent",
+    manifest: {
+      state: "sent",
+      generation: 2,
+      uuid: "abcdef12-1234-4234-8234-123456789abc",
+      size: 1500,
+      created_at: "2026-01-04T03:03:00Z",
+      message_id: 900003,
+      document_id: 900103,
+    },
+    latest_check: {
+      ...VERIFIED_CHECK,
+      id: 4346,
+      result: "failed",
+      mode: "full",
+      error_category: "metadata",
+      error_message: "远端元数据检查失败，请稍后重试",
+      bytes_checked: 0,
+      finished_at: "2026-01-04T03:04:05Z",
+    },
+    latest_success: { ...VERIFIED_CHECK, id: 4344, mode: "full", bytes_checked: 500 },
+    latest_metadata_success: { ...VERIFIED_CHECK, id: 4344, mode: "full", bytes_checked: 500 },
+    latest_content_success: { ...VERIFIED_CHECK, id: 4344, mode: "full", bytes_checked: 500 },
+    current_content_success: { ...VERIFIED_CHECK, id: 4344, mode: "full", bytes_checked: 500 },
+  };
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/library?lib=1&file=3");
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("远端身份已确认（逐分片记录频道/消息/文档）");
+  await expect(dialog).toContainText("不可用（可凭可信完整哈希做远端全量校验）");
+  await expect(dialog).toContainText("第 2 版");
+  await expect(dialog).toContainText("abcdef12-123");
+  await expect(dialog.locator('option[value="sample"]')).toBeDisabled();
+  await expect(dialog.locator('option[value="full"]')).toBeEnabled();
+  expect(await dialog.locator("select").inputValue()).toBe("size");
+  await dialog.locator("select").selectOption("full");
+  await dialog.getByRole("button", { name: "检查远端" }).click();
+  await expect.poll(() => state.verifyRequests.at(-1)?.get("verify_mode")).toBe("full");
+  expect(state.verifyRequests.at(-1)?.get("library_id")).toBe("1");
+  await page.screenshot({
+    path: testInfo.outputPath("content-remote-identity-390.png"),
+    fullPage: true,
+  });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.screenshot({
+    path: testInfo.outputPath("content-remote-identity-1440.png"),
     fullPage: true,
   });
 });

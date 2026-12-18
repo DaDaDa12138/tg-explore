@@ -222,3 +222,49 @@ async def test_stream_passes_document_version_to_the_cache():
     assert seen[0]["version"]
     assert seen[0]["document_id"] == "document-1"
     assert seen[0]["part_length"] == 100
+
+
+def test_parts_of_rejects_missing_message_id():
+    row = SimpleNamespace(parts_json=[{"idx": 0, "offset": 0, "length": 10}])
+    with pytest.raises(MissingPart):
+        parts_of(row)
+
+
+@pytest.mark.asyncio
+async def test_stream_passes_per_part_document_identity_to_the_cache():
+    seen = []
+
+    class RecordingCache(FakeCache):
+        async def get(self, **kwargs):
+            seen.append(kwargs)
+            return await super().get(**kwargs)
+
+    parts = [
+        {
+            "idx": 0,
+            "offset": 0,
+            "length": 100,
+            "message_id": 10,
+            "channel_id": 777001,
+            "document_id": 111,
+            "document_size": 100,
+        },
+        {
+            "idx": 1,
+            "offset": 100,
+            "length": 100,
+            "message_id": 11,
+            "channel_id": 777001,
+            "document_id": 222,
+            "document_size": 100,
+        },
+    ]
+    streamer, library, row, _ = make_streamer(parts)
+    streamer.cache = RecordingCache()
+    out = bytearray()
+    async for chunk in streamer.iter_range(library, row, 0, 200):
+        out.extend(chunk)
+    assert bytes(out) == (bytes(range(256)) * 4)[:200]
+    assert {item["document_id"] for item in seen} == {"111", "222"}
+    assert {item["channel_id"] for item in seen} == {777001}
+    assert {item["part_idx"] for item in seen} == {0, 1}

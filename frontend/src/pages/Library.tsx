@@ -1163,6 +1163,18 @@ const CHECK_RESULT_LABEL: Record<string, string> = {
   failed: "失败",
 };
 
+const IDENTITY_STATE_LABEL: Record<string, string> = {
+  confirmed: "远端身份已确认（逐分片记录频道/消息/文档）",
+  legacy_unknown: "旧记录未保存完整远端身份（不视为已确认）",
+  mismatch: "最近检查发现远端身份不一致",
+};
+
+const HASH_SOURCE_LABEL: Record<string, string> = {
+  remote_metadata: "仅远端元数据（未读取内容）",
+  local_source_vs_remote: "本地源与远端内容",
+  trusted_hash_vs_remote: "可信完整哈希与远端内容",
+};
+
 const REMOTE_STATE_LABEL: Record<string, string> = {
   verified: "最近一次检查已确认远端元数据可读",
   partial: "最近一次检查仅部分确认",
@@ -1693,6 +1705,10 @@ function ContentTab({
               <dd className="text-fg">
                 {selected.storage ? `${selected.storage.message_count} 条` : "未知"}
               </dd>
+              <dt className="text-fg-muted">远端身份</dt>
+              <dd className="text-fg">
+                {IDENTITY_STATE_LABEL[selected.storage?.identity_state || ""] ?? "未知"}
+              </dd>
               <dt className="text-fg-muted">关联 Job</dt>
               <dd className="text-fg">
                 {selected.job_id ? (
@@ -1712,7 +1728,13 @@ function ContentTab({
               <dd className="text-fg">
                 {selected.storage?.source_available
                   ? "可用（可抽样或全量校验）"
-                  : "不可用（仅支持远端元数据检查）"}
+                  : selected.storage?.trusted_hash_available
+                    ? "不可用（可凭可信完整哈希做远端全量校验）"
+                    : "不可用（仅支持远端元数据检查）"}
+              </dd>
+              <dt className="text-fg-muted">内容依据</dt>
+              <dd className="text-fg">
+                {HASH_SOURCE_LABEL[selected.storage?.hash_source || ""] ?? "无内容证据"}
               </dd>
               <dt className="text-fg-muted">最近远端检查</dt>
               <dd className="text-fg">
@@ -1774,7 +1796,7 @@ function ContentTab({
                     value="full"
                     disabled={!selected.storage?.available_verify_modes.includes("full")}
                   >
-                    完整哈希校验（全部分片，需要本地源）
+                    完整哈希校验（需读取 {fmtBytes(selected.size)}；需本地源或可信完整哈希）
                   </option>
                 </Select>
               </label>
@@ -1791,11 +1813,37 @@ function ContentTab({
             <p className="mt-2 text-xs text-fg-muted">
               显式检查才会访问 Telegram；不会自动扫描其他文件，也不会删除或重传。
               {verifyMode === "full"
-                ? " 完整哈希会读取全部远端内容，耗时与流量取决于文件大小。"
+                ? ` 完整哈希会读取全部远端内容（${fmtBytes(selected.size)}），耗时与流量取决于文件大小；任务可在任务页取消。`
                 : verifyMode === "sample"
                   ? " 抽样只读取文件首/中/尾，不代表全部内容一致。"
                   : " 仅检查远端消息/文档大小，不读取内容。"}
             </p>
+            <dl className="mt-3 grid grid-cols-[auto,minmax(0,1fr)] gap-x-3 gap-y-2 text-xs">
+              <dt className="text-fg-muted">检查任务</dt>
+              <dd className="text-fg">
+                {selected.storage?.verify_job_id ? (
+                  <Link
+                    className="text-primary underline"
+                    to={`/library?job=${selected.storage.verify_job_id}`}
+                    onClick={() => setFileParam("")}
+                  >
+                    Job #{selected.storage.verify_job_id}
+                  </Link>
+                ) : "尚无独立检查任务"}
+                {selected.storage?.verify_job_status
+                  ? ` · ${STATUS_LABEL[selected.storage.verify_job_status] ?? selected.storage.verify_job_status}`
+                  : ""}
+                {selected.storage?.verify_job_done != null
+                  ? ` · 完成 ${selected.storage.verify_job_done}`
+                  : ""}
+                {selected.storage?.verify_job_failed != null
+                  ? ` · 失败 ${selected.storage.verify_job_failed}`
+                  : ""}
+                {selected.storage?.verify_job_next_run_at
+                  ? ` · 下次重试 ${fmtDate(selected.storage.verify_job_next_run_at)}`
+                  : ""}
+              </dd>
+            </dl>
           </section>
           <section aria-label="历史证据" className="mt-4 border-t border-line pt-3">
             <h4 className="mb-2 text-xs font-semibold text-fg">历史证据</h4>
@@ -1840,6 +1888,10 @@ function ContentTab({
               <dt className="text-fg-muted">Manifest</dt>
               <dd className="text-fg">
                 {MANIFEST_STATE_LABEL[selected.storage?.manifest_state || ""] ?? "未知"}
+                {selected.storage?.manifest?.generation ? ` · 第 ${selected.storage.manifest.generation} 版` : ""}
+                {selected.storage?.manifest?.uuid ? ` · ${selected.storage.manifest.uuid.slice(0, 12)}` : ""}
+                {selected.storage?.manifest?.size ? ` · ${fmtBytes(selected.storage.manifest.size)}` : ""}
+                {selected.storage?.manifest?.created_at ? ` · ${fmtDate(selected.storage.manifest.created_at)}` : ""}
               </dd>
               <dt className="text-fg-muted">源清理</dt>
               <dd className="text-fg">
