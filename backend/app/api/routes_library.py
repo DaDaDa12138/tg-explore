@@ -3250,11 +3250,23 @@ async def verify_entry(
                         status.HTTP_409_CONFLICT, "该文件已有检查任务在排队或运行中"
                     )
         if row.watch_source_id is not None:
-            watch = await session.get(LibraryWatchSource, int(row.watch_source_id))
-            if watch is not None and watch.library_id == library.id:
-                root = Path(watch.path)
+            # The worker validates job.root against the configured library
+            # roots.  A watch inbox is deliberately outside those roots (for
+            # example /mnt/gx/complete/finish), while the file's target lives
+            # in the library root.  Using watch.path here made every manual
+            # verification of a watch-sourced file fail before it started.
+            configured = {path.resolve() for path in settings.library_roots}
+            library_root = (
+                Path(library.root).expanduser().resolve() if library.root else None
+            )
+            if library_root is not None and library_root in configured:
+                root = Path(library.root)
+            elif settings.library_roots:
+                root = settings.library_roots[0]
+            elif library_root is not None:
+                root = Path(library.root)
             else:
-                root = Path(library.root) if library.root else Path(".")
+                root = Path(".")
         elif library.root:
             root = Path(library.root)
         elif root_id:

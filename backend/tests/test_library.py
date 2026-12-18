@@ -16,9 +16,11 @@ from app.api import routes_library
 from app.db.models import (
     LIB_CHECK_FAILED,
     LIB_CHECK_OK,
+    LIB_CHECK_QUEUED,
     LIB_FILE_DONE,
     LIB_FILE_UPLOADING,
     LIB_JOB_DONE,
+    LIB_JOB_FAILED,
     LIB_JOB_QUEUED,
     LIB_PART_SENT,
     LIB_PART_UPLOADING,
@@ -4117,6 +4119,73 @@ async def test_verify_entry_defaults_to_metadata_and_requires_source_for_content
     )
     assert response.status_code == 409
     assert "本地源不可用" in response.json()["detail"]
+
+
+async def test_verify_entry_uses_library_root_for_a_watch_source(client, admin, tmp_path):
+    library_id = _seed(client)
+    client.app.state.settings.library_import_roots = str(tmp_path)
+    _set_library_root(client, library_id, tmp_path)
+    inbox = tmp_path.parent / f"{tmp_path.name}-inbox"
+    inbox.mkdir(exist_ok=True)
+    (inbox / "a.mkv").write_bytes(b"x" * 10)
+
+    async def setup():
+        async with client.app.state.db.write() as session:
+            source = LibraryWatchSource(library_id=library_id, path=str(inbox))
+            session.add(source)
+            await session.flush()
+            row = LibraryFile(
+                library_id=library_id,
+                rel_path="Movies/a.mkv",
+                name="a.mkv",
+                size=10,
+                status=LIB_FILE_DONE,
+                watch_source_id=source.id,
+                source_path=str(inbox / "a.mkv"),
+            )
+            session.add(row)
+            await session.flush()
+            return row.id
+
+    file_id = client.portal.call(setup)
+    response = client.post(
+        f"/api/library/entries/{file_id}/verify?library_id={library_id}",
+        headers={"x-csrf-token": admin},
+    )
+    assert response.status_code == 200, response.text
+
+    async def inspect_job():
+        async with client.app.state.db.read() as session:
+            job = await session.get(LibraryJob, response.json()["id"])
+            check = (
+                await session.execute(
+                    select(LibraryFileCheck).where(LibraryFileCheck.job_id == job.id)
+                )
+            ).scalars().first()
+            return job.root, check
+
+    root, check = client.portal.call(inspect_job)
+    assert root == str(tmp_path)
+    assert check.result == LIB_CHECK_QUEUED
+    check_id = int(check.id)
+
+    async def fail_job():
+        worker = jobs.LibraryWorker(
+            settings=client.app.state.settings,
+            db=client.app.state.db,
+            runtimes=SimpleNamespace(get=lambda account_id: None),
+            streamer=SimpleNamespace(),
+            cache=None,
+        )
+        await worker._fail_job(response.json()["id"], RuntimeError("job root is not configured"))
+        async with client.app.state.db.read() as session:
+            job = await session.get(LibraryJob, response.json()["id"])
+            fresh_check = await session.get(LibraryFileCheck, check_id)
+            return job.status, fresh_check.result
+
+    status, result = client.portal.call(fail_job)
+    assert status == LIB_JOB_FAILED
+    assert result == LIB_CHECK_FAILED
 
 
 async def test_verify_error_categories_are_safe_and_stable():

@@ -1,9 +1,10 @@
 # Storage architecture review (tg-copy)
 
 - Date: 2026-12-18
-- App version: 0.1.33 (iteration 053 remote identity)
+- App version: 0.1.34 (iteration 053 remote identity + verification root hotfix)
 - Scope: compare Telegram-backed file storage designs and record the evolution decision for tg-copy. No production migration, new account, purchase, or upload destination was introduced.
 
+- v0.1.34 is a verification hotfix: manual verification of watch-sourced files now uses the configured library root as `job.root` (not the external watch inbox), and a job that fails before the file loop closes its queued check evidence. No schema change beyond 0013.
 - v0.1.33 (iteration 053) adds per-part remote document identity, an authoritative child part map, source snapshots bound to inode/device/mtime, atomic check evidence, fixed manifest publish intents, and strict cache namespaces. Migration 0013 is additive; legacy rows remain `legacy_unknown` and are not backfilled.
 
 ## Current tg-copy shape

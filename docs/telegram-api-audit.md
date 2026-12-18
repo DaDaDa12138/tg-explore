@@ -1,7 +1,7 @@
 # Telegram API audit (tg-copy)
 
 - Date: 2026-12-18
-- App version: 0.1.33 (iteration 053 remote identity)
+- App version: 0.1.34 (iteration 053 remote identity + verification root hotfix)
 - Library: Telethon 1.45.0 (`uv.lock`; installed in `.venv`)
 - Telegram API layer observed in official docs: 225
 - Scope: library upload, part send/adoption, manifest download, verification and the errors that can change durable state. This is an audit of the paths touched in this iteration, not a claim that every Telegram method used by the product is verified.
