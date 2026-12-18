@@ -318,8 +318,20 @@ test("real backend: versioned file shows old current, failed candidate and retai
   await page.screenshot({ path: testInfo.outputPath("real-version-retained-1440.png"), fullPage: true });
   await page.setViewportSize({ width: 390, height: 900 });
   await page.screenshot({ path: testInfo.outputPath("real-version-retained-390.png"), fullPage: true });
+  await dialog.getByText("版本与源保留").scrollIntoViewIfNeeded();
+  await page.screenshot({ path: testInfo.outputPath("real-version-retained-390-viewport.png") });
+  await dialog.screenshot({ path: testInfo.outputPath("real-version-retained-390-dialog.png") });
   const overflow = await page.evaluate(
     () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
   );
   expect(overflow).toBeLessThanOrEqual(1);
+  await page.setViewportSize({ width: 320, height: 760 });
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth),
+  ).toBeLessThanOrEqual(1);
+  await page.screenshot({ path: testInfo.outputPath("real-version-retained-320-viewport.png") });
+  await page.setViewportSize({ width: 768, height: 900 });
+  await page.screenshot({ path: testInfo.outputPath("real-version-retained-768-viewport.png") });
+  await page.keyboard.press("Escape");
+  await expect(dialog).not.toBeVisible();
 });
