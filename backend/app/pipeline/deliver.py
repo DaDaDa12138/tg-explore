@@ -41,7 +41,6 @@ from app.pipeline.transform import (
 )
 from app.telegram import upload as uploader
 from app.telegram.errors import TgError, classify
-from app.telegram.send_ack import message_from_send_response
 from app.telegram.pacing import (
     DC_PACER_FLOOR,
     DC_PACER_GROW_SECONDS,
@@ -53,6 +52,7 @@ from app.telegram.pacing import (
     RequestPacer,
     UploadGovernor,
 )
+from app.telegram.send_ack import message_from_send_response
 from app.utils import human_bytes
 
 log = logging.getLogger(__name__)
