@@ -83,8 +83,9 @@ test("real backend: content search, type filter and compact file detail", async 
   await expect(dialog).toContainText("Job #42");
   await expect(dialog).toContainText("只读详情");
   await expect(dialog).toContainText("连续完整覆盖");
-  await expect(dialog).toContainText("抽样一致");
-  await expect(dialog).toContainText("最近一次校验已确认");
+  await expect(dialog).toContainText("无法确认（无历史校验或方式未知）");
+  await expect(dialog).toContainText("尚未检查（已归档不等于当前远端可读）");
+  await expect(dialog).toContainText("尚无检查记录");
   await page.screenshot({ path: testInfo.outputPath("real-content-search-detail-1440.png"), fullPage: true });
 
   await page.setViewportSize({ width: 390, height: 900 });
