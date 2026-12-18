@@ -1,10 +1,12 @@
 # Storage architecture review (tg-copy)
 
 - Date: 2026-12-18
-- App version: 0.1.31 (iteration 052)
+- App version: 0.1.32 (iteration 052 hotfix)
 - Scope: compare Telegram-backed file storage designs and record the evolution decision for tg-copy. No production migration, new account, purchase, or upload destination was introduced.
 
 ## Current tg-copy shape
+
+- v0.1.32 fixes `fetch_range` alignment: Telegram `upload.getFile` requires 4 KiB-aligned offsets; the reader now aligns down, reads the enclosing span and returns only the requested slice. This is required for file-level sample verification (middle/tail) and arbitrary WebDAV ranges.
 
 - SQLite is the authoritative index: libraries, files, parts, jobs, cleanup intents and manifests live in the application database.
 - Telethon 1.45.0 is the MTProto client. A library file is split into application-level byte parts; each part is uploaded as a Telegram document and identified by message id + channel id.

@@ -376,9 +376,15 @@ async def fetch_range(client: TelegramClient, message: types.Message, offset: in
         if offset >= total:
             return b""
         length = min(int(length), total - offset)
+    # upload.getFile requires an offset and limit aligned to 4 KiB.  A sample
+    # verification (file middle/tail) or a WebDAV range can start unaligned;
+    # read the enclosing aligned span and return only the requested bytes.
+    prefix = int(offset) % DOWNLOAD_CHUNK_MIN
+    read_start = int(offset) - prefix
+    read_length = int(length) + prefix
     out = bytearray()
-    cursor = int(offset)
-    remaining = int(length)
+    cursor = read_start
+    remaining = read_length
     first = True
     while remaining > 0:
         # A GetFile limit must be a 4 KB power-of-two multiple, and Telethon answers
@@ -386,7 +392,7 @@ async def fetch_range(client: TelegramClient, message: types.Message, offset: in
         # the limit.  Ask for the next power-of-two (up to 512 KiB) so a tail or a
         # photo is normally one request, then trim the returned chunk; shrink until
         # the request divides the offset when the caller starts mid-chunk.
-        target = requested if first else remaining
+        target = requested + prefix if first else remaining
         size = DOWNLOAD_CHUNK_MIN
         while size < target and size < DOWNLOAD_CHUNK:
             size *= 2
@@ -407,7 +413,7 @@ async def fetch_range(client: TelegramClient, message: types.Message, offset: in
         cursor += take
         remaining -= take
         first = False
-    return bytes(out)
+    return bytes(out[prefix : prefix + int(length)])
 
 
 class Sender:
