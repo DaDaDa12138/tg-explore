@@ -560,7 +560,9 @@ export interface LibraryFileStorage {
   verified_at: string | null;
   verify_mode: string;
   source_available: boolean;
+  source_changed?: boolean;
   trusted_hash_available: boolean;
+  hash_provenance?: string;
   identity_state: "confirmed" | "legacy_unknown" | "mismatch" | string;
   hash_source: string | null;
   available_verify_modes: string[];
@@ -574,7 +576,24 @@ export interface LibraryFileStorage {
     message_id: number | null;
     document_id: number | null;
   } | null;
+  current_version_uuid?: string | null;
+  versions?: Array<{
+    version_uuid: string;
+    state: string;
+    size: number;
+    sha256: string | null;
+    hash_provenance: string;
+    part_count: number;
+    published_at: string | null;
+    created_at: string | null;
+  }>;
   source_cleanup_state: string;
+  cleanup?: {
+    state: string;
+    reason: string | null;
+    checked_at: string | null;
+    receipt: Record<string, unknown> | null;
+  };
   source_deleted_at: string | null;
   superseded_parts_count: number;
   superseded_at: string | null;

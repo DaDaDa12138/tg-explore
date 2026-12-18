@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import struct
+import uuid
 from pathlib import Path
 
 from app.db.models import (
@@ -14,10 +16,14 @@ from app.db.models import (
     Destination,
     Library,
     LibraryFile,
+    LibraryFileCheck,
+    LibraryFileVersion,
     LibraryJob,
+    LibraryPart,
     LibraryWatchSource,
 )
-from app.library import jobs
+from app.library import jobs, uploader, verification
+from sqlalchemy import select
 
 
 def _seed_library(client) -> int:
@@ -87,9 +93,13 @@ async def _add_file(
     delete_after_upload=True,
     completion_mode="settle",
     job_id=None,
+    with_evidence=True,
 ):
     async def add():
+        row_job_id = job_id
         async with client.app.state.db.write() as session:
+            library = await session.get(Library, library_id)
+            await session.get(Account, library.account_id)
             source = LibraryWatchSource(
                 library_id=library_id,
                 path=str(source_root),
@@ -107,6 +117,9 @@ async def _add_file(
             await session.flush()
             path = source_root / name
             stat = path.stat()
+            size = int(stat.st_size)
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            version_uuid = uuid.uuid4().hex
             row = LibraryFile(
                 library_id=library_id,
                 watch_source_id=source.id,
@@ -114,21 +127,188 @@ async def _add_file(
                 name=name,
                 ext=path.suffix.lstrip("."),
                 media_kind="video",
-                size=int(stat.st_size),
+                size=size,
                 mtime_ns=int(stat.st_mtime_ns),
+                sha256=digest,
+                hash_provenance="original_local_bound",
+                version_uuid=version_uuid,
                 status=LIB_FILE_DONE,
-                job_id=job_id,
-                part_count=1,
-                message_ids=[123],
+                job_id=row_job_id,
+                part_count=1 if with_evidence else 0,
+                message_ids=[123] if with_evidence else [],
                 parts_json=[],
                 source_path=str(path),
+                source_ino=int(stat.st_ino),
+                source_dev=int(stat.st_dev),
                 mime="video/mp4",
             )
             session.add(row)
             await session.flush()
+            if not with_evidence:
+                if row_job_id is None:
+                    stamp = jobs.now()
+                    job = LibraryJob(
+                        library_id=library_id,
+                        kind="upload",
+                        root=str(source_root),
+                        status=LIB_JOB_DONE,
+                        total=1,
+                        done=1,
+                        created_at=stamp,
+                        updated_at=stamp,
+                    )
+                    session.add(job)
+                    await session.flush()
+                    row.job_id = job.id
+                return row.id, source.id
+            part = LibraryPart(
+                file_id=row.id,
+                idx=0,
+                offset=0,
+                length=size,
+                message_id=123,
+                channel_id=int(library.channel_id),
+                document_id=901,
+                document_size=size,
+                remote_account_id=int(library.account_id),
+                send_random_id=123,
+                status="verified",
+            )
+            session.add(part)
+            await session.flush()
+            row.parts_json = [
+                {
+                    "idx": 0,
+                    "offset": 0,
+                    "length": size,
+                    "message_id": 123,
+                    "channel_id": int(library.channel_id),
+                    "document_id": 901,
+                    "document_size": size,
+                    "remote_account_id": int(library.account_id),
+                    "status": "verified",
+                }
+            ]
+            created_job = row_job_id is None
+            if created_job:
+                stamp = jobs.now()
+                job = LibraryJob(
+                    library_id=library_id,
+                    kind="upload",
+                    root=str(source_root),
+                    status=LIB_JOB_DONE,
+                    total=1,
+                    done=1,
+                    created_at=stamp,
+                    updated_at=stamp,
+                )
+                session.add(job)
+                await session.flush()
+                row.job_id = job.id
+            else:
+                job = await session.get(LibraryJob, row_job_id)
+            # Only a job that already publishes its manifest gets cleanup
+            # evidence; the queued-manifest test explicitly publishes later.
+            if job is not None and (created_job or job.manifest_state == "sent"):
+                await _publish_cleanup_evidence(session, job, library, row, part)
             return row.id, source.id
 
     return await add()
+
+
+async def _publish_cleanup_evidence(session, job, library, row, part):
+    """Attach the exact version/check/manifest evidence a cleanup gate needs."""
+    version = uploader.file_version(int(row.size), int(row.mtime_ns))
+    layout = verification.layout_hash(
+        row.id, version, int(library.account_id), int(library.channel_id or 0), [part]
+    )
+    check = LibraryFileCheck(
+        file_id=row.id,
+        library_id=library.id,
+        job_id=job.id,
+        account_id=int(library.account_id),
+        channel_id=int(library.channel_id or 0),
+        file_version=version,
+        layout_hash=layout,
+        layout_version=jobs.CLEANUP_LAYOUT_VERSION,
+        version_uuid=str(row.version_uuid),
+        mode="sample",
+        result="ok",
+        identity_state="confirmed",
+        observed_document_ids=[901],
+        hash_source="local_source_vs_remote",
+        bytes_checked=int(row.size),
+        content_sha256="",
+        hash_provenance="original_local_bound",
+        source_size=int(row.size),
+        source_mtime_ns=int(row.mtime_ns),
+        source_ino=int(row.source_ino or 0),
+        source_dev=int(row.source_dev or 0),
+    )
+    session.add(check)
+    session.add(
+        LibraryFileVersion(
+            file_id=row.id,
+            version_uuid=str(row.version_uuid),
+            size=int(row.size),
+            mtime_ns=int(row.mtime_ns),
+            sha256=str(row.sha256 or ""),
+            hash_provenance=str(row.hash_provenance or "legacy_unknown"),
+            parts_json=row.parts_json,
+            state="current",
+        )
+    )
+    manifest_uuid = uuid.uuid4().hex
+    files = [
+        {
+            "rel_path": row.rel_path,
+            "size": int(row.size),
+            "sha256": row.sha256,
+            "hash_provenance": str(row.hash_provenance or "legacy_unknown"),
+            "version_uuid": str(row.version_uuid),
+            "mime": row.mime,
+            "part_count": 1,
+            "parts": [
+                {
+                    "idx": 0,
+                    "offset": 0,
+                    "length": int(row.size),
+                    "message_id": 123,
+                    "channel_id": int(library.channel_id or 0),
+                    "document_id": 901,
+                    "document_dc_id": 0,
+                    "document_size": int(row.size),
+                    "remote_account_id": int(library.account_id),
+                    "status": "verified",
+                }
+            ],
+        }
+    ]
+    source_hash = jobs._manifest_source_hash(library, [row], [part])
+    payload = {
+        "format": "tgcopy-library-manifest/1",
+        "library_id": int(library.id),
+        "library_name": library.name,
+        "job_id": int(job.id),
+        "manifest_uuid": manifest_uuid,
+        "generation": 1,
+        "created_at": "2026-12-18T00:00:00+00:00",
+        "files": files,
+    }
+    text = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True)
+    job.manifest_payload = text
+    job.manifest_sha256 = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    job.manifest_size = len(text.encode("utf-8"))
+    job.manifest_created_at = jobs.now()
+    job.manifest_random_id = 42
+    job.manifest_generation = 1
+    job.manifest_source_hash = source_hash
+    job.manifest_uuid = manifest_uuid
+    job.manifest_caption = f"tgcopy manifest {library.name} job {job.id} {manifest_uuid[:12]}"
+    job.manifest_state = "sent"
+    job.manifest_message_id = 900123
+    job.options_json = {**(job.options_json or {}), "manifest_random_id": 42}
+    await session.flush()
 
 
 async def _load(client, row_id: int):
@@ -173,8 +353,17 @@ async def test_cleanup_source_waits_for_a_sent_manifest(client, tmp_path):
     async def mark_sent():
         async with client.app.state.db.write() as session:
             job = await session.get(LibraryJob, job_id)
+            row = await session.get(LibraryFile, row_id)
+            part = (
+                await session.execute(
+                    select(LibraryPart).where(LibraryPart.file_id == row_id)
+                )
+            ).scalars().one()
             job.status = LIB_JOB_DONE
             job.manifest_state = "sent"
+            await _publish_cleanup_evidence(
+                session, job, await session.get(Library, library_id), row, part
+            )
 
     client.portal.call(mark_sent)
     await worker._cleanup_source(source)
@@ -513,7 +702,9 @@ async def test_flood_wait_puts_the_job_behind_the_server_deadline(client, tmp_pa
     source_root.mkdir()
     target = source_root / "flood.mkv"
     target.write_bytes(b"x" * (1024 * 1024))
-    row_id, _ = await _add_file(client, library_id, source_root, "flood.mkv")
+    row_id, _ = await _add_file(
+        client, library_id, source_root, "flood.mkv", with_evidence=False
+    )
 
     async def seed_job():
         async with client.app.state.db.write() as session:
@@ -563,7 +754,9 @@ async def test_flood_wait_long_deadline_is_persisted_not_truncated(
     source_root.mkdir()
     target = source_root / "long.mkv"
     target.write_bytes(b"x" * (1024 * 1024))
-    row_id, _ = await _add_file(client, library_id, source_root, "long.mkv")
+    row_id, _ = await _add_file(
+        client, library_id, source_root, "long.mkv", with_evidence=False
+    )
 
     async def seed_job():
         async with client.app.state.db.write() as session:
@@ -624,3 +817,327 @@ def test_a_bundle_claim_matches_each_member(client, tmp_path):
     assert not worker._completion_claim(bundle, bundle / "other.nfo", 1, 1)
     stat = poster.stat()
     assert not worker._completion_claim(bundle, poster, stat.st_size, stat.st_mtime_ns + 1)
+
+
+async def test_cleanup_gate_requires_matching_verification_receipt(client, tmp_path):
+    from app.db.models import LibraryFileCheck
+
+    library_id = _seed_library(client)
+    source_root = tmp_path / "watch"
+    source_root.mkdir()
+    target = source_root / "receipt.mkv"
+    target.write_bytes(b"payload")
+    row_id, _ = await _add_file(client, library_id, source_root, "receipt.mkv")
+    _claim(target)
+
+    async def fail_check():
+        async with client.app.state.db.write() as session:
+            check = (
+                await session.execute(
+                    select(LibraryFileCheck).where(LibraryFileCheck.file_id == row_id)
+                )
+            ).scalars().one()
+            check.result = "failed"
+            check.error_category = "integrity"
+
+    client.portal.call(fail_check)
+    worker = _worker(client)
+    async with client.app.state.db.read() as session:
+        row = await session.get(LibraryFile, row_id)
+        source = await session.get(LibraryWatchSource, row.watch_source_id)
+    assert await worker._delete_watch_source(row, source) == "skipped"
+    assert target.exists()
+    row = await _load(client, row_id)
+    assert row.cleanup_state == "retained"
+    assert "no matching trusted verification receipt" in (row.cleanup_reason or "")
+
+
+async def test_cleanup_gate_rejects_a_manifest_without_a_generation(client, tmp_path):
+    library_id = _seed_library(client)
+    source_root = tmp_path / "watch"
+    source_root.mkdir()
+    target = source_root / "manifest.mkv"
+    target.write_bytes(b"payload")
+    row_id, _ = await _add_file(client, library_id, source_root, "manifest.mkv")
+    _claim(target)
+
+    async def clear_manifest():
+        async with client.app.state.db.write() as session:
+            row = await session.get(LibraryFile, row_id)
+            job = await session.get(LibraryJob, row.job_id)
+            job.manifest_generation = 0
+
+    client.portal.call(clear_manifest)
+    worker = _worker(client)
+    async with client.app.state.db.read() as session:
+        row = await session.get(LibraryFile, row_id)
+        source = await session.get(LibraryWatchSource, row.watch_source_id)
+    assert await worker._delete_watch_source(row, source) == "skipped"
+    assert target.exists()
+    row = await _load(client, row_id)
+    assert "manifest receipt is incomplete" in (row.cleanup_reason or "")
+
+
+async def test_cleanup_gate_rejects_same_size_new_inode(client, tmp_path):
+    library_id = _seed_library(client)
+    source_root = tmp_path / "watch"
+    source_root.mkdir()
+    target = source_root / "inode.mkv"
+    target.write_bytes(b"payload")
+    row_id, _ = await _add_file(client, library_id, source_root, "inode.mkv")
+    _claim(target)
+    stat = target.stat()
+    replacement = source_root / "replacement.mkv"
+    replacement.write_bytes(b"payload")
+    import os
+
+    os.utime(replacement, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    os.replace(replacement, target)
+    worker = _worker(client)
+    async with client.app.state.db.read() as session:
+        row = await session.get(LibraryFile, row_id)
+        source = await session.get(LibraryWatchSource, row.watch_source_id)
+    assert await worker._delete_watch_source(row, source) == "changed"
+    assert target.exists(), "a same-size replacement is a new source generation"
+
+
+async def test_cleanup_writes_a_deleted_receipt_before_reporting_success(client, tmp_path):
+    from app.db.models import LibrarySourceCleanup
+
+    library_id = _seed_library(client)
+    source_root = tmp_path / "watch"
+    source_root.mkdir()
+    target = source_root / "receipt.mkv"
+    target.write_bytes(b"payload")
+    row_id, _ = await _add_file(client, library_id, source_root, "receipt.mkv")
+    _claim(target)
+    worker = _worker(client)
+    async with client.app.state.db.read() as session:
+        row = await session.get(LibraryFile, row_id)
+        source = await session.get(LibraryWatchSource, row.watch_source_id)
+    assert await worker._delete_watch_source(row, source) == "deleted"
+
+    async def receipts():
+        async with client.app.state.db.read() as session:
+            rows = list(
+                (await session.execute(select(LibrarySourceCleanup))).scalars().all()
+            )
+            file_row = await session.get(LibraryFile, row_id)
+            return rows, file_row
+
+    rows, file_row = client.portal.call(receipts)
+    assert [entry.state for entry in rows] == ["deleting", "deleted"]
+    assert rows[-1].version_uuid == file_row.version_uuid
+    assert rows[-1].check_id is not None
+    assert rows[-1].manifest_generation == 1
+    assert file_row.cleanup_state == "cleaned"
+    assert file_row.cleanup_receipt["check_id"] == rows[-1].check_id
+
+
+async def test_remove_source_without_evidence_keeps_the_file(client, tmp_path):
+    library_id = _seed_library(client)
+    target = tmp_path / "ephemeral.bin"
+    target.write_bytes(b"payload")
+
+    async def add():
+        async with client.app.state.db.write() as session:
+            library = await session.get(Library, library_id)
+            library.root = str(tmp_path)
+            job = LibraryJob(
+                library_id=library_id,
+                kind="upload",
+                root=str(tmp_path),
+                status=LIB_JOB_DONE,
+                total=1,
+                done=1,
+            )
+            session.add(job)
+            await session.flush()
+            row = LibraryFile(
+                library_id=library_id,
+                job_id=job.id,
+                rel_path="ephemeral.bin",
+                name="ephemeral.bin",
+                size=7,
+                mtime_ns=int(target.stat().st_mtime_ns),
+                status=LIB_FILE_DONE,
+            )
+            session.add(row)
+            await session.flush()
+            return row.id
+
+    row_id = client.portal.call(add)
+    worker = _worker(client)
+    async with client.app.state.db.read() as session:
+        row = await session.get(LibraryFile, row_id)
+        library = await session.get(Library, library_id)
+    assert await worker._remove_source(tmp_path, "ephemeral.bin", file_row=row, library=library) == "skipped"
+    assert target.exists()
+    row = await _load(client, row_id)
+    assert row.cleanup_state == "retained"
+    assert "legacy version is unknown" in (row.cleanup_reason or "")
+
+
+async def test_remove_source_deletes_only_after_the_shared_gate(client, tmp_path):
+    library_id = _seed_library(client)
+    target = tmp_path / "ephemeral.bin"
+    target.write_bytes(b"payload")
+
+    async def add():
+        async with client.app.state.db.write() as session:
+            library = await session.get(Library, library_id)
+            library.root = str(tmp_path)
+            stat = target.stat()
+            digest = hashlib.sha256(target.read_bytes()).hexdigest()
+            job = LibraryJob(
+                library_id=library_id,
+                kind="upload",
+                root=str(tmp_path),
+                status=LIB_JOB_DONE,
+                total=1,
+                done=1,
+            )
+            session.add(job)
+            await session.flush()
+            row = LibraryFile(
+                library_id=library_id,
+                job_id=job.id,
+                rel_path="ephemeral.bin",
+                name="ephemeral.bin",
+                ext="bin",
+                media_kind="other",
+                size=int(stat.st_size),
+                mtime_ns=int(stat.st_mtime_ns),
+                sha256=digest,
+                hash_provenance="original_local_bound",
+                version_uuid=uuid.uuid4().hex,
+                status=LIB_FILE_DONE,
+                part_count=1,
+                message_ids=[123],
+                source_ino=int(stat.st_ino),
+                source_dev=int(stat.st_dev),
+                mime="application/octet-stream",
+            )
+            session.add(row)
+            await session.flush()
+            part = LibraryPart(
+                file_id=row.id,
+                idx=0,
+                offset=0,
+                length=int(stat.st_size),
+                message_id=123,
+                channel_id=int(library.channel_id),
+                document_id=901,
+                document_size=int(stat.st_size),
+                remote_account_id=int(library.account_id),
+                send_random_id=123,
+                status="verified",
+            )
+            session.add(part)
+            await session.flush()
+            row.parts_json = [
+                {
+                    "idx": 0,
+                    "offset": 0,
+                    "length": int(stat.st_size),
+                    "message_id": 123,
+                    "channel_id": int(library.channel_id),
+                    "document_id": 901,
+                    "document_size": int(stat.st_size),
+                    "remote_account_id": int(library.account_id),
+                    "status": "verified",
+                }
+            ]
+            await _publish_cleanup_evidence(session, job, library, row, part)
+            return row.id
+
+    row_id = client.portal.call(add)
+    worker = _worker(client)
+    async with client.app.state.db.read() as session:
+        row = await session.get(LibraryFile, row_id)
+        library = await session.get(Library, library_id)
+    assert await worker._remove_source(tmp_path, "ephemeral.bin", file_row=row, library=library) == "deleted"
+    assert not target.exists()
+    row = await _load(client, row_id)
+    assert row.source_deleted_at is not None
+    assert row.cleanup_state == "cleaned"
+    assert row.cleanup_receipt["check_id"] is not None
+
+
+async def test_cleanup_gate_rejects_a_failed_or_unknown_verification(client, tmp_path):
+    library_id = _seed_library(client)
+    source_root = tmp_path / "watch"
+    source_root.mkdir()
+    target = source_root / "uncertain.mkv"
+    target.write_bytes(b"payload")
+    row_id, _ = await _add_file(client, library_id, source_root, "uncertain.mkv")
+    _claim(target)
+
+    async def break_check():
+        async with client.app.state.db.write() as session:
+            check = (
+                await session.execute(
+                    select(LibraryFileCheck).where(LibraryFileCheck.file_id == row_id)
+                )
+            ).scalars().one()
+            check.result = "interrupted"
+            check.error_category = "rate_limit"
+
+    client.portal.call(break_check)
+    worker = _worker(client)
+    async with client.app.state.db.read() as session:
+        row = await session.get(LibraryFile, row_id)
+        source = await session.get(LibraryWatchSource, row.watch_source_id)
+    assert await worker._delete_watch_source(row, source) == "skipped"
+    assert target.exists()
+
+
+async def test_cleanup_gate_rejects_a_verify_mode_downgrade(client, tmp_path):
+    library_id = _seed_library(client)
+    source_root = tmp_path / "watch"
+    source_root.mkdir()
+    target = source_root / "downgrade.mkv"
+    target.write_bytes(b"payload")
+    row_id, _ = await _add_file(client, library_id, source_root, "downgrade.mkv")
+    _claim(target)
+
+    async def require_full():
+        async with client.app.state.db.write() as session:
+            library = await session.get(Library, library_id)
+            library.verify_mode = "full"
+
+    client.portal.call(require_full)
+    worker = _worker(client)
+    async with client.app.state.db.read() as session:
+        row = await session.get(LibraryFile, row_id)
+        source = await session.get(LibraryWatchSource, row.watch_source_id)
+    assert await worker._delete_watch_source(row, source) == "skipped"
+    assert target.exists()
+    row = await _load(client, row_id)
+    assert "no matching trusted verification receipt" in (row.cleanup_reason or "")
+
+
+async def test_cleanup_gate_rejects_an_unknown_manifest_result(client, tmp_path):
+    library_id = _seed_library(client)
+    source_root = tmp_path / "watch"
+    source_root.mkdir()
+    target = source_root / "manifest-unknown.mkv"
+    target.write_bytes(b"payload")
+    row_id, _ = await _add_file(client, library_id, source_root, "manifest-unknown.mkv")
+    _claim(target)
+
+    async def make_unknown():
+        async with client.app.state.db.write() as session:
+            row = await session.get(LibraryFile, row_id)
+            job = await session.get(LibraryJob, row.job_id)
+            job.manifest_state = "unknown"
+
+    client.portal.call(make_unknown)
+    worker = _worker(client)
+    async with client.app.state.db.read() as session:
+        row = await session.get(LibraryFile, row_id)
+        source = await session.get(LibraryWatchSource, row.watch_source_id)
+    assert await worker._delete_watch_source(row, source) == "skipped"
+    assert target.exists()
+    row = await _load(client, row_id)
+    assert "manifest is not published" in (row.cleanup_reason or "")

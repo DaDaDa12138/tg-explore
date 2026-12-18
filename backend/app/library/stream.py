@@ -42,7 +42,7 @@ def parts_of(file_row: LibraryFile) -> list[dict]:
         if "message_id" not in row:
             raise MissingPart("parts_json entry is missing message_id")
         if not row.get("message_id"):
-            continue
+            raise MissingPart("parts_json entry has an empty message_id")
         for key in ("idx", "offset", "length"):
             if key not in row:
                 raise MissingPart(f"parts_json entry is missing {key}")
@@ -70,7 +70,14 @@ def parts_of(file_row: LibraryFile) -> list[dict]:
             }
         )
     parts.sort(key=lambda row: row["offset"])
+    _validate_part_map(parts)
+    return parts
+
+
+def _validate_part_map(parts: list[dict]) -> None:
+    """Reject ambiguous topologies before any byte is requested."""
     seen: set[int] = set()
+    messages: set[tuple[int, int]] = set()
     for part in parts:
         if part["idx"] in seen:
             raise MissingPart(f"duplicate part index {part['idx']}")
@@ -79,7 +86,12 @@ def parts_of(file_row: LibraryFile) -> list[dict]:
             raise MissingPart(f"invalid part {part['idx']}: {part}")
         if part["document_id"] and part["document_size"] and part["document_size"] != part["length"]:
             raise MissingPart(f"part {part['idx']} document size does not match its range")
-    return parts
+        identity = (int(part.get("channel_id") or 0), int(part["message_id"]))
+        if identity in messages:
+            raise MissingPart(
+                f"duplicate message {part['message_id']} in channel {identity[0]}"
+            )
+        messages.add(identity)
 
 def _segments(parts: list[dict], start: int, end: int) -> list[tuple[dict, int, int]]:
     """Map [start, end) onto parts, refusing gaps and overlaps.
@@ -146,20 +158,24 @@ async def load_parts(db, file_row: LibraryFile) -> list[dict]:
         ).scalars().all()
     if not parts:
         return parts_of(file_row)
-    return [
-        {
-            "idx": int(part.idx),
-            "offset": int(part.offset),
-            "length": int(part.length),
-            "message_id": int(part.message_id or 0),
-            "channel_id": int(part.channel_id or 0),
-            "document_id": int(getattr(part, "document_id", 0) or 0),
-            "document_size": int(getattr(part, "document_size", 0) or 0),
-            "remote_account_id": int(getattr(part, "remote_account_id", 0) or 0),
-        }
-        for part in parts
-        if part.message_id
-    ]
+    out = []
+    for part in parts:
+        if not part.message_id:
+            raise MissingPart(f"part {part.idx} has no message_id")
+        out.append(
+            {
+                "idx": int(part.idx),
+                "offset": int(part.offset),
+                "length": int(part.length),
+                "message_id": int(part.message_id or 0),
+                "channel_id": int(part.channel_id or 0),
+                "document_id": int(getattr(part, "document_id", 0) or 0),
+                "document_size": int(getattr(part, "document_size", 0) or 0),
+                "remote_account_id": int(getattr(part, "remote_account_id", 0) or 0),
+            }
+        )
+    _validate_part_map(out)
+    return out
 
 
 class LibraryStreamer:
@@ -178,6 +194,47 @@ class LibraryStreamer:
         self.messages = messages
         self.read_slice = max(4 * 1024, int(read_slice))
 
+    async def _resolve_read_identity(
+        self, runtime, library: Library, parts: list[dict], version: str
+    ) -> None:
+        """Lock every part to the document identity observed for this read.
+
+        Legacy rows carry no per-part document id.  Fetch one bounded metadata
+        observation now, then use that real id for the whole read and for the
+        cache namespace.  A later equal-length replacement therefore cannot
+        be spliced into bytes already returned for the old document.
+        """
+        for part in parts:
+            remote_account = int(part.get("remote_account_id") or 0)
+            if remote_account and remote_account != int(library.account_id or 0):
+                raise MissingPart(
+                    f"part {part['idx']} belongs to another account"
+                )
+            effective_channel = int(
+                part.get("channel_id") or getattr(library, "channel_id", 0) or 0
+            )
+            if part.get("document_id"):
+                continue
+            message = await self.messages.get(
+                runtime,
+                library,
+                int(part["message_id"]),
+                version=version,
+                channel_id=effective_channel,
+                document_id="",
+                document_size=int(part["length"]),
+                force=True,
+            )
+            document = getattr(message, "document", None)
+            document_id = str(getattr(document, "id", "") or "")
+            if not document_id:
+                raise MissingPart(
+                    f"message {part['message_id']} has no document identity"
+                )
+            part["document_id"] = document_id
+            if not part.get("document_size"):
+                part["document_size"] = int(part["length"])
+
     async def iter_range(
         self,
         library: Library,
@@ -191,6 +248,8 @@ class LibraryStreamer:
         if runtime is None or runtime.client is None:
             raise MissingPart("account is not connected")
         parts = await load_parts(self.db, file_row)
+        version = file_version(int(file_row.size), int(getattr(file_row, "mtime_ns", 0) or 0))
+        await self._resolve_read_identity(runtime, library, parts, version)
         end = start + length
         for part, local_start, take in _segments(parts, start, end):
             async for chunk in self._iter_part(
@@ -313,13 +372,16 @@ class LibraryStreamer:
         length: int,
         *,
         force: bool = False,
+        parts: list[dict] | None = None,
     ) -> bytes:
         """Direct read used by verification; bypasses the disk cache on purpose."""
         runtime = library_runtime(self.runtimes, library.account_id)
         if runtime is None or runtime.client is None:
             raise MissingPart("account is not connected")
-        parts = await load_parts(self.db, file_row)
         version = file_version(int(file_row.size), int(getattr(file_row, "mtime_ns", 0) or 0))
+        if parts is None:
+            parts = await load_parts(self.db, file_row)
+        await self._resolve_read_identity(runtime, library, parts, version)
         out = bytearray()
         for part, local, want in _segments(parts, offset, offset + length):
             effective_channel = int(
@@ -367,16 +429,28 @@ class LibraryStreamer:
         *,
         block: int = 4 * 1024 * 1024,
         force: bool = False,
+        parts: list[dict] | None = None,
     ) -> str:
         """SHA-256 of a remote range without holding the whole range in memory."""
         import hashlib
 
+        runtime = library_runtime(self.runtimes, library.account_id)
+        if runtime is None or runtime.client is None:
+            raise MissingPart("account is not connected")
+        version = file_version(int(file_row.size), int(getattr(file_row, "mtime_ns", 0) or 0))
+        if parts is None:
+            parts = await load_parts(self.db, file_row)
+            await self._resolve_read_identity(runtime, library, parts, version)
         digest = hashlib.sha256()
         cursor = offset
         remaining = length
         while remaining > 0:
             want = min(block, remaining)
-            digest.update(await self.read_exact(library, file_row, cursor, want, force=force))
+            digest.update(
+                await self.read_exact(
+                    library, file_row, cursor, want, force=force, parts=parts
+                )
+            )
             cursor += want
             remaining -= want
         return digest.hexdigest()

@@ -43,12 +43,19 @@ class FakeCache:
         return self.blocks[key]
 
 
+class FakeMessage:
+    def __init__(self, data: bytes, message_id: int) -> None:
+        self.data = data
+        self.id = int(message_id)
+        self.document = SimpleNamespace(id=f"doc-{message_id}", size=len(data))
+
+
 class FakeMessages:
     def __init__(self, payload: dict[int, bytes]) -> None:
         self.payload = payload
 
     async def get(self, runtime, library, message_id, **kwargs):
-        return self.payload[int(message_id)]
+        return FakeMessage(self.payload[int(message_id)], int(message_id))
 
 
 class FakeSender:
@@ -56,8 +63,9 @@ class FakeSender:
         self.calls: list[tuple[int, int, int]] = []
 
     async def read_range(self, message, offset, length):
-        self.calls.append((len(message), int(offset), int(length)))
-        return message[offset : offset + length]
+        data = getattr(message, "data", message)
+        self.calls.append((len(data), int(offset), int(length)))
+        return data[offset : offset + length]
 
 
 class FakeRuntime:
@@ -193,7 +201,8 @@ def test_parts_of_rejects_zero_length_parts():
 async def test_read_exact_trims_an_overreading_transport():
     class OverreadingSender(FakeSender):
         async def read_range(self, message, offset, length):
-            return message[offset : offset + int(length) + 8]
+            data = getattr(message, "data", message)
+            return data[offset : offset + int(length) + 8]
 
     streamer, library, row, runtime = make_streamer(contiguous(parts=1, length=100))
     runtime.sender = OverreadingSender()
@@ -220,7 +229,7 @@ async def test_stream_passes_document_version_to_the_cache():
     assert len(out) == 10
     assert seen
     assert seen[0]["version"]
-    assert seen[0]["document_id"] == "document-1"
+    assert seen[0]["document_id"] == "doc-10"
     assert seen[0]["part_length"] == 100
 
 

@@ -1175,6 +1175,22 @@ const HASH_SOURCE_LABEL: Record<string, string> = {
   trusted_hash_vs_remote: "可信完整哈希与远端内容",
 };
 
+const HASH_PROVENANCE_LABEL: Record<string, string> = {
+  original_local_bound: "上传时绑定本地原始内容",
+  trusted_authenticated_backup: "可信认证备份",
+  import_claim_unverified: "导入声明（未经独立验证）",
+  remote_observation: "远端观测",
+  legacy_unknown: "历史记录，来源未知",
+  absent: "未记录哈希",
+};
+
+const VERSION_STATE_LABEL: Record<string, string> = {
+  current: "当前可读版本",
+  staging: "正在上传/校验的候选版本",
+  failed: "候选版本失败（旧版仍可读）",
+  superseded: "历史版本",
+};
+
 const REMOTE_STATE_LABEL: Record<string, string> = {
   verified: "最近一次检查已确认远端元数据可读",
   partial: "最近一次检查仅部分确认",
@@ -1187,6 +1203,7 @@ const MANIFEST_STATE_LABEL: Record<string, string> = {
   sent: "已发送",
   legacy_recorded: "仅旧记录，发送时间未知",
   pending: "待发送",
+  sending: "发送中（结果待确认）",
   unknown: "发送结果未知",
   failed: "发送失败",
   partial: "部分记录",
@@ -1196,6 +1213,9 @@ const MANIFEST_STATE_LABEL: Record<string, string> = {
 const SOURCE_CLEANUP_LABEL: Record<string, string> = {
   deleted: "已清理源文件",
   failed: "源清理失败",
+  retained: "源文件保留",
+  eligible: "满足清理门槛，等待清理",
+  deleting: "清理回执已写入，等待完成",
   not_recorded: "已记录源，尚未清理",
   not_applicable: "非源文件上传",
 };
@@ -1844,6 +1864,59 @@ function ContentTab({
                   : ""}
               </dd>
             </dl>
+          </section>
+          <section aria-label="版本与源保留" className="mt-4 border-t border-line pt-3">
+            <h4 className="mb-2 text-xs font-semibold text-fg">版本与源保留</h4>
+            <dl className="grid grid-cols-[auto,minmax(0,1fr)] gap-x-3 gap-y-2 text-xs">
+              <dt className="text-fg-muted">当前可读版本</dt>
+              <dd className="break-all text-fg">
+                {selected.storage?.current_version_uuid
+                  ? selected.storage.current_version_uuid.slice(0, 12)
+                  : "尚未记录不可变版本"}
+              </dd>
+              <dt className="text-fg-muted">候选版本</dt>
+              <dd className="text-fg">
+                {selected.storage?.versions?.some((item) => item.state === "staging")
+                  ? "正在上传/校验；旧版本保持可读"
+                  : selected.storage?.versions?.some((item) => item.state === "failed")
+                    ? "最近候选版本失败；旧版本保持可读"
+                    : "无"}
+              </dd>
+              <dt className="text-fg-muted">版本历史</dt>
+              <dd className="text-fg">
+                {selected.storage?.versions?.length
+                  ? selected.storage.versions.map((item) => (
+                      <span key={item.version_uuid} className="mr-2 inline-block">
+                        {VERSION_STATE_LABEL[item.state] ?? item.state}
+                        {` · ${fmtBytes(item.size)}`}
+                        {` · ${HASH_PROVENANCE_LABEL[item.hash_provenance] ?? item.hash_provenance}`}
+                      </span>
+                    ))
+                  : "无版本记录"}
+              </dd>
+              <dt className="text-fg-muted">可信原始内容依据</dt>
+              <dd className="text-fg">
+                {HASH_PROVENANCE_LABEL[selected.storage?.hash_provenance || "legacy_unknown"] ?? "历史记录，来源未知"}
+              </dd>
+              <dt className="text-fg-muted">源文件</dt>
+              <dd className="text-fg">
+                {SOURCE_CLEANUP_LABEL[selected.storage?.cleanup?.state || selected.storage?.source_cleanup_state || ""] ?? "未知"}
+                {selected.storage?.cleanup?.reason ? ` · ${selected.storage.cleanup.reason}` : ""}
+                {selected.storage?.cleanup?.checked_at ? ` · ${fmtDate(selected.storage.cleanup.checked_at)}` : ""}
+              </dd>
+              <dt className="text-fg-muted">清理回执</dt>
+              <dd className="text-fg">
+                {selected.storage?.cleanup?.receipt
+                  ? "已记录（绑定版本、检查与清单）"
+                  : "无（源文件不会仅因上传完成而删除）"}
+              </dd>
+            </dl>
+            {selected.storage?.latest_check?.result === "failed" &&
+              (selected.storage?.cleanup?.state || selected.storage?.source_cleanup_state) === "retained" && (
+                <p className="mt-2 text-xs text-warning" role="status">
+                  远端数据已发送，源文件保留，待重新校验。
+                </p>
+              )}
           </section>
           <section aria-label="历史证据" className="mt-4 border-t border-line pt-3">
             <h4 className="mb-2 text-xs font-semibold text-fg">历史证据</h4>

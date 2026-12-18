@@ -45,6 +45,16 @@ def is_temporary_name(name: str) -> bool:
     return any(lowered.endswith(suffix) for suffix in TEMP_SUFFIXES)
 
 
+def is_control_name(name: str) -> bool:
+    """Completion claims and their prune leftovers are never library files."""
+    lowered = name.lower()
+    return (
+        lowered == ".tgcopy-done"
+        or lowered.endswith(".tgcopy-done")
+        or ".tgcopy-done." in lowered
+    )
+
+
 class PathError(ValueError):
     """The requested path is outside the root or otherwise unusable."""
 
@@ -150,7 +160,11 @@ def resolve(root: Path, rel: str) -> Path:
 
 def _entry(row: os.DirEntry[str], root: Path) -> dict | None:
     name = row.name
-    if name.startswith(HIDDEN_PREFIX) or name in RESERVED_DIRS:
+    if (
+        name.startswith(HIDDEN_PREFIX)
+        or name in RESERVED_DIRS
+        or is_control_name(name)
+    ):
         return None
     try:
         is_dir = row.is_dir(follow_symlinks=False)
@@ -210,7 +224,11 @@ def _walk(root: Path, directory: Path, limit: int) -> Iterator[ScanItem]:
     except OSError:
         return
     for row in rows:
-        if row.name.startswith(HIDDEN_PREFIX) or row.name in RESERVED_DIRS:
+        if (
+            row.name.startswith(HIDDEN_PREFIX)
+            or row.name in RESERVED_DIRS
+            or is_control_name(row.name)
+        ):
             continue
         try:
             if row.is_dir(follow_symlinks=False):
@@ -356,7 +374,11 @@ def scan_source_report(
                         if not entry.is_file(follow_symlinks=False):
                             continue
                         name = entry.name
-                        if name.startswith(HIDDEN_PREFIX) or name in RESERVED_DIRS:
+                        if (
+                            name.startswith(HIDDEN_PREFIX)
+                            or name in RESERVED_DIRS
+                            or is_control_name(name)
+                        ):
                             continue
                         if is_temporary_name(name):
                             continue

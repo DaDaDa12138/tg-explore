@@ -10,15 +10,24 @@ from __future__ import annotations
 
 import json
 import re
+import uuid
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Any, Iterable
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import LIB_FILE_DONE, LIB_FILE_FAILED, LIB_PART_SENT, LibraryDir, LibraryFile, LibraryPart
+from app.db.models import (
+    LIB_FILE_DONE,
+    LIB_FILE_FAILED,
+    LIB_PART_SENT,
+    LibraryDir,
+    LibraryFile,
+    LibraryFileVersion,
+    LibraryPart,
+)
 from app.library import scanner
 from app.utils import now
 
@@ -460,6 +469,8 @@ async def replace_file_index(
     row.job_id = job_id
     row.size = file.size
     row.sha256 = file.sha256
+    row.hash_provenance = "import_claim_unverified" if file.sha256 else "absent"
+    row.version_uuid = uuid.uuid4().hex
     row.mime = file.mime
     if error:
         row.part_count = 0
@@ -492,6 +503,28 @@ async def replace_file_index(
     # remote bytes were re-hashed or that this deployment uploaded them.
     row.verified_at = None
     row.uploaded_at = None
+    row.cleanup_state = "retained"
+    row.cleanup_reason = "imported version requires independent verification"
+    await session.execute(
+        update(LibraryFileVersion)
+        .where(
+            LibraryFileVersion.file_id == row.id,
+            LibraryFileVersion.state == "current",
+        )
+        .values(state="superseded")
+    )
+    session.add(
+        LibraryFileVersion(
+            file_id=row.id,
+            version_uuid=row.version_uuid,
+            size=int(file.size),
+            mtime_ns=0,
+            sha256=str(file.sha256 or ""),
+            hash_provenance=row.hash_provenance,
+            parts_json=list(row.parts_json or []),
+            state="current",
+        )
+    )
     for part in file.parts:
         session.add(
             LibraryPart(
@@ -509,3 +542,99 @@ async def replace_file_index(
             )
         )
     return "done"
+
+
+@dataclass(frozen=True)
+class ExistingFile:
+    """Minimal row shape used by the restore dry-run planner."""
+
+    rel_path: str
+    size: int = 0
+    sha256: str = ""
+    status: str = ""
+    deleted_at: object | None = None
+    version_uuid: str = ""
+    hash_provenance: str = ""
+
+
+@dataclass
+class RestorePlan:
+    """What a manifest would add or conflict with; never writes anything."""
+
+    added: list[str] = field(default_factory=list)
+    conflicts: list[str] = field(default_factory=list)
+    deleted_markers: list[str] = field(default_factory=list)
+    unknown: list[str] = field(default_factory=list)
+    missing: list[str] = field(default_factory=list)
+    unchanged: list[str] = field(default_factory=list)
+
+    def as_dict(self) -> dict[str, list[str]]:
+        return {
+            "added": sorted(self.added),
+            "conflicts": sorted(self.conflicts),
+            "deleted_markers": sorted(self.deleted_markers),
+            "unknown": sorted(self.unknown),
+            "missing": sorted(self.missing),
+            "unchanged": sorted(self.unchanged),
+        }
+
+
+def plan_restore(
+    files: Iterable[ImportFile], existing: Iterable[ExistingFile]
+) -> RestorePlan:
+    """Classify a restore manifest without changing the database.
+
+    The manifest is ordered by nothing in particular; duplicate paths, missing
+    part identities, tombstones and multiple local versions are surfaced instead
+    of being silently merged.
+    """
+    plan = RestorePlan()
+    by_path: dict[str, list[ExistingFile]] = {}
+    for row in existing:
+        by_path.setdefault(row.rel_path, []).append(row)
+    seen: set[str] = set()
+    counts: dict[str, int] = {}
+    files = list(files)
+    for file in files:
+        counts[file.rel_path] = counts.get(file.rel_path, 0) + 1
+    for file in files:
+        path = file.rel_path
+        if counts.get(path, 0) > 1:
+            if path not in plan.conflicts:
+                plan.conflicts.append(path)
+            seen.add(path)
+            continue
+        seen.add(path)
+        if (
+            not file.parts
+            or int(file.size or 0) <= 0
+            or any(int(part.message_id or 0) <= 0 for part in file.parts)
+        ):
+            plan.missing.append(path)
+            continue
+        if any(not part.document_id for part in file.parts):
+            plan.unknown.append(path)
+            continue
+        rows = by_path.get(path, [])
+        live = [row for row in rows if row.deleted_at is None]
+        if not rows:
+            plan.added.append(path)
+            continue
+        if not live:
+            plan.deleted_markers.append(path)
+            continue
+        versions = {str(row.version_uuid or "") for row in live if row.version_uuid}
+        if len(live) > 1 or len(versions) > 1:
+            plan.conflicts.append(path)
+            continue
+        row = live[0]
+        if int(row.size or 0) == int(file.size) and str(row.sha256 or "") == str(
+            file.sha256 or ""
+        ):
+            plan.unchanged.append(path)
+        else:
+            plan.conflicts.append(path)
+    for path, rows in by_path.items():
+        if path not in seen and any(row.deleted_at is not None for row in rows):
+            plan.deleted_markers.append(path)
+    return plan

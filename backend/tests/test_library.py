@@ -31,6 +31,7 @@ from app.db.models import (
     LibraryDir,
     LibraryFile,
     LibraryFileCheck,
+    LibraryFileVersion,
     LibraryJob,
     LibraryPart,
     LibraryWatchSource,
@@ -126,6 +127,8 @@ def test_scan_source_skips_temporary_downloads(tmp_path):
     (root / "movie.mkv.!qB").write_bytes(b"x" * 10)
     (root / "movie.mkv.tmp").write_bytes(b"x" * 10)
     (root / "movie.mkv.crdownload").write_bytes(b"x" * 10)
+    (root / "movie.mkv.tgcopy-done").write_text("{}")
+    (root / "movie.mkv.tgcopy-done.123.prune").write_text("{}")
     (root / ".qBittorrent").mkdir()
     (root / ".qBittorrent" / "hidden.mkv").write_bytes(b"x" * 10)
     items = scanner.scan_source(root, include_mode="all", max_files=100)
@@ -426,9 +429,10 @@ def test_remove_source_keeps_watch_dir(tmp_path):
         streamer=None,
         cache=None,
     )
-    asyncio.run(worker._remove_source(root, "Inbox/nested/note.md", keep=inbox))
-    assert not source.exists()
-    assert not nested.exists()
+    result = asyncio.run(worker._remove_source(root, "Inbox/nested/note.md", keep=inbox))
+    assert result == "skipped"
+    assert source.exists(), "cleanup without a verified file row must fail closed"
+    assert nested.is_dir()
     assert inbox.is_dir()
 
 
@@ -540,7 +544,7 @@ def test_library_watch_tick_scans_while_upload_job_active(client, admin, tmp_pat
     assert files[0].status == "pending"
 
 
-def test_watch_tick_cleans_recreated_source_after_prior_delete(
+def test_watch_tick_keeps_recreated_source_without_cleanup_evidence(
     client, admin, tmp_path
 ):
     inbox = tmp_path / "Inbox"
@@ -595,9 +599,8 @@ def test_watch_tick_cleans_recreated_source_after_prior_delete(
             return row.source_deleted_at, row.cleanup_error
 
     deleted_at, cleanup_error = client.portal.call(state)
-    assert not source.exists()
-    assert deleted_at is not None
-    assert cleanup_error == ""
+    assert source.exists(), "re-created source needs a fresh verified generation"
+    assert deleted_at is None
 
 
 def test_library_watch_tick_queues_pending_rows_after_active_job_finishes(
@@ -1905,6 +1908,15 @@ async def test_import_replace_file_index_is_idempotent(client):
         assert row.status == LIB_FILE_DONE
         assert row.part_count == 2
         assert row.message_ids == [100, 101]
+        assert row.hash_provenance == "import_claim_unverified"
+        assert row.cleanup_state == "retained"
+        version = (
+            await session.execute(
+                select(LibraryFileVersion).where(LibraryFileVersion.file_id == row.id)
+            )
+        ).scalars().one()
+        assert version.state == "current"
+        assert version.hash_provenance == "import_claim_unverified"
         parts = list(
             (
                 await session.execute(
@@ -4196,3 +4208,54 @@ async def test_verify_error_categories_are_safe_and_stable():
     text = jobs._safe_verify_error(RuntimeError("secret /host/path"))
     assert text.startswith("verify:unknown:")
     assert "secret" not in text and "/host" not in text
+
+
+def test_entry_source_snapshot_marks_same_size_new_inode_as_changed(client, admin, tmp_path):
+    library_id = _seed(client)
+    _set_library_root(client, library_id, tmp_path)
+    path = tmp_path / "a.bin"
+    path.write_bytes(b"x" * 10)
+    stat = path.stat()
+
+    async def seed_row():
+        async with client.app.state.db.write() as session:
+            job = LibraryJob(
+                library_id=library_id,
+                kind="upload",
+                root=str(tmp_path),
+                status=LIB_JOB_DONE,
+                total=1,
+                done=1,
+            )
+            session.add(job)
+            await session.flush()
+            row = LibraryFile(
+                library_id=library_id,
+                job_id=job.id,
+                rel_path="a.bin",
+                name="a.bin",
+                size=10,
+                mtime_ns=int(stat.st_mtime_ns),
+                source_ino=int(stat.st_ino),
+                source_dev=int(stat.st_dev),
+                status=LIB_FILE_DONE,
+                part_count=1,
+                parts_json=[{"idx": 0, "offset": 0, "length": 10, "message_id": 1}],
+            )
+            session.add(row)
+            await session.flush()
+            return row.id
+
+    file_id = client.portal.call(seed_row)
+    body = client.get(f"/api/library/entries/{file_id}?library_id={library_id}").json()
+    assert body["storage"]["source_available"] is True
+    assert body["storage"]["source_changed"] is False
+
+    replacement = tmp_path / "replacement.bin"
+    replacement.write_bytes(b"y" * 10)
+    os.utime(replacement, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    os.replace(replacement, path)
+    body = client.get(f"/api/library/entries/{file_id}?library_id={library_id}").json()
+    assert body["storage"]["source_available"] is False
+    assert body["storage"]["source_changed"] is True
+    assert body["storage"]["available_verify_modes"] == ["size"]
