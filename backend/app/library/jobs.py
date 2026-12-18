@@ -1486,13 +1486,14 @@ class LibraryWorker:
             moved = await asyncio.to_thread(os.lstat, quarantine)
         except OSError as exc:
             return "failed", str(exc)
+        # rename() updates the moved inode's ctime; only the immutable
+        # inode/device/size/mtime identity is comparable after the move.
         if (
             not stat.S_ISREG(moved.st_mode)
             or int(moved.st_size) != int(expected_size)
             or int(moved.st_mtime_ns) != int(expected_mtime)
             or int(moved.st_ino) != int(expected_ino)
             or int(moved.st_dev) != int(expected_dev)
-            or (expected_ctime_ns and int(moved.st_ctime_ns) != int(expected_ctime_ns))
         ):
             restored = await asyncio.to_thread(self._restore_quarantine, quarantine, path)
             detail = (
@@ -1693,6 +1694,18 @@ class LibraryWorker:
         source_root = Path(source.path).expanduser().resolve()
         stamp = now()
         async with self.db.write() as session:
+            active = (
+                await session.execute(
+                    select(func.count())
+                    .select_from(LibraryJob)
+                    .where(
+                        LibraryJob.library_id == library.id,
+                        LibraryJob.status.in_(ACTIVE_JOB_STATUSES),
+                    )
+                )
+            ).scalar_one()
+            if active:
+                return []
             for item, target in items:
                 row = (
                     await session.execute(

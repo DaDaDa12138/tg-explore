@@ -1,7 +1,7 @@
 # Storage architecture review (tg-copy)
 
 - Date: 2026-12-18
-- App version: 0.1.37 (iteration 055 cleanup gate R2, per-version parts and recovery consistency)
+- App version: 0.1.38 (iteration 055 cleanup gate R2, per-version parts and recovery consistency)
 - Scope: compare Telegram-backed file storage designs and record the evolution decision for tg-copy. No production migration, new account, purchase, or upload destination was introduced.
 
 - v0.1.37 (iteration 055) turns the version table into the read/write boundary: `library_parts` is keyed by `(file_id, version_uuid, idx)`, a candidate gets its own UUID and parts, and `_publish_file_version` switches the `LibraryFile` current pointer in one transaction while the previous current stays readable. Cleanup now verifies the manifest generation ledger (sent state, receipt message/document, UUID, payload digest, size, source hash), captured upload policy/ephemeral source, and all checks for the exact version/layout/account/peer; a newer failed/interrupted/rate_limit/queued/running check blocks an older success. Automatic deletion uses a durable `deleting` receipt, a same-directory quarantine rename, post-rename identity/writer/integrity verification, and only then unlink; a missing path is recorded as `external_missing`, never as an application-confirmed `deleted`. Migration 0015 adds per-version parts, source ctime, version job id, and append-only manifest events.
@@ -177,6 +177,8 @@ done
 
 All tiers had hot-cache 0 RPC, one upstream load for 8 concurrent readers, zero cache bytes on low disk, and zero metadata requests. Raw JSON and environment/command metadata are packaged in the iteration 054 source review ZIP. These are mock read-path numbers, not a production latency claim; production defaults were not changed in this iteration.
 
+
+- v0.1.38 (iteration 055 hotfix): Linux rename updates the moved inode ctime, so cleanup now compares only inode/device/size/mtime after quarantine rename; watch ticks now check for an active library job before mutating file rows, so a concurrent tick cannot clear `job_id` of a running upload and strand its verified candidates. Both paths have regression tests.
 
 ## Iteration 055: cleanup gate R2, immutable version parts and recovery consistency (v0.1.37)
 

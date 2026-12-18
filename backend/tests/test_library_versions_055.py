@@ -222,6 +222,63 @@ async def test_watch_changed_source_does_not_overwrite_the_current_row(db, tmp_p
     assert [part["message_id"] for part in await stream.load_parts(db, row)] == [100]
 
 
+async def test_active_job_is_not_rewritten_by_a_watch_tick(db, tmp_path):
+    row_id, library_id, _ = await _seed(db, tmp_path)
+    source_dir = tmp_path / "source"
+    (source_dir / "Movies").mkdir(parents=True)
+    changed = source_dir / "Movies" / "a.mp4"
+    changed.write_bytes(b"x" * 20)
+    st = changed.stat()
+    async with db.write() as session:
+        library = await session.get(Library, library_id)
+        source = LibraryWatchSource(
+            library_id=library_id,
+            path=str(source_dir),
+            enabled=True,
+            delete_after_upload=True,
+            completion_mode="settle",
+        )
+        session.add(source)
+        await session.flush()
+        active = LibraryJob(
+            library_id=library_id,
+            kind="upload",
+            status=LIB_JOB_QUEUED,
+            total=1,
+        )
+        session.add(active)
+        await session.flush()
+        row = await session.get(LibraryFile, row_id)
+        row.watch_source_id = source.id
+        row.source_path = str(changed)
+        row.job_id = active.id
+        await session.commit()
+        source_id = source.id
+        active_id = active.id
+    async with db.read() as session:
+        library = await session.get(Library, library_id)
+        source = await session.get(LibraryWatchSource, source_id)
+    item = scanner.ScanItem(
+        rel_path="Movies/a.mp4",
+        abs_path=changed,
+        size=st.st_size,
+        mtime_ns=st.st_mtime_ns,
+        ext="mp4",
+        media_kind="video",
+        ino=st.st_ino,
+        dev=st.st_dev,
+        ctime_ns=st.st_ctime_ns,
+    )
+    worker = _worker(db)
+    paths = await worker._queue_watch_items(library, source, [(item, "Movies/a.mp4")])
+    assert paths == []
+    async with db.read() as session:
+        row = await session.get(LibraryFile, row_id)
+    assert row.job_id == active_id
+    assert row.version_uuid == "v1"
+    assert row.status == LIB_FILE_DONE
+
+
 def test_webdav_range_reads_the_current_version_not_a_failed_candidate(client, admin):
     async def add_file():
         async with client.app.state.db.write() as session:
