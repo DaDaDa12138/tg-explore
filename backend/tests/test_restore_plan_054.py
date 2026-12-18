@@ -40,7 +40,13 @@ def test_restore_plan_reports_added_conflicts_tombstones_and_unknown():
     existing = [
         ExistingFile("changed.bin", size=11, sha256="b" * 64, version_uuid="v1"),
         ExistingFile("deleted.bin", deleted_at=object(), version_uuid="v2"),
-        ExistingFile("same.bin", size=10, sha256="a" * 64, version_uuid="v3"),
+        ExistingFile(
+            "same.bin",
+            size=10,
+            sha256="a" * 64,
+            version_uuid="v3",
+            part_map=((0, 0, 10, 100, 777001, 10, 0, 10, 1),),
+        ),
         ExistingFile("old-tombstone.bin", deleted_at=object(), version_uuid="v4"),
     ]
     plan = plan_restore(files, existing).as_dict()
@@ -101,6 +107,15 @@ def test_restore_dry_run_cli_reads_db_read_only(tmp_path):
     ]
     connection.executemany(
         "insert into library_files values (?,?,?,?,?,?,?,?,?)", rows
+    )
+    connection.execute(
+        "create table library_parts ("
+        "file_id integer, version_uuid text, idx integer, offset integer, length integer, "
+        "message_id integer, channel_id integer, document_id integer, document_dc_id integer, "
+        "document_size integer, remote_account_id integer)"
+    )
+    connection.execute(
+        "insert into library_parts values (3, 'v3', 0, 0, 10, 100, 777001, 10, 0, 10, 1)"
     )
     connection.commit()
     connection.close()
@@ -169,3 +184,19 @@ def test_restore_dry_run_cli_reports_manifest_errors(tmp_path):
     assert result.returncode == 2
     output = json.loads(result.stdout)
     assert any("duplicate path" in item for item in output["manifest_errors"])
+
+
+def test_restore_plan_conflicts_on_a_different_part_map_with_same_size_and_hash():
+    file = _file("same.bin")
+    existing = [
+        ExistingFile(
+            "same.bin",
+            size=10,
+            sha256="a" * 64,
+            version_uuid="v3",
+            part_map=((0, 0, 10, 101, 777001, 10, 0, 10, 1),),
+        )
+    ]
+    plan = plan_restore([file], existing).as_dict()
+    assert plan["conflicts"] == ["same.bin"]
+    assert plan["unchanged"] == []

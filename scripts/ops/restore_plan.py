@@ -39,8 +39,42 @@ def load_existing(db_path: Path, library_id: int) -> list[importer.ExistingFile]
                 versions.setdefault(int(version[0]), []).append(str(version[1] or ""))
         except sqlite3.OperationalError:
             versions = {}
+        parts_by_file: dict[int, dict[str, list[tuple[int, ...]]]] = {}
+        try:
+            for part in connection.execute(
+                "select p.file_id, p.version_uuid, p.idx, p.offset, p.length, "
+                "p.message_id, p.channel_id, p.document_id, p.document_dc_id, "
+                "p.document_size, p.remote_account_id from library_parts p "
+                "join library_files f on f.id = p.file_id where f.library_id = ?",
+                (int(library_id),),
+            ):
+                parts_by_file.setdefault(int(part[0]), {}).setdefault(
+                    str(part[1] or ""), []
+                ).append(
+                    (
+                        int(part[2] or 0),
+                        int(part[3] or 0),
+                        int(part[4] or 0),
+                        int(part[5] or 0),
+                        int(part[6] or 0),
+                        int(part[7] or 0),
+                        int(part[8] or 0),
+                        int(part[9] or 0),
+                        int(part[10] or 0),
+                    )
+                )
+        except sqlite3.OperationalError:
+            parts_by_file = {}
     finally:
         connection.close()
+
+    def part_map(file_id: int, version_uuid: str) -> tuple[tuple[int, ...], ...]:
+        by_version = parts_by_file.get(file_id, {})
+        selected = by_version.get(version_uuid)
+        if selected is None and version_uuid:
+            selected = by_version.get("")
+        return tuple(sorted(selected or ()))
+
     return [
         importer.ExistingFile(
             rel_path=str(row["rel_path"] or ""),
@@ -51,6 +85,7 @@ def load_existing(db_path: Path, library_id: int) -> list[importer.ExistingFile]
             version_uuid=str(row["version_uuid"] or ""),
             hash_provenance=str(row["hash_provenance"] or ""),
             versions=tuple(versions.get(int(row["id"]), [])),
+            part_map=part_map(int(row["id"]), str(row["version_uuid"] or "")),
         )
         for row in rows
     ]

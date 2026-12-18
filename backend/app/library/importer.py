@@ -596,6 +596,7 @@ class ExistingFile:
     version_uuid: str = ""
     hash_provenance: str = ""
     versions: tuple[str, ...] = ()
+    part_map: tuple[tuple[int, ...], ...] = ()
 
 
 @dataclass
@@ -618,6 +619,23 @@ class RestorePlan:
             "missing": sorted(self.missing),
             "unchanged": sorted(self.unchanged),
         }
+
+
+def _part_map_signature(parts: Iterable[ImportPart]) -> tuple[tuple[int, ...], ...]:
+    return tuple(
+        (
+            int(part.idx),
+            int(part.offset),
+            int(part.length),
+            int(part.message_id or 0),
+            int(part.channel_id or 0),
+            int(part.document_id or 0),
+            int(part.document_dc_id or 0),
+            int(part.document_size or 0),
+            int(part.remote_account_id or 0),
+        )
+        for part in sorted(parts, key=lambda item: int(item.idx))
+    )
 
 
 def plan_restore(
@@ -698,12 +716,19 @@ def plan_restore(
         if not str(file.sha256 or ""):
             plan.unknown.append(path)
             continue
-        if int(row.size or 0) == int(file.size) and str(row.sha256 or "") == str(
+        if int(row.size or 0) != int(file.size) or str(row.sha256 or "") != str(
             file.sha256 or ""
         ):
-            plan.unchanged.append(path)
-        else:
             plan.conflicts.append(path)
+            continue
+        manifest_map = _part_map_signature(file.parts)
+        if manifest_map and not row.part_map:
+            plan.unknown.append(path)
+            continue
+        if manifest_map and row.part_map and manifest_map != row.part_map:
+            plan.conflicts.append(path)
+            continue
+        plan.unchanged.append(path)
     for path, rows in by_path.items():
         if path not in seen and any(row.deleted_at is not None for row in rows):
             plan.deleted_markers.append(path)
