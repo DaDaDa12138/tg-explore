@@ -1366,6 +1366,31 @@ async def test_quarantine_restores_a_replacement_moved_during_cleanup(
     assert not list(source_root.glob(".tgcopy-cleanup-*"))
 
 
+async def test_quarantine_accepts_ctime_change_caused_by_rename(client, tmp_path):
+    source_root = tmp_path / "watch"
+    source_root.mkdir()
+    target = source_root / "rename-ctime.mkv"
+    target.write_bytes(b"payload")
+    before = target.stat()
+    worker = _worker(client)
+    outcome, detail = client.portal.call(
+        functools.partial(
+            worker._delete_quarantined,
+            target,
+            expected_size=int(before.st_size),
+            expected_mtime=int(before.st_mtime_ns),
+            expected_ino=int(before.st_ino),
+            expected_dev=int(before.st_dev),
+            expected_ctime_ns=int(before.st_ctime_ns),
+            ext="mkv",
+            integrity_mode="off",
+        )
+    )
+    assert outcome == "deleted", detail
+    assert not target.exists()
+    assert not list(source_root.glob(".tgcopy-cleanup-*"))
+
+
 async def test_cleanup_gate_rejects_a_failed_or_unknown_verification(client, tmp_path):
     library_id = _seed_library(client)
     source_root = tmp_path / "watch"
