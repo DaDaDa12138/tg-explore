@@ -23,6 +23,10 @@ from telethon import errors
 from telethon.tl import types
 
 from app.db.models import (
+    LIB_CHECK_FAILED,
+    LIB_CHECK_OK,
+    LIB_CHECK_QUEUED,
+    LIB_CHECK_RUNNING,
     LIB_FILE_DONE,
     LIB_FILE_FAILED,
     LIB_FILE_HASHING,
@@ -49,15 +53,18 @@ from app.db.models import (
     Library,
     LibraryCleanup,
     LibraryFile,
+    LibraryFileCheck,
     LibraryJob,
     LibraryPart,
     LibraryTraffic,
     LibraryWatchSource,
 )
-from app.library import importer, integrity, scanner, uploader
+from app.library import importer, integrity, scanner, uploader, verification
 from app.library.origin import parse_origin_claim, read_completion_claim_with_root
 from app.library.runtime import library_runtime
 from app.library.source_roles import source_category
+from app.telegram.peers import canonical_channel_id, message_channel_id, message_matches_channel
+from app.telegram.send_ack import SendAckUnknownError
 from app.utils import human_bytes, now, utc_iso
 
 log = logging.getLogger(__name__)
@@ -100,14 +107,11 @@ def source_matches(path: Path, size: int, mtime_ns: int) -> bool:
 
 
 def _message_channel_id(message) -> int:
-    peer = getattr(message, "peer_id", None)
-    channel_id = getattr(peer, "channel_id", None)
-    if channel_id:
-        return int(channel_id)
-    chat_id = getattr(message, "chat_id", None)
-    if chat_id is not None and int(chat_id) < 0:
-        return -int(chat_id)
-    return 0
+    """Return the raw channel id; reject users/groups and malformed peers."""
+    try:
+        return message_channel_id(message)
+    except ValueError:
+        return 0
 
 
 def _snapshot_parts(parts: list[LibraryPart], previous: list | None = None) -> list:
@@ -197,8 +201,10 @@ def _verify_error_category(exc: BaseException) -> str:
     text = str(exc).lower()
     if "local source unavailable" in text:
         return "local_source"
-    if "source file changed" in text:
+    if "source file changed" in text or "layout changed" in text:
         return "source_changed"
+    if "binding changed" in text:
+        return "binding"
     if "path escapes" in text:
         return "path"
     if "timeout" in text or "timed out" in text:
@@ -235,7 +241,8 @@ def _safe_verify_error(exc: BaseException) -> str:
     category = _verify_error_category(exc)
     messages = {
         "local_source": "本地源不存在，无法进行内容校验；可改用远端元数据检查",
-        "source_changed": "本地源在校验期间发生变化，已停止本次校验",
+        "source_changed": "本地源或分片布局在校验期间发生变化，已停止本次校验",
+        "binding": "文件所属账号或频道已变化，无法把本次结果记为当前版本",
         "path": "库内路径无效，无法定位本地源",
         "timeout": "远端校验超时，稍后重试",
         "rate_limit": "Telegram 限流，稍后重试",
@@ -1597,12 +1604,20 @@ class LibraryWorker:
                             width=video_meta.width if video_meta else 0,
                             height=video_meta.height if video_meta else 0,
                             random_id=random_id,
+                            expected_size=length,
                         )
                         break
                     except errors.RandomIdDuplicateError as exc:
                         await self._mark_part_unknown(part.id)
                         log.warning("library part %s/%s random_id duplicate; reconciling", idx + 1, count)
                         raise RetryLater("Telegram RANDOM_ID_DUPLICATE; awaiting reconciliation", delay=15) from exc
+                    except SendAckUnknownError as exc:
+                        # The send may have landed, but this response did not
+                        # prove it.  Keep the same durable random_id and let the
+                        # claim/reconcile path decide; never mint a new id here.
+                        await self._mark_part_unknown(part.id)
+                        log.warning("library part %s/%s send acknowledgement unknown: %s", idx + 1, count, exc)
+                        raise RetryLater("part send acknowledgement unknown; awaiting reconciliation", delay=15) from exc
                     except errors.FloodError as exc:
                         # Telegram's deadline is authoritative. Sleeping here while
                         # holding the upload slot would block every other file for up
@@ -1781,11 +1796,11 @@ class LibraryWorker:
             part = await session.get(LibraryPart, part_id)
             if part is None:
                 raise RuntimeError(f"part {idx} disappeared")
-            if (
-                part.send_random_id is None
-                or part.send_fingerprint != fingerprint
-                or not part.send_state
-            ):
+            # random_id is the durable deduplication key.  Once persisted it
+            # must never rotate because a fingerprint formula changed or a
+            # response was lost.  A real layout change deletes this part row
+            # and creates a new one in _ensure_parts.
+            if part.send_random_id is None:
                 part.send_fingerprint = fingerprint
                 part.send_random_id = uploader.part_random_id(
                     file_id, idx, count, offset, length, version, channel_id
@@ -1877,6 +1892,11 @@ class LibraryWorker:
         )
         if int(part.offset) < 0 or int(part.length) <= 0:
             return False
+        expected_channel = canonical_channel_id(channel_id or 0)
+        if not expected_channel:
+            # A historical channel_id=0 row is unknown.  Adopting a search hit
+            # without a channel proof could bind the wrong message.
+            return False
         if file_size and int(part.offset) + int(part.length) > int(file_size):
             return False
         search = f"#tgcopy k={token[:16]} p={part.idx + 1}/{count}"
@@ -1899,10 +1919,8 @@ class LibraryWorker:
                 continue
             if remote_size != int(part.length):
                 continue
-            if channel_id:
-                actual_channel = _message_channel_id(message)
-                if actual_channel != int(channel_id):
-                    continue
+            if not message_matches_channel(message, expected_channel):
+                continue
             caption = str(
                 getattr(message, "caption", None)
                 or getattr(message, "message", None)
@@ -1916,19 +1934,30 @@ class LibraryWorker:
             else:
                 continue
             matches[int(getattr(message, "id", 0) or 0)] = message
+        # messages.search does not return a reliable end-of-results marker.  A
+        # full page is therefore truncated evidence even when one caption looks
+        # exact; adopting or resending it could duplicate the part.  Keep the
+        # durable intent unknown and reconcile under the same random_id later.
+        if len(messages or []) >= limit:
+            await self._mark_part_unknown(part.id)
+            part.send_state = LIB_PART_SEND_UNKNOWN
+            log.warning(
+                "library part %s/%s search returned %d results; treating as ambiguous",
+                part.idx + 1,
+                count,
+                len(messages or []),
+            )
+            return False
         if len(matches) != 1:
-            if len(matches) > 1 or len(messages or []) >= limit:
-                # Ambiguous or truncated search results are not "not sent".
-                # Mark the intent unknown so the caller defers instead of
-                # sending a duplicate.
+            if len(matches) > 1:
+                # Ambiguous search results are not "not sent".
                 await self._mark_part_unknown(part.id)
                 part.send_state = LIB_PART_SEND_UNKNOWN
                 log.warning(
-                    "library part %s/%s has %d matching messages (%d searched); refusing ambiguous adoption",
+                    "library part %s/%s has %d matching messages; refusing ambiguous adoption",
                     part.idx + 1,
                     count,
                     len(matches),
-                    len(messages or []),
                 )
             elif not matches and part.send_state == LIB_PART_SEND_UNKNOWN:
                 # The exact search completed and found nothing.  The earlier
@@ -1987,9 +2016,50 @@ class LibraryWorker:
         *,
         known_messages: dict[int, types.Message] | None = None,
     ) -> None:
+        """Verify a just-uploaded part set and commit its upload-side evidence.
+
+        Explicit verification goes through ``_inspect_file`` + a check row and
+        never mutates the upload lifecycle (status, attempts, watch cleanup).
+        """
+        # _sync_parts() wrote the completed layout in another session; reload
+        # so layout checks and the evidence row bind to the stored parts, not
+        # the pre-upload snapshot.
         async with self.db.read() as session:
-            job = await session.get(LibraryJob, job_id)
+            fresh = await session.get(LibraryFile, file_row.id)
+        if fresh is not None:
+            file_row = fresh
+        options = await self._job_options(job_id)
+        mode = str(options.get("verify_mode") or getattr(library, "verify_mode", "") or "sample")
+        if mode not in {"size", "sample", "full"}:
+            raise RuntimeError(f"unsupported verification mode: {mode}")
+        bytes_checked = await self._inspect_file(
+            file_row, library, path, job_id, mode=mode, known_messages=known_messages
+        )
+        version = uploader.file_version(int(file_row.size), int(file_row.mtime_ns))
+        async with self.db.read() as session:
             parts = list(
+                (
+                    await session.execute(
+                        select(LibraryPart).where(LibraryPart.file_id == file_row.id).order_by(LibraryPart.idx)
+                    )
+                ).scalars().all()
+            )
+        digest = verification.layout_hash(
+            file_row.id, version, int(library.account_id), int(library.channel_id or 0), parts
+        )
+        async with self.db.write() as session:
+            current = await session.get(LibraryFile, file_row.id)
+            current_library = await session.get(Library, file_row.library_id)
+            if (
+                current is None
+                or current.deleted_at is not None
+                or current_library is None
+                or uploader.file_version(int(current.size), int(current.mtime_ns)) != version
+                or int(current_library.account_id) != int(library.account_id)
+                or int(current_library.channel_id or 0) != int(library.channel_id or 0)
+            ):
+                raise RuntimeError("source file changed during verification")
+            current_parts = list(
                 (
                     await session.execute(
                         select(LibraryPart)
@@ -1998,132 +2068,352 @@ class LibraryWorker:
                     )
                 ).scalars().all()
             )
-        if not parts or any(not part.message_id for part in parts):
-            raise RuntimeError("not every part has a Telegram message")
-        # Every byte must be covered exactly once and in order. Duplicate remote
-        # message ids or overlapping ranges are evidence corruption, not success.
-        expected_offset = 0
-        seen_messages: set[int] = set()
-        for index, part in enumerate(parts):
-            if int(part.idx) != index:
-                raise RuntimeError(f"part index gap: expected {index}, got {part.idx}")
-            if int(part.offset) != expected_offset:
-                raise RuntimeError(f"part {part.idx} offset does not continue the previous range")
-            if int(part.length) <= 0:
-                raise RuntimeError(f"part {part.idx} has a non-positive length")
-            message_id = int(part.message_id)
-            if message_id in seen_messages:
-                raise RuntimeError(f"part {part.idx} reuses remote message {message_id}")
-            seen_messages.add(message_id)
-            expected_offset += int(part.length)
-        if expected_offset != int(file_row.size):
-            raise RuntimeError(f"part sizes add up to {expected_offset}, expected {file_row.size}")
-        # The caller loaded this row before the last part was saved; keep the
-        # in-memory view in sync so stream.hash_range does not use a stale
-        # one-part parts_json for the tail sample.
-        file_row.parts_json = [
-            {
-                "idx": int(part.idx),
-                "offset": int(part.offset),
-                "length": int(part.length),
-                "message_id": int(part.message_id or 0),
-                "channel_id": int(part.channel_id or 0),
-                "status": part.status,
-            }
-            for part in parts
-        ]
-        file_row.part_count = len(parts)
-        file_row.message_ids = [int(part.message_id or 0) for part in parts]
-        total = sum(int(part.length) for part in parts)
-        if total != int(file_row.size):
-            raise RuntimeError(f"part sizes add up to {total}, expected {file_row.size}")
-        runtime = library_runtime(self.runtimes, library.account_id)
-        if runtime is None:
-            raise RetryLater("account is not connected")
-        log.info("library %s verify %s (%d part(s))", library.id, file_row.rel_path, len(parts))
-        version = uploader.file_version(int(file_row.size), int(file_row.mtime_ns))
-        for part in parts:
-            # Explicit verification always asks for fresh remote metadata.  A
-            # cached message from an earlier read must not refresh verified_at.
-            try:
-                async with asyncio.timeout(VERIFY_TIMEOUT):
-                    message = await self.streamer.messages.get(
-                        runtime,
-                        library,
-                        int(part.message_id),
-                        version=version,
-                        channel_id=int(part.channel_id or 0),
-                        document_size=int(part.length),
-                        force=True,
+            verification.check_layout(current, current_parts, current_library)
+            current_digest = verification.layout_hash(
+                current.id,
+                version,
+                int(current_library.account_id),
+                int(current_library.channel_id or 0),
+                current_parts,
+            )
+            if current_digest != digest:
+                raise RuntimeError("layout changed during verification")
+            await session.execute(
+                update(LibraryPart)
+                .where(LibraryPart.file_id == file_row.id)
+                .values(status=LIB_PART_VERIFIED)
+            )
+            current.verify_mode = mode
+            current.verified_at = now()
+        await self._record_upload_check(
+            job_id, file_row, library, mode, bytes_checked
+        )
+        return None
+
+    async def _job_options(self, job_id: int) -> dict:
+        async with self.db.read() as session:
+            job = await session.get(LibraryJob, job_id)
+            return dict((job.options_json if job is not None else None) or {})
+
+    async def _load_parts(self, file_id: int) -> list[LibraryPart]:
+        async with self.db.read() as session:
+            return list(
+                (
+                    await session.execute(
+                        select(LibraryPart).where(LibraryPart.file_id == file_id).order_by(LibraryPart.idx)
                     )
-            except TimeoutError as exc:
-                raise RuntimeError(f"part {part.idx} metadata timed out") from exc
-            document = getattr(message, "document", None)
+                ).scalars().all()
+            )
+
+    async def _inspect_file(
+        self,
+        file_row: LibraryFile,
+        library: Library,
+        path: Path | None,
+        job_id: int,
+        *,
+        mode: str,
+        known_messages: dict[int, types.Message] | None = None,
+    ) -> int:
+        """Read fresh remote metadata and, when requested, compare content bytes.
+
+        Returns bytes read from Telegram for this check.  No LibraryFile or
+        LibraryPart row is modified here: callers decide whether this is an
+        upload finalisation or an independent evidence row.
+        """
+        if mode not in {"size", "sample", "full"}:
+            raise RuntimeError(f"unsupported verification mode: {mode}")
+        parts = await self._load_parts(file_row.id)
+        verification.check_layout(file_row, parts, library)
+        version = uploader.file_version(int(file_row.size), int(file_row.mtime_ns))
+        expected_channel = canonical_channel_id(int(library.channel_id or 0))
+        if not expected_channel:
+            raise RuntimeError("library channel is missing")
+        runtime = library_runtime(self.runtimes, library.account_id)
+        if runtime is None or getattr(runtime, "client", None) is None:
+            raise RetryLater("account is not connected")
+        ordered = sorted(parts, key=lambda item: int(item.idx))
+        log.info("library %s verify %s (%d part(s), %s)", library.id, file_row.rel_path, len(ordered), mode)
+
+        def doc_id(part: LibraryPart) -> str:
+            # A file-level tg_file_id is only known to represent a one-part
+            # document.  Multi-part manifests use the explicit per-part value
+            # when present; otherwise the metadata check validates size/peer.
+            if len(ordered) == 1 and file_row.tg_file_id:
+                return str(file_row.tg_file_id)
+            raw = (part.__dict__.get("document_id") if hasattr(part, "__dict__") else None)
+            return str(raw or "")
+
+        for part in ordered:
+            message = (known_messages or {}).get(int(part.message_id))
+            usable = False
+            if message is not None:
+                known_doc = getattr(message, "document", None)
+                usable = bool(
+                    known_doc is not None
+                    and int(getattr(known_doc, "size", 0) or 0) == int(part.length)
+                    and message_matches_channel(message, expected_channel)
+                )
+            if not usable:
+                try:
+                    async with asyncio.timeout(VERIFY_TIMEOUT):
+                        message = await self.streamer.messages.get(
+                            runtime,
+                            library,
+                            int(part.message_id),
+                            version=version,
+                            channel_id=int(part.channel_id or expected_channel),
+                            document_id=doc_id(part),
+                            document_size=int(part.length),
+                            force=True,
+                        )
+                except TimeoutError as exc:
+                    raise RuntimeError(f"part {part.idx} metadata timed out") from exc
+            document = getattr(message, "document", None) if message is not None else None
             remote_size = getattr(document, "size", None) if document is not None else None
             if remote_size is None or int(remote_size) != int(part.length):
                 raise RuntimeError(f"part {part.idx} document size does not match")
-            if library.channel_id and int(getattr(message, "chat_id", 0) or 0) not in {0, int(library.channel_id)}:
+            if not message_matches_channel(message, expected_channel):
                 raise RuntimeError(f"part {part.idx} message belongs to another channel")
-        options = (job.options_json if job is not None else None) or {}
-        mode = str(options.get("verify_mode") or library.verify_mode or "sample")
-        if mode not in {"size", "sample", "full"}:
-            raise RuntimeError(f"unsupported verification mode: {mode}")
-        if mode in {"sample", "full"} and not await asyncio.to_thread(path.is_file):
-            # No local bytes means no content comparison.  The remote copy is
-            # not declared corrupt and no parts are marked verified.
-            raise RuntimeError("local source unavailable for content verification")
-        down_bytes = 0
-        if mode == "full":
-            for part in parts:
-                local = await uploader.sha256_range(str(path), int(part.offset), int(part.length))
-                timeout = max(
-                    VERIFY_TIMEOUT, int(part.length) / VERIFY_MIN_RATE + 60
-                )
+
+        if mode in {"sample", "full"}:
+            if path is None or not await asyncio.to_thread(path.is_file):
+                raise RuntimeError("local source unavailable for content verification")
+        bytes_checked = 0
+
+        def segments() -> list[tuple[int, int]]:
+            size = int(file_row.size)
+            if mode == "full":
+                return [(int(part.offset), int(part.length)) for part in ordered]
+            points: list[tuple[int, int]] = [(0, min(SAMPLE_BYTES, size))]
+            if size > SAMPLE_BYTES:
+                middle = max(0, size // 2 - SAMPLE_BYTES // 2)
+                points.append((middle, min(SAMPLE_BYTES, size - middle)))
+            if size > 2 * SAMPLE_BYTES:
+                last = max(0, size - SAMPLE_BYTES)
+                points.append((last, size - last))
+            return points
+
+        if mode in {"sample", "full"}:
+            assert path is not None
+            for offset, length in segments():
+                local = await uploader.sha256_range(str(path), offset, length)
+                timeout = max(VERIFY_TIMEOUT, int(length) / VERIFY_MIN_RATE + 60)
                 try:
                     async with asyncio.timeout(timeout):
-                        remote = await self.streamer.hash_range(
-                            library, file_row, int(part.offset), int(part.length)
-                        )
-                except TimeoutError as exc:
-                    raise RuntimeError(
-                        f"part {part.idx} hash timed out after {int(timeout)}s"
-                    ) from exc
-                if local != remote:
-                    raise RuntimeError(f"part {part.idx} hash mismatch")
-                down_bytes += int(part.length)
-        elif mode != "size":
-            points: list[tuple[int, int]] = [(0, min(SAMPLE_BYTES, int(file_row.size)))]
-            if file_row.size > SAMPLE_BYTES:
-                middle = max(0, int(file_row.size) // 2 - SAMPLE_BYTES // 2)
-                points.append((middle, min(SAMPLE_BYTES, int(file_row.size) - middle)))
-            if file_row.size > 2 * SAMPLE_BYTES:
-                last = max(0, int(file_row.size) - SAMPLE_BYTES)
-                points.append((last, int(file_row.size) - last))
-            for offset, length in points:
-                local = await uploader.sha256_range(str(path), offset, length)
-                try:
-                    async with asyncio.timeout(VERIFY_TIMEOUT):
                         remote = await self.streamer.hash_range(library, file_row, offset, length)
                 except TimeoutError as exc:
-                    raise RuntimeError(f"sample at {offset} timed out") from exc
+                    raise RuntimeError(f"remote content hash timed out at {offset}") from exc
                 if local != remote:
-                    raise RuntimeError(f"sample at {offset} does not match")
-                down_bytes += length
-        if down_bytes:
-            await self._traffic(library.id, down=down_bytes)
+                    raise RuntimeError(f"content hash mismatch at offset {offset}")
+                bytes_checked += int(length)
+
+        # CAS: only the exact generation/layout inspected above may receive the
+        # success evidence.  A changed path/size/mtime or replaced part set is
+        # stale even if every old remote message still exists.
+        async with self.db.read() as session:
+            current = await session.get(LibraryFile, file_row.id)
+            current_library = await session.get(Library, file_row.library_id)
+            current_parts = list(
+                (
+                    await session.execute(
+                        select(LibraryPart).where(LibraryPart.file_id == file_row.id).order_by(LibraryPart.idx)
+                    )
+                ).scalars().all()
+            )
+        if current is None or current.deleted_at is not None:
+            raise RuntimeError("source file changed during verification")
+        if uploader.file_version(int(current.size), int(current.mtime_ns)) != version:
+            raise RuntimeError("source file changed during verification")
+        if current_library is None or int(current_library.account_id) != int(library.account_id):
+            raise RuntimeError("library binding changed during verification")
+        if int(current_library.channel_id or 0) != int(expected_channel):
+            raise RuntimeError("library binding changed during verification")
+        current_layout = verification.layout_hash(
+            current.id, version, int(current_library.account_id), int(current_library.channel_id or 0), current_parts
+        )
+        if current_layout != verification.layout_hash(
+            file_row.id, version, int(library.account_id), int(expected_channel), parts
+        ):
+            raise RuntimeError("layout changed during verification")
+        return bytes_checked
+
+    async def _fail_job_check(self, job_id: int, error: BaseException) -> None:
+        """Close the active check row belonging to this job, if any."""
+        async with self.db.read() as session:
+            row = (
+                await session.execute(
+                    select(LibraryFileCheck)
+                    .where(LibraryFileCheck.job_id == job_id)
+                    .order_by(LibraryFileCheck.id.desc())
+                    .limit(1)
+                )
+            ).scalars().first()
+        if row is not None and row.result in {LIB_CHECK_QUEUED, LIB_CHECK_RUNNING}:
+            await self._finish_check(row.id, result=LIB_CHECK_FAILED, error=error)
+
+    async def _ensure_check(
+        self,
+        job: LibraryJob,
+        file_row: LibraryFile,
+        library: Library,
+        mode: str,
+    ) -> LibraryFileCheck:
+        parts = await self._load_parts(file_row.id)
+        version = uploader.file_version(int(file_row.size), int(file_row.mtime_ns))
+        digest = ""
+        try:
+            verification.check_layout(file_row, parts, library)
+            digest = verification.layout_hash(
+                file_row.id, version, int(library.account_id), int(library.channel_id or 0), parts
+            )
+        except Exception:
+            digest = ""
+        # A queued request carries the generation it was asked to inspect.  Keep
+        # that binding even if the file changed while the job waited, so its
+        # failure is shown as stale instead of becoming evidence against the
+        # new version.
+        options = dict((job.options_json or {}) or {})
+        bound_version = str(options.get("file_version") or version)
+        bound_layout = str(options.get("layout_hash") or digest)
         async with self.db.write() as session:
-            file_db = await session.get(LibraryFile, file_row.id)
-            if file_db is None:
-                raise RuntimeError("file disappeared during verification")
-            current_version = uploader.file_version(int(file_db.size), int(file_db.mtime_ns))
-            if current_version != version:
-                raise RuntimeError("source file changed during verification")
-            for part in parts:
-                row = await session.get(LibraryPart, part.id)
-                if row is not None:
-                    row.status = LIB_PART_VERIFIED
-            file_db.verify_mode = mode
-            file_db.verified_at = now()
+            # Only one queued/running evidence row per file is allowed.  If an
+            # older job left one behind, close it when its job is finished;
+            # refuse to run concurrently while it is still active.
+            foreign = (
+                await session.execute(
+                    select(LibraryFileCheck)
+                    .where(
+                        LibraryFileCheck.file_id == file_row.id,
+                        LibraryFileCheck.result.in_((LIB_CHECK_QUEUED, LIB_CHECK_RUNNING)),
+                        LibraryFileCheck.job_id != job.id,
+                    )
+                    .order_by(LibraryFileCheck.id.desc())
+                    .limit(1)
+                )
+            ).scalars().first()
+            if foreign is not None:
+                foreign_job = (
+                    await session.get(LibraryJob, foreign.job_id)
+                    if foreign.job_id is not None
+                    else None
+                )
+                if foreign_job is not None and foreign_job.status in {
+                    LIB_JOB_QUEUED,
+                    LIB_JOB_SCANNING,
+                    LIB_JOB_RUNNING,
+                    LIB_JOB_PAUSED,
+                }:
+                    raise RetryLater("another verification is active")
+                foreign.result = LIB_CHECK_FAILED
+                foreign.error_category = "interrupted"
+                foreign.error_message = "上一次检查任务已结束，未留下结果"
+                foreign.finished_at = now()
+                await session.flush()
+            row = (
+                await session.execute(
+                    select(LibraryFileCheck)
+                    .where(
+                        LibraryFileCheck.job_id == job.id,
+                        LibraryFileCheck.file_id == file_row.id,
+                    )
+                    .order_by(LibraryFileCheck.id.desc())
+                    .limit(1)
+                )
+            ).scalars().first()
+            if row is None:
+                row = LibraryFileCheck(
+                    file_id=file_row.id,
+                    library_id=library.id,
+                    job_id=job.id,
+                    account_id=int(library.account_id),
+                    channel_id=int(library.channel_id or 0),
+                    file_version=bound_version,
+                    layout_hash=bound_layout,
+                    mode=mode,
+                    result=LIB_CHECK_QUEUED,
+                )
+                session.add(row)
+                await session.flush()
+            elif row.result not in {LIB_CHECK_QUEUED, LIB_CHECK_RUNNING}:
+                row = LibraryFileCheck(
+                    file_id=file_row.id,
+                    library_id=library.id,
+                    job_id=job.id,
+                    account_id=int(library.account_id),
+                    channel_id=int(library.channel_id or 0),
+                    file_version=bound_version,
+                    layout_hash=bound_layout,
+                    mode=mode,
+                    result=LIB_CHECK_QUEUED,
+                )
+                session.add(row)
+                await session.flush()
+            elif row.mode != mode:
+                row.mode = mode
+            return row
+
+    async def _finish_check(
+        self,
+        check_id: int,
+        *,
+        result: str,
+        bytes_checked: int = 0,
+        error: BaseException | None = None,
+    ) -> None:
+        stamp = now()
+        async with self.db.write() as session:
+            row = await session.get(LibraryFileCheck, check_id)
+            if row is None:
+                return
+            row.result = result
+            row.bytes_checked = int(bytes_checked or 0)
+            if result == LIB_CHECK_RUNNING:
+                row.started_at = row.started_at or stamp
+                row.finished_at = None
+                row.error_category = ""
+                row.error_message = ""
+            else:
+                row.started_at = row.started_at or stamp
+                row.finished_at = stamp
+                if result == LIB_CHECK_OK:
+                    row.error_category = ""
+                    row.error_message = ""
+                elif error is not None:
+                    category = _verify_error_category(error)
+                    safe = _safe_verify_error(error)
+                    row.error_category = category
+                    row.error_message = safe.split(":", 2)[-1][:255]
+
+    async def _record_upload_check(
+        self,
+        job_id: int,
+        file_row: LibraryFile,
+        library: Library,
+        mode: str,
+        bytes_checked: int,
+        error: BaseException | None = None,
+    ) -> None:
+        async with self.db.read() as session:
+            job = await session.get(LibraryJob, job_id)
+            if job is None:
+                return
+            existing = (
+                await session.execute(
+                    select(LibraryFileCheck)
+                    .where(LibraryFileCheck.job_id == job_id, LibraryFileCheck.file_id == file_row.id)
+                    .order_by(LibraryFileCheck.id.desc())
+                    .limit(1)
+                )
+            ).scalars().first()
+        if existing is None:
+            check = await self._ensure_check(job, file_row, library, mode)
+        else:
+            check = existing
+        if error is None:
+            await self._finish_check(check.id, result=LIB_CHECK_OK, bytes_checked=bytes_checked)
+        else:
+            await self._finish_check(check.id, result=LIB_CHECK_FAILED, error=error)
 
     async def _import_job(self, job: LibraryJob, library: Library, root: Path) -> None:
         """Rebuild DB rows from a channel's manifests or part captions."""
@@ -2345,36 +2635,97 @@ class LibraryWorker:
             await self._bump(job.id, {"status": "skipped" if row.status == LIB_FILE_DONE else "done", "bytes": 0})
 
     async def _verify_job(self, job: LibraryJob, library: Library, root: Path) -> None:
+        options = (job.options_json or {}) or {}
+        requested_file_id = int(options.get("file_id") or 0)
         paths = [str(item) for item in (job.paths_json or [])]
         async with self.db.read() as session:
-            statement = select(LibraryFile).where(LibraryFile.library_id == library.id)
-            if paths:
+            statement = select(LibraryFile).where(
+                LibraryFile.library_id == library.id,
+                LibraryFile.deleted_at.is_(None),
+            )
+            if requested_file_id:
+                # A queued check is bound to the exact row it was created for;
+                # a later row at the same relative path is a different file.
+                statement = statement.where(LibraryFile.id == requested_file_id)
+            elif paths:
                 statement = statement.where(LibraryFile.rel_path.in_(paths))
             rows = list((await session.execute(statement)).scalars().all())
+        if requested_file_id and not rows:
+            await self._fail_job_check(
+                job.id, RuntimeError("binding changed: target file is gone or replaced")
+            )
+            await self._set_job(
+                job.id,
+                total=0,
+                status="failed",
+                error=_safe_verify_error(RuntimeError("binding changed")),
+            )
+            return
         await self._set_job(job.id, total=len(rows))
+        default_mode = str(options.get("verify_mode") or library.verify_mode or "size")
         for row in rows:
-            path = (root / row.rel_path).resolve()
-            if not uploader.ensure_under_root(root, path):
-                await self._fail_file(
-                    row.id,
-                    _safe_verify_error(RuntimeError("path escapes the library root")),
+            mode = default_mode if default_mode in {"size", "sample", "full"} else "size"
+            check = await self._ensure_check(job, row, library, mode)
+            async with self.db.read() as session:
+                source = await verification.resolve_source(
+                    session, library, row, self.settings, root_override=root
                 )
-                await self._bump(job.id, {"status": "failed", "bytes": 0})
-                continue
-            await self._set_file(row.id, status=LIB_FILE_VERIFYING)
+                current_parts = await self._load_parts(row.id)
+            version = uploader.file_version(int(row.size), int(row.mtime_ns))
+            expected_version = str(options.get("file_version") or "")
+            expected_layout = str(options.get("layout_hash") or "")
+            stale = bool(
+                (expected_version and expected_version != version)
+                or (
+                    expected_layout
+                    and (
+                        verification.layout_hash(
+                            row.id, version, int(library.account_id),
+                            int(library.channel_id or 0), current_parts
+                        )
+                        != expected_layout
+                    )
+                )
+            )
             try:
-                await self._verify_file(row, library, path, job.id)
-                await self._set_file(row.id, status=LIB_FILE_DONE, error="")
+                await self._finish_check(check.id, result=LIB_CHECK_RUNNING)
+                if stale:
+                    raise RuntimeError("source file changed during verification")
+                if mode in {"sample", "full"} and source is None:
+                    raise RuntimeError("local source unavailable for content verification")
+                # Metadata checks use fresh Telegram replies.  Content checks
+                # call hash_range -> read_exact, which bypasses the chunk cache
+                # and forces a fresh message; no stale cache can become evidence.
+                bytes_checked = await self._inspect_file(
+                    row, library, source, job.id, mode=mode
+                )
+                async with self.db.read() as session:
+                    current = await session.get(LibraryFile, row.id)
+                    current_library = await session.get(Library, library.id)
+                if (
+                    current is None
+                    or current.deleted_at is not None
+                    or current_library is None
+                    or int(current_library.account_id) != int(library.account_id)
+                    or int(current_library.channel_id or 0) != int(library.channel_id or 0)
+                ):
+                    raise RuntimeError("library binding changed during verification")
+                await self._finish_check(
+                    check.id, result=LIB_CHECK_OK, bytes_checked=bytes_checked
+                )
                 await self._bump(job.id, {"status": "done", "bytes": 0})
             except errors.FloodError as exc:
-                await self._fail_file(row.id, _safe_verify_error(exc))
+                await self._finish_check(check.id, result=LIB_CHECK_FAILED, error=exc)
                 await self._bump(job.id, {"status": "failed", "bytes": 0})
                 raise RetryLater(
                     f"Telegram FloodWait {int(getattr(exc, 'seconds', 0) or 0)}s",
                     delay=int(getattr(exc, "seconds", 0) or 0) + 1,
                 ) from exc
             except Exception as exc:
-                await self._fail_file(row.id, _safe_verify_error(exc))
+                # Verification is evidence only.  It must not call _fail_file:
+                # an upload that is done stays done, a pending upload stays
+                # pending, and watch cleanup/manifest state are untouched.
+                await self._finish_check(check.id, result=LIB_CHECK_FAILED, error=exc)
                 await self._bump(job.id, {"status": "failed", "bytes": 0})
 
     async def _cleanup_job(self, job: LibraryJob, library: Library) -> None:
@@ -2486,6 +2837,7 @@ class LibraryWorker:
                 caption=f"tgcopy manifest {library.name} job {job_id}",
                 mime="application/json",
                 random_id=random_id,
+                expected_size=(await asyncio.to_thread(path.stat)).st_size,
             )
             message = await (asyncio.wait_for(send, timeout) if timeout > 0 else send)
             await self._set_job(
@@ -2502,6 +2854,14 @@ class LibraryWorker:
                 job_id,
                 manifest_state="unknown",
                 error="manifest send timed out; retry will reuse the same random_id",
+            )
+            return False
+        except SendAckUnknownError as exc:
+            log.warning("manifest %s send acknowledgement unknown: %s", path, exc)
+            await self._set_job(
+                job_id,
+                manifest_state="unknown",
+                error="manifest send acknowledgement unknown; retry reuses the same random_id",
             )
             return False
         except Exception as exc:

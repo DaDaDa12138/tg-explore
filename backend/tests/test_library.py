@@ -14,6 +14,8 @@ from types import SimpleNamespace
 import pytest
 from app.api import routes_library
 from app.db.models import (
+    LIB_CHECK_FAILED,
+    LIB_CHECK_OK,
     LIB_FILE_DONE,
     LIB_FILE_UPLOADING,
     LIB_JOB_DONE,
@@ -26,11 +28,12 @@ from app.db.models import (
     Library,
     LibraryDir,
     LibraryFile,
+    LibraryFileCheck,
     LibraryJob,
     LibraryPart,
     LibraryWatchSource,
 )
-from app.library import importer, jobs, scanner, source_roles, uploader
+from app.library import importer, jobs, scanner, source_roles, uploader, verification
 from app.library.cache import ChunkCache, MissingPart
 from app.library.runtime import AccountMismatch, library_runtime
 from sqlalchemy import event, func, insert, select, text
@@ -3525,7 +3528,7 @@ async def test_claim_part_rejects_unrelated_caption_and_size(client):
             part,
             token,
             2,
-            0,
+            1,
             file_row=row,
             file_size=10,
             version=version,
@@ -3612,7 +3615,7 @@ async def test_claim_part_refuses_ambiguous_matches(client):
             part,
             token,
             1,
-            0,
+            1,
             file_row=row,
             file_size=5,
             version=version,
@@ -3703,25 +3706,39 @@ async def test_file_detail_reports_storage_health_without_secrets(client, admin)
             )
             session.add(row)
             await session.flush()
-            session.add_all(
-                [
-                    LibraryPart(
-                        file_id=row.id,
-                        idx=0,
-                        offset=0,
-                        length=5,
-                        message_id=10,
-                        status=LIB_PART_VERIFIED,
-                    ),
-                    LibraryPart(
-                        file_id=row.id,
-                        idx=1,
-                        offset=5,
-                        length=5,
-                        message_id=11,
-                        status=LIB_PART_VERIFIED,
-                    ),
-                ]
+            parts = [
+                LibraryPart(
+                    file_id=row.id,
+                    idx=0,
+                    offset=0,
+                    length=5,
+                    message_id=10,
+                    status=LIB_PART_VERIFIED,
+                ),
+                LibraryPart(
+                    file_id=row.id,
+                    idx=1,
+                    offset=5,
+                    length=5,
+                    message_id=11,
+                    status=LIB_PART_VERIFIED,
+                ),
+            ]
+            session.add_all(parts)
+            await session.flush()
+            version = uploader.file_version(10, int(row.mtime_ns or 0))
+            digest = verification.layout_hash(row.id, version, 1, 777001, parts)
+            session.add(
+                LibraryFileCheck(
+                    file_id=row.id,
+                    library_id=library_id,
+                    account_id=1,
+                    channel_id=777001,
+                    file_version=version,
+                    layout_hash=digest,
+                    mode="sample",
+                    result=LIB_CHECK_OK,
+                )
             )
             await session.flush()
             return row.id
@@ -3739,6 +3756,9 @@ async def test_file_detail_reports_storage_health_without_secrets(client, admin)
     assert data["storage"]["coverage"] == "complete"
     assert data["storage"]["message_count"] == 2
     assert data["storage"]["remote_state"] == "verified"
+    assert data["storage"]["content_state"] == "sample_match"
+    assert data["storage"]["latest_check"]["mode"] == "sample"
+    assert data["storage"]["latest_check"]["result"] == "ok"
     assert "sha256" not in data
     assert "error" not in data
     assert "secret" not in response.text
@@ -3809,8 +3829,9 @@ async def test_process_file_reuses_random_id_after_lost_send_and_records_mode(cl
         async def get(self, runtime, library, message_id, **kwargs):
             return SimpleNamespace(
                 id=message_id,
-                document=SimpleNamespace(size=10),
-                chat_id=0,
+                document=SimpleNamespace(id=555, size=10, access_hash=1, dc_id=2),
+                chat_id=-1000000000777001,
+                peer_id=SimpleNamespace(channel_id=777001),
             )
 
     worker = jobs.LibraryWorker(
@@ -3836,11 +3857,13 @@ async def test_process_file_reuses_random_id_after_lost_send_and_records_mode(cl
     assert part.send_random_id == sender.random_ids[0]
 
 
-async def test_verify_job_reports_missing_source_and_size_check_needs_no_bytes(client, tmp_path):
+async def test_verify_job_records_evidence_without_touching_upload_state(client, tmp_path):
     library_id = _seed(client)
     root = tmp_path / "lib"
     root.mkdir()
     _set_library_root(client, library_id, root)
+    (root / "Movies").mkdir()
+    (root / "Movies" / "missing-size.mkv").write_bytes(b"x" * 10)
 
     async def setup(mode: str):
         rel_path = f"Movies/missing-{mode}.mkv"
@@ -3859,11 +3882,11 @@ async def test_verify_job_reports_missing_source_and_size_check_needs_no_bytes(c
                 library_id=library_id,
                 job_id=job.id,
                 rel_path=rel_path,
-                name=f"missing-{mode}.mkv",
+                name=Path(rel_path).name,
                 size=10,
-                mtime_ns=123,
-                status=LIB_FILE_DONE,
                 part_count=1,
+                parts_json=[{"idx": 0, "offset": 0, "length": 10, "message_id": 10, "channel_id": 777001}],
+                status=LIB_FILE_DONE,
             )
             session.add(row)
             await session.flush()
@@ -3873,7 +3896,7 @@ async def test_verify_job_reports_missing_source_and_size_check_needs_no_bytes(c
                     idx=0,
                     offset=0,
                     length=10,
-                    message_id=77,
+                    message_id=10,
                     channel_id=777001,
                     status=LIB_PART_VERIFIED,
                 )
@@ -3885,7 +3908,8 @@ async def test_verify_job_reports_missing_source_and_size_check_needs_no_bytes(c
         async def get(self, runtime, library, message_id, **kwargs):
             return SimpleNamespace(
                 id=message_id,
-                chat_id=777001,
+                chat_id=-1000000000777001,
+                peer_id=SimpleNamespace(channel_id=777001),
                 document=SimpleNamespace(id=99, size=10, access_hash=1, dc_id=2),
             )
 
@@ -3898,31 +3922,56 @@ async def test_verify_job_reports_missing_source_and_size_check_needs_no_bytes(c
         cache=None,
     )
 
-    async def run(mode: str):
+    async def run(mode: str, *, delete_source: bool = False):
         job_id, file_id = await setup(mode)
+        if mode == "sample" and not delete_source:
+            # sample needs a source; path does not exist for missing-sample.mkv
+            pass
         async with client.app.state.db.read() as session:
             job = await session.get(LibraryJob, job_id)
             library = await session.get(Library, library_id)
+            before = await session.get(LibraryFile, file_id)
+            before_verified = before.verified_at
+            before_status = before.status
         await worker._verify_job(job, library, root)
         async with client.app.state.db.read() as session:
             row = await session.get(LibraryFile, file_id)
+            checks = list(
+                (await session.execute(select(LibraryFileCheck).where(LibraryFileCheck.file_id == file_id))).scalars().all()
+            )
             part = (
                 await session.execute(select(LibraryPart).where(LibraryPart.file_id == file_id))
             ).scalars().one()
-            return row.status, row.error, row.verify_mode, row.verified_at, part.status
+            return (
+                row.status,
+                row.verified_at,
+                checks,
+                part.status,
+                before_status,
+                before_verified,
+            )
 
-    status, error, mode, verified_at, part_status = client.portal.call(lambda: run("sample"))
-    assert status == "failed"
-    assert error.startswith("verify:local_source:")
-    assert verified_at is None
+    status, verified_at, checks, part_status, before_status, before_verified = client.portal.call(
+        lambda: run("sample")
+    )
+    # A missing source is a failed check, not a failed upload and not a DONE file.
+    assert status == before_status
+    assert verified_at == before_verified
     assert part_status == LIB_PART_VERIFIED
+    assert len(checks) == 1
+    assert checks[0].result == LIB_CHECK_FAILED
+    assert checks[0].error_category == "local_source"
+    assert checks[0].mode == "sample"
 
-    status, error, mode, verified_at, part_status = client.portal.call(lambda: run("size"))
-    assert status == LIB_FILE_DONE
-    assert error == ""
-    assert mode == "size"
-    assert verified_at is not None
+    status, verified_at, checks, part_status, before_status, before_verified = client.portal.call(
+        lambda: run("size")
+    )
+    assert status == before_status
+    assert verified_at == before_verified
     assert part_status == LIB_PART_VERIFIED
+    assert checks[0].result == LIB_CHECK_OK
+    assert checks[0].mode == "size"
+    assert checks[0].bytes_checked == 0
 
 
 async def test_verify_entry_defaults_to_metadata_and_requires_source_for_content(
@@ -3955,7 +4004,11 @@ async def test_verify_entry_defaults_to_metadata_and_requires_source_for_content
             job = await session.get(LibraryJob, response.json()["id"])
             return job.options_json
 
-    assert client.portal.call(job_options) == {"verify_mode": "size"}
+    options = client.portal.call(job_options)
+    assert options["verify_mode"] == "size"
+    assert options["file_id"]
+    assert "file_version" in options
+    assert "layout_hash" in options
 
     response = client.post(
         f"/api/library/entries/{file_id}/verify?library_id={library_id}&verify_mode=full",

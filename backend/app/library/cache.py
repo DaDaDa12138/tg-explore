@@ -23,6 +23,8 @@ from pathlib import Path
 from telethon import errors
 from telethon.tl import types
 
+from app.telegram.peers import canonical_channel_id, message_matches_channel
+
 log = logging.getLogger(__name__)
 
 MIN_FREE_BYTES = 1024 * 1024 * 1024
@@ -54,13 +56,22 @@ class ChunkCache:
         # cache floor lower than that reservation would make eviction and the
         # guard fight over the last free bytes, so honour the larger floor.
         self.min_free_bytes = max(0, int(min_free_bytes), int(guard_reserve_bytes or 0))
+        self.soft_bytes = (
+            min(self.max_bytes, max(self.chunk_bytes, self.max_bytes * 9 // 10))
+            if self.max_bytes > 0
+            else 0
+        )
         self.hits = 0
         self.misses = 0
         self.evictions = 0
         self.bypasses = 0
         self._inflight: dict[str, asyncio.Future[bytes]] = {}
         self._lock = asyncio.Lock()
+        self._budget_lock = asyncio.Lock()
         self._writes = 0
+        self._usage_bytes: int | None = None
+        self._index: dict[Path, tuple[int, int]] | None = None
+        self._root_ready = False
 
     def path_for(
         self,
@@ -75,6 +86,8 @@ class ChunkCache:
         document_id: str = "",
         offset: int = 0,
         part_length: int = 0,
+        account_id: int = 0,
+        channel_access_hash: int = 0,
     ) -> Path:
         """Content-addressed cache path.
 
@@ -100,7 +113,10 @@ class ChunkCache:
                 str(int(offset)),
                 str(int(part_length)),
                 str(int(part_idx)),
-                str(int(chunk_idx)),
+                str(int(account_id or 0)),
+                str(int(channel_access_hash or 0)),
+                # chunk_idx is the file name below; keeping it out of the
+                # namespace avoids one directory per chunk.
                 str(int(self.chunk_bytes)),
             ]
         )
@@ -129,6 +145,8 @@ class ChunkCache:
         document_id: str = "",
         offset: int = 0,
         part_length: int = 0,
+        account_id: int = 0,
+        channel_access_hash: int = 0,
     ) -> bytes:
         if self.max_bytes <= 0:
             self.bypasses += 1
@@ -144,6 +162,8 @@ class ChunkCache:
             document_id=document_id,
             offset=offset,
             part_length=part_length,
+            account_id=account_id,
+            channel_access_hash=channel_access_hash,
         )
         if path.exists():
             try:
@@ -159,7 +179,13 @@ class ChunkCache:
                     return data
             except OSError:
                 pass
-        if self._disk_is_low():
+        if not self.root.exists():
+            try:
+                await asyncio.to_thread(self.root.mkdir, parents=True, exist_ok=True)
+                self._root_ready = True
+            except OSError:
+                pass
+        if self._disk_is_low(int(expected or 0)):
             # A cache that fills the disk takes the database down with it. Drop
             # disposable chunks first; a read from Telegram is slower, not fatal.
             await asyncio.to_thread(self.evict_until_free)
@@ -194,21 +220,37 @@ class ChunkCache:
                     document_id=document_id,
                     offset=offset,
                     part_length=part_length,
+                    account_id=account_id,
+                    channel_access_hash=channel_access_hash,
                 )
         try:
             data = self._checked(await loader(), expected)
             try:
-                await asyncio.to_thread(self._store, path, data)
+                async with self._budget_lock:
+                    if not await asyncio.to_thread(self._install_budget, len(data)):
+                        self.bypasses += 1
+                        future.set_result(data)
+                        self.misses += 1
+                        return data
+                    old_size = 0
+                    if self._index is not None:
+                        old = self._index.get(path)
+                        old_size = int(old[1]) if old is not None else 0
+                    await asyncio.to_thread(self._store, path, data)
+                    if self._usage_bytes is not None:
+                        self._usage_bytes += len(data) - old_size
+                    if self._index is not None:
+                        self._index[path] = (time.time_ns(), len(data))
+                    self.misses += 1
+                    self._writes += 1
+                    if self._usage_bytes is not None and self._usage_bytes > self.soft_bytes:
+                        await asyncio.to_thread(self.evict)
             except OSError as exc:
                 # A full/read-only cache is disposable: serve this read from
                 # memory and let the next request retry the cache.
                 self.bypasses += 1
                 log.warning("library cache write failed for %s: %s", path, exc)
-            self.misses += 1
-            self._writes += 1
             future.set_result(data)
-            if self._writes % EVICT_INTERVAL == 0:
-                await asyncio.to_thread(self.evict)
             return data
         except asyncio.CancelledError:
             future.cancel()
@@ -232,12 +274,14 @@ class ChunkCache:
             )
         return data
 
-    def _disk_is_low(self) -> bool:
+    def _disk_is_low(self, incoming: int = 0) -> bool:
         try:
             usage = os.statvfs(self.root)
         except OSError:
-            return False
-        return usage.f_bavail * usage.f_frsize < self.min_free_bytes
+            # Missing/unreadable cache root or unknown filesystem stats is not
+            # evidence of free space.  Bypass instead of filling the disk.
+            return True
+        return usage.f_bavail * usage.f_frsize < self.min_free_bytes + max(0, int(incoming))
 
     @staticmethod
     def _store(path: Path, data: bytes) -> None:
@@ -253,6 +297,7 @@ class ChunkCache:
                 pass
 
     def _files(self) -> list[tuple[int, int, Path]]:
+        """All regular files under the cache root (used for diagnostics)."""
         rows: list[tuple[int, int, Path]] = []
         if not self.root.exists():
             return rows
@@ -266,8 +311,105 @@ class ChunkCache:
                 rows.append((stat.st_mtime_ns, stat.st_size, path))
         return rows
 
+    def _valid_files(self) -> list[tuple[int, int, Path]]:
+        """Only committed chunk files; never temporary or foreign files."""
+        rows: list[tuple[int, int, Path]] = []
+        if not self.root.exists():
+            return rows
+        for directory, _dirs, names in os.walk(self.root):
+            for name in names:
+                if name.startswith(".") or not name.endswith(".bin"):
+                    continue
+                path = Path(directory) / name
+                try:
+                    stat = path.stat()
+                except OSError:
+                    continue
+                if not path.is_file():
+                    continue
+                rows.append((stat.st_mtime_ns, stat.st_size, path))
+        return rows
+
+    def _usage(self) -> int:
+        return sum(size for _mtime, size, _path in self._valid_files())
+
+    def _ensure_usage(self) -> int:
+        self._rebuild_index()
+        assert self._usage_bytes is not None
+        return self._usage_bytes
+
+    def _rebuild_index(self) -> None:
+        self._index = {
+            path: (mtime, size) for mtime, size, path in self._valid_files()
+        }
+        self._usage_bytes = sum(size for _mtime, size in self._index.values())
+
+    def _install_budget(self, incoming: int) -> bool:
+        """Reserve enough hard-cap and disk headroom before writing a chunk.
+
+        Called under the per-instance budget lock.  The hard cap is a strict
+        ceiling (incoming larger than the whole cache is bypassed); the soft
+        cap is the eviction target.  Different processes cannot share an exact
+        in-memory count, so a periodic scan and conservative statvfs check are
+        used instead of pretending the limit is global.
+        """
+        if self.max_bytes <= 0:
+            return False
+        try:
+            self.root.mkdir(parents=True, exist_ok=True)
+            self._root_ready = True
+        except OSError:
+            return False
+        if self._index is None or (self._writes and self._writes % EVICT_INTERVAL == 0):
+            self._rebuild_index()
+        assert self._usage_bytes is not None
+        if incoming > self.max_bytes:
+            self.bypasses += 1
+            return False
+        if self._disk_is_low(incoming):
+            self.evict_until_free()
+            if self._disk_is_low(incoming):
+                self.bypasses += 1
+                return False
+        if self._usage_bytes + incoming > self.max_bytes:
+            self._evict_to(max(0, self.max_bytes - incoming))
+            if self._usage_bytes + incoming > self.max_bytes:
+                self.bypasses += 1
+                return False
+        target = self.soft_bytes
+        if self._usage_bytes + incoming > target:
+            self._evict_to(max(0, target - incoming))
+        return True
+
+    def _evict_to(self, target: int) -> int:
+        """Drop oldest valid chunks until tracked usage is at or below target."""
+        if target < 0:
+            target = 0
+        if self._index is None:
+            self._rebuild_index()
+        assert self._index is not None
+        total = sum(size for _mtime, size in self._index.values())
+        removed = 0
+        for path, (_mtime, size) in sorted(
+            self._index.items(), key=lambda item: item[1][0]
+        ):
+            if total <= target:
+                break
+            try:
+                path.unlink()
+                self._index.pop(path, None)
+                total -= size
+                removed += 1
+            except OSError:
+                continue
+        self._usage_bytes = total
+        if removed:
+            self.evictions += removed
+            log.info("library cache evicted %d chunks (%s bytes left)", removed, total)
+        return removed
+
     def evict_until_free(self) -> int:
-        """Drop oldest chunks until the disk is above the configured floor."""
+        """Drop oldest disposable chunks until the disk is above the floor."""
         if self.min_free_bytes <= 0 or not self.root.exists():
             return 0
         try:
@@ -277,10 +419,13 @@ class ChunkCache:
         target = self.min_free_bytes + 512 * 1024 * 1024
         if usage.free >= target:
             return 0
+        rows = self._valid_files()
+        total = sum(size for _mtime, size, _path in rows)
         removed = 0
-        for _mtime, _size, path in sorted(self._files()):
+        for _mtime, size, path in sorted(rows):
             try:
                 path.unlink()
+                total -= size
                 removed += 1
             except OSError:
                 continue
@@ -290,42 +435,35 @@ class ChunkCache:
                         break
                 except OSError:
                     break
+        self._usage_bytes = total
         if removed:
             self.evictions += removed
             log.info("library cache pressure evicted %d chunks", removed)
         return removed
 
     def evict(self) -> int:
-        """Drop least-recently-used chunks until the cache is back under 90 %."""
+        """Drop least-recently-used valid chunks until under the soft cap."""
         if self.max_bytes <= 0:
             return 0
-        rows = self._files()
-        total = sum(size for _mtime, size, _path in rows)
-        if total <= self.max_bytes:
-            return 0
-        target = int(self.max_bytes * 0.9)
-        removed = 0
-        for _mtime, size, path in sorted(rows):
-            if total <= target:
-                break
-            try:
-                path.unlink()
-                total -= size
-                removed += 1
-            except OSError:
-                continue
-        if removed:
-            self.evictions += removed
-            log.info("library cache evicted %d chunks (%s bytes left)", removed, total)
-        return removed
+        return self._evict_to(self.soft_bytes)
 
     def stats(self) -> dict:
-        rows = self._files()
+        valid = self._valid_files()
+        all_files = self._files()
+        valid_paths = {path for _mtime, _size, path in valid}
+        temp = [
+            (mtime, size, path)
+            for mtime, size, path in all_files
+            if path not in valid_paths and path.name.startswith(".")
+        ]
         return {
             "chunk_bytes": self.chunk_bytes,
             "max_bytes": self.max_bytes,
-            "bytes": sum(size for _mtime, size, _path in rows),
-            "chunks": len(rows),
+            "soft_bytes": self.soft_bytes,
+            "bytes": sum(size for _mtime, size, _path in valid),
+            "chunks": len(valid),
+            "temp_chunks": len(temp),
+            "temp_bytes": sum(size for _mtime, size, _path in temp),
             "hits": self.hits,
             "misses": self.misses,
             "evictions": self.evictions,
@@ -371,7 +509,7 @@ class MessageCache:
             int(library.channel_access_hash or 0),
             int(message_id),
             str(version or ""),
-            int(channel_id or 0),
+            canonical_channel_id(channel_id or 0),
             str(document_id or ""),
             int(document_size or 0),
         )
@@ -399,10 +537,12 @@ class MessageCache:
         cached = None if force else self._rows.get(key)
         if cached is not None:
             document = self._document(cached)
+            expected_channel = canonical_channel_id(channel_id or 0)
             if (
                 document is not None
                 and (not document_id or str(getattr(document, "id", "")) == str(document_id))
                 and (not document_size or int(getattr(document, "size", 0) or 0) == int(document_size))
+                and (not expected_channel or message_matches_channel(cached, expected_channel))
             ):
                 self._rows.move_to_end(key)
                 return cached
@@ -426,7 +566,8 @@ class MessageCache:
             raise MissingPart(f"message {message_id} no longer holds the expected document")
         if document_size and int(getattr(document, "size", 0) or 0) != int(document_size):
             raise MissingPart(f"message {message_id} document size changed")
-        if channel_id and int(getattr(message, "chat_id", 0) or 0) not in {0, int(channel_id)}:
+        expected_channel = canonical_channel_id(channel_id or int(getattr(library, "channel_id", 0) or 0))
+        if expected_channel and not message_matches_channel(message, expected_channel):
             raise MissingPart(f"message {message_id} belongs to another channel")
         self._rows[key] = message
         while len(self._rows) > self.capacity:

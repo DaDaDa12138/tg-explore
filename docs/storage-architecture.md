@@ -1,7 +1,7 @@
 # Storage architecture review (tg-copy)
 
-- Date: 2026-12-17
-- App version: 0.1.30 (iteration 051)
+- Date: 2026-12-18
+- App version: 0.1.31 (iteration 052)
 - Scope: compare Telegram-backed file storage designs and record the evolution decision for tg-copy. No production migration, new account, purchase, or upload destination was introduced.
 
 ## Current tg-copy shape
@@ -47,6 +47,27 @@ Reasons:
 - **Reference lifetime is explicit.** `file_reference` values are treated as expiring handles (300 s TTL in-process, identity checked on reuse/refresh), consistent with the official rule that they must be refreshed from the source message. TDLib/tdesktop both keep reference-bearing remote locations and invalidate/refresh them rather than treating them as permanent ids.
 - **rclone VFS comparison.** rclone full cache tracks sparse downloaded ranges and has size/age/min-free budgets; its fingerprint is size+mtime+hash and `--vfs-fast-fingerprint` is explicitly less accurate. tg-copy keeps its own per-chunk versioned cache and guard reserve, and does not adopt rclone cache modes or fingerprint policy. The 4 MiB baseline reduced RPC count versus 64 KiB but did not prove a production throughput win; no production parameter was changed.
 - **Bounded upload tasks.** The uploader uses a sliding window instead of one task per 512 KiB part; this bounds memory for 3.9 GiB files.
+
+## 052 architecture evidence
+
+- **Keep SQLite + Telethon + WebDAV/rclone.** The new failures were identity, evidence and budget correctness problems, not a measured database bottleneck. No PostgreSQL/Redis/microservice, new account or upload destination was introduced.
+- **Cache is a bounded, namespaced read accelerator.** Chunk keys include library, account, channel/access hash, file version, message/document identity, part offset/length and chunk size. The cache tracks valid chunks separately from temporary files, enforces a hard/soft byte budget with an indexed eviction pass, accounts for incoming writes and treats `statvfs` errors as low disk (bypass). It never deletes temp or non-cache files. A shared multi-process budget is not implemented; that remains PARTIAL rather than a claimed guarantee.
+- **Evidence is append-only history, not upload state.** `LibraryFileCheck` (migration 0012) binds each explicit check to file id, version, layout digest, account/channel, mode and job. A newer failed check does not erase a historical full success; a size check does not become full verification. Layout and version are re-checked before commit.
+- **Source resolution is explicit.** Watch-source rows use their source root; ordinary rows use the library root; escapes, tombstones, deleted sources and non-regular files are unavailable. Metadata checks do not require a local file; sample/full checks do.
+- **TDLib/tdesktop/rclone comparison.** TDLib keeps remote file locations with DC/access-hash/reference and refreshes expiring references; Telegram Desktop keeps the same reference-bearing model. rclone's VFS cache tracks sparse downloaded ranges and has size/age/min-free budgets, but its fingerprint is size+mtime+hash and its cache modes are not a drop-in for tg-copy's per-chunk evidence. tg-copy retains its own namespaced cache and source-of-truth index; no rclone cache mode or production chunk size was adopted.
+
+### Synthetic read-path baseline (iteration 052)
+
+`scripts/dev/bench_read_path.py` uses an 8 MiB synthetic file, a fake `iter_download`, and the real `ChunkCache`/`fetch_range`. It does not use Telegram or production data. Results from the local run (JSON saved as `.tmp/read-bench-052.json` during development):
+
+| Chunk | Cold RPC / wire | Hot RPC | 3 cold 4 KiB seeks RPC / wire | 4,099-byte unaligned seek | 2-part cross read | 8 concurrent same-chunk readers |
+|---|---:|---:|---:|---:|---:|---:|
+| 64 KiB | 128 / 8 MiB | 0 | 3 / 192 KiB | 1 RPC / 64 KiB, 16.0× | 2 RPC / 128 KiB | 1 upstream load |
+| 512 KiB | 16 / 8 MiB | 0 | 3 / 1.5 MiB | 1 RPC / 512 KiB, 127.9× | 2 RPC / 1 MiB | 1 upstream load |
+| 1 MiB | 16 / 8 MiB | 0 | 6 / 3 MiB | 2 RPC / 1 MiB, 255.8× | 4 RPC / 2 MiB | 1 upstream load |
+| 4 MiB | 16 / 8 MiB | 0 | 16 / 8 MiB | 8 RPC / 4 MiB, 1023.3× | 16 RPC / 8 MiB | 1 upstream load |
+
+Additional checks: a different file version forced a new namespace load (1/1/2/8 RPC for the four chunk sizes); a waiter cancelled while the owner loaded did not cancel the owner; low free space returned bytes with zero cache files written. These are local synthetic measurements, not production latency or bandwidth; no production default was changed.
 
 ## Open questions / next round
 

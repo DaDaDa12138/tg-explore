@@ -2095,15 +2095,24 @@ async def test_library_send_with_random_id_reuses_uploaded_handle(tmp_path):
 
         async def __call__(self, request):
             self.requests.append(request)
+            message = pytypes.SimpleNamespace(
+                id=777,
+                message="caption",
+                peer_id=types.PeerChannel(777001),
+                document=pytypes.SimpleNamespace(id=888, size=123, access_hash=1, dc_id=2),
+            )
             return pytypes.SimpleNamespace(
-                updates=[pytypes.SimpleNamespace(message=pytypes.SimpleNamespace(id=777))]
+                updates=[
+                    types.UpdateMessageID(random_id=42, id=777),
+                    pytypes.SimpleNamespace(message=message),
+                ]
             )
 
     client = HandleClient()
     sender = Sender(client, tmp_path)
     handle = types.InputFile(id=123, parts=1, name="part.bin", md5_checksum="")
     message = await sender.send_library_document(
-        "peer",
+        types.InputPeerChannel(777001, 1),
         handle,
         name="part.bin",
         caption="caption",

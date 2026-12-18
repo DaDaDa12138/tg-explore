@@ -41,6 +41,7 @@ from app.pipeline.transform import (
 )
 from app.telegram import upload as uploader
 from app.telegram.errors import TgError, classify
+from app.telegram.send_ack import message_from_send_response
 from app.telegram.pacing import (
     DC_PACER_FLOOR,
     DC_PACER_GROW_SECONDS,
@@ -2150,8 +2151,15 @@ class Sender:
             self._refreshed[key] = (time.monotonic(), fresh)
             while len(self._refreshed) > REFERENCE_CACHE:
                 self._refreshed.pop(next(iter(self._refreshed)))
+            # Never evict a lock that is held or has a waiter: unlinking it would
+            # let a second refresh create a parallel lock for the same identity.
             while len(self._reference_locks) > REFERENCE_CACHE:
-                self._reference_locks.pop(next(iter(self._reference_locks)))
+                for stale_key, stale_lock in list(self._reference_locks.items()):
+                    if stale_key != key and not stale_lock.locked():
+                        self._reference_locks.pop(stale_key, None)
+                        break
+                else:
+                    break
             return fresh
 
     def _reject_oversized(self, message: types.Message) -> None:
@@ -2430,6 +2438,7 @@ class Sender:
         width: int = 0,
         height: int = 0,
         random_id: int | None = None,
+        expected_size: int | None = None,
     ):
         """Send one library part as a document, or as a playable video.
 
@@ -2483,11 +2492,15 @@ class Sender:
                     random_id=int(random_id),
                 )
             )
-            for update in getattr(result, "updates", ()) or ():
-                message = getattr(update, "message", None)
-                if message is not None:
-                    return message
-            raise RuntimeError("manifest send returned no message")
+            # Only an UpdateMessageID matching this durable random_id, plus a
+            # message with the right peer/document/caption, proves this send.
+            return message_from_send_response(
+                result,
+                dst=dst,
+                random_id=int(random_id),
+                caption=caption,
+                expected_size=expected_size,
+            )
         return await self.client.send_file(
             dst,
             file,

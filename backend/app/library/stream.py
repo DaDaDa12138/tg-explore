@@ -34,6 +34,7 @@ def parts_of(file_row: LibraryFile) -> list[dict]:
                 "length": int(row.get("length", 0)),
                 "message_id": int(row.get("message_id") or 0),
                 "channel_id": int(row.get("channel_id") or 0),
+                "document_id": str(row.get("document_id") or ""),
             }
             for row in rows
             if row.get("message_id")
@@ -166,7 +167,16 @@ class LibraryStreamer:
     ) -> AsyncIterator[bytes]:
         chunk_size = self.cache.chunk_bytes
         version = file_version(int(file_row.size), int(getattr(file_row, "mtime_ns", 0) or 0))
-        document_id = str(getattr(file_row, "tg_file_id", "") or "")
+        # A file-level tg_file_id only represents a single-part document.  For
+        # a split file use a per-part id when the manifest captured one; never
+        # apply part 0's document id to every part.
+        document_id = str(part.get("document_id") or "")
+        if not document_id and len(getattr(file_row, "parts_json", None) or []) == 1:
+            document_id = str(getattr(file_row, "tg_file_id", "") or "")
+        effective_channel = int(
+            part.get("channel_id") or getattr(library, "channel_id", 0) or 0
+        )
+        access_hash = int(getattr(library, "channel_access_hash", 0) or 0)
         pos = local_start
         while pos < local_end:
             chunk_idx = pos // chunk_size
@@ -186,17 +196,19 @@ class LibraryStreamer:
                     chunk_start,
                     block_len,
                     version=version,
-                    channel_id=int(part.get("channel_id") or 0),
+                    channel_id=effective_channel,
                     document_id=document_id,
                     part_length=int(part["length"]),
                 ),
                 expected=block_len,
                 version=version,
                 message_id=int(part["message_id"]),
-                channel_id=int(part.get("channel_id") or 0),
+                channel_id=effective_channel,
                 document_id=document_id,
                 offset=int(part["offset"]),
                 part_length=int(part["length"]),
+                account_id=int(getattr(library, "account_id", 0) or 0),
+                channel_access_hash=access_hash,
             )
             take_from = max(0, pos - chunk_start)
             take_to = min(len(block), local_end - chunk_start)
@@ -261,7 +273,7 @@ class LibraryStreamer:
             raise MissingPart("account is not connected")
         parts = await load_parts(self.db, file_row)
         version = file_version(int(file_row.size), int(getattr(file_row, "mtime_ns", 0) or 0))
-        document_id = str(getattr(file_row, "tg_file_id", "") or "")
+        all_parts = parts_of(file_row)
         out = bytearray()
         for part, local, want in _segments(parts, offset, offset + length):
             message = await self.messages.get(
@@ -270,7 +282,15 @@ class LibraryStreamer:
                 part["message_id"],
                 version=version,
                 channel_id=int(part.get("channel_id") or 0),
-                document_id=document_id,
+                document_id=(
+                    str(part.get("document_id") or "")
+                    if part.get("document_id")
+                    else (
+                        str(getattr(file_row, "tg_file_id", "") or "")
+                        if len(all_parts) == 1
+                        else ""
+                    )
+                ),
                 document_size=int(part["length"]),
                 force=True,
             )

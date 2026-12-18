@@ -42,6 +42,7 @@ type MockState = {
   accountStatus: string;
   runtimeMode: "fresh" | "blocked" | "stale" | "invalid" | "unavailable" | "error";
   reviewMode: "fresh" | "zero" | "partial";
+  entry3Storage: Record<string, unknown> | null;
 };
 const state: MockState = {
   authenticated: true,
@@ -51,6 +52,7 @@ const state: MockState = {
   accountStatus: "online",
   runtimeMode: "fresh",
   reviewMode: "fresh",
+  entry3Storage: null,
 };
 
 function runtimePayload(mode: MockState["runtimeMode"]) {
@@ -444,6 +446,24 @@ const ARCHIVE_ITEMS = [
   },
 ];
 
+const VERIFIED_CHECK = {
+  id: 4343,
+  mode: "sample",
+  result: "ok",
+  job_id: 4343,
+  job_status: "done",
+  job_done: 1,
+  job_failed: 0,
+  job_next_run_at: null,
+  error_category: null,
+  error_message: null,
+  bytes_checked: 500,
+  created_at: "2026-01-02T03:04:00Z",
+  started_at: "2026-01-02T03:04:01Z",
+  finished_at: "2026-01-02T03:04:05Z",
+  stale: false,
+};
+
 const ENTRIES = [
   {
     id: 1,
@@ -528,6 +548,11 @@ const ENTRIES = [
       verify_job_created_at: "2026-01-02T03:04:00Z",
       verify_job_finished_at: "2026-01-02T03:04:05Z",
       verify_job_next_run_at: null,
+      latest_check: VERIFIED_CHECK,
+      latest_success: VERIFIED_CHECK,
+      latest_metadata_success: VERIFIED_CHECK,
+      latest_content_success: VERIFIED_CHECK,
+      current_content_success: VERIFIED_CHECK,
     },
   },
   {
@@ -851,7 +876,10 @@ async function installApi(page: Page) {
     if (entryMatch) {
       const id = Number(entryMatch[1]);
       if (request.method() === "DELETE") return json(route, {});
-      const found = ENTRIES.find((row) => row.id === id);
+      let found = ENTRIES.find((row) => row.id === id);
+      if (found && id === 3 && state.entry3Storage) {
+        found = { ...found, storage: { ...found.storage, ...state.entry3Storage } };
+      }
       return found ? json(route, found) : json(route, { detail: "entry not found" }, 404);
     }
     if (path === "/api/library/jobs") {
@@ -935,6 +963,8 @@ async function installApi(page: Page) {
 test.beforeEach(async ({ page }) => {
   state.authenticated = true;
   state.jobsRequests = [];
+  state.verifyRequests = [];
+  state.entry3Storage = null;
   state.failed24h = 0;
   state.accountStatus = "online";
   state.runtimeMode = "fresh";
@@ -1167,6 +1197,46 @@ test("content search handles literal text, filters, sort and compact file detail
   }
 });
 
+test("verification detail keeps historical full evidence after a later failure and restricts missing source", async ({ page }, testInfo) => {
+  state.entry3Storage = {
+    remote_state: "checked_failed",
+    content_state: "full_match",
+    source_available: false,
+    available_verify_modes: ["size"],
+    latest_check: {
+      ...VERIFIED_CHECK,
+      id: 4345,
+      result: "failed",
+      mode: "size",
+      error_category: "metadata",
+      error_message: "远端元数据检查失败，请稍后重试",
+      bytes_checked: 0,
+      finished_at: "2026-01-03T03:04:05Z",
+    },
+    latest_success: { ...VERIFIED_CHECK, id: 4344, mode: "full", bytes_checked: 500 },
+    latest_metadata_success: { ...VERIFIED_CHECK, id: 4344, mode: "full", bytes_checked: 500 },
+    latest_content_success: { ...VERIFIED_CHECK, id: 4344, mode: "full", bytes_checked: 500 },
+    current_content_success: { ...VERIFIED_CHECK, id: 4344, mode: "full", bytes_checked: 500 },
+  };
+  await page.setViewportSize({ width: 320, height: 760 });
+  await page.goto("/library?lib=1&file=3");
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("最近一次检查失败（历史成功记录见下）");
+  await expect(dialog).toContainText("完整哈希一致");
+  await expect(dialog).toContainText("本次失败；曾于");
+  await expect(dialog).toContainText("不可用（仅支持远端元数据检查）");
+  await expect(dialog.locator('option[value="sample"]')).toBeDisabled();
+  await expect(dialog.locator('option[value="full"]')).toBeDisabled();
+  expect(await dialog.locator("select").inputValue()).toBe("size");
+  await dialog.getByRole("button", { name: "检查远端" }).click();
+  await expect.poll(() => state.verifyRequests.at(-1)?.get("verify_mode")).toBe("size");
+  expect(state.verifyRequests.at(-1)?.get("library_id")).toBe("1");
+  await page.screenshot({
+    path: testInfo.outputPath("content-verify-failed-history-320.png"),
+    fullPage: true,
+  });
+});
+
 test("content list stays compact on mobile with collapsible filters and bound detail", async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/library?lib=1&file=3");
@@ -1178,7 +1248,8 @@ test("content list stays compact on mobile with collapsible filters and bound de
   await expect(dialog).toContainText("未记录");
   await expect(dialog).toContainText("连续完整覆盖");
   await expect(dialog).toContainText("抽样一致");
-  await expect(dialog).toContainText("最近一次校验已确认");
+  await expect(dialog).toContainText("最近一次检查已确认远端元数据可读");
+  await expect(dialog).not.toContainText("完整哈希一致");
   await expect(dialog).toContainText("已发送");
   await dialog.locator("select").selectOption("sample");
   await dialog.getByRole("button", { name: "检查远端" }).click();
