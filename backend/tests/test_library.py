@@ -1959,8 +1959,8 @@ async def test_import_job_rebuilds_from_manifest(client, tmp_path):
         ],
     )
     manifest = SimpleNamespace(id=500, document=SimpleNamespace(size=len(payload)))
-    part_a = SimpleNamespace(id=100, document=SimpleNamespace(size=5))
-    part_b = SimpleNamespace(id=101, document=SimpleNamespace(size=5))
+    part_a = SimpleNamespace(id=100, chat_id=777001, document=SimpleNamespace(size=5))
+    part_b = SimpleNamespace(id=101, chat_id=777001, document=SimpleNamespace(size=5))
 
     class FakeClient:
         async def iter_messages(self, peer, **kwargs):
@@ -3865,7 +3865,14 @@ async def test_process_file_reuses_random_id_after_lost_send_and_records_mode(cl
     async with client.app.state.db.read() as session:
         row = await session.get(LibraryFile, file_id)
         part = (await session.execute(select(LibraryPart).where(LibraryPart.file_id == file_id))).scalars().one()
+        version = (
+            await session.execute(
+                select(LibraryFileVersion).where(LibraryFileVersion.file_id == file_id)
+            )
+        ).scalars().one()
     assert row.status == LIB_FILE_DONE
+    assert version.state == "current"
+    assert version.hash_provenance == row.hash_provenance
     assert row.verify_mode == "size"
     assert part.message_id == 555
     assert part.document_id == 555 and part.document_size == 10
@@ -4259,3 +4266,82 @@ def test_entry_source_snapshot_marks_same_size_new_inode_as_changed(client, admi
     assert body["storage"]["source_available"] is False
     assert body["storage"]["source_changed"] is True
     assert body["storage"]["available_verify_modes"] == ["size"]
+
+
+async def test_import_check_parts_rejects_identity_mismatches():
+    def message(message_id, *, doc_id=55, size=5, channel=777001, dc=2):
+        return SimpleNamespace(
+            id=message_id,
+            chat_id=channel,
+            caption="",
+            document=SimpleNamespace(id=doc_id, size=size, dc_id=dc),
+        )
+
+    library = SimpleNamespace(channel_id=777001, account_id=1)
+    part = importer.ImportPart(
+        0,
+        0,
+        5,
+        100,
+        channel_id=777001,
+        document_id=55,
+        document_dc_id=2,
+        document_size=5,
+        remote_account_id=1,
+    )
+    file = importer.ImportFile("a.mp4", 5, "", "", (part,))
+
+    class FakeClient:
+        def __init__(self, messages):
+            self.messages = messages
+
+        async def get_messages(self, peer, ids):
+            return self.messages
+
+    good = await jobs.LibraryWorker._check_import_parts(
+        None, FakeClient([message(100)]), None, file, library
+    )
+    assert good == ""
+
+    wrong_channel = await jobs.LibraryWorker._check_import_parts(
+        None, FakeClient([message(100, channel=777002)]), None, file, library
+    )
+    assert "belongs to another channel" in wrong_channel
+
+    wrong_document = await jobs.LibraryWorker._check_import_parts(
+        None, FakeClient([message(100, doc_id=56)]), None, file, library
+    )
+    assert "document identity mismatch" in wrong_document
+
+    wrong_account = importer.ImportFile(
+        "a.mp4",
+        5,
+        "",
+        "",
+        (
+            importer.ImportPart(
+                0,
+                0,
+                5,
+                100,
+                channel_id=777001,
+                document_id=55,
+                document_dc_id=2,
+                document_size=5,
+                remote_account_id=2,
+            ),
+        ),
+    )
+    wrong_account_error = await jobs.LibraryWorker._check_import_parts(
+        None, FakeClient([message(100)]), None, wrong_account, library
+    )
+    assert "belongs to another account" in wrong_account_error
+
+
+def test_manifest_rejects_duplicate_remote_messages():
+    parts = (
+        importer.ImportPart(0, 0, 5, 100, channel_id=777001),
+        importer.ImportPart(1, 5, 5, 100, channel_id=777001),
+    )
+    with pytest.raises(importer.ImportError, match="same remote message"):
+        importer._normalise_parts(parts, 10)

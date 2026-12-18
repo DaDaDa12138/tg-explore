@@ -1,10 +1,12 @@
 # Telegram API audit (tg-copy)
 
 - Date: 2026-12-18
-- App version: 0.1.35 (iteration 054 cleanup gate, immutable versions and trusted recovery)
+- App version: 0.1.36 (iteration 054 cleanup gate, immutable versions and trusted recovery)
 - Library: Telethon 1.45.0 (`uv.lock`; installed in `.venv`)
 - Telegram API layer observed in official docs: 225
 - Scope: library upload, part send/adoption, manifest download, verification and the errors that can change durable state. This is an audit of the paths touched in this iteration, not a claim that every Telegram method used by the product is verified.
+
+- v0.1.36: import validation now checks the observed message channel, document id/DC, account and size against the manifest before indexing; duplicate remote messages are rejected. Restore dry-run is a read-only SQLite/manifest CLI.
 
 ## Official references checked
 
