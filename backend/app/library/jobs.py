@@ -14,6 +14,8 @@ import logging
 import os
 import shutil
 import time
+import uuid
+from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
 
@@ -114,6 +116,67 @@ def _message_channel_id(message) -> int:
         return 0
 
 
+@dataclass
+class InspectionResult:
+    """Everything one remote inspection proved, ready for an atomic CAS."""
+
+    bytes_checked: int = 0
+    observed_document_ids: list[int] = field(default_factory=list)
+    identity_state: str = ""
+    hash_source: str = ""
+    source: verification.SourceSnapshot | None = None
+    version: str = ""
+    layout_hash: str = ""
+
+
+def _message_identity(message, expected_size: int) -> tuple[int, int, int] | None:
+    """Return (document_id, dc_id, size) only for a well-formed document."""
+    document = getattr(message, "document", None) if message is not None else None
+    if document is None:
+        return None
+    try:
+        document_id = int(getattr(document, "id", 0) or 0)
+        document_size = int(getattr(document, "size", 0) or 0)
+        dc_id = int(getattr(document, "dc_id", 0) or 0)
+    except (TypeError, ValueError):
+        return None
+    if document_id <= 0 or document_size != int(expected_size):
+        return None
+    return document_id, dc_id, document_size
+
+
+def _trusted_file_hash(row: LibraryFile) -> str:
+    value = str(getattr(row, "sha256", "") or "").strip().lower()
+    if len(value) != 64 or any(ch not in "0123456789abcdef" for ch in value):
+        return ""
+    return value
+
+
+def _identity_state(parts: list[LibraryPart]) -> str:
+    """Confirmed only when every part has a persisted immutable identity."""
+    if not parts:
+        return "legacy_unknown"
+    for part in parts:
+        if not int(getattr(part, "document_id", 0) or 0):
+            return "legacy_unknown"
+        if not part.send_random_id:
+            return "legacy_unknown"
+    return "confirmed"
+
+
+def _merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    merged: list[tuple[int, int]] = []
+    for start, length in sorted((int(a), int(b)) for a, b in intervals):
+        if length <= 0:
+            continue
+        end = start + length
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
 def _snapshot_parts(parts: list[LibraryPart], previous: list | None = None) -> list:
     current = [
         {
@@ -122,6 +185,9 @@ def _snapshot_parts(parts: list[LibraryPart], previous: list | None = None) -> l
             "length": int(part.length),
             "message_id": int(part.message_id or 0),
             "channel_id": int(part.channel_id or 0),
+            "document_id": int(getattr(part, "document_id", 0) or 0),
+            "document_size": int(getattr(part, "document_size", 0) or 0),
+            "remote_account_id": int(getattr(part, "remote_account_id", 0) or 0),
             "status": part.status,
         }
         for part in parts
@@ -1351,6 +1417,8 @@ class LibraryWorker:
                             media_kind=item.media_kind,
                             size=item.size,
                             mtime_ns=item.mtime_ns,
+                            source_ino=int(getattr(item, "ino", 0) or 0),
+                            source_dev=int(getattr(item, "dev", 0) or 0),
                             status=LIB_FILE_PENDING,
                             mime=uploader.library_file_mime(item.rel_path),
                         )
@@ -1389,6 +1457,8 @@ class LibraryWorker:
                         row.job_id = job_id
                         row.size = item.size
                         row.mtime_ns = item.mtime_ns
+                        row.source_ino = int(getattr(item, "ino", 0) or 0)
+                        row.source_dev = int(getattr(item, "dev", 0) or 0)
                         row.media_kind = item.media_kind
                         row.mime = uploader.library_file_mime(item.rel_path)
                     ids.append(int(row.id))
@@ -1477,6 +1547,8 @@ class LibraryWorker:
             status=LIB_FILE_HASHING,
             size=int(stat.st_size),
             mtime_ns=int(stat.st_mtime_ns),
+            source_ino=int(stat.st_ino),
+            source_dev=int(stat.st_dev),
             error="",
         )
         sha = ""
@@ -1532,6 +1604,7 @@ class LibraryWorker:
                         file_row=file_row,
                         file_size=int(stat.st_size),
                         version=version,
+                        account_id=int(library.account_id),
                     ):
                         continue
                     if part.send_state == LIB_PART_SEND_UNKNOWN:
@@ -1566,6 +1639,7 @@ class LibraryWorker:
                                 file_row=file_row,
                                 file_size=int(stat.st_size),
                                 version=version,
+                                account_id=int(library.account_id),
                             ):
                                 claimed = True
                                 break
@@ -1645,22 +1719,37 @@ class LibraryWorker:
                     continue
                 if message is None:
                     raise RuntimeError(f"part {idx} was not stored")
-                await self._save_part(part.id, int(message.id), LIB_PART_SENT, int(library.channel_id or 0))
+                identity = _message_identity(message, int(length))
+                if identity is None:
+                    raise RuntimeError(f"part {idx} send response has no document identity")
+                document_id, document_dc_id, document_size = identity
+                await self._save_part(
+                    part.id,
+                    int(message.id),
+                    LIB_PART_SENT,
+                    int(library.channel_id or 0),
+                    document_id=document_id,
+                    document_dc_id=document_dc_id,
+                    document_size=document_size,
+                    remote_account_id=int(library.account_id),
+                )
                 await self._sync_parts(file_id)
                 sent_messages[int(message.id)] = message
             await self._traffic(library.id, up=int(stat.st_size))
-            await self._verify_file(
-                file_row, library, path, job_id, known_messages=sent_messages
-            )
+            # The upload is complete once every part is stored.  Verification
+            # is an independent evidence record and must not decide whether the
+            # file is DONE, nor change attempts/watch/cleanup state.
             await self._set_file(
                 file_id,
                 status=LIB_FILE_DONE,
                 uploaded_at=now(),
-                verified_at=now(),
                 next_attempt_at=None,
             )
             await self._sync_parts(file_id)
             await self._set_library(library.id, last_upload_at=now())
+            await self._verify_file(
+                file_row, library, path, job_id, known_messages=sent_messages
+            )
             cleanup = ""
             if ephemeral and delete_source:
                 if source is not None:
@@ -1825,7 +1914,16 @@ class LibraryWorker:
                 part.status = LIB_PART_UPLOADING
 
     async def _save_part(
-        self, part_id: int, message_id: int, status: str, channel_id: int = 0
+        self,
+        part_id: int,
+        message_id: int,
+        status: str,
+        channel_id: int = 0,
+        *,
+        document_id: int | None = None,
+        document_dc_id: int | None = None,
+        document_size: int | None = None,
+        remote_account_id: int | None = None,
     ) -> None:
         async with self.db.write() as session:
             part = await session.get(LibraryPart, part_id)
@@ -1835,6 +1933,14 @@ class LibraryWorker:
                 part.status = status
                 part.send_state = LIB_PART_SEND_SENT
                 part.error = ""
+                if document_id is not None:
+                    part.document_id = int(document_id)
+                if document_dc_id is not None:
+                    part.document_dc_id = int(document_dc_id)
+                if document_size is not None:
+                    part.document_size = int(document_size)
+                if remote_account_id is not None:
+                    part.remote_account_id = int(remote_account_id)
 
     async def _sync_parts(self, file_id: int) -> None:
         async with self.db.write() as session:
@@ -1856,6 +1962,9 @@ class LibraryWorker:
                     "length": int(part.length),
                     "message_id": int(part.message_id),
                     "channel_id": int(part.channel_id or 0),
+                    "document_id": int(getattr(part, "document_id", 0) or 0),
+                    "document_size": int(getattr(part, "document_size", 0) or 0),
+                    "remote_account_id": int(getattr(part, "remote_account_id", 0) or 0),
                     "status": part.status,
                 }
                 for part in stored
@@ -1875,6 +1984,7 @@ class LibraryWorker:
         file_row: LibraryFile,
         file_size: int,
         version: str,
+        account_id: int = 0,
     ) -> bool:
         """Adopt a part only when message identity is exact and unambiguous."""
         if part is None or part.message_id:
@@ -1974,7 +2084,42 @@ class LibraryWorker:
         message_id, message = next(iter(matches.items()))
         if message_id <= 0:
             return False
-        await self._save_part(part.id, message_id, LIB_PART_SENT, channel_id)
+        identity = _message_identity(message, int(part.length))
+        if identity is not None and part.document_id:
+            if int(part.document_id) != int(identity[0]):
+                await self._mark_part_unknown(part.id)
+                part.send_state = LIB_PART_SEND_UNKNOWN
+                log.warning(
+                    "library part %s/%s observed document %s differs from stored %s",
+                    part.idx + 1,
+                    count,
+                    identity[0],
+                    part.document_id,
+                )
+                return False
+        if identity is None:
+            # A match without a document id is not proof of the exact remote
+            # object; keep the durable intent unknown instead of recording a
+            # partial identity as if it were confirmed.
+            await self._mark_part_unknown(part.id)
+            part.send_state = LIB_PART_SEND_UNKNOWN
+            log.warning(
+                "library part %s/%s has no remote document identity; refusing adoption",
+                part.idx + 1,
+                count,
+            )
+            return False
+        document_id, document_dc_id, document_size = identity
+        await self._save_part(
+            part.id,
+            message_id,
+            LIB_PART_SENT,
+            channel_id,
+            document_id=document_id,
+            document_dc_id=document_dc_id,
+            document_size=document_size,
+            remote_account_id=account_id or None,
+        )
         await self._sync_parts(part.file_id)
         log.info("library adopted part %s/%s as message %s", part.idx + 1, count, message_id)
         return True
@@ -2030,64 +2175,107 @@ class LibraryWorker:
             file_row = fresh
         options = await self._job_options(job_id)
         mode = str(options.get("verify_mode") or getattr(library, "verify_mode", "") or "sample")
-        if mode not in {"size", "sample", "full"}:
-            raise RuntimeError(f"unsupported verification mode: {mode}")
-        bytes_checked = await self._inspect_file(
-            file_row, library, path, job_id, mode=mode, known_messages=known_messages
-        )
-        version = uploader.file_version(int(file_row.size), int(file_row.mtime_ns))
-        async with self.db.read() as session:
-            parts = list(
-                (
-                    await session.execute(
-                        select(LibraryPart).where(LibraryPart.file_id == file_row.id).order_by(LibraryPart.idx)
+        try:
+            if mode not in {"size", "sample", "full"}:
+                raise RuntimeError(f"unsupported verification mode: {mode}")
+            async with self.db.read() as session:
+                source = await verification.resolve_source(session, library, file_row, self.settings)
+            if source is None and mode in {"sample", "full"}:
+                try:
+                    st = await asyncio.to_thread(path.stat)
+                    source = verification.SourceSnapshot(
+                        path=path,
+                        root=path.parent,
+                        st_size=int(st.st_size),
+                        st_mtime_ns=int(st.st_mtime_ns),
+                        st_ino=int(st.st_ino),
+                        st_dev=int(st.st_dev),
                     )
-                ).scalars().all()
+                except OSError:
+                    source = None
+            inspected = await self._inspect_file(
+                file_row, library, source, job_id, mode=mode, known_messages=known_messages
             )
-        digest = verification.layout_hash(
-            file_row.id, version, int(library.account_id), int(library.channel_id or 0), parts
-        )
-        async with self.db.write() as session:
-            current = await session.get(LibraryFile, file_row.id)
-            current_library = await session.get(Library, file_row.library_id)
-            if (
-                current is None
-                or current.deleted_at is not None
-                or current_library is None
-                or uploader.file_version(int(current.size), int(current.mtime_ns)) != version
-                or int(current_library.account_id) != int(library.account_id)
-                or int(current_library.channel_id or 0) != int(library.channel_id or 0)
-            ):
-                raise RuntimeError("source file changed during verification")
-            current_parts = list(
-                (
-                    await session.execute(
-                        select(LibraryPart)
-                        .where(LibraryPart.file_id == file_row.id)
-                        .order_by(LibraryPart.idx)
-                    )
-                ).scalars().all()
+            version = uploader.file_version(int(file_row.size), int(file_row.mtime_ns))
+            async with self.db.read() as session:
+                parts = list(
+                    (
+                        await session.execute(
+                            select(LibraryPart).where(LibraryPart.file_id == file_row.id).order_by(LibraryPart.idx)
+                        )
+                    ).scalars().all()
+                )
+            digest = verification.layout_hash(
+                file_row.id, version, int(library.account_id), int(library.channel_id or 0), parts
             )
-            verification.check_layout(current, current_parts, current_library)
-            current_digest = verification.layout_hash(
-                current.id,
-                version,
-                int(current_library.account_id),
-                int(current_library.channel_id or 0),
-                current_parts,
+            async with self.db.write() as session:
+                current = await session.get(LibraryFile, file_row.id)
+                current_library = await session.get(Library, file_row.library_id)
+                if (
+                    current is None
+                    or current.deleted_at is not None
+                    or current_library is None
+                    or uploader.file_version(int(current.size), int(current.mtime_ns)) != version
+                    or int(current_library.account_id) != int(library.account_id)
+                    or int(current_library.channel_id or 0) != int(library.channel_id or 0)
+                ):
+                    raise RuntimeError("source file changed during verification")
+                current_parts = list(
+                    (
+                        await session.execute(
+                            select(LibraryPart)
+                            .where(LibraryPart.file_id == file_row.id)
+                            .order_by(LibraryPart.idx)
+                        )
+                    ).scalars().all()
+                )
+                verification.check_layout(current, current_parts, current_library)
+                current_digest = verification.layout_hash(
+                    current.id,
+                    version,
+                    int(current_library.account_id),
+                    int(current_library.channel_id or 0),
+                    current_parts,
+                )
+                if current_digest != digest:
+                    raise RuntimeError("layout changed during verification")
+                await session.execute(
+                    update(LibraryPart)
+                    .where(LibraryPart.file_id == file_row.id)
+                    .values(status=LIB_PART_VERIFIED)
+                )
+                rank = {"": 0, "size": 1, "sample": 2, "full": 3}
+                if rank.get(str(current.verify_mode or ""), 0) <= rank.get(mode, 0):
+                    current.verify_mode = mode
+                    current.verified_at = now()
+            await self._record_upload_check(job_id, file_row, library, mode, inspected)
+        except errors.FloodError as exc:
+            wait = max(1, int(getattr(exc, "seconds", 0) or 5))
+            runtime = library_runtime(self.runtimes, library.account_id)
+            if runtime is not None:
+                await runtime.note_flood(wait)
+            try:
+                await self._record_upload_check(
+                    job_id, file_row, library, mode, InspectionResult(), error=exc
+                )
+            except Exception:
+                log.exception("could not record verification flood for file %s", file_row.id)
+        except Exception as exc:
+            # Automatic post-upload verification is evidence, not part of the
+            # upload lifecycle.  A failed check must not mark the file FAILED,
+            # bump attempts, or change watch/cleanup state.
+            log.warning("library upload verification failed for file %s: %s", file_row.id, exc)
+            failure = InspectionResult(
+                identity_state="mismatch"
+                if "identity mismatch" in str(exc).lower()
+                else ""
             )
-            if current_digest != digest:
-                raise RuntimeError("layout changed during verification")
-            await session.execute(
-                update(LibraryPart)
-                .where(LibraryPart.file_id == file_row.id)
-                .values(status=LIB_PART_VERIFIED)
-            )
-            current.verify_mode = mode
-            current.verified_at = now()
-        await self._record_upload_check(
-            job_id, file_row, library, mode, bytes_checked
-        )
+            try:
+                await self._record_upload_check(
+                    job_id, file_row, library, mode, failure, error=exc
+                )
+            except Exception:
+                log.exception("could not record verification failure for file %s", file_row.id)
         return None
 
     async def _job_options(self, job_id: int) -> dict:
@@ -2109,17 +2297,17 @@ class LibraryWorker:
         self,
         file_row: LibraryFile,
         library: Library,
-        path: Path | None,
+        source: verification.SourceSnapshot | None,
         job_id: int,
         *,
         mode: str,
         known_messages: dict[int, types.Message] | None = None,
-    ) -> int:
-        """Read fresh remote metadata and, when requested, compare content bytes.
+    ) -> InspectionResult:
+        """Inspect the exact part map and, when requested, content bytes.
 
-        Returns bytes read from Telegram for this check.  No LibraryFile or
-        LibraryPart row is modified here: callers decide whether this is an
-        upload finalisation or an independent evidence row.
+        No LibraryFile, LibraryPart or LibraryFileCheck row is modified here.
+        The returned snapshot is committed by the caller with a CAS on the
+        version/layout/account/channel that this inspection actually observed.
         """
         if mode not in {"size", "sample", "full"}:
             raise RuntimeError(f"unsupported verification mode: {mode}")
@@ -2135,24 +2323,19 @@ class LibraryWorker:
         ordered = sorted(parts, key=lambda item: int(item.idx))
         log.info("library %s verify %s (%d part(s), %s)", library.id, file_row.rel_path, len(ordered), mode)
 
-        def doc_id(part: LibraryPart) -> str:
-            # A file-level tg_file_id is only known to represent a one-part
-            # document.  Multi-part manifests use the explicit per-part value
-            # when present; otherwise the metadata check validates size/peer.
-            if len(ordered) == 1 and file_row.tg_file_id:
-                return str(file_row.tg_file_id)
-            raw = (part.__dict__.get("document_id") if hasattr(part, "__dict__") else None)
-            return str(raw or "")
-
+        observed: list[int] = []
         for part in ordered:
+            expected_doc = int(getattr(part, "document_id", 0) or 0)
             message = (known_messages or {}).get(int(part.message_id))
             usable = False
             if message is not None:
                 known_doc = getattr(message, "document", None)
+                known_id = int(getattr(known_doc, "id", 0) or 0) if known_doc is not None else 0
                 usable = bool(
                     known_doc is not None
                     and int(getattr(known_doc, "size", 0) or 0) == int(part.length)
                     and message_matches_channel(message, expected_channel)
+                    and (not expected_doc or known_id == expected_doc)
                 )
             if not usable:
                 try:
@@ -2163,7 +2346,7 @@ class LibraryWorker:
                             int(part.message_id),
                             version=version,
                             channel_id=int(part.channel_id or expected_channel),
-                            document_id=doc_id(part),
+                            document_id=str(expected_doc or ""),
                             document_size=int(part.length),
                             force=True,
                         )
@@ -2175,11 +2358,23 @@ class LibraryWorker:
                 raise RuntimeError(f"part {part.idx} document size does not match")
             if not message_matches_channel(message, expected_channel):
                 raise RuntimeError(f"part {part.idx} message belongs to another channel")
+            remote_doc_id = int(getattr(document, "id", 0) or 0) if document is not None else 0
+            if expected_doc:
+                if not remote_doc_id:
+                    raise RuntimeError(f"part {part.idx} response has no document identity")
+                if remote_doc_id != expected_doc:
+                    raise RuntimeError(f"part {part.idx} document identity mismatch")
+            if remote_doc_id:
+                observed.append(remote_doc_id)
 
-        if mode in {"sample", "full"}:
-            if path is None or not await asyncio.to_thread(path.is_file):
-                raise RuntimeError("local source unavailable for content verification")
+        identity_state = _identity_state(ordered)
+        if identity_state == "confirmed" and any(
+            int(getattr(part, "document_id", 0) or 0) not in observed for part in ordered
+        ):
+            identity_state = "legacy_unknown"
+        hash_source = "remote_metadata"
         bytes_checked = 0
+        source_snapshot = source
 
         def segments() -> list[tuple[int, int]]:
             size = int(file_row.size)
@@ -2194,23 +2389,47 @@ class LibraryWorker:
                 points.append((last, size - last))
             return points
 
-        if mode in {"sample", "full"}:
-            assert path is not None
-            for offset, length in segments():
-                local = await uploader.sha256_range(str(path), offset, length)
-                timeout = max(VERIFY_TIMEOUT, int(length) / VERIFY_MIN_RATE + 60)
-                try:
-                    async with asyncio.timeout(timeout):
-                        remote = await self.streamer.hash_range(library, file_row, offset, length)
-                except TimeoutError as exc:
-                    raise RuntimeError(f"remote content hash timed out at {offset}") from exc
-                if local != remote:
-                    raise RuntimeError(f"content hash mismatch at offset {offset}")
-                bytes_checked += int(length)
+        if mode == "full" and source_snapshot is None:
+            trusted = str(file_row.sha256 or "").strip().lower()
+            if len(trusted) != 64 or any(ch not in "0123456789abcdef" for ch in trusted):
+                raise RuntimeError("trusted hash unavailable for remote full verification")
+            timeout = max(VERIFY_TIMEOUT, int(file_row.size) / VERIFY_MIN_RATE + 60)
+            try:
+                async with asyncio.timeout(timeout):
+                    remote = await self.streamer.hash_range(
+                        library, file_row, 0, int(file_row.size), force=True
+                    )
+            except TimeoutError as exc:
+                raise RuntimeError("remote full content hash timed out") from exc
+            if remote != trusted:
+                raise RuntimeError("remote content hash mismatch")
+            bytes_checked = int(file_row.size)
+            hash_source = "trusted_hash_vs_remote"
+        elif mode in {"sample", "full"}:
+            if source_snapshot is None:
+                raise RuntimeError("local source unavailable for content verification")
+            if not source_snapshot.matches_row(file_row):
+                raise RuntimeError("local source changed during verification")
+            intervals = segments()
+            with source_snapshot.open() as handle:
+                for offset, length in intervals:
+                    local = await asyncio.to_thread(handle.sha256_range, offset, length)
+                    timeout = max(VERIFY_TIMEOUT, int(length) / VERIFY_MIN_RATE + 60)
+                    try:
+                        async with asyncio.timeout(timeout):
+                            remote = await self.streamer.hash_range(
+                                library, file_row, offset, length, force=True
+                            )
+                    except TimeoutError as exc:
+                        raise RuntimeError(f"remote content hash timed out at {offset}") from exc
+                    if local != remote:
+                        raise RuntimeError(f"content hash mismatch at offset {offset}")
+                handle.verify_unchanged()
+            bytes_checked = sum(end - start for start, end in _merge_intervals(intervals))
+            hash_source = "local_source_vs_remote"
 
-        # CAS: only the exact generation/layout inspected above may receive the
-        # success evidence.  A changed path/size/mtime or replaced part set is
-        # stale even if every old remote message still exists.
+        # CAS pre-check: the caller will repeat this inside its evidence
+        # transaction.  Doing it here keeps the returned result self-contained.
         async with self.db.read() as session:
             current = await session.get(LibraryFile, file_row.id)
             current_library = await session.get(Library, file_row.library_id)
@@ -2229,14 +2448,23 @@ class LibraryWorker:
             raise RuntimeError("library binding changed during verification")
         if int(current_library.channel_id or 0) != int(expected_channel):
             raise RuntimeError("library binding changed during verification")
-        current_layout = verification.layout_hash(
+        current_digest = verification.layout_hash(
             current.id, version, int(current_library.account_id), int(current_library.channel_id or 0), current_parts
         )
-        if current_layout != verification.layout_hash(
+        expected_digest = verification.layout_hash(
             file_row.id, version, int(library.account_id), int(expected_channel), parts
-        ):
+        )
+        if current_digest != expected_digest:
             raise RuntimeError("layout changed during verification")
-        return bytes_checked
+        return InspectionResult(
+            bytes_checked=bytes_checked,
+            observed_document_ids=observed,
+            identity_state=identity_state,
+            hash_source=hash_source,
+            source=source_snapshot,
+            version=version,
+            layout_hash=expected_digest,
+        )
 
     async def _fail_job_check(self, job_id: int, error: BaseException) -> None:
         """Close the active check row belonging to this job, if any."""
@@ -2360,6 +2588,10 @@ class LibraryWorker:
         result: str,
         bytes_checked: int = 0,
         error: BaseException | None = None,
+        identity_state: str = "",
+        observed_document_ids: list[int] | None = None,
+        hash_source: str = "",
+        source: verification.SourceSnapshot | None = None,
     ) -> None:
         stamp = now()
         async with self.db.write() as session:
@@ -2368,6 +2600,17 @@ class LibraryWorker:
                 return
             row.result = result
             row.bytes_checked = int(bytes_checked or 0)
+            if identity_state:
+                row.identity_state = identity_state
+            if observed_document_ids is not None:
+                row.observed_document_ids = [int(item) for item in observed_document_ids]
+            if hash_source:
+                row.hash_source = hash_source
+            if source is not None:
+                row.source_size = int(source.st_size)
+                row.source_mtime_ns = int(source.st_mtime_ns)
+                row.source_ino = int(source.st_ino)
+                row.source_dev = int(source.st_dev)
             if result == LIB_CHECK_RUNNING:
                 row.started_at = row.started_at or stamp
                 row.finished_at = None
@@ -2385,13 +2628,83 @@ class LibraryWorker:
                     row.error_category = category
                     row.error_message = safe.split(":", 2)[-1][:255]
 
+    async def _commit_check_success(
+        self,
+        check_id: int,
+        file_row: LibraryFile,
+        library: Library,
+        mode: str,
+        inspected: InspectionResult,
+    ) -> bool:
+        """Commit inspection evidence only if the exact layout is still current."""
+        stamp = now()
+        async with self.db.write() as session:
+            row = await session.get(LibraryFileCheck, check_id)
+            if row is None or row.result not in {LIB_CHECK_QUEUED, LIB_CHECK_RUNNING}:
+                return False
+            current = await session.get(LibraryFile, file_row.id)
+            current_library = await session.get(Library, library.id)
+            current_parts = list(
+                (
+                    await session.execute(
+                        select(LibraryPart).where(LibraryPart.file_id == file_row.id).order_by(LibraryPart.idx)
+                    )
+                ).scalars().all()
+            )
+            stale_error: str = ""
+            if (
+                current is None
+                or current.deleted_at is not None
+                or current_library is None
+                or int(current_library.account_id) != int(library.account_id)
+                or int(current_library.channel_id or 0) != int(library.channel_id or 0)
+                or uploader.file_version(int(current.size), int(current.mtime_ns)) != inspected.version
+            ):
+                stale_error = "source file changed during verification"
+            else:
+                try:
+                    verification.check_layout(current, current_parts, current_library)
+                    digest = verification.layout_hash(
+                        current.id,
+                        inspected.version,
+                        int(current_library.account_id),
+                        int(current_library.channel_id or 0),
+                        current_parts,
+                    )
+                    if digest != inspected.layout_hash:
+                        stale_error = "layout changed during verification"
+                except Exception as exc:
+                    stale_error = str(exc) or "layout changed during verification"
+            if stale_error:
+                row.result = LIB_CHECK_FAILED
+                row.started_at = row.started_at or stamp
+                row.finished_at = stamp
+                row.error_category = "integrity"
+                row.error_message = stale_error[:255]
+                return False
+            row.result = LIB_CHECK_OK
+            row.started_at = row.started_at or stamp
+            row.finished_at = stamp
+            row.bytes_checked = int(inspected.bytes_checked or 0)
+            row.identity_state = inspected.identity_state
+            row.observed_document_ids = [int(item) for item in inspected.observed_document_ids]
+            row.hash_source = inspected.hash_source
+            if inspected.source is not None:
+                row.source_size = int(inspected.source.st_size)
+                row.source_mtime_ns = int(inspected.source.st_mtime_ns)
+                row.source_ino = int(inspected.source.st_ino)
+                row.source_dev = int(inspected.source.st_dev)
+            row.error_category = ""
+            row.error_message = ""
+            return True
+
     async def _record_upload_check(
         self,
         job_id: int,
         file_row: LibraryFile,
         library: Library,
         mode: str,
-        bytes_checked: int,
+        inspected: InspectionResult,
         error: BaseException | None = None,
     ) -> None:
         async with self.db.read() as session:
@@ -2410,10 +2723,11 @@ class LibraryWorker:
             check = await self._ensure_check(job, file_row, library, mode)
         else:
             check = existing
-        if error is None:
-            await self._finish_check(check.id, result=LIB_CHECK_OK, bytes_checked=bytes_checked)
-        else:
+        if error is not None:
             await self._finish_check(check.id, result=LIB_CHECK_FAILED, error=error)
+            return
+        if not await self._commit_check_success(check.id, file_row, library, mode, inspected):
+            log.warning("upload check evidence became stale for file %s", file_row.id)
 
     async def _import_job(self, job: LibraryJob, library: Library, root: Path) -> None:
         """Rebuild DB rows from a channel's manifests or part captions."""
@@ -2558,6 +2872,10 @@ class LibraryWorker:
                 int(getattr(message, "id", 0) or 0),
                 getattr(message, "caption", None),
                 int(getattr(document, "size", 0) or 0) if document is not None else None,
+                document_id=int(getattr(document, "id", 0) or 0) if document is not None else None,
+                document_dc_id=(
+                    int(getattr(document, "dc_id", 0) or 0) if document is not None else None
+                ),
             )
         return collector.finish()
 
@@ -2691,41 +3009,38 @@ class LibraryWorker:
                 await self._finish_check(check.id, result=LIB_CHECK_RUNNING)
                 if stale:
                     raise RuntimeError("source file changed during verification")
-                if mode in {"sample", "full"} and source is None:
+                if mode == "sample" and source is None:
+                    raise RuntimeError("local source unavailable for content verification")
+                if mode == "full" and source is None and not _trusted_file_hash(row):
                     raise RuntimeError("local source unavailable for content verification")
                 # Metadata checks use fresh Telegram replies.  Content checks
                 # call hash_range -> read_exact, which bypasses the chunk cache
                 # and forces a fresh message; no stale cache can become evidence.
-                bytes_checked = await self._inspect_file(
+                inspected = await self._inspect_file(
                     row, library, source, job.id, mode=mode
                 )
-                async with self.db.read() as session:
-                    current = await session.get(LibraryFile, row.id)
-                    current_library = await session.get(Library, library.id)
-                if (
-                    current is None
-                    or current.deleted_at is not None
-                    or current_library is None
-                    or int(current_library.account_id) != int(library.account_id)
-                    or int(current_library.channel_id or 0) != int(library.channel_id or 0)
-                ):
-                    raise RuntimeError("library binding changed during verification")
-                await self._finish_check(
-                    check.id, result=LIB_CHECK_OK, bytes_checked=bytes_checked
-                )
-                await self._bump(job.id, {"status": "done", "bytes": 0})
+                if not await self._commit_check_success(check.id, row, library, mode, inspected):
+                    await self._bump(job.id, {"status": "failed", "bytes": 0})
+                else:
+                    await self._bump(job.id, {"status": "done", "bytes": 0})
             except errors.FloodError as exc:
+                wait = max(1, int(getattr(exc, "seconds", 0) or 5))
                 await self._finish_check(check.id, result=LIB_CHECK_FAILED, error=exc)
                 await self._bump(job.id, {"status": "failed", "bytes": 0})
+                runtime = library_runtime(self.runtimes, library.account_id)
+                if runtime is not None:
+                    await runtime.note_flood(wait)
                 raise RetryLater(
-                    f"Telegram FloodWait {int(getattr(exc, 'seconds', 0) or 0)}s",
-                    delay=int(getattr(exc, "seconds", 0) or 0) + 1,
+                    f"Telegram FloodWait {wait}s", delay=wait + 1
                 ) from exc
             except Exception as exc:
                 # Verification is evidence only.  It must not call _fail_file:
                 # an upload that is done stays done, a pending upload stays
                 # pending, and watch cleanup/manifest state are untouched.
-                await self._finish_check(check.id, result=LIB_CHECK_FAILED, error=exc)
+                identity_state = "mismatch" if "identity mismatch" in str(exc) else ""
+                await self._finish_check(
+                    check.id, result=LIB_CHECK_FAILED, error=exc, identity_state=identity_state
+                )
                 await self._bump(job.id, {"status": "failed", "bytes": 0})
 
     async def _cleanup_job(self, job: LibraryJob, library: Library) -> None:
@@ -2734,14 +3049,18 @@ class LibraryWorker:
         await self._set_job(job.id, done=0, failed=0, skipped=0)
 
     async def _write_manifest(self, job_id: int, library_id: int, root: Path) -> bool:
-        """Write and publish the job manifest. True only when it is on Telegram."""
-        published_id = 0
+        """Publish one immutable manifest generation, reusing its exact bytes."""
         async with self.db.read() as session:
             job = await session.get(LibraryJob, job_id)
             library = await session.get(Library, library_id)
             if library is None or job is None:
                 return False
-            published_id = int(job.manifest_message_id or 0)
+            if job.manifest_message_id:
+                # The message id is the proof of publication. A retry after a
+                # crash must not post a second manifest for the same job.
+                published_id = int(job.manifest_message_id)
+                await self._set_job(job_id, manifest_state="sent", error="")
+                return bool(published_id)
             rows = list(
                 (
                     await session.execute(
@@ -2760,51 +3079,124 @@ class LibraryWorker:
                     )
                 ).scalars().all()
             ) if rows else []
-        if published_id:
-            # The message id is the proof of publication. A retry after a crash must
-            # not post a second manifest for the same job.
-            await self._set_job(job_id, manifest_state="sent", error="")
-            return True
+            existing_payload = str(job.manifest_payload or "")
+            existing_digest = str(job.manifest_sha256 or "")
+            existing_source = str(job.manifest_source_hash or "")
+            generation = int(job.manifest_generation or 0)
+            old_uuid = str(job.manifest_uuid or "")
+            old_caption = str(job.manifest_caption or "")
+            old_random_id = job.manifest_random_id
+            old_created_at = job.manifest_created_at
+            old_options = dict(job.options_json or {})
+            old_state = str(job.manifest_state or "")
         by_file: dict[int, list[dict]] = {}
         for part in parts:
             by_file.setdefault(int(part.file_id), []).append(
                 {
-                    "idx": part.idx,
+                    "idx": int(part.idx),
                     "offset": int(part.offset),
                     "length": int(part.length),
-                    "message_id": part.message_id,
+                    "message_id": int(part.message_id or 0),
                     "channel_id": int(part.channel_id or 0),
+                    "document_id": int(getattr(part, "document_id", 0) or 0),
+                    "document_dc_id": int(getattr(part, "document_dc_id", 0) or 0),
+                    "document_size": int(getattr(part, "document_size", 0) or 0),
+                    "remote_account_id": int(getattr(part, "remote_account_id", 0) or 0),
                     "status": part.status,
                 }
             )
-        payload = {
-            "format": "tgcopy-library-manifest/1",
-            "library_id": library_id,
-            "library_name": getattr(library, "name", ""),
-            "job_id": job_id,
-            # Deliberately no host path: the manifest is an index, not a leak of
-            # the server's filesystem layout. Importers use rel_path only.
-            "created_at": utc_iso(now()),
-            "files": [
+        source_files = [
+            {
+                "rel_path": row.rel_path,
+                "size": int(row.size),
+                "sha256": row.sha256,
+                "mime": row.mime,
+                "part_count": int(row.part_count),
+                "parts": by_file.get(int(row.id), []),
+            }
+            for row in rows
+        ]
+        source_hash = hashlib.sha256(
+            json.dumps(
                 {
-                    "rel_path": row.rel_path,
-                    "size": int(row.size),
-                    "sha256": row.sha256,
-                    "mime": row.mime,
-                    "part_count": int(row.part_count),
-                    "parts": by_file.get(int(row.id), []),
-                }
-                for row in rows
-            ],
-        }
+                    "library_id": int(library_id),
+                    "library_name": str(getattr(library, "name", "")),
+                    "account_id": int(getattr(library, "account_id", 0) or 0),
+                    "channel_id": int(getattr(library, "channel_id", 0) or 0),
+                    "files": source_files,
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+        was_unknown = (
+            old_state == "unknown"
+            and bool(existing_payload)
+            and bool(existing_digest)
+            and existing_source == source_hash
+        )
+        if existing_payload and existing_digest and existing_source == source_hash:
+            text = existing_payload
+            digest = existing_digest
+            size = len(text.encode("utf-8"))
+            created_at = old_created_at
+            manifest_uuid = old_uuid
+            caption = old_caption
+            random_id = int(old_random_id or 0)
+            if not random_id:
+                digest_seed = hashlib.sha256(
+                    f"tgcopy-manifest:{library_id}:{job_id}:{manifest_uuid}".encode()
+                ).digest()
+                random_id = int.from_bytes(digest_seed[:8], "big", signed=True)
+                if random_id == 0:
+                    random_id = 1
+            generation = generation or 1
+        else:
+            generation = max(1, generation + 1)
+            manifest_uuid = uuid.uuid4().hex
+            created_at = now()
+            caption = f"tgcopy manifest {library.name} job {job_id} {manifest_uuid[:12]}"
+            digest_seed = hashlib.sha256(
+                f"tgcopy-manifest:{library_id}:{job_id}:{manifest_uuid}".encode()
+            ).digest()
+            random_id = int.from_bytes(digest_seed[:8], "big", signed=True)
+            if random_id == 0:
+                random_id = 1
+            payload = {
+                "format": "tgcopy-library-manifest/1",
+                "library_id": library_id,
+                "library_name": getattr(library, "name", ""),
+                "job_id": job_id,
+                "manifest_uuid": manifest_uuid,
+                "generation": generation,
+                "created_at": utc_iso(created_at),
+                # Deliberately no host path: the manifest is an index, not a
+                # leak of the server's filesystem layout.
+                "files": source_files,
+            }
+            text = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True)
+            digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            size = len(text.encode("utf-8"))
         path = self.settings.library_manifest_dir / f"tgcopy-manifest-{library_id}-{job_id}.json"
         path.parent.mkdir(parents=True, exist_ok=True)
-        text = json.dumps(payload, ensure_ascii=False, indent=2)
-        await asyncio.to_thread(path.write_text, text, encoding="utf-8")
+        tmp = path.with_name(path.name + f".{manifest_uuid[:8]}.tmp")
+        await asyncio.to_thread(tmp.write_text, text, encoding="utf-8")
+        await asyncio.to_thread(os.replace, tmp, path)
         await self._set_job(
             job_id,
+            manifest_payload=text,
+            manifest_sha256=digest,
+            manifest_size=int(size),
+            manifest_created_at=created_at,
+            manifest_random_id=int(random_id),
+            manifest_generation=int(generation),
+            manifest_source_hash=source_hash,
+            manifest_uuid=manifest_uuid,
+            manifest_caption=caption,
             manifest_state="pending",
             manifest_attempts=LibraryJob.manifest_attempts + 1,
+            options_json={**old_options, "manifest_random_id": int(random_id)},
             error="",
         )
         runtime = library_runtime(self.runtimes, int(getattr(library, "account_id", 0)))
@@ -2813,42 +3205,62 @@ class LibraryWorker:
             log.warning("manifest %s: %s", path, message)
             await self._set_job(job_id, manifest_state="failed", error=message)
             return False
-        # random_id is Telegram's own deduplication key. Persisting it in the job
-        # options makes every retry of this manifest use the same key, so a retry
-        # after losing the response cannot post a second manifest.
-        options = dict(job.options_json or {})
-        random_id = int(options.get("manifest_random_id") or 0)
-        if not random_id:
-            digest = hashlib.sha256(
-                f"tgcopy-manifest:{library_id}:{job_id}".encode()
-            ).digest()
-            random_id = int.from_bytes(digest[:8], "big", signed=True)
-            if random_id == 0:
-                random_id = 1
-            options["manifest_random_id"] = random_id
-            await self._set_job(job_id, options_json=options)
         try:
             peer = await self._peer(runtime, library)
+            if was_unknown:
+                try:
+                    if await self._reconcile_manifest(runtime, peer, library, job_id):
+                        return True
+                except RetryLater as exc:
+                    await self._set_job(
+                        job_id,
+                        manifest_state="unknown",
+                        error=f"manifest outcome remains unknown: {exc}"[:2000],
+                    )
+                    raise
             timeout = float(getattr(self.settings, "library_manifest_send_timeout", 120.0) or 0)
             send = runtime.sender.send_library_document(
                 peer,
                 str(path),
                 name=path.name,
-                caption=f"tgcopy manifest {library.name} job {job_id}",
+                caption=caption,
                 mime="application/json",
-                random_id=random_id,
-                expected_size=(await asyncio.to_thread(path.stat)).st_size,
+                random_id=int(random_id),
+                expected_size=int(size),
             )
             message = await (asyncio.wait_for(send, timeout) if timeout > 0 else send)
+            if int(getattr(message, "id", 0) or 0) <= 0:
+                raise SendAckUnknownError("manifest response has no message id")
             await self._set_job(
                 job_id,
                 manifest_message_id=int(message.id),
                 manifest_state="sent",
                 error="",
+                options_json={
+                    **old_options,
+                    "manifest_random_id": int(random_id),
+                    "manifest_document_id": int(
+                        getattr(getattr(message, "document", None), "id", 0) or 0
+                    ),
+                },
             )
+            return True
+        except errors.FloodError as exc:
+            wait = max(1, int(getattr(exc, "seconds", 0) or 5))
+            log.warning("manifest %s flood wait %ss; retry after the server deadline", path, wait)
+            await runtime.note_flood(wait)
+            await self._set_job(
+                job_id,
+                manifest_state="pending",
+                error=f"Telegram FloodWait {wait}s; manifest intent is preserved",
+            )
+            raise RetryLater(f"Telegram FloodWait {wait}s", delay=wait + 1) from exc
+        except RetryLater:
+            # Reconciliation already persisted manifest_state="unknown".
+            # A retry must keep that state instead of turning it into a
+            # terminal "failed" manifest and minting a new generation later.
+            raise
         except TimeoutError:
-            # The request may have reached Telegram. random_id makes the retry
-            # idempotent, so this is "unknown", not "failed".
             log.error("manifest %s send timed out; retry will reuse random_id", path)
             await self._set_job(
                 job_id,
@@ -2856,7 +3268,7 @@ class LibraryWorker:
                 error="manifest send timed out; retry will reuse the same random_id",
             )
             return False
-        except SendAckUnknownError as exc:
+        except (SendAckUnknownError, errors.RandomIdDuplicateError) as exc:
             log.warning("manifest %s send acknowledgement unknown: %s", path, exc)
             await self._set_job(
                 job_id,
@@ -2872,6 +3284,109 @@ class LibraryWorker:
                 error=f"manifest was not sent: {exc}"[:2000],
             )
             return False
+
+    async def _reconcile_manifest(
+        self, runtime, peer, library: Library, job_id: int
+    ) -> bool:
+        """Adopt one unambiguous manifest message with the exact durable bytes.
+
+        Telegram search is not exhaustive: a full page, multiple candidates,
+        a transport failure or a payload mismatch leaves the outcome unknown.
+        The caller must not mint a new random_id in that state.
+        """
+        async with self.db.read() as session:
+            job = await session.get(LibraryJob, job_id)
+            if job is None:
+                return False
+            payload = str(job.manifest_payload or "")
+            digest = str(job.manifest_sha256 or "")
+            size = int(job.manifest_size or 0)
+            caption = str(job.manifest_caption or "")
+            manifest_uuid = str(job.manifest_uuid or "")
+            generation = int(job.manifest_generation or 0)
+            random_id = int(job.manifest_random_id or 0)
+            old_options = dict(job.options_json or {})
+        if not (payload and digest and size > 0 and caption and manifest_uuid and generation):
+            return False
+        expected_channel = canonical_channel_id(int(library.channel_id or 0))
+        if not expected_channel:
+            raise RetryLater("library channel is missing")
+        limit = 20
+        try:
+            messages = await runtime.client.get_messages(peer, search=caption, limit=limit)
+        except errors.FloodError:
+            raise
+        except Exception as exc:
+            raise RetryLater("manifest search failed; outcome remains unknown") from exc
+        if len(messages or []) >= limit:
+            raise RetryLater("manifest search returned a full page; outcome remains unknown")
+        matches = []
+        for message in messages or []:
+            document = getattr(message, "document", None)
+            if document is None:
+                continue
+            if int(getattr(document, "size", 0) or 0) != size:
+                continue
+            if not message_matches_channel(message, expected_channel):
+                continue
+            text = str(
+                getattr(message, "caption", None)
+                or getattr(message, "message", None)
+                or getattr(message, "text", None)
+                or ""
+            )
+            if text != caption:
+                continue
+            if int(getattr(message, "id", 0) or 0) <= 0:
+                continue
+            matches.append(message)
+        if len(matches) > 1:
+            raise RetryLater("manifest search found multiple matches; outcome remains unknown")
+        if not matches:
+            return False
+        message = matches[0]
+        max_bytes = max(
+            1,
+            int(getattr(self.settings, "library_import_manifest_max_bytes", 0) or size),
+        )
+        if size > max_bytes:
+            raise RetryLater("manifest is larger than the reconciliation bound")
+        try:
+            remote_payload = await self._download_manifest_bounded(
+                runtime.client, message, size, max_bytes
+            )
+        except errors.FloodError:
+            raise
+        except Exception as exc:
+            raise RetryLater("manifest payload could not be verified; outcome remains unknown") from exc
+        if hashlib.sha256(remote_payload).hexdigest() != digest:
+            raise RetryLater("manifest payload hash does not match; outcome remains unknown")
+        try:
+            parsed = json.loads(remote_payload.decode("utf-8"))
+        except Exception as exc:
+            raise RetryLater("manifest payload is not valid JSON; outcome remains unknown") from exc
+        if (
+            not isinstance(parsed, dict)
+            or parsed.get("format") != "tgcopy-library-manifest/1"
+            or str(parsed.get("manifest_uuid") or "") != manifest_uuid
+            or int(parsed.get("generation") or 0) != generation
+        ):
+            raise RetryLater("manifest schema or generation does not match; outcome remains unknown")
+        document_id = int(getattr(getattr(message, "document", None), "id", 0) or 0)
+        if document_id <= 0:
+            raise RetryLater("manifest message has no document identity")
+        await self._set_job(
+            job_id,
+            manifest_message_id=int(message.id),
+            manifest_state="sent",
+            error="",
+            options_json={
+                **old_options,
+                "manifest_random_id": random_id,
+                "manifest_document_id": document_id,
+            },
+        )
+        log.info("library adopted manifest message %s for job %s", message.id, job_id)
         return True
 
     async def _peer(self, runtime, library: Library) -> types.InputPeerChannel:

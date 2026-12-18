@@ -637,6 +637,14 @@ async def _entry_source_available(
     )
 
 
+def _trusted_hash(row: LibraryFile) -> str:
+    """Only a full 64-hex hash recorded for this file can prove remote content."""
+    value = str(getattr(row, "sha256", "") or "").strip().lower()
+    if len(value) != 64 or any(ch not in "0123456789abcdef" for ch in value):
+        return ""
+    return value
+
+
 def _check_out(
     check: LibraryFileCheck | None,
     job: LibraryJob | None,
@@ -657,6 +665,9 @@ def _check_out(
         "error_category": check.error_category or None,
         "error_message": check.error_message or None,
         "bytes_checked": int(check.bytes_checked or 0),
+        "identity_state": getattr(check, "identity_state", "") or None,
+        "hash_source": getattr(check, "hash_source", "") or None,
+        "observed_document_count": len(getattr(check, "observed_document_ids", []) or []),
         "created_at": utc_iso(check.created_at),
         "started_at": utc_iso(check.started_at),
         "finished_at": utc_iso(check.finished_at),
@@ -807,6 +818,16 @@ async def _entry_storage(session, row: LibraryFile, settings: Settings) -> dict:
         content_state = "size_match"
     else:
         content_state = "unknown"
+    identity_state = (
+        "confirmed"
+        if parts
+        and all(int(getattr(part, "document_id", 0) or 0) > 0 for part in parts)
+        and all(bool(part.send_random_id) for part in parts)
+        else "legacy_unknown"
+    )
+    if latest is not None and latest_current and latest.identity_state == "mismatch":
+        identity_state = "mismatch"
+    trusted_hash = _trusted_hash(row)
     # The old columns are kept for compatibility and migration display only;
     # new evidence comes exclusively from library_file_checks.
     legacy_mode = row.verify_mode or ""
@@ -816,10 +837,23 @@ async def _entry_storage(session, row: LibraryFile, settings: Settings) -> dict:
         else False
     )
     manifest_state = "unknown"
+    manifest_receipt = None
     if row.job_id is not None:
         job = await session.get(LibraryJob, row.job_id)
         if job is not None and job.library_id == row.library_id:
             manifest_state = _manifest_state_effective(job)
+            manifest_receipt = {
+                "state": manifest_state,
+                "generation": int(job.manifest_generation or 0) or None,
+                "uuid": job.manifest_uuid or None,
+                "size": int(job.manifest_size or 0) or None,
+                "created_at": utc_iso(job.manifest_created_at),
+                "message_id": int(job.manifest_message_id or 0) or None,
+                "document_id": int(
+                    (job.options_json or {}).get("manifest_document_id") or 0
+                )
+                or None,
+            }
     latest_job = jobs_by_id.get(int(latest.job_id)) if latest is not None and latest.job_id is not None else None
     verify_job = latest_job
     if verify_job is None and library is not None:
@@ -851,8 +885,22 @@ async def _entry_storage(session, row: LibraryFile, settings: Settings) -> dict:
         "verified_at": utc_iso(row.verified_at),
         "verify_mode": legacy_mode,
         "source_available": source_available,
-        "available_verify_modes": ["size", "sample", "full"] if source_available else ["size"],
+        "trusted_hash_available": bool(trusted_hash),
+        "identity_state": identity_state,
+        "hash_source": (
+            (latest.hash_source if latest is not None and latest_current else "")
+            or (last_content_success.hash_source if last_content_success is not None else "")
+            or None
+        ),
+        "available_verify_modes": [
+            mode
+            for mode in ("size", "sample", "full")
+            if mode == "size"
+            or (mode == "sample" and source_available)
+            or (mode == "full" and (source_available or bool(trusted_hash)))
+        ],
         "manifest_state": manifest_state,
+        "manifest": manifest_receipt,
         "source_cleanup_state": _source_cleanup_state(row),
         "source_deleted_at": utc_iso(row.source_deleted_at),
         "superseded_parts_count": len(row.superseded_parts_json or []),
@@ -3128,10 +3176,16 @@ async def verify_entry(
             raise HTTPException(status.HTTP_404_NOT_FOUND, "library not found")
         source = await verification.resolve_source(session, library, row, settings)
         source_available = source is not None
-        if mode in {"sample", "full"} and not source_available:
+        trusted_hash = _trusted_hash(row)
+        if mode == "sample" and not source_available:
             raise HTTPException(
                 status.HTTP_409_CONFLICT,
                 "本地源不可用，仅支持远端元数据检查",
+            )
+        if mode == "full" and not source_available and not trusted_hash:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                "本地源不可用且没有可信的完整哈希，无法执行远端完整校验",
             )
         parts = list(
             (

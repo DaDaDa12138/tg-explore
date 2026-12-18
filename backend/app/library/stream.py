@@ -25,22 +25,51 @@ READ_SLICE = 512 * 1024
 
 
 def parts_of(file_row: LibraryFile) -> list[dict]:
+    """Strictly parse the legacy JSON projection.
+
+    The child table is the authority; this projection is only a compatibility
+    fallback for rows with no child rows (and for callers without a DB).  A
+    malformed entry must never silently become a zero-length or zero-message
+    part.
+    """
     rows = file_row.parts_json or []
-    parts = sorted(
-        (
+    if not isinstance(rows, list):
+        raise MissingPart("parts_json is not a list")
+    parts: list[dict] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            raise MissingPart("parts_json contains a non-object entry")
+        if "message_id" not in row:
+            raise MissingPart("parts_json entry is missing message_id")
+        if not row.get("message_id"):
+            continue
+        for key in ("idx", "offset", "length"):
+            if key not in row:
+                raise MissingPart(f"parts_json entry is missing {key}")
+        try:
+            idx = int(row["idx"])
+            offset = int(row["offset"])
+            length = int(row["length"])
+            message_id = int(row["message_id"])
+            channel_id = int(row.get("channel_id") or 0)
+            document_id = int(row.get("document_id") or 0)
+            document_size = int(row.get("document_size") or 0)
+            remote_account_id = int(row.get("remote_account_id") or 0)
+        except (TypeError, ValueError) as exc:
+            raise MissingPart("parts_json contains an invalid integer") from exc
+        parts.append(
             {
-                "idx": int(row.get("idx", 0)),
-                "offset": int(row.get("offset", 0)),
-                "length": int(row.get("length", 0)),
-                "message_id": int(row.get("message_id") or 0),
-                "channel_id": int(row.get("channel_id") or 0),
-                "document_id": str(row.get("document_id") or ""),
+                "idx": idx,
+                "offset": offset,
+                "length": length,
+                "message_id": message_id,
+                "channel_id": channel_id,
+                "document_id": document_id,
+                "document_size": document_size,
+                "remote_account_id": remote_account_id,
             }
-            for row in rows
-            if row.get("message_id")
-        ),
-        key=lambda row: row["offset"],
-    )
+        )
+    parts.sort(key=lambda row: row["offset"])
     seen: set[int] = set()
     for part in parts:
         if part["idx"] in seen:
@@ -48,8 +77,9 @@ def parts_of(file_row: LibraryFile) -> list[dict]:
         seen.add(part["idx"])
         if part["offset"] < 0 or part["length"] <= 0 or part["message_id"] <= 0:
             raise MissingPart(f"invalid part {part['idx']}: {part}")
+        if part["document_id"] and part["document_size"] and part["document_size"] != part["length"]:
+            raise MissingPart(f"part {part['idx']} document size does not match its range")
     return parts
-
 
 def _segments(parts: list[dict], start: int, end: int) -> list[tuple[dict, int, int]]:
     """Map [start, end) onto parts, refusing gaps and overlaps.
@@ -97,26 +127,38 @@ def _segments(parts: list[dict], start: int, end: int) -> list[tuple[dict, int, 
 
 
 async def load_parts(db, file_row: LibraryFile) -> list[dict]:
-    rows = parts_of(file_row)
-    if rows:
-        return rows
+    """Return the authoritative part map.
+
+    Child rows are the single source of truth whenever they exist.  The JSON
+    projection is used only for legacy/synthetic rows that have no children,
+    and even then it is parsed strictly.  This prevents a stale projection
+    from hiding a replaced document identity or a changed layout.
+    """
+    if db is None:
+        return parts_of(file_row)
     async with db.read() as session:
         parts = (
             await session.execute(
                 select(LibraryPart)
-                .where(LibraryPart.file_id == file_row.id, LibraryPart.message_id.is_not(None))
+                .where(LibraryPart.file_id == file_row.id)
                 .order_by(LibraryPart.idx)
             )
         ).scalars().all()
+    if not parts:
+        return parts_of(file_row)
     return [
         {
-            "idx": part.idx,
+            "idx": int(part.idx),
             "offset": int(part.offset),
             "length": int(part.length),
             "message_id": int(part.message_id or 0),
             "channel_id": int(part.channel_id or 0),
+            "document_id": int(getattr(part, "document_id", 0) or 0),
+            "document_size": int(getattr(part, "document_size", 0) or 0),
+            "remote_account_id": int(getattr(part, "remote_account_id", 0) or 0),
         }
         for part in parts
+        if part.message_id
     ]
 
 
@@ -152,7 +194,8 @@ class LibraryStreamer:
         end = start + length
         for part, local_start, take in _segments(parts, start, end):
             async for chunk in self._iter_part(
-                runtime, library, file_row, part, local_start, local_start + take
+                runtime, library, file_row, part, local_start, local_start + take,
+                single_part=len(parts) == 1,
             ):
                 yield chunk
 
@@ -164,6 +207,8 @@ class LibraryStreamer:
         part: dict,
         local_start: int,
         local_end: int,
+        *,
+        single_part: bool = False,
     ) -> AsyncIterator[bytes]:
         chunk_size = self.cache.chunk_bytes
         version = file_version(int(file_row.size), int(getattr(file_row, "mtime_ns", 0) or 0))
@@ -171,7 +216,7 @@ class LibraryStreamer:
         # a split file use a per-part id when the manifest captured one; never
         # apply part 0's document id to every part.
         document_id = str(part.get("document_id") or "")
-        if not document_id and len(getattr(file_row, "parts_json", None) or []) == 1:
+        if not document_id and single_part:
             document_id = str(getattr(file_row, "tg_file_id", "") or "")
         effective_channel = int(
             part.get("channel_id") or getattr(library, "channel_id", 0) or 0
@@ -266,6 +311,8 @@ class LibraryStreamer:
         file_row: LibraryFile,
         offset: int,
         length: int,
+        *,
+        force: bool = False,
     ) -> bytes:
         """Direct read used by verification; bypasses the disk cache on purpose."""
         runtime = library_runtime(self.runtimes, library.account_id)
@@ -273,26 +320,28 @@ class LibraryStreamer:
             raise MissingPart("account is not connected")
         parts = await load_parts(self.db, file_row)
         version = file_version(int(file_row.size), int(getattr(file_row, "mtime_ns", 0) or 0))
-        all_parts = parts_of(file_row)
         out = bytearray()
         for part, local, want in _segments(parts, offset, offset + length):
+            effective_channel = int(
+                part.get("channel_id") or getattr(library, "channel_id", 0) or 0
+            )
             message = await self.messages.get(
                 runtime,
                 library,
                 part["message_id"],
                 version=version,
-                channel_id=int(part.get("channel_id") or 0),
+                channel_id=effective_channel,
                 document_id=(
                     str(part.get("document_id") or "")
                     if part.get("document_id")
                     else (
                         str(getattr(file_row, "tg_file_id", "") or "")
-                        if len(all_parts) == 1
+                        if len(parts) == 1
                         else ""
                     )
                 ),
                 document_size=int(part["length"]),
-                force=True,
+                force=force,
             )
             sender = runtime.sender
             if sender is None:
@@ -317,6 +366,7 @@ class LibraryStreamer:
         length: int,
         *,
         block: int = 4 * 1024 * 1024,
+        force: bool = False,
     ) -> str:
         """SHA-256 of a remote range without holding the whole range in memory."""
         import hashlib
@@ -326,7 +376,7 @@ class LibraryStreamer:
         remaining = length
         while remaining > 0:
             want = min(block, remaining)
-            digest.update(await self.read_exact(library, file_row, cursor, want))
+            digest.update(await self.read_exact(library, file_row, cursor, want, force=force))
             cursor += want
             remaining -= want
         return digest.hexdigest()

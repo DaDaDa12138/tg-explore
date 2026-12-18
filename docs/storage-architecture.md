@@ -1,8 +1,10 @@
 # Storage architecture review (tg-copy)
 
 - Date: 2026-12-18
-- App version: 0.1.32 (iteration 052 hotfix)
+- App version: 0.1.33 (iteration 053 remote identity)
 - Scope: compare Telegram-backed file storage designs and record the evolution decision for tg-copy. No production migration, new account, purchase, or upload destination was introduced.
+
+- v0.1.33 (iteration 053) adds per-part remote document identity, an authoritative child part map, source snapshots bound to inode/device/mtime, atomic check evidence, fixed manifest publish intents, and strict cache namespaces. Migration 0013 is additive; legacy rows remain `legacy_unknown` and are not backfilled.
 
 ## Current tg-copy shape
 
@@ -70,6 +72,37 @@ Reasons:
 | 4 MiB | 16 / 8 MiB | 0 | 16 / 8 MiB | 8 RPC / 4 MiB, 1023.3× | 16 RPC / 8 MiB | 1 upstream load |
 
 Additional checks: a different file version forced a new namespace load (1/1/2/8 RPC for the four chunk sizes); a waiter cancelled while the owner loaded did not cancel the owner; low free space returned bytes with zero cache files written. These are local synthetic measurements, not production latency or bandwidth; no production default was changed.
+
+
+## 053 architecture evidence
+
+- **Remote object identity is per part, not per file.** `LibraryPart` stores nullable `document_id`, `document_dc_id`, `document_size` and `remote_account_id` (migration 0013). A send acknowledgement or trusted claim persists the observed identity atomically with the message id; an existing identity that differs from a fresh observation is `unknown`, never overwritten. `stream.load_parts` prefers the child table and validates the strict JSON projection. Historical rows without identity remain `legacy_unknown`; a first observation is evidence, not a historical confirmation. No bulk backfill was performed.
+- **Source snapshots are filesystem-bound.** `verification.SourceSnapshot` records path, size, mtime, inode and device; `SourceHandle` opens with `O_NOFOLLOW`, checks `fstat` against the snapshot, reads with `pread` and rechecks the path and descriptor after hashing. Replacing a source at the same path with equal size is detected as `local source changed during verification`, not reported as remote loss.
+- **Check evidence is committed in one transaction.** `_commit_check_success` re-reads the file, library and parts, verifies version/account/channel/layout, and only then writes `LibraryFileCheck` success fields (`identity_state`, `observed_document_ids`, `hash_source`, source snapshot). A stale layout/version becomes `FAILED/integrity`; upload state (`status`, `attempts`, `next_attempt_at`) is not changed by a failed check.
+- **Trusted hash enables remote-only full checks.** `size` needs only metadata. `sample` and `full` require a local source, except `full` may use a 64-hex trusted `LibraryFile.sha256` to compare the whole remote stream (`trusted_hash_vs_remote`). Without either, full is not offered (409). Metadata-only success never claims content verification.
+- **Manifest publication is an immutable intent.** `LibraryJob` stores the exact canonical manifest bytes, SHA-256, size, `created_at`, UUID, caption, `random_id`, generation and source hash before sending. A retry reuses the same bytes and `random_id`; content changes create a new generation. `FloodError` is surfaced as `RetryLater` with the server wait; timeout/lost/duplicate responses become `unknown` and are not blindly resent with a new id. Host roots are omitted from payloads.
+- **Cache namespaces are strict.** Chunk paths must match the five-segment namespace (library/prefix/digest-or-nohash/32-hex/chunk) and `.bin` regular files; symlinks, outside paths and temp files are not evicted. The in-memory index is updated on LRU touch and eviction; low-disk bypass remains conservative. A shared multi-process budget is still not implemented, so multi-process enforcement remains PARTIAL.
+- **Reads lock the part map snapshot.** A stream read loads the authoritative child part map once and uses per-part document/channel/account identity for cache keys and message checks; a split file no longer applies the first part's document id to every part.
+
+### Synthetic read-path baseline (iteration 053)
+
+`scripts/dev/bench_read_path.py` now adds deterministic random reads (seed 53: 24 reads at 4 KiB/512 KiB/1 MiB offsets plus EOF), local first-byte TTFB percentiles, and reports cache files/documents/RSS/CPU. It still uses an 8 MiB synthetic file and a fake transport; no Telegram, WebDAV or production traffic is involved. Local run JSON was saved as `.tmp/read-bench-053.json` during development.
+
+| Chunk | Cold RPC / wire | Hot RPC | Random 25 reads RPC / wire | TTFB p50 / p95 | 8 concurrent | Cache files / dirs | RSS | CPU |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 64 KiB | 128 / 8 MiB | 0 | 107 / 6.69 MiB | 0.226 / 0.342 ms | 1 upstream | 248 / 12 | 250,880 KiB | 0.730 s |
+| 512 KiB | 16 / 8 MiB | 0 | 15 / 7.50 MiB | 0.311 / 0.835 ms | 1 upstream | 44 / 12 | 250,880 KiB | 0.800 s |
+| 1 MiB | 16 / 8 MiB | 0 | 16 / 8 MiB | 0.700 / 3.616 ms | 1 upstream | 29 / 12 | 250,880 KiB | 0.900 s |
+| 4 MiB | 16 / 8 MiB | 0 | 16 / 8 MiB | 1.081 / 4.561 ms | 1 upstream | 16 / 12 | 250,880 KiB | 1.029 s |
+
+All runs kept 4,099-byte unaligned seek, 2-part cross-read, version isolation, waiter-cancel-owner survival and low-disk zero-cache checks; 64 KiB still has the highest cold RPC count, while larger chunks trade fewer RPCs for larger wire reads. These are local synthetic numbers, not production latency or bandwidth, and no production default was changed.
+
+## Evolution phases (053–056)
+
+1. **053 (this iteration):** remote identity, source snapshot, atomic evidence and fixed manifest intent. No storage backend change.
+2. **054 (planned):** staging/current atomic switch for new file versions, with explicit recovery and read-only old versions; no automatic remote deletion.
+3. **055 (planned):** read-path performance work only after real bounded measurements; keep cache budget and reference lifetime explicit.
+4. **056 (planned):** evaluate a storage backend or backup design only if a measured bottleneck justifies it; keep SQLite + Telethon + WebDAV/rclone as the current production architecture.
 
 ## Open questions / next round
 

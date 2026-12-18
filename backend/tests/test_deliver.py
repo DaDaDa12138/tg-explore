@@ -1736,6 +1736,23 @@ def test_an_expired_file_reference_is_renewed_not_restarted(tmp_path):
     assert client.refreshed == [(111, [1])]
 
 
+def test_a_flood_wait_during_reference_refresh_is_not_swallowed(tmp_path):
+    client = FakeClient()
+    sender = Sender(client, tmp_path)
+    _free_pacers(sender)
+    message = _message(1, size=4096)
+
+    async def flood(*args, **kwargs):
+        raise errors.FloodWaitError(request=None, capture=42)
+
+    client.get_messages = flood
+
+    with pytest.raises(errors.FloodWaitError) as caught:
+        asyncio.run(sender._refresh_reference(message))
+
+    assert caught.value.seconds == 42
+
+
 
 
 

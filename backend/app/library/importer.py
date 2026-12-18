@@ -42,6 +42,10 @@ class ImportPart:
     length: int
     message_id: int
     channel_id: int = 0
+    document_id: int | None = None
+    document_dc_id: int | None = None
+    document_size: int | None = None
+    remote_account_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -87,7 +91,45 @@ def _normalise_parts(parts: Iterable[ImportPart], size: int) -> tuple[ImportPart
             raise ImportError("parts are not contiguous")
         if part.length <= 0 or part.message_id <= 0:
             raise ImportError("part has an invalid length or message id")
-        normalised.append(ImportPart(index, part.offset, part.length, part.message_id))
+        channel_id = int(part.channel_id or 0)
+        if channel_id < 0:
+            raise ImportError("part channel must be a raw channel id")
+        document_id = part.document_id
+        document_size = part.document_size
+        document_dc_id = part.document_dc_id
+        remote_account_id = part.remote_account_id
+        if document_id is None:
+            if any(
+                value not in (None, 0)
+                for value in (document_size, document_dc_id, remote_account_id)
+            ):
+                raise ImportError("part has a partial remote document identity")
+        else:
+            document_id = int(document_id)
+            if document_id <= 0:
+                raise ImportError("part has an invalid remote document id")
+            document_size = part.length if document_size is None else int(document_size)
+            if document_size != part.length:
+                raise ImportError("remote document size does not match part length")
+            if document_dc_id is not None and int(document_dc_id) <= 0:
+                raise ImportError("part has an invalid remote document DC")
+            if remote_account_id is not None and int(remote_account_id) <= 0:
+                raise ImportError("part has an invalid remote account id")
+            document_dc_id = None if document_dc_id is None else int(document_dc_id)
+            remote_account_id = None if remote_account_id is None else int(remote_account_id)
+        normalised.append(
+            ImportPart(
+                index,
+                part.offset,
+                part.length,
+                part.message_id,
+                channel_id,
+                document_id,
+                document_dc_id,
+                document_size,
+                remote_account_id,
+            )
+        )
         expected += part.length
     if expected != size:
         raise ImportError("parts do not add up to the file size")
@@ -105,6 +147,16 @@ def validate_file(file: ImportFile) -> str | None:
     except (ImportError, TypeError, ValueError) as exc:
         return str(exc)
     return None
+
+
+def _optional_positive_int(value: Any, label: str) -> int | None:
+    # Manifests written for legacy/unknown identity use 0 as "unknown".
+    if value in (None, "", 0, "0"):
+        return None
+    parsed = int(value)
+    if parsed <= 0:
+        raise ImportError(f"part has an invalid {label}")
+    return parsed
 
 
 def parse_manifest(
@@ -162,6 +214,16 @@ def parse_manifest(
                         length=int(part.get("length") or 0),
                         message_id=int(part.get("message_id") or 0),
                         channel_id=int(part.get("channel_id") or 0),
+                        document_id=_optional_positive_int(part.get("document_id"), "document_id"),
+                        document_dc_id=_optional_positive_int(
+                            part.get("document_dc_id"), "document_dc_id"
+                        ),
+                        document_size=_optional_positive_int(
+                            part.get("document_size"), "document_size"
+                        ),
+                        remote_account_id=_optional_positive_int(
+                            part.get("remote_account_id"), "remote_account_id"
+                        ),
                     )
                 )
             file = ImportFile(
@@ -188,10 +250,18 @@ class CaptionCollector:
 
     def __init__(self, *, max_files: int = 200_000) -> None:
         self.max_files = max_files
-        self._groups: dict[str, list[tuple[int, int, int, int]]] = defaultdict(list)
+        self._groups: dict[str, list[tuple[int, int, int, int, int | None, int | None]]] = defaultdict(list)
         self._errors: list[str] = []
 
-    def add(self, message_id: int, caption: str | None, document_size: int | None) -> None:
+    def add(
+        self,
+        message_id: int,
+        caption: str | None,
+        document_size: int | None,
+        *,
+        document_id: int | None = None,
+        document_dc_id: int | None = None,
+    ) -> None:
         if not caption or not document_size or document_size <= 0:
             return
         lines = [line.strip() for line in caption.splitlines() if line.strip()]
@@ -217,7 +287,11 @@ class CaptionCollector:
         if len(self._groups) >= self.max_files and rel_path not in self._groups:
             self._errors.append(f"caption scan has more than {self.max_files} files")
             return
-        self._groups[rel_path].append((idx, total, message_id, size))
+        document_id = int(document_id) if document_id else None
+        document_dc_id = int(document_dc_id) if document_dc_id else None
+        self._groups[rel_path].append(
+            (idx, total, message_id, size, document_id, document_dc_id)
+        )
 
     def finish(self) -> ParsedImport:
         parsed = ParsedImport(errors=list(self._errors))
@@ -237,7 +311,17 @@ class CaptionCollector:
                 if row is None:
                     parts = []
                     break
-                parts.append(ImportPart(idx - 1, offset, row[3], row[2]))
+                parts.append(
+                    ImportPart(
+                        idx - 1,
+                        offset,
+                        row[3],
+                        row[2],
+                        document_id=row[4],
+                        document_dc_id=row[5],
+                        document_size=row[3] if row[4] else None,
+                    )
+                )
                 offset += row[3]
             if not parts:
                 parsed.errors.append(f"{rel_path}: missing caption parts")
@@ -267,6 +351,10 @@ def parse_caption_messages(messages: Iterable[Any], *, max_files: int = 200_000)
             int(getattr(message, "id", 0) or 0),
             getattr(message, "caption", None),
             int(getattr(document, "size", 0) or 0) if document is not None else None,
+            document_id=int(getattr(document, "id", 0) or 0) if document is not None else None,
+            document_dc_id=(
+                int(getattr(document, "dc_id", 0) or 0) if document is not None else None
+            ),
         )
     return collector.finish()
 
@@ -358,6 +446,9 @@ async def replace_file_index(
                     "length": int(part.length),
                     "message_id": int(part.message_id or 0),
                     "channel_id": int(part.channel_id or 0),
+                    "document_id": part.document_id,
+                    "document_size": part.document_size,
+                    "remote_account_id": part.remote_account_id,
                     "status": part.status,
                     "send_random_id": part.send_random_id,
                 }
@@ -388,6 +479,9 @@ async def replace_file_index(
             "length": part.length,
             "message_id": part.message_id,
             "channel_id": int(part.channel_id or channel_id),
+            "document_id": part.document_id,
+            "document_size": part.document_size,
+            "remote_account_id": part.remote_account_id,
             "status": LIB_PART_SENT,
         }
         for part in file.parts
@@ -407,6 +501,10 @@ async def replace_file_index(
                 length=part.length,
                 message_id=part.message_id,
                 channel_id=int(part.channel_id or channel_id),
+                document_id=part.document_id,
+                document_dc_id=part.document_dc_id,
+                document_size=part.document_size,
+                remote_account_id=part.remote_account_id,
                 status=LIB_PART_SENT,
             )
         )

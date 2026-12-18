@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
 from app.db.models import (
     LIB_FILE_DONE,
     LIB_JOB_FAILED,
@@ -16,6 +17,7 @@ from app.db.models import (
 )
 from app.library import jobs
 from app.utils import now
+from telethon import types
 
 
 def _seed(client):
@@ -169,9 +171,23 @@ async def test_manifest_retry_reuses_the_same_random_id(client):
     assert await worker._write_manifest(job_id, library_id, Path("/tmp")) is False
     job = await _job(client, job_id)
     first = int((job.options_json or {})["manifest_random_id"])
+    first_payload = job.manifest_payload
+    first_digest = job.manifest_sha256
+    first_size = job.manifest_size
+    first_created = job.manifest_created_at
+    first_generation = job.manifest_generation
+    first_uuid = job.manifest_uuid
+    assert first_payload and first_digest and first_size and first_created
+    assert first_generation == 1 and first_uuid
     assert await worker._write_manifest(job_id, library_id, Path("/tmp")) is True
     job = await _job(client, job_id)
     assert int((job.options_json or {})["manifest_random_id"]) == first
+    assert job.manifest_payload == first_payload
+    assert job.manifest_sha256 == first_digest
+    assert job.manifest_size == first_size
+    assert job.manifest_created_at == first_created
+    assert job.manifest_generation == first_generation
+    assert job.manifest_uuid == first_uuid
     assert seen == [first, first], "a retry must not mint a second Telegram message"
     assert job.manifest_message_id == 556
 
@@ -195,6 +211,120 @@ async def test_a_timed_out_manifest_is_unknown_not_failed(client):
     job = await _job(client, job_id)
     assert job.manifest_state == "unknown"
     assert "timed out" in job.error
+    assert job.manifest_message_id is None
+
+
+class _ReconcileClient:
+    def __init__(self, messages, payload):
+        self.messages = list(messages)
+        self.payload = bytes(payload)
+        self.searches = 0
+
+    async def get_messages(self, peer, search=None, limit=20):
+        self.searches += 1
+        return list(self.messages)
+
+    async def iter_download(self, message, request_size=64 * 1024, limit=None):
+        for start in range(0, len(self.payload), int(request_size)):
+            yield self.payload[start : start + int(request_size)]
+
+
+def _candidate(caption: str, size: int, message_id: int = 901):
+    return SimpleNamespace(
+        id=message_id,
+        peer_id=types.PeerChannel(777116),
+        message=caption,
+        document=SimpleNamespace(id=902, size=size),
+    )
+
+
+async def test_unknown_manifest_is_reconciled_without_a_second_send(client):
+    from pathlib import Path
+
+    from app.telegram.send_ack import SendAckUnknownError
+
+    library_id, job_id, account_id = _seed(client)
+    sends: list[int] = []
+
+    class Sender:
+        async def send_library_document(self, *args, **kwargs):
+            sends.append(int(kwargs["random_id"]))
+            raise SendAckUnknownError("response lost after send")
+
+    runtime = SimpleNamespace(account_id=account_id, sender=Sender())
+    worker = _worker(client, {account_id: runtime})
+    assert await worker._write_manifest(job_id, library_id, Path("/tmp")) is False
+    job = await _job(client, job_id)
+    assert job.manifest_state == "unknown"
+    payload = str(job.manifest_payload).encode("utf-8")
+    assert len(payload) == job.manifest_size
+    random_id = int((job.options_json or {})["manifest_random_id"])
+    candidate = _candidate(job.manifest_caption, job.manifest_size)
+    runtime.client = _ReconcileClient([candidate], payload)
+
+    assert await worker._write_manifest(job_id, library_id, Path("/tmp")) is True
+    job = await _job(client, job_id)
+    assert sends == [random_id], "a reconciled manifest must not be sent again"
+    assert job.manifest_state == "sent"
+    assert job.manifest_message_id == 901
+    assert int((job.options_json or {})["manifest_document_id"]) == 902
+    assert int((job.options_json or {})["manifest_random_id"]) == random_id
+    assert runtime.client.searches == 1
+
+
+async def test_a_full_manifest_search_page_stays_unknown(client):
+    from pathlib import Path
+
+    from app.telegram.send_ack import SendAckUnknownError
+
+    library_id, job_id, account_id = _seed(client)
+
+    class Sender:
+        async def send_library_document(self, *args, **kwargs):
+            raise SendAckUnknownError("response lost after send")
+
+    runtime = SimpleNamespace(account_id=account_id, sender=Sender())
+    worker = _worker(client, {account_id: runtime})
+    assert await worker._write_manifest(job_id, library_id, Path("/tmp")) is False
+    job = await _job(client, job_id)
+    payload = str(job.manifest_payload).encode("utf-8")
+    candidates = [
+        _candidate(job.manifest_caption, job.manifest_size, message_id=900 + i)
+        for i in range(20)
+    ]
+    runtime.client = _ReconcileClient(candidates, payload)
+
+    with pytest.raises(jobs.RetryLater):
+        await worker._write_manifest(job_id, library_id, Path("/tmp"))
+    job = await _job(client, job_id)
+    assert job.manifest_state == "unknown"
+    assert job.manifest_message_id is None
+
+
+async def test_a_manifest_payload_mismatch_stays_unknown(client):
+    from pathlib import Path
+
+    from app.telegram.send_ack import SendAckUnknownError
+
+    library_id, job_id, account_id = _seed(client)
+
+    class Sender:
+        async def send_library_document(self, *args, **kwargs):
+            raise SendAckUnknownError("response lost after send")
+
+    runtime = SimpleNamespace(account_id=account_id, sender=Sender())
+    worker = _worker(client, {account_id: runtime})
+    assert await worker._write_manifest(job_id, library_id, Path("/tmp")) is False
+    job = await _job(client, job_id)
+    payload = bytearray(str(job.manifest_payload).encode("utf-8"))
+    payload[0] ^= 1
+    candidate = _candidate(job.manifest_caption, job.manifest_size)
+    runtime.client = _ReconcileClient([candidate], bytes(payload))
+
+    with pytest.raises(jobs.RetryLater):
+        await worker._write_manifest(job_id, library_id, Path("/tmp"))
+    job = await _job(client, job_id)
+    assert job.manifest_state == "unknown"
     assert job.manifest_message_id is None
 
 
@@ -335,3 +465,38 @@ async def test_manifest_download_is_bounded_and_rejects_short_read(client):
     with pytest.raises(ValueError):
         await worker._download_manifest_bounded(Client([b"x" * 6]), object(), 5, 5)
     assert await worker._download_manifest_bounded(Client([b"abc", b"de"]), object(), 5, 5) == b"abcde"
+
+
+async def test_manifest_content_change_creates_a_new_generation(client):
+    library_id, job_id, account_id = _seed(client)
+    worker = _worker(client)
+    from pathlib import Path
+
+    # No runtime: the first attempt persists generation 1, then fails.
+    assert await worker._write_manifest(job_id, library_id, Path("/tmp")) is False
+    job = await _job(client, job_id)
+    first_generation = job.manifest_generation
+    first_payload = job.manifest_payload
+    first_uuid = job.manifest_uuid
+    first_random = int((job.options_json or {})["manifest_random_id"])
+
+    async def change_source():
+        async with client.app.state.db.write() as session:
+            row = await session.get(LibraryFile, 1)
+            row.size = 2
+
+    client.portal.call(change_source)
+
+    class Sender:
+        async def send_library_document(self, *args, **kwargs):
+            return SimpleNamespace(id=558)
+
+    runtime = SimpleNamespace(account_id=account_id, sender=Sender())
+    worker = _worker(client, {account_id: runtime})
+    assert await worker._write_manifest(job_id, library_id, Path("/tmp")) is True
+    job = await _job(client, job_id)
+    assert job.manifest_generation == first_generation + 1
+    assert job.manifest_payload != first_payload
+    assert job.manifest_uuid != first_uuid
+    assert int((job.options_json or {})["manifest_random_id"]) != first_random
+    assert job.manifest_message_id == 558

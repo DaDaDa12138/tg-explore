@@ -708,6 +708,18 @@ class LibraryJob(Base, TimestampMixin):
     manifest_attempts: Mapped[int] = mapped_column(
         Integer, default=0, nullable=False, server_default=text("0")
     )
+    # A manifest is an immutable publication intent.  The bytes, digest and
+    # identifiers are persisted before the first network call and reused by
+    # every retry/restart; a changed source set needs a new generation.
+    manifest_payload: Mapped[str] = mapped_column(Text, default="", nullable=False, server_default=text("''"))
+    manifest_sha256: Mapped[str] = mapped_column(String(64), default="", nullable=False, server_default=text("''"))
+    manifest_size: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False, server_default=text("0"))
+    manifest_created_at: Mapped[datetime | None] = mapped_column(DateTime)
+    manifest_random_id: Mapped[int | None] = mapped_column(BigInteger)
+    manifest_generation: Mapped[int] = mapped_column(Integer, default=0, nullable=False, server_default=text("0"))
+    manifest_source_hash: Mapped[str] = mapped_column(String(64), default="", nullable=False, server_default=text("''"))
+    manifest_uuid: Mapped[str] = mapped_column(String(64), default="", nullable=False, server_default=text("''"))
+    manifest_caption: Mapped[str] = mapped_column(String(512), default="", nullable=False, server_default=text("''"))
 
 
 class LibraryFile(Base, TimestampMixin):
@@ -758,6 +770,10 @@ class LibraryFile(Base, TimestampMixin):
     )
     source_path: Mapped[str] = mapped_column(String(2048), default="", nullable=False, server_default=text("''"))
     source_deleted_at: Mapped[datetime | None] = mapped_column(DateTime)
+    # Device/inode captured with the source snapshot so a same-size,
+    # same-mtime replacement is still detectable.
+    source_ino: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False, server_default=text("0"))
+    source_dev: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False, server_default=text("0"))
     cleanup_error: Mapped[str] = mapped_column(Text, default="", nullable=False, server_default=text("''"))
     # Set before the first remote delete. A row with deleted_at is logically
     # gone: reads and PROPFIND ignore it while the cleanup worker finishes the
@@ -801,6 +817,13 @@ class LibraryPart(Base, TimestampMixin):
     send_fingerprint: Mapped[str] = mapped_column(
         String(64), default="", nullable=False, server_default=text("''")
     )
+    # Immutable remote-object identity observed from a trusted send
+    # acknowledgement or an exact claim.  NULL means legacy/unknown: readers
+    # may observe the current document but may not claim it is the original.
+    remote_account_id: Mapped[int | None] = mapped_column(Integer)
+    document_id: Mapped[int | None] = mapped_column(BigInteger)
+    document_dc_id: Mapped[int | None] = mapped_column(Integer)
+    document_size: Mapped[int | None] = mapped_column(BigInteger)
 
     __table_args__ = (UniqueConstraint("file_id", "idx", name="uq_library_parts_idx"),)
 
@@ -834,6 +857,13 @@ class LibraryFileCheck(Base, TimestampMixin):
     error_category: Mapped[str] = mapped_column(String(32), default="", nullable=False, server_default=text("''"))
     error_message: Mapped[str] = mapped_column(String(255), default="", nullable=False, server_default=text("''"))
     bytes_checked: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False, server_default=text("0"))
+    identity_state: Mapped[str] = mapped_column(String(24), default="", nullable=False, server_default=text("''"))
+    observed_document_ids: Mapped[list | None] = mapped_column(JSON(none_as_null=True))
+    hash_source: Mapped[str] = mapped_column(String(32), default="", nullable=False, server_default=text("''"))
+    source_size: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False, server_default=text("0"))
+    source_mtime_ns: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False, server_default=text("0"))
+    source_ino: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False, server_default=text("0"))
+    source_dev: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False, server_default=text("0"))
     started_at: Mapped[datetime | None] = mapped_column(DateTime)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime)
 
