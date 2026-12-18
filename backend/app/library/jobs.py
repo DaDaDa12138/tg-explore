@@ -1694,16 +1694,16 @@ class LibraryWorker:
         source_root = Path(source.path).expanduser().resolve()
         stamp = now()
         async with self.db.write() as session:
-            active = (
-                await session.execute(
-                    select(func.count())
-                    .select_from(LibraryJob)
-                    .where(
-                        LibraryJob.library_id == library.id,
-                        LibraryJob.status.in_(ACTIVE_JOB_STATUSES),
+            active_ids = set(
+                (
+                    await session.execute(
+                        select(LibraryJob.id).where(
+                            LibraryJob.library_id == library.id,
+                            LibraryJob.status.in_(ACTIVE_JOB_STATUSES),
+                        )
                     )
-                )
-            ).scalar_one()
+                ).scalars()
+            )
             for item, target in items:
                 row = (
                     await session.execute(
@@ -1714,9 +1714,9 @@ class LibraryWorker:
                     )
                 ).scalars().first()
                 if row is not None:
-                    if active:
+                    if row.job_id in active_ids:
                         # Scanning may create rows for new paths, but an active
-                        # upload's file rows must not be re-armed or unbound.
+                        # upload's own file rows must not be re-armed or unbound.
                         continue
                     if row.watch_source_id not in (None, source.id):
                         source.last_error = f"target path is owned by another source: {target}"
@@ -1834,17 +1834,7 @@ class LibraryWorker:
 
             if not paths:
                 return []
-            active = (
-                await session.execute(
-                    select(func.count())
-                    .select_from(LibraryJob)
-                    .where(
-                        LibraryJob.library_id == library.id,
-                        LibraryJob.status.in_(ACTIVE_JOB_STATUSES),
-                    )
-                )
-            ).scalar_one()
-            if active:
+            if active_ids:
                 return []
             single_origin: dict[str, object] | None = None
             if len(origins) == 1:
