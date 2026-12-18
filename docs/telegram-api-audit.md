@@ -1,7 +1,7 @@
 # Telegram API audit (tg-copy)
 
 - Date: 2026-12-18
-- App version: 0.1.31 (iteration 052)
+- App version: 0.1.32 (iteration 052 hotfix)
 - Library: Telethon 1.45.0 (`uv.lock`; installed in `.venv`)
 - Telegram API layer observed in official docs: 225
 - Scope: library upload, part send/adoption, manifest download, verification and the errors that can change durable state. This is an audit of the paths touched in this iteration, not a claim that every Telegram method used by the product is verified.
@@ -41,6 +41,8 @@ Status vocabulary: **doc checked** = official page read; **source checked** = lo
 | `messages.deleteMessages` / cleanup | cleanup worker (outside this iteration's touched paths) | Remote deletion must follow durable cleanup intent; library source cleanup remains separate | No new remote delete path was added; historical cleanup receipts are read-only | source review from earlier iteration; not re-exercised here | source checked / PARTIAL |
 
 ## Findings and changes in iteration 052
+
+- Post-release production sample found a real alignment bug in `deliver.fetch_range`: middle/tail sample offsets and unaligned WebDAV ranges were passed to `upload.getFile` without 4 KiB offset alignment; Telegram returned an empty chunk and the strict short-read guard failed the file. v0.1.32 aligns the read start down to 4 KiB, requests the enclosing span, and slices the requested bytes; wire offset/limit remain aligned. Regression tests cover unaligned middle samples.
 
 1. **Raw vs marked channel IDs** — the library database intentionally stores the raw channel id because `InputPeerChannel` needs it, while Telethon `message.chat_id` is marked (`-1000000000456` for raw 456). The previous code compared those directly and could reject every real message as "another channel". `backend/app/telegram/peers.py` is now the single conversion/validation boundary; user/group/missing peers are rejected, and historical `channel_id=0` remains unknown.
 2. **Verification is separate evidence** — `library_file_checks` (migration 0012) records each explicit check's file generation, layout digest, mode, result, safe error category, job and timestamps. The upload lifecycle (`status`, `attempts`, `next_attempt_at`) is no longer changed by a failed metadata/content check; a size check cannot overwrite or erase a previous sample/full success. Latest failure and last historical success are returned separately.

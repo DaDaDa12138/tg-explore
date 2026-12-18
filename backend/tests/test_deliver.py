@@ -1802,7 +1802,7 @@ async def test_a_retry_only_asks_for_the_chunks_it_is_missing(tmp_path, monkeypa
     await sender._download_parallel(message, str(path), len(payload), streams=2, resumable=True)
 
     assert path.read_bytes() == payload
-    assert sorted(client.offsets) == [4096, 6144, 8192]
+    assert sorted(client.offsets) == [4096, 4096, 8192]
 
 
 async def test_a_failed_download_keeps_its_chunks_and_resumes(tmp_path, monkeypatch):
@@ -2147,7 +2147,7 @@ def test_fetch_range_trims_oversized_transport_chunks():
     client = _OverreadingClient(payload)
     got = asyncio.run(deliver_module.fetch_range(client, object(), 100, 100))
     assert got == payload[100:200]
-    assert client.calls == [(100, 4096)]
+    assert client.calls == [(0, 4096)]
 
 
 def test_fetch_range_loops_until_exact_range_is_covered():
@@ -2157,6 +2157,15 @@ def test_fetch_range_loops_until_exact_range_is_covered():
     assert got == payload[:5000]
     assert sum(size for _offset, size in client.calls) >= 5000
     assert all(offset % size == 0 for offset, size in client.calls)
+
+
+def test_fetch_range_aligns_unaligned_middle_sample():
+    payload = bytes(range(256)) * 40
+    client = _OverreadingClient(payload)
+    got = asyncio.run(deliver_module.fetch_range(client, object(), 1000, 600))
+    assert got == payload[1000:1600]
+    assert all(offset % 4096 == 0 and size % 4096 == 0 for offset, size in client.calls)
+    assert client.calls[0][0] == 0
 
 
 def test_fetch_range_empty_and_invalid_requests():
