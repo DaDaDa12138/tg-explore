@@ -1179,6 +1179,7 @@ const HASH_PROVENANCE_LABEL: Record<string, string> = {
   original_local_bound: "上传时绑定本地原始内容",
   trusted_authenticated_backup: "可信认证备份",
   import_claim_unverified: "导入声明（未经独立验证）",
+  manifest_claim_unverified: "Manifest 声明（未经独立验证）",
   remote_observation: "远端观测",
   legacy_unknown: "历史记录，来源未知",
   absent: "未记录哈希",
@@ -1187,6 +1188,7 @@ const HASH_PROVENANCE_LABEL: Record<string, string> = {
 const VERSION_STATE_LABEL: Record<string, string> = {
   current: "当前可读版本",
   staging: "正在上传/校验的候选版本",
+  verified: "候选版本已校验，等待 Manifest 发布",
   failed: "候选版本失败（旧版仍可读）",
   superseded: "历史版本",
 };
@@ -1218,6 +1220,9 @@ const SOURCE_CLEANUP_LABEL: Record<string, string> = {
   deleting: "清理回执已写入，等待完成",
   not_recorded: "已记录源，尚未清理",
   not_applicable: "非源文件上传",
+  external_missing: "外部缺失（不是本应用确认删除）",
+  quarantine_conflict: "清理冲突（保留，等待人工处理）",
+  historical_deleted_marker: "历史删除标记（无当前清理回执，不追认）",
 };
 
 function ContentTab({
@@ -1917,6 +1922,18 @@ function ContentTab({
                   远端数据已发送，源文件保留，待重新校验。
                 </p>
               )}
+            {selected.storage?.hash_provenance &&
+              !["original_local_bound", "trusted_authenticated_backup"].includes(
+                selected.storage.hash_provenance,
+              ) && (
+                <p className="mt-2 text-xs text-warning" role="status">
+                  当前内容依据不是可信原始来源；历史记录不会因此获得清理授权。
+                </p>
+              )}
+            <p className="mt-2 text-[11px] text-fg-muted">
+              校验模式决定证据强度：sample 只覆盖部分字节，不等于全量校验；旧版本成功不会覆盖当前版本的失败反证。
+              源文件清理需要绑定版本、布局、可信内容校验、Manifest 发送回执和上传时捕获的清理策略。
+            </p>
           </section>
           <section aria-label="历史证据" className="mt-4 border-t border-line pt-3">
             <h4 className="mb-2 text-xs font-semibold text-fg">历史证据</h4>

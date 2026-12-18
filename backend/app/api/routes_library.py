@@ -620,11 +620,22 @@ def _file_out(row: LibraryFile, *, job_id: int | None = None) -> dict:
 
 
 def _source_cleanup_state(row: LibraryFile) -> str:
-    if row.source_deleted_at is not None:
-        return "deleted"
     state = str(getattr(row, "cleanup_state", "") or "")
     if state == "cleaned":
         return "deleted"
+    if row.source_deleted_at is not None:
+        # A timestamp alone is not an application receipt.  Historical rows
+        # (including the pre-055 bug) must not be shown as confirmed deletion.
+        if state in {"cleaned", "deleted"} and row.cleanup_receipt:
+            return "deleted"
+        return "historical_deleted_marker"
+    if state in {"external_missing", "quarantine_conflict"}:
+        return state
+    if state == "deleted":
+        # A deletion marker without our own source_deleted_at receipt is not
+        # proof that this application removed the source.  Older builds wrote
+        # this for paths that were already gone; surface it as external.
+        return "external_missing"
     if state in {"retained", "deleting", "failed", "eligible"} and (
         row.cleanup_reason or row.cleanup_receipt or row.cleanup_error
     ):
@@ -688,18 +699,41 @@ def _check_out(
     }
 
 
-async def _entry_storage(session, row: LibraryFile, settings: Settings) -> dict:
-    """Read-only storage health; only reported facts, never host paths/secrets."""
-    library = await session.get(Library, row.library_id)
+async def _current_parts(session, row: LibraryFile) -> list[LibraryPart]:
+    """Return the part map for the file's current immutable version."""
+    version_uuid = str(getattr(row, "version_uuid", "") or "")
     parts = list(
         (
             await session.execute(
                 select(LibraryPart)
-                .where(LibraryPart.file_id == row.id)
+                .where(
+                    LibraryPart.file_id == row.id,
+                    LibraryPart.version_uuid == version_uuid,
+                )
                 .order_by(LibraryPart.idx)
             )
         ).scalars().all()
     )
+    if not parts and version_uuid:
+        parts = list(
+            (
+                await session.execute(
+                    select(LibraryPart)
+                    .where(
+                        LibraryPart.file_id == row.id,
+                        LibraryPart.version_uuid == "",
+                    )
+                    .order_by(LibraryPart.idx)
+                )
+            ).scalars().all()
+        )
+    return parts
+
+
+async def _entry_storage(session, row: LibraryFile, settings: Settings) -> dict:
+    """Read-only storage health; only reported facts, never host paths/secrets."""
+    library = await session.get(Library, row.library_id)
+    parts = await _current_parts(session, row)
     versions = list(
         (
             await session.execute(
@@ -3223,7 +3257,13 @@ async def verify_entry(
             raise HTTPException(status.HTTP_404_NOT_FOUND, "library not found")
         source = await verification.resolve_source(session, library, row, settings)
         source_available = source is not None
+        source_changed = bool(source is not None and not source.matches_row(row))
         trusted_hash = _trusted_hash(row)
+        if source_changed and mode in {"sample", "full"}:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                "本地源已变化，请重新扫描或上传后再校验",
+            )
         if mode == "sample" and not source_available:
             raise HTTPException(
                 status.HTTP_409_CONFLICT,
@@ -3234,13 +3274,7 @@ async def verify_entry(
                 status.HTTP_409_CONFLICT,
                 "本地源不可用且没有可信的完整哈希，无法执行远端完整校验",
             )
-        parts = list(
-            (
-                await session.execute(
-                    select(LibraryPart).where(LibraryPart.file_id == row.id).order_by(LibraryPart.idx)
-                )
-            ).scalars().all()
-        )
+        parts = await _current_parts(session, row)
         version = uploader.file_version(int(row.size), int(row.mtime_ns))
         layout = ""
         if parts:

@@ -305,7 +305,7 @@ async def test_remote_full_uses_trusted_hash_without_local_source(client, tmp_pa
             )
         ).first()
     assert check is not None
-    assert check.result == LIB_CHECK_OK
+    assert check.result == LIB_CHECK_OK, check._mapping.get("error_message")
     assert check.hash_source == "trusted_hash_vs_remote"
     assert check.bytes_checked == 10
     assert check.identity_state == "confirmed"

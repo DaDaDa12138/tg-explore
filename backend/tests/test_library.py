@@ -3870,10 +3870,21 @@ async def test_process_file_reuses_random_id_after_lost_send_and_records_mode(cl
                 select(LibraryFileVersion).where(LibraryFileVersion.file_id == file_id)
             )
         ).scalars().one()
-    assert row.status == LIB_FILE_DONE
-    assert version.state == "current"
+        check = (
+            await session.execute(
+                select(LibraryFileCheck)
+                .where(LibraryFileCheck.file_id == file_id)
+                .order_by(LibraryFileCheck.id.desc())
+            )
+        ).scalars().first()
+    # 055: verification happens before publication.  The manifest transaction
+    # is what switches the current pointer and marks the file DONE.
+    assert row.status == LIB_FILE_UPLOADING
+    assert row.version_uuid == ""
+    assert version.state == "verified"
     assert version.hash_provenance == row.hash_provenance
-    assert row.verify_mode == "size"
+    assert check is not None and check.mode == "size" and check.result == "ok"
+    assert check.version_uuid == version.version_uuid
     assert part.message_id == 555
     assert part.document_id == 555 and part.document_size == 10
     assert part.remote_account_id == 1

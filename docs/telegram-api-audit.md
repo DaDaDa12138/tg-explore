@@ -1,11 +1,12 @@
 # Telegram API audit (tg-copy)
 
 - Date: 2026-12-18
-- App version: 0.1.36 (iteration 054 cleanup gate, immutable versions and trusted recovery)
+- App version: 0.1.37 (iteration 055 cleanup gate R2, per-version parts and recovery consistency)
 - Library: Telethon 1.45.0 (`uv.lock`; installed in `.venv`)
-- Telegram API layer observed in official docs: 225
+- Telegram API layer observed in official docs: 225; installed Telethon 1.45.0 reports TL layer 229 (verified locally with telethon.tl.alltlobjects.LAYER)
 - Scope: library upload, part send/adoption, manifest download, verification and the errors that can change durable state. This is an audit of the paths touched in this iteration, not a claim that every Telegram method used by the product is verified.
 
+- v0.1.37: versioned part maps keep candidate parts out of the current reader; cleanup requires the manifest generation ledger receipt and captured policy, and treats missing paths as `external_missing`. No new Telegram API guarantee is claimed: `messages.sendMedia` ack, `getMessages` identity and `getFile` range semantics remain mock/source verified, with real production evidence limited to the observed samples.
 - v0.1.36: import validation now checks the observed message channel, document id/DC, account and size against the manifest before indexing; duplicate remote messages are rejected. Restore dry-run is a read-only SQLite/manifest CLI.
 
 ## Official references checked
@@ -125,3 +126,10 @@ Status vocabulary: **doc checked** = official page read; **source checked** = lo
 - The source identity check is a post-upload re-stat/re-hash, not a stable-fd upload. A malicious writer that changes and restores identical bytes within the window is not claimed to be detected.
 - Real FloodWait deadlines, `SLOWMODE_WAIT`, `FILE_MIGRATE_X` and multi-worker account pacing were not exercised end-to-end.
 - The 0014 migration was exercised on temporary SQLite databases; no production migration was performed in this iteration's test pass.
+
+
+## Iteration 055 findings
+
+- Versioned part maps change the cleanup evidence set: the gate now requires the exact manifest generation ledger receipt (peer, document, DC, size) and rejects an unproven or changed generation. `sendMedia` acknowledgement, `getMessages` identity and `getFile` range semantics remain doc/source/mock verified; no new live Telegram guarantee is claimed.
+- Message/document identity is observed once for a read and locked for the whole read; empty document ids never become cache keys. The real WebDAV range test exercises the current version after a failed candidate.
+- Remaining PARTIAL: exhaustive real-channel fault injection for message edits, account re-binding and DC changes; full cross-version recovery matrix; production proof that a failed candidate leaves a previously playing version readable.

@@ -78,7 +78,7 @@ async def test_a_fresh_database_is_created_by_the_initial_revision(tmp_path):
     database = Database(f"sqlite+aiosqlite:///{tmp_path}/fresh.db")
     try:
         await database.migrate()
-        assert await _revision(database) == "0014"
+        assert await _revision(database) == "0015"
         assert set(Base.metadata.tables) <= await _tables(database)
     finally:
         await database.close()
@@ -98,7 +98,7 @@ async def test_a_pre_alembic_database_keeps_its_rows_and_is_stamped(tmp_path):
 
         await database.migrate()
 
-        assert await _revision(database) == "0014"
+        assert await _revision(database) == "0015"
         async with database.read() as session:
             user = (await session.scalars(select(AdminUser))).one()
         assert user.username == "admin"
@@ -117,7 +117,7 @@ async def test_restarting_does_not_replay_the_initial_revision(tmp_path):
         await database.migrate()
         async with database.read() as session:
             assert len((await session.scalars(select(Account))).all()) == 1
-        assert await _revision(database) == "0014"
+        assert await _revision(database) == "0015"
     finally:
         await database.close()
 
@@ -130,7 +130,7 @@ async def test_the_initial_revision_can_be_rolled_back(tmp_path):
         assert set(Base.metadata.tables).isdisjoint(await _tables(database))
         await database.migrate()
         assert set(Base.metadata.tables) <= await _tables(database)
-        assert await _revision(database) == "0014"
+        assert await _revision(database) == "0015"
     finally:
         await database.close()
 
@@ -175,7 +175,7 @@ async def test_0014_preserves_0013_rows_and_rolls_back(tmp_path):
             )
 
         await database.migrate()
-        assert await _revision(database) == "0014"
+        assert await _revision(database) == "0015"
         async with database.engine.connect() as conn:
             row = (
                 await conn.exec_driver_sql(
@@ -194,6 +194,89 @@ async def test_0014_preserves_0013_rows_and_rolls_back(tmp_path):
         assert count == 1
 
         await database.migrate()
-        assert await _revision(database) == "0014"
+        assert await _revision(database) == "0015"
     finally:
         await database.close()
+
+
+async def test_0015_backfills_version_parts_and_rolls_back(tmp_path):
+    database = Database(f"sqlite+aiosqlite:///{tmp_path}/upgrade0015.db")
+    try:
+        await database.migrate()
+        await asyncio.to_thread(command.downgrade, database._alembic_config(), "0014")
+        assert await _revision(database) == "0014"
+        async with database.engine.begin() as conn:
+            await conn.exec_driver_sql(
+                "INSERT INTO accounts (phone, status, created_at, updated_at)"
+                " VALUES ('+100002', 'offline', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+            )
+            await conn.exec_driver_sql(
+                "INSERT INTO libraries (name, account_id, channel_id, created_at, updated_at)"
+                " VALUES ('Legacy', 1, 777002, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+            )
+            await conn.exec_driver_sql(
+                "INSERT INTO library_jobs (library_id, kind, status, created_at, updated_at)"
+                " VALUES (1, 'upload', 'done', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+            )
+            await conn.exec_driver_sql(
+                "INSERT INTO library_files (library_id, job_id, rel_path, name, size, mtime_ns,"
+                " status, version_uuid, created_at, updated_at)"
+                " VALUES (1, 1, 'a.mkv', 'a.mkv', 10, 1, 'done', 'v1', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+            )
+            await conn.exec_driver_sql(
+                "INSERT INTO library_parts (file_id, idx, offset, length, created_at, updated_at)"
+                " VALUES (1, 0, 0, 10, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+            )
+
+        await database.migrate()
+        assert await _revision(database) == "0015"
+        async with database.engine.connect() as conn:
+            part = (
+                await conn.exec_driver_sql(
+                    "SELECT version_uuid, offset, length FROM library_parts WHERE file_id = 1"
+                )
+            ).one()
+        assert tuple(part) == ("v1", 0, 10)
+        assert "library_manifest_events" in await _tables(database)
+        async with database.engine.connect() as conn:
+            unique_columns = set()
+            for row in await conn.exec_driver_sql('PRAGMA index_list("library_parts")'):
+                if int(row[2]) == 1:
+                    cols = tuple(
+                        item[2]
+                        for item in await conn.exec_driver_sql(
+                            f'PRAGMA index_info("{row[1]}")'
+                        )
+                    )
+                    unique_columns.add(cols)
+        assert ("file_id", "version_uuid", "idx") in unique_columns
+
+        await asyncio.to_thread(command.downgrade, database._alembic_config(), "0014")
+        assert await _revision(database) == "0014"
+        async with database.engine.connect() as conn:
+            unique_columns = set()
+            for row in await conn.exec_driver_sql('PRAGMA index_list("library_parts")'):
+                if int(row[2]) == 1:
+                    cols = tuple(
+                        item[2]
+                        for item in await conn.exec_driver_sql(
+                            f'PRAGMA index_info("{row[1]}")'
+                        )
+                    )
+                    unique_columns.add(cols)
+        assert ("file_id", "idx") in unique_columns
+        assert "library_manifest_events" not in await _tables(database)
+        async with database.engine.connect() as conn:
+            count = (await conn.exec_driver_sql("SELECT count(*) FROM library_parts")).scalar()
+        assert count == 1
+
+        await database.migrate()
+        assert await _revision(database) == "0015"
+    finally:
+        await database.close()
+
+
+async def _index_names(database: Database, table: str) -> set[str]:
+    async with database.engine.connect() as conn:
+        rows = await conn.exec_driver_sql(f'PRAGMA index_list("{table}")')
+        return {row[1] for row in rows}

@@ -31,7 +31,7 @@ test("real backend: login, jobs pagination, deep link receipt and 404", async ({
 
   await page.goto("/library?job=42");
   await expect(page.getByText("已定位任务 #42")).toBeVisible();
-  await expect(page.getByText("清理记录 24/24 · 源已删除")).toBeVisible();
+  await expect(page.getByText(/清理记录 24\/25/)).toBeVisible();
   await expect(page.getByText("生命周期时间线")).toBeVisible();
   await expect(page.getByText("快照新鲜")).toBeVisible();
   await expect(page.getByText(/^Amane 整理/).first()).toBeVisible();
@@ -57,7 +57,7 @@ test("real backend: content search, type filter and compact file detail", async 
   await expect(page.locator("#main").getByRole("heading", { name: "媒体库" })).toBeVisible({ timeout: 15_000 });
 
   await page.getByRole("tab", { name: /内容/ }).click();
-  await expect(page.getByText("共 160 条", { exact: true })).toBeVisible();
+  await expect(page.getByText("共 161 条", { exact: true })).toBeVisible();
   await expect(page.getByText("第 1 / 7 页").first()).toBeVisible();
   const search = page.getByRole("textbox", { name: "搜索文件" });
   await search.fill("video-23");
@@ -68,12 +68,12 @@ test("real backend: content search, type filter and compact file detail", async 
   await expect(page.getByText("匹配 0 条")).toBeVisible();
   await expect(page.getByText("没有匹配的文件")).toBeVisible();
   await page.getByRole("button", { name: "清空筛选" }).first().click();
-  await expect(page.getByText("共 160 条", { exact: true })).toBeVisible();
+  await expect(page.getByText("共 161 条", { exact: true })).toBeVisible();
   await page.getByLabel("按媒体类型筛选").selectOption("subtitle");
   await expect(page.getByText("匹配 0 条")).toBeVisible();
   await page.getByLabel("按媒体类型筛选").selectOption("video");
   await search.fill("TASK-42");
-  await expect(page.getByText("匹配 24 条")).toBeVisible();
+  await expect(page.getByText("匹配 25 条")).toBeVisible();
 
   const row = page.locator("tbody tr", { hasText: "Shows/TASK-42/video-23.mkv" });
   await row.getByTitle("文件详情").click();
@@ -91,7 +91,7 @@ test("real backend: content search, type filter and compact file detail", async 
   await page.setViewportSize({ width: 390, height: 900 });
   await page.goto("/library");
   await page.getByRole("tab", { name: /内容/ }).click();
-  await expect(page.getByText("共 160 条", { exact: true })).toBeVisible();
+  await expect(page.getByText("共 161 条", { exact: true })).toBeVisible();
   const overflow = await page.evaluate(
     () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
   );
@@ -110,7 +110,7 @@ test("real backend: content search, type filter and compact file detail", async 
   await page.getByLabel("按媒体类型筛选").selectOption("subtitle");
   await expect(page.getByText("匹配 0 条")).toBeVisible();
   await page.getByRole("button", { name: "清空筛选" }).first().click();
-  await expect(page.getByText("共 160 条", { exact: true })).toBeVisible();
+  await expect(page.getByText("共 161 条", { exact: true })).toBeVisible();
 
   await page.goto("/library?job=42&file=1");
   await expect(page).not.toHaveURL(/file=1/);
@@ -254,7 +254,7 @@ test("real backend: archive receipts show real cleanup and filter by source", as
   await expect(card).toContainText("本地待归档 1 个");
   await card.getByText("查看失败媒体归档回执").click();
   await expect(card).toContainText("job #42");
-  await expect(card).toContainText("清理完成");
+  await expect(card).toContainText("已删除 24/25");
   await page.screenshot({ path: testInfo.outputPath("real-archive-receipts-1440.png"), fullPage: true });
 
   await page.setViewportSize({ width: 390, height: 900 });
@@ -295,4 +295,43 @@ test("real backend: dashboard runtime summary comes from the host snapshot", asy
   );
   expect(overflow).toBeLessThanOrEqual(1);
   await page.screenshot({ path: testInfo.outputPath("real-download-flow-390.png"), fullPage: true });
+});
+
+
+test("real backend: versioned file shows old current, failed candidate and retained source", async ({ page }, testInfo) => {
+  await page.goto("/library");
+  await page.getByRole("textbox", { name: "密码" }).fill("e2e-password");
+  await page.getByRole("button", { name: /^登录$/ }).click();
+  await expect(page.locator("#main").getByRole("heading", { name: "媒体库" })).toBeVisible({ timeout: 15_000 });
+  await page.getByRole("tab", { name: /内容/ }).click();
+  await page.getByRole("textbox", { name: "搜索文件" }).fill("versioned");
+  await expect(page.getByText("匹配 1 条")).toBeVisible();
+  const row = page.locator("tbody tr", { hasText: "Shows/TASK-42/versioned.mkv" });
+  await row.getByTitle("文件详情").click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("版本与源保留");
+  await expect(dialog).toContainText("当前可读版本");
+  await expect(dialog).toContainText("候选版本失败（旧版仍可读）");
+  await expect(dialog).toContainText("源文件保留");
+  await expect(dialog).toContainText("candidate version failed; old version remains readable");
+  await expect(dialog).toContainText("上传时绑定本地原始内容");
+  await page.screenshot({ path: testInfo.outputPath("real-version-retained-1440.png"), fullPage: true });
+  await page.setViewportSize({ width: 390, height: 900 });
+  await page.screenshot({ path: testInfo.outputPath("real-version-retained-390.png"), fullPage: true });
+  await dialog.getByText("版本与源保留").scrollIntoViewIfNeeded();
+  await page.screenshot({ path: testInfo.outputPath("real-version-retained-390-viewport.png") });
+  await dialog.screenshot({ path: testInfo.outputPath("real-version-retained-390-dialog.png") });
+  const overflow = await page.evaluate(
+    () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+  );
+  expect(overflow).toBeLessThanOrEqual(1);
+  await page.setViewportSize({ width: 320, height: 760 });
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth),
+  ).toBeLessThanOrEqual(1);
+  await page.screenshot({ path: testInfo.outputPath("real-version-retained-320-viewport.png") });
+  await page.setViewportSize({ width: 768, height: 900 });
+  await page.screenshot({ path: testInfo.outputPath("real-version-retained-768-viewport.png") });
+  await page.keyboard.press("Escape");
+  await expect(dialog).not.toBeVisible();
 });

@@ -69,6 +69,7 @@ class ScanItem:
     media_kind: str
     ino: int = 0
     dev: int = 0
+    ctime_ns: int = 0
 
 
 @dataclass(frozen=True)
@@ -250,6 +251,7 @@ def _walk(root: Path, directory: Path, limit: int) -> Iterator[ScanItem]:
             media_kind=kind_of(row.name),
             ino=int(stat.st_ino),
             dev=int(stat.st_dev),
+            ctime_ns=int(stat.st_ctime_ns),
         )
         limit -= 1
         if limit <= 0:
@@ -291,6 +293,7 @@ def iter_media(root: Path, paths: list[str], *, max_files: int) -> Iterator[Scan
                 media_kind=kind_of(target.name),
                 ino=int(stat.st_ino),
                 dev=int(stat.st_dev),
+                ctime_ns=int(stat.st_ctime_ns),
             )
             count += 1
         elif target.is_dir():
@@ -400,6 +403,7 @@ def scan_source_report(
                                 media_kind=kind_of(name),
                                 ino=int(file_stat.st_ino),
                                 dev=int(file_stat.st_dev),
+                                ctime_ns=int(file_stat.st_ctime_ns),
                             )
                         )
                         if len(items) >= limit:
