@@ -1074,6 +1074,14 @@ class LibraryWorker:
                 return False, "manifest generation message changed", {}
             if int(ledger.document_id or 0) <= 0:
                 return False, "manifest generation document is missing", {}
+            if int(getattr(ledger, "peer_id", 0) or 0) != canonical_channel_id(
+                int(lib.channel_id or 0)
+            ):
+                return False, "manifest generation peer is missing or changed", {}
+            if int(getattr(ledger, "document_dc_id", 0) or 0) <= 0:
+                return False, "manifest generation document DC is missing", {}
+            if int(getattr(ledger, "document_size", 0) or 0) != int(job.manifest_size or 0):
+                return False, "manifest generation document size changed", {}
             if int(getattr(ledger, "random_id", 0) or 0) != int(job.manifest_random_id or 0):
                 return False, "manifest generation random id changed", {}
             if options.get("manifest_document_id") is not None and int(
@@ -4602,6 +4610,9 @@ class LibraryWorker:
         state: str = "",
         message_id: int | None = None,
         document_id: int | None = None,
+        peer_id: int = 0,
+        document_dc_id: int = 0,
+        document_size: int = 0,
         error: str = "",
     ) -> LibraryManifestGeneration:
         """Append-only manifest generation ledger; never rewrite an old intent."""
@@ -4628,6 +4639,9 @@ class LibraryWorker:
                     state=state or "pending",
                     message_id=message_id,
                     document_id=document_id,
+                    peer_id=int(peer_id or 0),
+                    document_dc_id=int(document_dc_id or 0),
+                    document_size=int(document_size or 0),
                     error=error,
                 )
                 session.add(row)
@@ -4641,6 +4655,9 @@ class LibraryWorker:
                         random_id=row.random_id,
                         message_id=row.message_id,
                         document_id=row.document_id,
+                        peer_id=int(row.peer_id or 0),
+                        document_dc_id=int(row.document_dc_id or 0),
+                        document_size=int(row.document_size or 0),
                         sha256=str(row.sha256 or ""),
                         size=int(row.size or 0),
                         source_hash=str(row.source_hash or ""),
@@ -4656,11 +4673,17 @@ class LibraryWorker:
                 or (sha256 and str(row.sha256 or "") != sha256)
                 or (source_hash and str(row.source_hash or "") != source_hash)
                 or (random_id and int(row.random_id or 0) != int(random_id))
+                or (peer_id and int(row.peer_id or 0) not in (0, int(peer_id)))
+                or (document_dc_id and int(row.document_dc_id or 0) not in (0, int(document_dc_id)))
+                or (document_size and int(row.document_size or 0) not in (0, int(document_size)))
             ):
                 raise RuntimeError(f"manifest generation {generation} is immutable")
             old_state = str(row.state or "")
             old_message = row.message_id
             old_document = row.document_id
+            old_peer = int(row.peer_id or 0)
+            old_dc = int(row.document_dc_id or 0)
+            old_doc_size = int(row.document_size or 0)
             old_error = str(row.error or "")
             if state:
                 row.state = state
@@ -4668,12 +4691,21 @@ class LibraryWorker:
                 row.message_id = int(message_id)
             if document_id is not None:
                 row.document_id = int(document_id)
+            if peer_id and not int(row.peer_id or 0):
+                row.peer_id = int(peer_id)
+            if document_dc_id and not int(row.document_dc_id or 0):
+                row.document_dc_id = int(document_dc_id)
+            if document_size and not int(row.document_size or 0):
+                row.document_size = int(document_size)
             if error:
                 row.error = error[:2000]
             changed = (
                 str(row.state or "") != old_state
                 or row.message_id != old_message
                 or row.document_id != old_document
+                or int(row.peer_id or 0) != old_peer
+                or int(row.document_dc_id or 0) != old_dc
+                or int(row.document_size or 0) != old_doc_size
                 or str(row.error or "") != old_error
             )
             if changed:
@@ -4686,6 +4718,9 @@ class LibraryWorker:
                         random_id=row.random_id,
                         message_id=row.message_id,
                         document_id=row.document_id,
+                        peer_id=int(row.peer_id or 0),
+                        document_dc_id=int(row.document_dc_id or 0),
+                        document_size=int(row.document_size or 0),
                         sha256=str(row.sha256 or ""),
                         size=int(row.size or 0),
                         source_hash=str(row.source_hash or ""),
@@ -4722,6 +4757,13 @@ class LibraryWorker:
                         (job.options_json or {}).get("manifest_document_id") or 0
                     )
                     or None,
+                    peer_id=int((job.options_json or {}).get("manifest_peer_id") or 0),
+                    document_dc_id=int(
+                        (job.options_json or {}).get("manifest_document_dc_id") or 0
+                    ),
+                    document_size=int(
+                        (job.options_json or {}).get("manifest_document_size") or 0
+                    ),
                 )
                 return bool(published_id)
             rows = list(
@@ -4839,6 +4881,9 @@ class LibraryWorker:
                 state=old_state or "unknown",
                 message_id=old_message_id,
                 document_id=int(old_options.get("manifest_document_id") or 0) or None,
+                peer_id=int(old_options.get("manifest_peer_id") or 0),
+                document_dc_id=int(old_options.get("manifest_document_dc_id") or 0),
+                document_size=int(old_options.get("manifest_document_size") or 0),
             )
         path = self.settings.library_manifest_dir / f"tgcopy-manifest-{library_id}-{job_id}.json"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -4916,6 +4961,11 @@ class LibraryWorker:
             message = await (asyncio.wait_for(send, timeout) if timeout > 0 else send)
             if int(getattr(message, "id", 0) or 0) <= 0:
                 raise SendAckUnknownError("manifest response has no message id")
+            document = getattr(message, "document", None)
+            document_id = int(getattr(document, "id", 0) or 0)
+            document_dc_id = int(getattr(document, "dc_id", 0) or 0)
+            document_size = int(getattr(document, "size", 0) or 0)
+            peer_id = canonical_channel_id(int(library.channel_id or 0))
             await self._set_job(
                 job_id,
                 manifest_message_id=int(message.id),
@@ -4924,9 +4974,10 @@ class LibraryWorker:
                 options_json={
                     **old_options,
                     "manifest_random_id": int(random_id),
-                    "manifest_document_id": int(
-                        getattr(getattr(message, "document", None), "id", 0) or 0
-                    ),
+                    "manifest_document_id": document_id,
+                    "manifest_peer_id": peer_id,
+                    "manifest_document_dc_id": document_dc_id,
+                    "manifest_document_size": document_size,
                 },
             )
             await self._manifest_generation(
@@ -4934,9 +4985,10 @@ class LibraryWorker:
                 generation,
                 state="sent",
                 message_id=int(message.id),
-                document_id=int(
-                    getattr(getattr(message, "document", None), "id", 0) or 0
-                ),
+                document_id=document_id,
+                peer_id=peer_id,
+                document_dc_id=document_dc_id,
+                document_size=document_size,
             )
             return True
         except errors.FloodError as exc:
@@ -5090,9 +5142,13 @@ class LibraryWorker:
             or int(parsed.get("generation") or 0) != generation
         ):
             raise RetryLater("manifest schema or generation does not match; outcome remains unknown")
-        document_id = int(getattr(getattr(message, "document", None), "id", 0) or 0)
+        document = getattr(message, "document", None)
+        document_id = int(getattr(document, "id", 0) or 0)
+        document_dc_id = int(getattr(document, "dc_id", 0) or 0)
+        document_size = int(getattr(document, "size", 0) or 0)
         if document_id <= 0:
             raise RetryLater("manifest message has no document identity")
+        peer_id = canonical_channel_id(int(library.channel_id or 0))
         await self._set_job(
             job_id,
             manifest_message_id=int(message.id),
@@ -5102,6 +5158,9 @@ class LibraryWorker:
                 **old_options,
                 "manifest_random_id": random_id,
                 "manifest_document_id": document_id,
+                "manifest_peer_id": peer_id,
+                "manifest_document_dc_id": document_dc_id,
+                "manifest_document_size": document_size,
             },
         )
         await self._manifest_generation(
@@ -5110,6 +5169,9 @@ class LibraryWorker:
             state="sent",
             message_id=int(message.id),
             document_id=document_id,
+            peer_id=peer_id,
+            document_dc_id=document_dc_id,
+            document_size=document_size,
         )
         log.info("library adopted manifest message %s for job %s", message.id, job_id)
         return True

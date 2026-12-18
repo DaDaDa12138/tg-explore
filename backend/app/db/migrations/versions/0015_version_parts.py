@@ -37,6 +37,9 @@ def upgrade() -> None:
         sa.Column("random_id", sa.BigInteger(), nullable=True),
         sa.Column("message_id", sa.Integer(), nullable=True),
         sa.Column("document_id", sa.BigInteger(), nullable=True),
+        sa.Column("peer_id", sa.BigInteger(), nullable=False, server_default=sa.text("0")),
+        sa.Column("document_dc_id", sa.BigInteger(), nullable=False, server_default=sa.text("0")),
+        sa.Column("document_size", sa.BigInteger(), nullable=False, server_default=sa.text("0")),
         sa.Column("sha256", sa.String(64), nullable=False, server_default=sa.text("''")),
         sa.Column("size", sa.BigInteger(), nullable=False, server_default=sa.text("0")),
         sa.Column("source_hash", sa.String(64), nullable=False, server_default=sa.text("''")),
@@ -45,6 +48,10 @@ def upgrade() -> None:
         sa.Column("updated_at", sa.DateTime(), nullable=False),
     )
     op.create_index("ix_library_manifest_events_job_id", "library_manifest_events", ["job_id"])
+    with op.batch_alter_table("library_manifest_generations") as batch:
+        batch.add_column(sa.Column("peer_id", sa.BigInteger(), nullable=False, server_default=sa.text("0")))
+        batch.add_column(sa.Column("document_dc_id", sa.BigInteger(), nullable=False, server_default=sa.text("0")))
+        batch.add_column(sa.Column("document_size", sa.BigInteger(), nullable=False, server_default=sa.text("0")))
 
     for table in (
         "library_files",
@@ -72,6 +79,10 @@ def upgrade() -> None:
 def downgrade() -> None:
     op.drop_index("ix_library_manifest_events_job_id", table_name="library_manifest_events")
     op.drop_table("library_manifest_events")
+    with op.batch_alter_table("library_manifest_generations") as batch:
+        batch.drop_column("document_size")
+        batch.drop_column("document_dc_id")
+        batch.drop_column("peer_id")
     for table in (
         "library_file_versions",
         "library_source_cleanups",

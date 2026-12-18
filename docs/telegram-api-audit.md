@@ -126,3 +126,10 @@ Status vocabulary: **doc checked** = official page read; **source checked** = lo
 - The source identity check is a post-upload re-stat/re-hash, not a stable-fd upload. A malicious writer that changes and restores identical bytes within the window is not claimed to be detected.
 - Real FloodWait deadlines, `SLOWMODE_WAIT`, `FILE_MIGRATE_X` and multi-worker account pacing were not exercised end-to-end.
 - The 0014 migration was exercised on temporary SQLite databases; no production migration was performed in this iteration's test pass.
+
+
+## Iteration 055 findings
+
+- Versioned part maps change the cleanup evidence set: the gate now requires the exact manifest generation ledger receipt (peer, document, DC, size) and rejects an unproven or changed generation. `sendMedia` acknowledgement, `getMessages` identity and `getFile` range semantics remain doc/source/mock verified; no new live Telegram guarantee is claimed.
+- Message/document identity is observed once for a read and locked for the whole read; empty document ids never become cache keys. The real WebDAV range test exercises the current version after a failed candidate.
+- Remaining PARTIAL: exhaustive real-channel fault injection for message edits, account re-binding and DC changes; full cross-version recovery matrix; production proof that a failed candidate leaves a previously playing version readable.

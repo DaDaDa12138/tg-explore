@@ -347,7 +347,14 @@ async def _publish_cleanup_evidence(session, job, library, row, part):
     job.manifest_caption = f"tgcopy manifest {library.name} job {job.id} {manifest_uuid[:12]}"
     job.manifest_state = "sent"
     job.manifest_message_id = 900123
-    job.options_json = {**(job.options_json or {}), "manifest_random_id": 42}
+    job.options_json = {
+        **(job.options_json or {}),
+        "manifest_random_id": 42,
+        "manifest_document_id": 67890,
+        "manifest_peer_id": int(library.channel_id or 0),
+        "manifest_document_dc_id": 2,
+        "manifest_document_size": len(text.encode("utf-8")),
+    }
     existing_ledger = await session.scalar(
         select(LibraryManifestGeneration).where(
             LibraryManifestGeneration.job_id == job.id,
@@ -369,6 +376,9 @@ async def _publish_cleanup_evidence(session, job, library, row, part):
                 random_id=42,
                 message_id=900123,
                 document_id=67890,
+                peer_id=int(library.channel_id or 0),
+                document_dc_id=2,
+                document_size=len(text.encode("utf-8")),
             )
         )
     await session.flush()

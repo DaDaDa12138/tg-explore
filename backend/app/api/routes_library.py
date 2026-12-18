@@ -620,11 +620,15 @@ def _file_out(row: LibraryFile, *, job_id: int | None = None) -> dict:
 
 
 def _source_cleanup_state(row: LibraryFile) -> str:
-    if row.source_deleted_at is not None:
-        return "deleted"
     state = str(getattr(row, "cleanup_state", "") or "")
     if state == "cleaned":
         return "deleted"
+    if row.source_deleted_at is not None:
+        # A timestamp alone is not an application receipt.  Historical rows
+        # (including the pre-055 bug) must not be shown as confirmed deletion.
+        if state in {"cleaned", "deleted"} and row.cleanup_receipt:
+            return "deleted"
+        return "historical_deleted_marker"
     if state in {"external_missing", "quarantine_conflict"}:
         return state
     if state == "deleted":

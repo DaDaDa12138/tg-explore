@@ -116,7 +116,7 @@ def dir_stats(root: Path) -> tuple[int, int]:
     return len(files), len({p.parent for p in files})
 
 
-async def one_case(chunk_bytes: int, scratch: str) -> dict:
+async def one_case(chunk_bytes: int, scratch: str, seed: int = 53) -> dict:
     payload = (bytes(range(251)) * ((FILE_BYTES // 251) + 1))[:FILE_BYTES]
     message = message_for(FILE_BYTES)
     message_two = message_for(HALF, 8)
@@ -189,7 +189,7 @@ async def one_case(chunk_bytes: int, scratch: str) -> dict:
         # Deterministic random offset/length reads, including EOF, with local
         # first-byte latency percentiles.  These are local cache/transport
         # timings, not Telegram or WebDAV TTFB.
-        rng = random.Random(53)
+        rng = random.Random(seed)
         random_cache, random_client = make_cache("random")
         ttfb_ms: list[float] = []
         random_rpc_before = random_client.rpc_calls
@@ -356,7 +356,7 @@ async def one_case(chunk_bytes: int, scratch: str) -> dict:
             "short_seek_read_amplification": round(short_wire / 4099, 2),
             "alternate_rpc_calls": alt_rpc,
             "alternate_wire_bytes": alt_wire,
-            "random_read_seed": 53,
+            "random_read_seed": seed,
             "random_read_count": 25,
             "random_read_rpc_calls": random_client.rpc_calls - random_rpc_before,
             "random_read_wire_bytes": random_client.wire_bytes - random_wire_before,
@@ -393,12 +393,13 @@ async def main() -> None:
     parser.add_argument("--scratch", default=".tmp")
     parser.add_argument("--out", default="")
     parser.add_argument("--chunk-sizes", default="65536,524288,1048576,4194304")
+    parser.add_argument("--seed", type=int, default=53)
     args = parser.parse_args()
     Path(args.scratch).mkdir(parents=True, exist_ok=True)
     rows = []
     for chunk in (int(value) for value in args.chunk_sizes.split(",")):
-        rows.append(await one_case(chunk, args.scratch))
-    payload = {"file_bytes": FILE_BYTES, "runs": rows}
+        rows.append(await one_case(chunk, args.scratch, args.seed))
+    payload = {"file_bytes": FILE_BYTES, "seed": args.seed, "runs": rows}
     text = json.dumps(payload, ensure_ascii=False, indent=2)
     print(text)
     if args.out:

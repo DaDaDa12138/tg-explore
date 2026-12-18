@@ -134,7 +134,8 @@ All runs kept 4,099-byte unaligned seek, 2-part cross-read, version isolation, w
 
 ### Versions and provenance
 
-- `library_files` remains the logical file/current pointer. `library_file_versions` stores immutable candidates: `staging`, `current`, `failed`, `superseded`. A new upload creates/updates a staging version; publishing happens only after all parts are stored. A failed candidate never replaces the readable current version.
+- `library_files` remains the logical file/current pointer. `library_file_versions` stores immutable candidates: `staging`, `current`, `failed`, `superseded`. A new upload creates/updates a staging version; publishing happens only after all parts are stored.
+- **Correction (055):** the 054 implementation stored candidate metadata but still overwrote `library_files`/`library_parts` during upload and only switched the version row state at publish. The 055 migration moves parts to `(file_id, version_uuid, idx)` and makes `_publish_file_version` switch the current pointer in one transaction, so a failed candidate now really leaves the old current readable. The 054 statement below that “a failed candidate never replaces the readable current version” is therefore true only after 055.
 - Digest provenance is persisted with the file and version. Only `original_local_bound` and `trusted_authenticated_backup` can support source-free full verification or cleanup. `import_claim_unverified` (a SHA supplied by an imported manifest) is not trusted evidence; `legacy_unknown` and `absent` remain unknown.
 - Upload hashing and range upload are still separate file opens. The worker re-checks `source_matches` (size/mtime/inode/device) and re-hashes the source after all parts are sent; a change fails the candidate. A stable-fd upload path remains future work.
 - `LibraryFileCheck` rows carry `layout_version`, `version_uuid`, `content_sha256` and `hash_provenance`; a successful automatic check and the inspected snapshot are committed in one transaction, while a failed check is evidence only and never changes upload DONE or source cleanup state.
@@ -175,3 +176,32 @@ done
 | 4 MiB | 16 | 16 / 8 MiB | 1.081 / 4.561 | 16 | 137,836 | 0.5613 |
 
 All tiers had hot-cache 0 RPC, one upstream load for 8 concurrent readers, zero cache bytes on low disk, and zero metadata requests. Raw JSON and environment/command metadata are packaged in the iteration 054 source review ZIP. These are mock read-path numbers, not a production latency claim; production defaults were not changed in this iteration.
+
+
+## Iteration 055: cleanup gate R2, immutable version parts and recovery consistency (v0.1.37)
+
+### Cleanup gate R2
+
+- `LibraryWorker._cleanup_gate` now requires the exact current immutable version and its `LibraryFileVersion` row published by the same job, trusted provenance, a successful check for that version/layout/account/peer, and all checks for the same version/layout/account/peer: queued/running or a later failed/mismatch/interrupted/rate_limit result blocks an older success. A failure for a different version does not poison the old version.
+- The gate binds the captured `cleanup_policy` and `source_snapshot` from the upload job, not only the current watch/library policy. The manifest must have a sent `LibraryManifestGeneration` ledger row with matching UUID, payload, digest, size, source hash, generation, random id, message id, document id, document size, document DC and canonical channel peer. Job options alone are not sufficient.
+- Automatic deletion writes a durable `deleting` receipt, renames the file to a unique same-directory quarantine name, re-checks the moved object's inode/device/size/mtime, writer/integrity state, then unlinks. A replacement inode or a failed check restores or preserves the object; a path that was already missing is `external_missing`, not an application-confirmed `deleted`. Cleanup receipts are idempotent per file/version/check/manifest generation.
+- Source cleanup is selected only for non-terminal states; `cleaned`, `deleted`, `external_missing` and `quarantine_conflict` are terminal. A historical `source_deleted_at` without a current receipt is surfaced as `historical_deleted_marker`, not confirmed deletion.
+
+### Versioned parts and read boundary
+
+- Migration `0015_version_parts` adds `library_parts.version_uuid`, changes the unique key to `(file_id, version_uuid, idx)`, adds source ctime/version job fields, and creates append-only `library_manifest_events`; `library_manifest_generations` gains document peer/DC/size receipt columns.
+- A candidate upload has its own UUID and part rows. The current `LibraryFile` row and its parts remain unchanged until all candidate parts are sent; `_publish_file_version` atomically marks the old current `superseded`, the candidate `current`, and copies the candidate pointer fields to `LibraryFile`. A failed candidate is marked `failed` and does not change the current row.
+- Readers (`stream.load_parts`, API `_current_parts`, verification and cleanup gate) load parts for the current `version_uuid` with a legacy fallback only when no versioned rows exist. `_queue_watch_items` and `_upsert_files` never overwrite a DONE current row on a changed source; they enqueue a new candidate.
+- WebDAV GET/Range/PROPFIND and the Web UI version block read the same current snapshot; an old current remains readable while a candidate is staging or failed. This is tested with a real FastAPI/WebDAV client and synthetic bytes.
+
+### Manifest transaction and recovery
+
+- Manifest payloads contain only immutable file/version/part identity fields (no mutable `part.status`); `_manifest_source_hash` hashes that canonical projection. `LibraryManifestEvent` appends state transitions. Success and reconciliation write the observed peer/document/DC/size receipt into both the ledger and job options; the cleanup gate requires those fields.
+- Restore dry-run (`scripts/ops/restore_plan.py`) reads versions, parts and tombstones read-only, compares part maps as well as size/SHA, and reports conflicts/unknown for missing or mismatched maps. It remains a planner: no apply, no remote deletion and no cross-process/Telegram transaction is claimed.
+- Import rejects duplicate remote messages and validates channel, document, DC, account and caption against the observed message.
+
+### Known limits
+
+- Full cross-version crash/fault matrix (crash between quarantine rename and unlink, two workers, network loss at every manifest transition) is covered by targeted tests and receipts, not by a formal exhaustive model check.
+- The production evidence is limited to natural upload jobs observed after deployment; no real “candidate failed while old current plays” sample has been forced in production.
+- The 055 synthetic benchmark is not run in this iteration; 054 numbers remain the only measured mock baseline and are not a production latency claim.

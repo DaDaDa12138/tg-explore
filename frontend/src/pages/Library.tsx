@@ -1221,6 +1221,7 @@ const SOURCE_CLEANUP_LABEL: Record<string, string> = {
   not_applicable: "非源文件上传",
   external_missing: "外部缺失（不是本应用确认删除）",
   quarantine_conflict: "清理冲突（保留，等待人工处理）",
+  historical_deleted_marker: "历史删除标记（无当前清理回执，不追认）",
 };
 
 function ContentTab({

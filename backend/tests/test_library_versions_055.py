@@ -220,3 +220,108 @@ async def test_watch_changed_source_does_not_overwrite_the_current_row(db, tmp_p
     assert row.mtime_ns == 100
     assert job is not None and job.status == LIB_JOB_QUEUED and job.id != old_job_id
     assert [part["message_id"] for part in await stream.load_parts(db, row)] == [100]
+
+
+def test_webdav_range_reads_the_current_version_not_a_failed_candidate(client, admin):
+    async def add_file():
+        async with client.app.state.db.write() as session:
+            account = Account(phone="+100056")
+            session.add(account)
+            await session.flush()
+            library = Library(
+                name="webdav-versioned",
+                account_id=account.id,
+                channel_id=777002,
+                root="/tmp/versioned",
+                verify_mode="sample",
+                dav_enabled=True,
+            )
+            session.add(library)
+            await session.flush()
+            job = LibraryJob(library_id=library.id, kind="upload", status="done", total=1, done=1)
+            session.add(job)
+            await session.flush()
+            row = LibraryFile(
+                library_id=library.id,
+                job_id=job.id,
+                rel_path="movie.mp4",
+                name="movie.mp4",
+                media_kind="video",
+                size=6,
+                sha256="a" * 64,
+                hash_provenance="original_local_bound",
+                version_uuid="v1",
+                status=LIB_FILE_DONE,
+                part_count=1,
+                mime="video/mp4",
+                parts_json=[{"idx": 0, "offset": 0, "length": 6, "message_id": 100, "channel_id": 777002}],
+            )
+            session.add(row)
+            await session.flush()
+            session.add(
+                LibraryFileVersion(
+                    file_id=row.id,
+                    version_uuid="v1",
+                    job_id=job.id,
+                    size=6,
+                    sha256="a" * 64,
+                    hash_provenance="original_local_bound",
+                    state="current",
+                )
+            )
+            session.add(
+                LibraryFileVersion(
+                    file_id=row.id,
+                    version_uuid="v2",
+                    job_id=job.id,
+                    size=9,
+                    sha256="b" * 64,
+                    hash_provenance="original_local_bound",
+                    state="failed",
+                )
+            )
+            for version_uuid, message_id, document_id, length in (
+                ("v1", 100, 11, 6),
+                ("v2", 200, 22, 9),
+            ):
+                session.add(
+                    LibraryPart(
+                        file_id=row.id,
+                        version_uuid=version_uuid,
+                        idx=0,
+                        offset=0,
+                        length=length,
+                        message_id=message_id,
+                        channel_id=777002,
+                        document_id=document_id,
+                        document_size=length,
+                        remote_account_id=account.id,
+                        status="sent",
+                    )
+                )
+            await session.commit()
+            return library.id
+
+    library_id = client.portal.call(add_file)
+    token = client.post(
+        f"/api/library/libraries/{library_id}/token", headers={"x-csrf-token": admin}
+    ).json()["token"]
+    seen: list[str] = []
+
+    async def fake_range(library, file_row, start, length):
+        seen.append(str(file_row.version_uuid))
+        yield b"v1data"[start : start + length]
+
+    client.app.state.library_streamer.iter_range = fake_range
+    auth = ("dav", token)
+    full = client.get(f"/dav/{library_id}/movie.mp4", auth=auth)
+    assert full.status_code == 200, full.text
+    assert full.content == b"v1data"
+    assert full.headers["etag"]
+    part = client.get(
+        f"/dav/{library_id}/movie.mp4", headers={"Range": "bytes=2-4"}, auth=auth
+    )
+    assert part.status_code == 206, part.text
+    assert part.content == b"dat"
+    assert part.headers["content-range"] == "bytes 2-4/6"
+    assert seen and set(seen) == {"v1"}

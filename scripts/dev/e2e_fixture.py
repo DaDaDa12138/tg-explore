@@ -60,6 +60,7 @@ def main() -> None:
         Destination,
         Library,
         LibraryFile,
+        LibraryFileVersion,
         LibraryJob,
         LibraryPart,
         LibraryWatchSource,
@@ -178,7 +179,7 @@ def main() -> None:
             statuses = ("done", "failed", "cancelled")
             kinds = ("upload", "verify", "cleanup", "import")
             for job_id in range(1, 138):
-                file_count = 24 if job_id == 42 else 1
+                file_count = 25 if job_id == 42 else 1
                 status = "done" if job_id == 42 else statuses[job_id % len(statuses)]
                 kind = "upload" if job_id == 42 else kinds[job_id % len(kinds)]
                 options = {"ephemeral": True, "source": "fixture", "source_id": 3}
@@ -231,11 +232,13 @@ def main() -> None:
                 await session.flush()
                 for index in range(file_count):
                     message_id = 900000 + job_id * 1000 + index
+                    versioned = job_id == 42 and index == 24
+                    version_uuid = "11111111-2222-4333-8444-555555555555" if versioned else ""
                     row = LibraryFile(
                         library_id=library.id,
                         job_id=job_id,
-                        rel_path=f"Shows/TASK-{job_id}/video-{index}.mkv",
-                        name=f"video-{index}.mkv",
+                        rel_path=f"Shows/TASK-{job_id}/{'versioned.mkv' if versioned else f'video-{index}.mkv'}",
+                        name="versioned.mkv" if versioned else f"video-{index}.mkv",
                         ext=".mkv",
                         media_kind="video",
                         size=1048576,
@@ -255,25 +258,65 @@ def main() -> None:
                         verify_mode="sample",
                         verified_at=stamp,
                         uploaded_at=stamp,
+                        version_uuid=version_uuid,
+                        hash_provenance="original_local_bound" if versioned else "legacy_unknown",
+                        cleanup_state="retained" if versioned else "cleaned",
+                        cleanup_reason="candidate version failed; old version remains readable"
+                        if versioned
+                        else "",
+                        cleanup_checked_at=stamp if versioned else None,
                         watch_source_id=4 if job_id == 42 else source.id,
                         source_path=str(
-                            (fail_dir if job_id == 42 else watch_root) / f"job-{job_id}-{index}.mkv"
+                            (fail_dir if job_id == 42 else watch_root)
+                            / ("versioned.mkv" if versioned else f"job-{job_id}-{index}.mkv")
                         ),
-                        source_deleted_at=stamp,
+                        source_deleted_at=None if versioned else stamp,
                     )
                     session.add(row)
                     await session.flush()
-                    session.add(
-                        LibraryPart(
-                            file_id=row.id,
-                            idx=0,
-                            offset=0,
-                            length=1048576,
-                            message_id=message_id,
-                            channel_id=9001,
-                            status=LIB_PART_VERIFIED,
+                    if versioned:
+                        for state, version, length, msg_id, doc_id in (
+                            ("current", version_uuid, 1048576, message_id, 900001),
+                            ("failed", "22222222-3333-4444-8555-666666666666", 2097152, message_id + 1, 900002),
+                        ):
+                            session.add(
+                                LibraryFileVersion(
+                                    file_id=row.id,
+                                    version_uuid=version,
+                                    job_id=job_id,
+                                    size=length,
+                                    sha256=("a" if state == "current" else "b") * 64,
+                                    hash_provenance="original_local_bound",
+                                    state=state,
+                                )
+                            )
+                            session.add(
+                                LibraryPart(
+                                    file_id=row.id,
+                                    version_uuid=version,
+                                    idx=0,
+                                    offset=0,
+                                    length=length,
+                                    message_id=msg_id,
+                                    channel_id=9001,
+                                    document_id=doc_id,
+                                    document_size=length,
+                                    remote_account_id=account.id,
+                                    status=LIB_PART_VERIFIED,
+                                )
+                            )
+                    else:
+                        session.add(
+                            LibraryPart(
+                                file_id=row.id,
+                                idx=0,
+                                offset=0,
+                                length=1048576,
+                                message_id=message_id,
+                                channel_id=9001,
+                                status=LIB_PART_VERIFIED,
+                            )
                         )
-                    )
         await db.close()
 
     asyncio.run(seed())

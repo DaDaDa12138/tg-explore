@@ -1005,6 +1005,9 @@ class LibraryManifestGeneration(Base, TimestampMixin):
     random_id: Mapped[int | None] = mapped_column(BigInteger)
     message_id: Mapped[int | None] = mapped_column(Integer)
     document_id: Mapped[int | None] = mapped_column(BigInteger)
+    peer_id: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False, server_default=text("0"))
+    document_dc_id: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False, server_default=text("0"))
+    document_size: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False, server_default=text("0"))
     error: Mapped[str] = mapped_column(Text, default="", nullable=False, server_default=text("''"))
 
     __table_args__ = (
@@ -1031,6 +1034,9 @@ class LibraryManifestEvent(Base, TimestampMixin):
     random_id: Mapped[int | None] = mapped_column(BigInteger)
     message_id: Mapped[int | None] = mapped_column(Integer)
     document_id: Mapped[int | None] = mapped_column(BigInteger)
+    peer_id: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False, server_default=text("0"))
+    document_dc_id: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False, server_default=text("0"))
+    document_size: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False, server_default=text("0"))
     sha256: Mapped[str] = mapped_column(String(64), default="", nullable=False, server_default=text("''"))
     size: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False, server_default=text("0"))
     source_hash: Mapped[str] = mapped_column(String(64), default="", nullable=False, server_default=text("''"))
