@@ -596,6 +596,11 @@ LIB_JOB_PAUSED = "paused"
 LIB_JOB_CANCELLED = "cancelled"
 LIB_JOB_DONE = "done"
 LIB_JOB_FAILED = "failed"
+# Per-file verification evidence is separate from the upload lifecycle.
+LIB_CHECK_QUEUED = "queued"
+LIB_CHECK_RUNNING = "running"
+LIB_CHECK_OK = "ok"
+LIB_CHECK_FAILED = "failed"
 
 
 class Library(Base, TimestampMixin):
@@ -798,6 +803,57 @@ class LibraryPart(Base, TimestampMixin):
     )
 
     __table_args__ = (UniqueConstraint("file_id", "idx", name="uq_library_parts_idx"),)
+
+
+class LibraryFileCheck(Base, TimestampMixin):
+    """One attempted remote verification of a file generation.
+
+    This table is evidence, not file lifecycle.  A failed check never changes
+    the upload status, attempt counter, watch cleanup or manifest state, and
+    a less complete later check never erases an earlier stronger success.
+    """
+
+    __tablename__ = "library_file_checks"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    file_id: Mapped[int] = mapped_column(
+        ForeignKey("library_files.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    library_id: Mapped[int] = mapped_column(
+        ForeignKey("libraries.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    job_id: Mapped[int | None] = mapped_column(
+        ForeignKey("library_jobs.id", ondelete="SET NULL"), index=True
+    )
+    account_id: Mapped[int] = mapped_column(Integer, default=0, nullable=False, server_default=text("0"))
+    channel_id: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False, server_default=text("0"))
+    file_version: Mapped[str] = mapped_column(String(64), default="", nullable=False, server_default=text("''"))
+    layout_hash: Mapped[str] = mapped_column(String(64), default="", nullable=False, server_default=text("''"))
+    mode: Mapped[str] = mapped_column(String(16), default="size", nullable=False, server_default=text("'size'"))
+    result: Mapped[str] = mapped_column(String(16), default=LIB_CHECK_QUEUED, nullable=False, server_default=text("'queued'"))
+    error_category: Mapped[str] = mapped_column(String(32), default="", nullable=False, server_default=text("''"))
+    error_message: Mapped[str] = mapped_column(String(255), default="", nullable=False, server_default=text("''"))
+    bytes_checked: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False, server_default=text("0"))
+    started_at: Mapped[datetime | None] = mapped_column(DateTime)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+    __table_args__ = (
+        Index("ix_library_file_checks_file_id_id", "file_id", "id"),
+        Index(
+            "ix_library_file_checks_evidence",
+            "file_id",
+            "file_version",
+            "layout_hash",
+            "mode",
+            "result",
+        ),
+        Index(
+            "uq_library_file_checks_active",
+            "file_id",
+            unique=True,
+            sqlite_where=text("result IN ('queued', 'running')"),
+        ),
+    )
 
 
 class LibraryCleanup(Base, TimestampMixin):

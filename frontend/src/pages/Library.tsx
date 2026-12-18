@@ -1156,6 +1156,21 @@ const CONTENT_STATE_LABEL: Record<string, string> = {
   unknown: "无法确认（无历史校验或方式未知）",
 };
 
+const CHECK_RESULT_LABEL: Record<string, string> = {
+  queued: "排队中",
+  running: "检查中",
+  ok: "成功",
+  failed: "失败",
+};
+
+const REMOTE_STATE_LABEL: Record<string, string> = {
+  verified: "最近一次检查已确认远端元数据可读",
+  partial: "最近一次检查仅部分确认",
+  checking: "检查任务进行中",
+  checked_failed: "最近一次检查失败（历史成功记录见下）",
+  unchecked: "尚未检查（已归档不等于当前远端可读）",
+};
+
 const MANIFEST_STATE_LABEL: Record<string, string> = {
   sent: "已发送",
   legacy_recorded: "仅旧记录，发送时间未知",
@@ -1639,159 +1654,214 @@ function ContentTab({
           <ErrorState message={errorMessage(detail.error)} onRetry={() => void detail.refetch()} />
         ) : selected ? (
           <>
-          <dl className="grid grid-cols-[auto,minmax(0,1fr)] gap-x-3 gap-y-2 text-xs">
-            <dt className="text-fg-muted">文件名</dt>
-            <dd className="break-words text-fg">{selected.name}</dd>
-            <dt className="text-fg-muted">库内路径</dt>
-            <dd className="break-all text-fg">{selected.rel_path}</dd>
-            <dt className="text-fg-muted">类型</dt>
-            <dd className="text-fg">
-              {MEDIA_KIND_LABEL[selected.media_kind] ?? selected.media_kind}
-              {selected.ext ? ` · ${selected.ext}` : ""}
-              {selected.mime ? ` · ${selected.mime}` : ""}
-            </dd>
-            <dt className="text-fg-muted">大小</dt>
-            <dd className="text-fg">{fmtBytes(selected.size)}</dd>
-            <dt className="text-fg-muted">状态</dt>
-            <dd><Badge tone={toneFor(selected.status)} dot>{labelFor(selected.status)}</Badge></dd>
-            <dt className="text-fg-muted">上传时间</dt>
-            <dd className="text-fg">{selected.uploaded_at ? fmtDate(selected.uploaded_at) : "未知"}</dd>
-            <dt className="text-fg-muted">校验时间</dt>
-            <dd className="text-fg">{selected.verified_at ? fmtDate(selected.verified_at) : "未知"}</dd>
-            <dt className="text-fg-muted">分片数</dt>
-            <dd className="text-fg">
-              {selected.storage
-                ? `${selected.storage.parts_stored}/${selected.storage.parts_expected} 已记录 · ${selected.storage.parts_verified} 已验证`
-                : selected.part_count}
-            </dd>
-            <dt className="text-fg-muted">分片覆盖</dt>
-            <dd className="text-fg">
-              {selected.storage
-                ? selected.storage.coverage === "complete"
-                  ? "连续完整覆盖"
-                  : selected.storage.coverage === "partial"
-                    ? "部分覆盖（仍有分片未记录）"
-                    : "尚无已记录分片"
-                : "未知"}
-            </dd>
-            <dt className="text-fg-muted">远端消息</dt>
-            <dd className="text-fg">
-              {selected.storage ? `${selected.storage.message_count} 条已记录` : "未知"}
-            </dd>
-            <dt className="text-fg-muted">校验方式</dt>
-            <dd className="text-fg">
-              {VERIFY_MODE_LABEL[selected.storage?.verify_mode || selected.verify_mode || ""] ?? "未知（旧记录未保存方式）"}
-            </dd>
-            <dt className="text-fg-muted">内容校验</dt>
-            <dd className="text-fg">
-              {CONTENT_STATE_LABEL[selected.storage?.content_state || "unknown"] ?? "无法确认"}
-            </dd>
-            <dt className="text-fg-muted">本地源</dt>
-            <dd className="text-fg">
-              {selected.storage?.source_available
-                ? "可用（可抽样或全量校验）"
-                : "不可用（仅支持远端元数据检查）"}
-            </dd>
-            <dt className="text-fg-muted">远端可用性</dt>
-            <dd className="text-fg">
-              {selected.storage?.remote_state === "verified"
-                ? "最近一次校验已确认"
-                : selected.storage?.remote_state === "partial"
-                  ? "最近一次校验仅部分确认"
-                  : "未检查（已发送不等于当前可读）"}
-            </dd>
-            {selected.storage?.verify_job_id ? (
-              <>
-                <dt className="text-fg-muted">最近校验 Job</dt>
-                <dd className="text-fg">
-                  <Link
-                    className="text-primary underline"
-                    to={`/library?job=${selected.storage.verify_job_id}`}
-                    onClick={() => setFileParam("")}
-                  >
-                    Job #{selected.storage.verify_job_id}
+          <section aria-label="文件摘要">
+            <h4 className="mb-2 text-xs font-semibold text-fg">摘要</h4>
+            <dl className="grid grid-cols-[auto,minmax(0,1fr)] gap-x-3 gap-y-2 text-xs">
+              <dt className="text-fg-muted">文件名</dt>
+              <dd className="break-words text-fg">{selected.name}</dd>
+              <dt className="text-fg-muted">库内路径</dt>
+              <dd className="break-all text-fg">{selected.rel_path}</dd>
+              <dt className="text-fg-muted">类型</dt>
+              <dd className="text-fg">
+                {MEDIA_KIND_LABEL[selected.media_kind] ?? selected.media_kind}
+                {selected.ext ? ` · ${selected.ext}` : ""}
+                {selected.mime ? ` · ${selected.mime}` : ""}
+              </dd>
+              <dt className="text-fg-muted">大小</dt>
+              <dd className="text-fg">{fmtBytes(selected.size)}</dd>
+              <dt className="text-fg-muted">上传状态</dt>
+              <dd><Badge tone={toneFor(selected.status)} dot>{labelFor(selected.status)}</Badge></dd>
+              <dt className="text-fg-muted">上传时间</dt>
+              <dd className="text-fg">{selected.uploaded_at ? fmtDate(selected.uploaded_at) : "未知"}</dd>
+              <dt className="text-fg-muted">索引分片</dt>
+              <dd className="text-fg">
+                {selected.storage
+                  ? `${selected.storage.parts_stored}/${selected.storage.parts_expected} 已记录 · ${selected.storage.parts_verified} 已验证`
+                  : selected.part_count}
+              </dd>
+              <dt className="text-fg-muted">索引覆盖</dt>
+              <dd className="text-fg">
+                {selected.storage
+                  ? selected.storage.coverage === "complete"
+                    ? "连续完整覆盖（仅代表索引，不代表远端当前可读）"
+                    : selected.storage.coverage === "partial"
+                      ? "部分覆盖（仍有分片未记录）"
+                      : "尚无已记录分片"
+                  : "未知"}
+              </dd>
+              <dt className="text-fg-muted">已记录远端消息</dt>
+              <dd className="text-fg">
+                {selected.storage ? `${selected.storage.message_count} 条` : "未知"}
+              </dd>
+              <dt className="text-fg-muted">关联 Job</dt>
+              <dd className="text-fg">
+                {selected.job_id ? (
+                  <Link className="text-primary underline" to={`/library?job=${selected.job_id}`} onClick={() => setFileParam("")}>
+                    Job #{selected.job_id}
                   </Link>
-                  {" · "}
-                  {labelFor(selected.storage.verify_job_status ?? "")}
-                  {selected.storage.verify_job_failed
-                    ? `（失败 ${selected.storage.verify_job_failed}）`
-                    : ""}
-                  {selected.storage.verify_job_next_run_at
-                    ? ` · 下次重试 ${fmtDate(selected.storage.verify_job_next_run_at)}`
-                    : ""}
-                </dd>
-              </>
-            ) : null}
-            <dt className="text-fg-muted">Manifest</dt>
-            <dd className="text-fg">
-              {MANIFEST_STATE_LABEL[selected.storage?.manifest_state || ""] ?? "未知"}
-            </dd>
-            <dt className="text-fg-muted">源清理</dt>
-            <dd className="text-fg">
-              {SOURCE_CLEANUP_LABEL[selected.storage?.source_cleanup_state || ""] ?? "未知"}
-              {selected.storage?.source_deleted_at ? ` · ${fmtDate(selected.storage.source_deleted_at)}` : ""}
-            </dd>
-            {selected.storage && selected.storage.superseded_parts_count > 0 ? (
-              <>
-                <dt className="text-fg-muted">历史版本证据</dt>
-                <dd className="text-fg">保留 {selected.storage.superseded_parts_count} 条旧分片记录（不自动删除）</dd>
-              </>
-            ) : null}
-            <dt className="text-fg-muted">校验摘要</dt>
-            <dd className="text-fg">{selected.checksum_available ? "已记录（不展示完整值）" : "未记录"}</dd>
-            {selected.error_category ? (
-              <>
-                <dt className="text-fg-muted">异常类别</dt>
-                <dd className="text-fg">{ERROR_CATEGORY_LABEL[selected.error_category] ?? "处理异常"}</dd>
-              </>
-            ) : null}
-            <dt className="text-fg-muted">关联 Job</dt>
-            <dd className="text-fg">
-              {selected.job_id ? (
-                <Link className="text-primary underline" to={`/library?job=${selected.job_id}`} onClick={() => setFileParam("")}>
-                  Job #{selected.job_id}
-                </Link>
-              ) : (
-                "未知（索引未记录有效 Job）"
-              )}
-            </dd>
-          </dl>
-          <div className="mt-4 flex flex-wrap items-end gap-2 border-t border-line pt-3">
-            <label className="min-w-0 flex-1 text-xs text-fg-muted">
-              <span className="mb-1 block">检查方式</span>
-              <Select
-                className="h-11 w-full sm:h-9"
-                value={verifyMode}
-                onChange={(event) => setVerifyMode(event.target.value as "size" | "sample" | "full")}
+                ) : (
+                  "未知（索引未记录有效 Job）"
+                )}
+              </dd>
+            </dl>
+          </section>
+          <section aria-label="远端检查" className="mt-4 border-t border-line pt-3">
+            <h4 className="mb-2 text-xs font-semibold text-fg">检查</h4>
+            <dl className="grid grid-cols-[auto,minmax(0,1fr)] gap-x-3 gap-y-2 text-xs">
+              <dt className="text-fg-muted">本地源</dt>
+              <dd className="text-fg">
+                {selected.storage?.source_available
+                  ? "可用（可抽样或全量校验）"
+                  : "不可用（仅支持远端元数据检查）"}
+              </dd>
+              <dt className="text-fg-muted">最近远端检查</dt>
+              <dd className="text-fg">
+                {selected.storage?.latest_check ? (
+                  <>
+                    {CHECK_RESULT_LABEL[selected.storage.latest_check.result] ?? "未知"}
+                    {selected.storage.latest_check.mode ? ` · ${VERIFY_MODE_LABEL[selected.storage.latest_check.mode] ?? selected.storage.latest_check.mode}` : ""}
+                    {selected.storage.latest_check.finished_at
+                      ? ` · ${fmtDate(selected.storage.latest_check.finished_at)}`
+                      : selected.storage.latest_check.created_at
+                        ? ` · ${fmtDate(selected.storage.latest_check.created_at)}`
+                        : ""}
+                    {selected.storage.latest_check.stale ? " · 版本或布局已变化（结果已过期）" : ""}
+                    {selected.storage.latest_check.job_id ? (
+                      <>
+                        {" · "}
+                        <Link
+                          className="text-primary underline"
+                          to={`/library?job=${selected.storage.latest_check.job_id}`}
+                          onClick={() => setFileParam("")}
+                        >
+                          Job #{selected.storage.latest_check.job_id}
+                        </Link>
+                      </>
+                    ) : null}
+                    {selected.storage.latest_check.error_message ? (
+                      <span className="mt-1 block text-warn">{selected.storage.latest_check.error_message}</span>
+                    ) : null}
+                  </>
+                ) : (
+                  "尚无检查记录"
+                )}
+              </dd>
+              <dt className="text-fg-muted">远端可用性</dt>
+              <dd className="text-fg">
+                {REMOTE_STATE_LABEL[selected.storage?.remote_state || "unchecked"] ?? "未知"}
+              </dd>
+              <dt className="text-fg-muted">内容校验</dt>
+              <dd className="text-fg">
+                {CONTENT_STATE_LABEL[selected.storage?.content_state || "unknown"] ?? "无法确认"}
+              </dd>
+            </dl>
+            <div className="mt-3 flex flex-wrap items-end gap-2">
+              <label className="min-w-0 flex-1 text-xs text-fg-muted">
+                <span className="mb-1 block">检查方式</span>
+                <Select
+                  className="h-11 w-full sm:h-9"
+                  value={verifyMode}
+                  onChange={(event) => setVerifyMode(event.target.value as "size" | "sample" | "full")}
+                >
+                  <option value="size">仅远端元数据（默认，不读取内容）</option>
+                  <option
+                    value="sample"
+                    disabled={!selected.storage?.available_verify_modes.includes("sample")}
+                  >
+                    抽样内容校验（首/中/尾，需要本地源）
+                  </option>
+                  <option
+                    value="full"
+                    disabled={!selected.storage?.available_verify_modes.includes("full")}
+                  >
+                    完整哈希校验（全部分片，需要本地源）
+                  </option>
+                </Select>
+              </label>
+              <Button
+                size="sm"
+                className="h-11"
+                loading={busy === selected.id}
+                onClick={() => void verify(selected, verifyMode)}
               >
-                <option value="size">仅远端元数据（默认，不读取内容）</option>
-                <option
-                  value="sample"
-                  disabled={!selected.storage?.available_verify_modes.includes("sample")}
-                >
-                  抽样内容校验（首/中/尾，需要本地源）
-                </option>
-                <option
-                  value="full"
-                  disabled={!selected.storage?.available_verify_modes.includes("full")}
-                >
-                  完整哈希校验（全部分片，需要本地源）
-                </option>
-              </Select>
-            </label>
-            <Button
-              size="sm"
-              className="h-11"
-              loading={busy === selected.id}
-              onClick={() => void verify(selected, verifyMode)}
-            >
-              <RefreshCw className="h-4 w-4" />
-              检查远端
-            </Button>
-          </div>
-          <p className="mt-2 text-xs text-fg-muted">
-            显式检查才会访问 Telegram；不会自动扫描其他文件，也不会删除或重传。
-          </p>
+                <RefreshCw className="h-4 w-4" />
+                检查远端
+              </Button>
+            </div>
+            <p className="mt-2 text-xs text-fg-muted">
+              显式检查才会访问 Telegram；不会自动扫描其他文件，也不会删除或重传。
+              {verifyMode === "full"
+                ? " 完整哈希会读取全部远端内容，耗时与流量取决于文件大小。"
+                : verifyMode === "sample"
+                  ? " 抽样只读取文件首/中/尾，不代表全部内容一致。"
+                  : " 仅检查远端消息/文档大小，不读取内容。"}
+            </p>
+          </section>
+          <section aria-label="历史证据" className="mt-4 border-t border-line pt-3">
+            <h4 className="mb-2 text-xs font-semibold text-fg">历史证据</h4>
+            <dl className="grid grid-cols-[auto,minmax(0,1fr)] gap-x-3 gap-y-2 text-xs">
+              <dt className="text-fg-muted">最近成功（元数据）</dt>
+              <dd className="text-fg">
+                {selected.storage?.latest_metadata_success ? (
+                  <>
+                    {fmtDate(selected.storage.latest_metadata_success.finished_at || selected.storage.latest_metadata_success.created_at)}
+                    {" · "}
+                    {VERIFY_MODE_LABEL[selected.storage.latest_metadata_success.mode] ?? selected.storage.latest_metadata_success.mode}
+                    {selected.storage.latest_metadata_success.stale ? " · 版本或布局已变化" : ""}
+                  </>
+                ) : "暂无"}
+              </dd>
+              <dt className="text-fg-muted">最近成功（内容）</dt>
+              <dd className="text-fg">
+                {selected.storage?.latest_content_success ? (
+                  <>
+                    {fmtDate(selected.storage.latest_content_success.finished_at || selected.storage.latest_content_success.created_at)}
+                    {" · "}
+                    {VERIFY_MODE_LABEL[selected.storage.latest_content_success.mode] ?? selected.storage.latest_content_success.mode}
+                    {selected.storage.latest_content_success.stale ? " · 版本或布局已变化" : ""}
+                  </>
+                ) : "暂无"}
+              </dd>
+              <dt className="text-fg-muted">当前版本内容证据</dt>
+              <dd className="text-fg">
+                {selected.storage?.current_content_success
+                  ? `${VERIFY_MODE_LABEL[selected.storage.current_content_success.mode] ?? selected.storage.current_content_success.mode}（${fmtDate(selected.storage.current_content_success.finished_at || selected.storage.current_content_success.created_at)}）`
+                  : "无（旧记录或版本已变化，不回填为完整校验）"}
+              </dd>
+              {selected.storage?.latest_check?.result === "failed" && selected.storage.latest_success ? (
+                <>
+                  <dt className="text-fg-muted">本次与历史</dt>
+                  <dd className="text-fg">
+                    本次失败；曾于 {fmtDate(selected.storage.latest_success.finished_at || selected.storage.latest_success.created_at)} 成功
+                    {selected.storage.latest_success.stale ? "（该成功属于旧版本/旧布局）" : ""}
+                  </dd>
+                </>
+              ) : null}
+              <dt className="text-fg-muted">Manifest</dt>
+              <dd className="text-fg">
+                {MANIFEST_STATE_LABEL[selected.storage?.manifest_state || ""] ?? "未知"}
+              </dd>
+              <dt className="text-fg-muted">源清理</dt>
+              <dd className="text-fg">
+                {SOURCE_CLEANUP_LABEL[selected.storage?.source_cleanup_state || ""] ?? "未知"}
+                {selected.storage?.source_deleted_at ? ` · ${fmtDate(selected.storage.source_deleted_at)}` : ""}
+              </dd>
+              {selected.storage && selected.storage.superseded_parts_count > 0 ? (
+                <>
+                  <dt className="text-fg-muted">历史版本证据</dt>
+                  <dd className="text-fg">保留 {selected.storage.superseded_parts_count} 条旧分片记录（不自动删除）</dd>
+                </>
+              ) : null}
+              <dt className="text-fg-muted">校验摘要</dt>
+              <dd className="text-fg">{selected.checksum_available ? "已记录（不展示完整值）" : "未记录"}</dd>
+              {selected.error_category ? (
+                <>
+                  <dt className="text-fg-muted">异常类别</dt>
+                  <dd className="text-fg">{ERROR_CATEGORY_LABEL[selected.error_category] ?? "处理异常"}</dd>
+                </>
+              ) : null}
+            </dl>
+          </section>
           </>
         ) : (
           <p className="text-sm text-fg-muted">未找到该文件，可能已被删除或不属于当前媒体库。</p>

@@ -1,7 +1,7 @@
 # Telegram API audit (tg-copy)
 
-- Date: 2026-12-17
-- App version: 0.1.30 (iteration 051)
+- Date: 2026-12-18
+- App version: 0.1.31 (iteration 052)
 - Library: Telethon 1.45.0 (`uv.lock`; installed in `.venv`)
 - Telegram API layer observed in official docs: 225
 - Scope: library upload, part send/adoption, manifest download, verification and the errors that can change durable state. This is an audit of the paths touched in this iteration, not a claim that every Telegram method used by the product is verified.
@@ -16,6 +16,9 @@
 - File references: https://core.telegram.org/api/file-references
 - Telethon documentation: https://docs.telethon.dev/
 - Telethon 1.45.0 local signatures checked with `inspect.signature` for `send_file`, `upload_file`, `iter_download`.
+- `updateMessageID` constructor (layer 225, read 2026-12-18): https://core.telegram.org/constructor/updateMessageID and https://core.telegram.org/constructor/updateMessageID.md — fields `id:int`, `random_id:long`; it is sent when a message with a client `random_id` gets an identifier.
+- Telethon chats vs channels (read 2026-12-18): https://docs.telethon.dev/en/stable/concepts/chats-vs-channels.html — `message.chat_id` for a channel is marked (`-100…`), `utils.resolve_id` returns the raw id plus `PeerChannel`.
+- `messages.sendMedia` (layer 225, read 2026-12-18): https://core.telegram.org/method/messages.sendMedia and `.md` — `random_id:long`, `peer:InputPeer`, `message:string` caption, result `Updates`.
 - rclone VFS documentation (read 2026-12-17): https://rclone.org/commands/rclone_mount/
 - TDLib/tdesktop source snapshots (metadata only, not vendored): https://github.com/tdlib/td `ba53e6ae`, https://github.com/telegramdesktop/tdesktop `a963d094`.
 
@@ -30,9 +33,21 @@ Status vocabulary: **doc checked** = official page read; **source checked** = lo
 | `messages.getMessages` with `search` | `jobs._claim_part` | Search is a hint, not an identity check; the wrapper now requires exact caption, document size, channel, and a unique match | Ambiguous matches are not adopted; old rows without intent are only adopted with a full SHA-256 token | source; tests for wrong caption/size/ambiguity | source/mock |
 | `upload.getFile` / `iter_download` | `deliver.fetch_range`; `stream._load_block/read_exact`; `jobs._download_manifest_bounded` | `fetch_range` requests a 4 KiB-aligned power-of-two chunk (≤512 KiB), trims to the exact requested length and stops at document EOF; stream rejects over-read/short reads; manifest reads are hard-bounded | Empty/non-bytes replies are short reads; oversize manifests are rejected; no retry is hidden inside the range primitive. Full-file downloads keep the 512 KiB request size | official files page; source; exact-range tests 100/5000 bytes and over-reading fake transport | doc/source/mock |
 | File references | `deliver.Sender._fresh/_refresh_reference`; `stream._iter_part`; `cache.MessageCache` | `file_reference` expires and is not a permanent object id. Cached references now carry a 300 s TTL plus `(chat_id,message_id,document.id,size,access_hash,dc_id)` identity; chunk/message cache keys include version, channel and document identity | Refresh is serialized per key, rechecks freshness, rejects a changed document, and returns no data instead of using a stale reference; FloodWait remains surfaced. No cross-account reuse | official file-references page; source; reference TTL/mismatch mock tests; no live expired-reference sample | doc/source/mock / real PARTIAL |
+| Channel identity in messages | `backend/app/telegram/peers.py`; `cache.MessageCache`; `library/jobs._claim_part`/`_verify_file`; `library/verification.check_layout`; `routes_library`; `stream` | DB stores raw channel id; Telethon `message.chat_id` is marked (`-100…`); `PeerChannel.channel_id` is raw. `canonical_channel_id` accepts only `PeerChannel`/marked channel/positive raw; `PeerUser`/`PeerChat`/missing identity are rejected | A raw id is never compared with a marked `chat_id`; a channel-0 historical row stays unknown and is not adopted or used to delete. Cache namespace includes channel id and access hash | Telethon docs; real `types.Message` unit tests; no live channel sample | doc/source/mock |
+| `messages.sendMedia` acknowledgement | `deliver.send_library_document`; `telegram/send_ack.message_from_send_response`; `jobs._process_file`/`_write_manifest` | The response is `Updates` (`updates`, `updatesCombined`, `updateShort*`, `updatesTooLong`). A sent message is confirmed only through a unique `UpdateMessageID(random_id,id)` whose id resolves to a message with the expected channel, document size and caption | Missing/ambiguous mapping, `UpdatesTooLong`, wrong channel/message/size/caption, or an empty short response leaves the part unknown with the same durable `random_id`; no new id is minted and no blind retry/delete happens | official constructor/method pages; source; `test_send_ack.py`; `test_deliver.py` | doc/source/mock / real PARTIAL |
+| `channels.getMessages` / `messages.getMessages` | `cache.MessageCache.get`; `jobs._inspect_file`; `stream._load_block` | Message lookup by id on `InputPeerChannel(raw, access_hash)`; size/document/channel are checked after fetch. A freshly sent message can satisfy verification only when its id/size/peer match the durable part | Cached messages are keyed by library/account/channel/access hash/version/document/size; `force=True` is used for verification and content reads. A changed document/channel is a miss or an explicit failure, not a cache hit | source; stream/cache tests; mock only | doc/source/mock |
 | FloodWait / SLOWMODE / RANDOM_ID_DUPLICATE | `runtime.note_flood`, `LibraryWorker._process_file` | `FLOOD_WAIT_X` and `SLOWMODE_WAIT_X` are server-authoritative waits; `RANDOM_ID_DUPLICATE` is a duplicate random id | FloodWait is re-raised as `RetryLater` after noting the deadline; duplicate random id marks the part unknown and reconciles before another send; no account rotation | official error database descriptions; source; mock tests | doc/source/mock |
 | 303 redirects / DC migration | Telethon client | `FILE_MIGRATE_X`, `USER_MIGRATE_X`, etc. require repeating against the indicated DC | Telethon owns transport redirects; app does not implement a second account or DC bypass | official errors page; no app-level test | doc checked / upstream |
 | `messages.deleteMessages` / cleanup | cleanup worker (outside this iteration's touched paths) | Remote deletion must follow durable cleanup intent; library source cleanup remains separate | No new remote delete path was added; historical cleanup receipts are read-only | source review from earlier iteration; not re-exercised here | source checked / PARTIAL |
+
+## Findings and changes in iteration 052
+
+1. **Raw vs marked channel IDs** — the library database intentionally stores the raw channel id because `InputPeerChannel` needs it, while Telethon `message.chat_id` is marked (`-1000000000456` for raw 456). The previous code compared those directly and could reject every real message as "another channel". `backend/app/telegram/peers.py` is now the single conversion/validation boundary; user/group/missing peers are rejected, and historical `channel_id=0` remains unknown.
+2. **Verification is separate evidence** — `library_file_checks` (migration 0012) records each explicit check's file generation, layout digest, mode, result, safe error category, job and timestamps. The upload lifecycle (`status`, `attempts`, `next_attempt_at`) is no longer changed by a failed metadata/content check; a size check cannot overwrite or erase a previous sample/full success. Latest failure and last historical success are returned separately.
+3. **Explicit check entry** — `POST /library/entries/{file_id}/verify` defaults to `size` (fresh metadata only), requires a trusted local source for `sample`/`full`, rejects duplicate active checks and legacy path-only jobs, and binds the request to `file_id`/version/layout. A tombstone, changed file, changed layout, or stale check cannot become current-version evidence.
+4. **Send acknowledgement** — a `messages.sendMedia` response is accepted only with a unique `UpdateMessageID` mapping to the expected message id and matching channel/document size/caption. `UpdatesTooLong`, empty/mixed responses, or missing mapping produce `unknown`, preserving the durable `random_id`. Claim search now requires a nonzero channel proof and treats a full search page as truncated evidence, not as a unique hit.
+5. **Cache budget and identity** — chunk cache enforces hard/soft limits with a bounded index, accounts for incoming bytes and conservative low-disk handling, and never deletes non-cache/temp files; disk namespace includes library/account/channel/access-hash/version/document/part layout. A split file no longer applies the first part's document id to every part. Multi-process shared-cache coordination is not claimed as complete.
+6. **Legacy manifest and source** — manifests remain bounded; the host root is not written in new manifests. Source resolution is shared by the API and worker and refuses tombstones, deleted sources, escapes and non-regular files. A content check without a trusted local source fails as `local_source`, while `size` still works from metadata.
 
 ## Findings and changes in iteration 051
 
@@ -61,6 +76,12 @@ Status vocabulary: **doc checked** = official page read; **source checked** = lo
 - Runtime account/session and FloodWait deadline sharing across all callers were not re-audited end-to-end in this iteration.
 - No claim is made that every Telegram error or Bot API/MTProto/TDLib difference is covered.
 - Telethon's default layer can move independently of the official page layer; the installed 1.45.0 schema must be checked before pinning a layer in future work.
+
+## Explicitly not verified in iteration 052
+
+- No real Telegram test channel, real `UpdateMessageID` response, expired `file_reference`, DC migration, or real `channel_id=0` history was exercised. Those rows remain mock/source evidence and are not marked PASS for real traffic.
+- The cache benchmark is a local 8 MiB synthetic read path with a fake `iter_download`; it records RPC/wire/logical bytes and local CPU/RSS, not Telegram latency, bandwidth or TTFB. Multi-process cache budget coordination remains PARTIAL.
+- The official layer 225 page is not a claim that the installed Telethon schema has been exhaustively diffed; only the listed constructors/methods and the local signatures used here were checked.
 
 ## Next round
 

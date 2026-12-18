@@ -31,6 +31,10 @@ from telethon.tl import functions, types
 from app.api.deps import current_user, get_app_config, get_db, get_runtimes
 from app.config import Settings
 from app.db.models import (
+    LIB_CHECK_FAILED,
+    LIB_CHECK_OK,
+    LIB_CHECK_QUEUED,
+    LIB_CHECK_RUNNING,
     LIB_FILE_DONE,
     LIB_FILE_FAILED,
     LIB_JOB_CANCELLED,
@@ -46,6 +50,7 @@ from app.db.models import (
     Library,
     LibraryDir,
     LibraryFile,
+    LibraryFileCheck,
     LibraryJob,
     LibraryPart,
     LibraryTraffic,
@@ -53,7 +58,7 @@ from app.db.models import (
     Route,
 )
 from app.db.session import Database
-from app.library import importer, scanner, uploader
+from app.library import importer, scanner, uploader, verification
 from app.library.origin import normalize_amane_origin, normalize_origin_payload
 from app.library.runtime import AccountMismatch, library_runtime
 from app.library.source_roles import safe_source_label, source_category
@@ -623,21 +628,40 @@ def _source_cleanup_state(row: LibraryFile) -> str:
     return "not_applicable"
 
 
-async def _entry_source_available(library: Library, row: LibraryFile, settings: Settings) -> bool:
-    root: Path | None = None
-    if library.root:
-        root = Path(library.root)
-    elif settings.library_roots:
-        root = settings.library_roots[0]
-    if root is None:
-        return False
-    try:
-        path = (root / row.rel_path).resolve()
-        if not uploader.ensure_under_root(root, path):
-            return False
-        return await asyncio.to_thread(path.is_file)
-    except OSError:
-        return False
+async def _entry_source_available(
+    session, library: Library, row: LibraryFile, settings: Settings
+) -> bool:
+    return (
+        await verification.resolve_source(session, library, row, settings)
+        is not None
+    )
+
+
+def _check_out(
+    check: LibraryFileCheck | None,
+    job: LibraryJob | None,
+    *,
+    current: bool,
+) -> dict | None:
+    if check is None:
+        return None
+    return {
+        "id": int(check.id),
+        "mode": check.mode,
+        "result": check.result,
+        "job_id": check.job_id,
+        "job_status": job.status if job is not None else None,
+        "job_done": int(job.done) if job is not None else None,
+        "job_failed": int(job.failed) if job is not None else None,
+        "job_next_run_at": utc_iso(job.next_run_at) if job is not None else None,
+        "error_category": check.error_category or None,
+        "error_message": check.error_message or None,
+        "bytes_checked": int(check.bytes_checked or 0),
+        "created_at": utc_iso(check.created_at),
+        "started_at": utc_iso(check.started_at),
+        "finished_at": utc_iso(check.finished_at),
+        "stale": not current,
+    }
 
 
 async def _entry_storage(session, row: LibraryFile, settings: Settings) -> dict:
@@ -655,12 +679,17 @@ async def _entry_storage(session, row: LibraryFile, settings: Settings) -> dict:
     expected = int(row.part_count or 0)
     stored = [part for part in parts if part.message_id]
     verified = [part for part in stored if part.status == "verified"]
-    contiguous = bool(parts) and all(
-        int(part.idx) == index
-        and int(part.offset) == sum(int(p.length) for p in parts[:index])
-        and int(part.length) > 0
-        for index, part in enumerate(parts)
-    )
+    contiguous = bool(parts)
+    cursor = 0
+    for index, part in enumerate(parts):
+        if (
+            int(part.idx) != index
+            or int(part.offset) != cursor
+            or int(part.length) <= 0
+        ):
+            contiguous = False
+            break
+        cursor += int(part.length)
     total = sum(int(part.length) for part in stored)
     complete = (
         expected > 0
@@ -675,43 +704,133 @@ async def _entry_storage(session, row: LibraryFile, settings: Settings) -> dict:
         coverage = "partial"
     else:
         coverage = "none"
-    if row.verified_at and complete and len(verified) == expected:
+    version = uploader.file_version(int(row.size), int(row.mtime_ns))
+    account_id = int(library.account_id) if library is not None else 0
+    channel_id = int(library.channel_id or 0) if library is not None else 0
+    layout = ""
+    if parts and library is not None:
+        try:
+            verification.check_layout(row, parts, library)
+            layout = verification.layout_hash(row.id, version, account_id, channel_id, parts)
+        except verification.VerificationError:
+            layout = ""
+    current_ok_filter = (
+        LibraryFileCheck.file_id == row.id,
+        LibraryFileCheck.result == LIB_CHECK_OK,
+        LibraryFileCheck.file_version == version,
+        LibraryFileCheck.layout_hash == layout,
+        LibraryFileCheck.account_id == account_id,
+        LibraryFileCheck.channel_id == channel_id,
+    ) if layout else None
+
+    async def latest_check(*conditions):
+        statement = select(LibraryFileCheck).where(LibraryFileCheck.file_id == row.id, *conditions)
+        return (
+            await session.execute(statement.order_by(LibraryFileCheck.id.desc()).limit(1))
+        ).scalars().first()
+
+    # "Latest" means the latest attempt for the generation currently indexed.
+    # An old failure must not colour a newly replaced version; it remains
+    # visible only through the historical evidence fields.
+    generation_conditions = (
+        LibraryFileCheck.file_version == version,
+        LibraryFileCheck.account_id == account_id,
+        LibraryFileCheck.channel_id == channel_id,
+    )
+    if layout:
+        generation_conditions = (*generation_conditions, LibraryFileCheck.layout_hash == layout)
+    latest = await latest_check(*generation_conditions)
+    jobs_by_id: dict[int, LibraryJob] = {}
+    for candidate in [latest]:
+        if candidate is not None and candidate.job_id is not None:
+            job = await session.get(LibraryJob, candidate.job_id)
+            if job is not None:
+                jobs_by_id[int(job.id)] = job
+    current_success = await latest_check(*current_ok_filter) if current_ok_filter else None
+    current_size = await latest_check(*current_ok_filter, LibraryFileCheck.mode == "size") if current_ok_filter else None
+    current_sample = await latest_check(*current_ok_filter, LibraryFileCheck.mode == "sample") if current_ok_filter else None
+    current_full = await latest_check(*current_ok_filter, LibraryFileCheck.mode == "full") if current_ok_filter else None
+    last_success = (
+        await session.execute(
+            select(LibraryFileCheck)
+            .where(LibraryFileCheck.file_id == row.id, LibraryFileCheck.result == LIB_CHECK_OK)
+            .order_by(LibraryFileCheck.id.desc())
+            .limit(1)
+        )
+    ).scalars().first()
+    last_content_success = (
+        await session.execute(
+            select(LibraryFileCheck)
+            .where(
+                LibraryFileCheck.file_id == row.id,
+                LibraryFileCheck.result == LIB_CHECK_OK,
+                LibraryFileCheck.mode.in_(("sample", "full")),
+            )
+            .order_by(LibraryFileCheck.id.desc())
+            .limit(1)
+        )
+    ).scalars().first()
+    for candidate in (current_success, current_size, current_sample, current_full, last_success, last_content_success):
+        if candidate is not None and candidate.job_id is not None and int(candidate.job_id) not in jobs_by_id:
+            job = await session.get(LibraryJob, candidate.job_id)
+            if job is not None:
+                jobs_by_id[int(job.id)] = job
+
+    def is_current(check: LibraryFileCheck) -> bool:
+        return bool(
+            layout
+            and check.file_version == version
+            and check.layout_hash == layout
+            and int(check.account_id or 0) == account_id
+            and int(check.channel_id or 0) == channel_id
+        )
+
+    current_verified = bool(current_success is not None and is_current(current_success))
+    # The latest attempt is the health signal.  A historical success stays
+    # visible separately, but a current failure must not be painted green.
+    latest_current = bool(latest is not None and is_current(latest))
+    if latest_current and latest.result in {LIB_CHECK_QUEUED, LIB_CHECK_RUNNING}:
+        remote_state = "checking"
+    elif latest_current and latest.result == LIB_CHECK_FAILED:
+        remote_state = "checked_failed"
+    elif current_verified and complete:
         remote_state = "verified"
-    elif row.verified_at:
+    elif current_verified:
         remote_state = "partial"
     else:
         remote_state = "unchecked"
-    mode = row.verify_mode or ""
-    if remote_state == "verified":
-        content_state = {
-            "size": "size_match",
-            "sample": "sample_match",
-            "full": "full_match",
-        }.get(mode, "unknown")
-    elif remote_state == "partial":
-        content_state = "partial"
+    if current_full is not None and is_current(current_full):
+        content_state = "full_match"
+    elif current_sample is not None and is_current(current_sample):
+        content_state = "sample_match"
+    elif current_size is not None and is_current(current_size):
+        content_state = "size_match"
     else:
         content_state = "unknown"
+    # The old columns are kept for compatibility and migration display only;
+    # new evidence comes exclusively from library_file_checks.
+    legacy_mode = row.verify_mode or ""
     source_available = (
-        await _entry_source_available(library, row, settings) if library is not None else False
+        await _entry_source_available(session, library, row, settings)
+        if library is not None
+        else False
     )
     manifest_state = "unknown"
     if row.job_id is not None:
         job = await session.get(LibraryJob, row.job_id)
         if job is not None and job.library_id == row.library_id:
             manifest_state = _manifest_state_effective(job)
-    verify_job = None
-    if library is not None:
+    latest_job = jobs_by_id.get(int(latest.job_id)) if latest is not None and latest.job_id is not None else None
+    verify_job = latest_job
+    if verify_job is None and library is not None:
+        # Compatibility for verify jobs created before the evidence table.
         recent = list(
             (
                 await session.execute(
                     select(LibraryJob)
-                    .where(
-                        LibraryJob.library_id == library.id,
-                        LibraryJob.kind == "verify",
-                    )
+                    .where(LibraryJob.library_id == library.id, LibraryJob.kind == "verify")
                     .order_by(LibraryJob.id.desc())
-                    .limit(32)
+                    .limit(64)
                 )
             ).scalars().all()
         )
@@ -730,7 +849,7 @@ async def _entry_storage(session, row: LibraryFile, settings: Settings) -> dict:
         "remote_state": remote_state,
         "content_state": content_state,
         "verified_at": utc_iso(row.verified_at),
-        "verify_mode": mode,
+        "verify_mode": legacy_mode,
         "source_available": source_available,
         "available_verify_modes": ["size", "sample", "full"] if source_available else ["size"],
         "manifest_state": manifest_state,
@@ -745,6 +864,30 @@ async def _entry_storage(session, row: LibraryFile, settings: Settings) -> dict:
         "verify_job_created_at": utc_iso(verify_job.created_at) if verify_job is not None else None,
         "verify_job_finished_at": utc_iso(verify_job.finished_at) if verify_job is not None else None,
         "verify_job_next_run_at": utc_iso(verify_job.next_run_at) if verify_job is not None else None,
+        "latest_check": _check_out(latest, latest_job, current=is_current(latest) if latest is not None else False),
+        "latest_success": _check_out(
+            last_success,
+            jobs_by_id.get(int(last_success.job_id)) if last_success is not None and last_success.job_id is not None else None,
+            current=is_current(last_success) if last_success is not None else False,
+        ),
+        "latest_metadata_success": _check_out(
+            current_success,
+            jobs_by_id.get(int(current_success.job_id)) if current_success is not None and current_success.job_id is not None else None,
+            current=is_current(current_success) if current_success is not None else False,
+        ),
+        "latest_content_success": _check_out(
+            last_content_success,
+            jobs_by_id.get(int(last_content_success.job_id)) if last_content_success is not None and last_content_success.job_id is not None else None,
+            current=is_current(last_content_success) if last_content_success is not None else False,
+        ),
+        "current_content_success": _check_out(
+            current_full or current_sample,
+            jobs_by_id.get(int((current_full or current_sample).job_id))
+            if (current_full or current_sample) is not None
+            and (current_full or current_sample).job_id is not None
+            else None,
+            current=True,
+        ) if (current_full or current_sample) is not None else None,
     }
 
 
@@ -2981,39 +3124,166 @@ async def verify_entry(
         ):
             raise HTTPException(status.HTTP_404_NOT_FOUND, "entry not found")
         library = await session.get(Library, row.library_id)
-    if library is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "library not found")
-    source_available = await _entry_source_available(library, row, settings)
-    if mode in {"sample", "full"} and not source_available:
+        if library is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "library not found")
+        source = await verification.resolve_source(session, library, row, settings)
+        source_available = source is not None
+        if mode in {"sample", "full"} and not source_available:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                "本地源不可用，仅支持远端元数据检查",
+            )
+        parts = list(
+            (
+                await session.execute(
+                    select(LibraryPart).where(LibraryPart.file_id == row.id).order_by(LibraryPart.idx)
+                )
+            ).scalars().all()
+        )
+        version = uploader.file_version(int(row.size), int(row.mtime_ns))
+        layout = ""
+        if parts:
+            try:
+                verification.check_layout(row, parts, library)
+                layout = verification.layout_hash(
+                    row.id, version, int(library.account_id), int(library.channel_id or 0), parts
+                )
+            except verification.VerificationError:
+                layout = ""
+        active = (
+            await session.execute(
+                select(LibraryFileCheck)
+                .where(
+                    LibraryFileCheck.file_id == row.id,
+                    LibraryFileCheck.result.in_((LIB_CHECK_QUEUED, LIB_CHECK_RUNNING)),
+                )
+                .order_by(LibraryFileCheck.id.desc())
+                .limit(1)
+            )
+        ).scalars().first()
+        if active is not None:
+            active_job = await session.get(LibraryJob, active.job_id) if active.job_id else None
+            if active_job is None or active_job.status in {
+                LIB_JOB_QUEUED,
+                LIB_JOB_SCANNING,
+                LIB_JOB_RUNNING,
+                LIB_JOB_PAUSED,
+            }:
+                raise HTTPException(status.HTTP_409_CONFLICT, "该文件已有检查任务在排队或运行中")
+        if active is None:
+            # Legacy verify jobs created before evidence rows had no active
+            # LibraryFileCheck.  Match their path list so a duplicate click is
+            # rejected while that job is still pending.
+            legacy = list(
+                (
+                    await session.execute(
+                        select(LibraryJob)
+                        .where(
+                            LibraryJob.library_id == library.id,
+                            LibraryJob.kind == "verify",
+                            LibraryJob.status.in_(
+                                (LIB_JOB_QUEUED, LIB_JOB_SCANNING, LIB_JOB_RUNNING, LIB_JOB_PAUSED)
+                            ),
+                        )
+                        .order_by(LibraryJob.id.desc())
+                        .limit(32)
+                    )
+                ).scalars().all()
+            )
+            for candidate in legacy:
+                if row.rel_path in [str(item) for item in (candidate.paths_json or [])]:
+                    raise HTTPException(
+                        status.HTTP_409_CONFLICT, "该文件已有检查任务在排队或运行中"
+                    )
+        if row.watch_source_id is not None:
+            watch = await session.get(LibraryWatchSource, int(row.watch_source_id))
+            if watch is not None and watch.library_id == library.id:
+                root = Path(watch.path)
+            else:
+                root = Path(library.root) if library.root else Path(".")
+        elif library.root:
+            root = Path(library.root)
+        elif root_id:
+            try:
+                root = scanner.find_root(settings.library_roots, root_id)
+            except scanner.PathError as exc:
+                raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+        elif settings.library_roots:
+            root = settings.library_roots[0]
+        else:
+            root = Path(".")
+    try:
+        async with db.write() as session:
+            # Close an active evidence row whose job has already ended (for
+            # example a legacy/manual job cancellation).  Otherwise the partial
+            # unique index would reject every future check for this file.
+            stale = (
+                await session.execute(
+                    select(LibraryFileCheck)
+                    .where(
+                        LibraryFileCheck.file_id == row.id,
+                        LibraryFileCheck.result.in_((LIB_CHECK_QUEUED, LIB_CHECK_RUNNING)),
+                    )
+                    .order_by(LibraryFileCheck.id.desc())
+                    .limit(1)
+                )
+            ).scalars().first()
+            if stale is not None:
+                stale_job = (
+                    await session.get(LibraryJob, stale.job_id)
+                    if stale.job_id
+                    else None
+                )
+                if stale_job is not None and stale_job.status in {
+                    LIB_JOB_QUEUED,
+                    LIB_JOB_SCANNING,
+                    LIB_JOB_RUNNING,
+                    LIB_JOB_PAUSED,
+                }:
+                    raise HTTPException(
+                        status.HTTP_409_CONFLICT, "该文件已有检查任务在排队或运行中"
+                    )
+                stale.result = LIB_CHECK_FAILED
+                stale.error_category = "interrupted"
+                stale.error_message = "上一次检查任务已结束，未留下结果"
+                stale.finished_at = now()
+                await session.flush()
+            job = LibraryJob(
+                library_id=row.library_id,
+                kind="verify",
+                root=str(root),
+                paths_json=[row.rel_path],
+                options_json={
+                    "verify_mode": mode,
+                    "file_id": row.id,
+                    "file_version": version,
+                    "layout_hash": layout,
+                },
+                status=LIB_JOB_QUEUED,
+                next_run_at=now(),
+            )
+            session.add(job)
+            await session.flush()
+            check = LibraryFileCheck(
+                file_id=row.id,
+                library_id=library.id,
+                job_id=job.id,
+                account_id=int(library.account_id),
+                channel_id=int(library.channel_id or 0),
+                file_version=version,
+                layout_hash=layout,
+                mode=mode,
+                result=LIB_CHECK_QUEUED,
+            )
+            session.add(check)
+            await session.flush()
+            return _job_out(job)
+    except IntegrityError as exc:
+        # Two requests raced past the read-side check; the partial unique
+        # index allows only one queued/running check per file.
         raise HTTPException(
-            status.HTTP_409_CONFLICT,
-            "本地源不可用，仅支持远端元数据检查",
-        )
-    root: Path
-    if library.root:
-        root = Path(library.root)
-    elif root_id:
-        try:
-            root = scanner.find_root(settings.library_roots, root_id)
-        except scanner.PathError as exc:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
-    elif settings.library_roots:
-        root = settings.library_roots[0]
-    else:
-        root = Path(".")
-    async with db.write() as session:
-        job = LibraryJob(
-            library_id=row.library_id,
-            kind="verify",
-            root=str(root),
-            paths_json=[row.rel_path],
-            options_json={"verify_mode": mode},
-            status=LIB_JOB_QUEUED,
-            next_run_at=now(),
-        )
-        session.add(job)
-        await session.flush()
-        return _job_out(job)
+            status.HTTP_409_CONFLICT, "该文件已有检查任务在排队或运行中"
+        ) from exc
 
 
 @router.delete("/entries/{file_id}")

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Synthetic read-path benchmark for the library cache and ranged reads.
 
-No Telegram account, network, or production database is used.  The fake
-client models Telethon's iter_download byte-range iterator and counts RPC
-calls and bytes actually yielded, so the numbers are a reproducible baseline
-for cache/chunk sizing rather than a claim about Telegram latency.
+No Telegram account, network, or production database is used.  A fake client
+models Telethon's iter_download byte-range iterator and counts RPC calls and
+bytes actually yielded, so the numbers are a reproducible baseline for
+cache/chunk sizing rather than a claim about Telegram latency.
 """
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from app.library.cache import ChunkCache
 from app.pipeline.deliver import fetch_range
 
 FILE_BYTES = 8 * 1024 * 1024
+HALF = FILE_BYTES // 2
 SHA = "a" * 64
 VERSION = "size:8388608:mtime:1"
 
@@ -39,93 +40,248 @@ class CountingClient:
         yield data
 
 
-def message_for(size: int):
+def message_for(size: int, message_id: int = 7):
     return SimpleNamespace(
-        id=7,
+        id=message_id,
         chat_id=100,
-        document=SimpleNamespace(id=99, size=size, access_hash=1, dc_id=2),
+        document=SimpleNamespace(id=99 + message_id, size=size, access_hash=1, dc_id=2),
     )
 
 
-async def read_through_cache(cache: ChunkCache, client: CountingClient, message, offset: int, length: int, *, cache_dir: Path):
-    """Read exactly [offset, offset+length) through the cache in cache-sized slices."""
+async def read_through_cache(
+    cache: ChunkCache,
+    client: CountingClient,
+    message,
+    offset: int,
+    length: int,
+    *,
+    cache_dir: Path,
+    version: str = VERSION,
+    part_offset: int = 0,
+    part_length: int = FILE_BYTES,
+    part_idx: int = 0,
+    channel_id: int = 100,
+):
+    """Read exactly [offset, offset+length) in cache-sized slices.
+
+    Offsets are relative to one application part.  The fake reader counts the
+    logical bytes requested and the transport bytes yielded separately.
+    """
     out = bytearray()
     end = offset + length
     cursor = offset
+    logical = 0
     while cursor < end:
         chunk_idx = cursor // cache.chunk_bytes
-        chunk_start = chunk_idx * cache.chunk_bytes
-        part_offset = chunk_start
-        part_length = min(cache.chunk_bytes, FILE_BYTES - chunk_start)
-        within = cursor - chunk_start
-        want = min(end - cursor, cache.chunk_bytes - within)
+        local_start = chunk_idx * cache.chunk_bytes
+        block_len = min(cache.chunk_bytes, part_length - local_start)
+        within = cursor - local_start
+        want = min(end - cursor, block_len - within)
+        message_offset = part_offset + local_start
 
-        async def loader(off=part_offset, ln=part_length):
+        async def loader(off=message_offset, ln=block_len):
             return await fetch_range(client, message, off, ln)
 
         data = await cache.get(
             library_id=1,
             sha256=SHA,
-            part_idx=0,
+            part_idx=part_idx,
             chunk_idx=chunk_idx,
             loader=loader,
-            expected=part_length,
-            version=VERSION,
+            expected=block_len,
+            version=version,
             message_id=message.id,
-            channel_id=100,
-            document_id="99",
-            offset=0,
-            part_length=FILE_BYTES,
+            channel_id=channel_id,
+            document_id=str(message.document.id),
+            offset=part_offset,
+            part_length=part_length,
         )
         out.extend(data[within:within + want])
+        logical += want
         cursor += want
+    assert logical == length
     assert len(out) == length
     return bytes(out)
+
+
+def dir_stats(root: Path) -> tuple[int, int]:
+    files = [p for p in root.rglob("*") if p.is_file()]
+    return len(files), len({p.parent for p in files})
 
 
 async def one_case(chunk_bytes: int, scratch: str) -> dict:
     payload = (bytes(range(251)) * ((FILE_BYTES // 251) + 1))[:FILE_BYTES]
     message = message_for(FILE_BYTES)
+    message_two = message_for(HALF, 8)
     with tempfile.TemporaryDirectory(dir=scratch, prefix=f"bench-{chunk_bytes}-") as tmp:
         root = Path(tmp)
-        client = CountingClient(payload)
-        cache = ChunkCache(root, max_bytes=512 * 1024 * 1024, chunk_bytes=chunk_bytes, min_free_bytes=0)
+        clients: dict[str, CountingClient] = {}
 
-        # Cold sequential read of the whole file.
+        def make_cache(name: str) -> tuple[ChunkCache, CountingClient]:
+            client = CountingClient(payload)
+            clients[name] = client
+            cache = ChunkCache(
+                root / name,
+                max_bytes=512 * 1024 * 1024,
+                chunk_bytes=chunk_bytes,
+                min_free_bytes=0,
+            )
+            return cache, client
+
+        # Cold/hot sequential read of the whole file.
+        cache, client = make_cache("seq")
         before = (client.rpc_calls, client.wire_bytes)
         started = time.perf_counter()
-        await read_through_cache(cache, client, message, 0, FILE_BYTES, cache_dir=root)
+        await read_through_cache(cache, client, message, 0, FILE_BYTES, cache_dir=root, part_length=FILE_BYTES)
         cold_seconds = time.perf_counter() - started
         cold_rpc = client.rpc_calls - before[0]
         cold_wire = client.wire_bytes - before[1]
-
-        # Warm sequential read; all chunks should be cache hits.
         before = (client.rpc_calls, client.wire_bytes)
         started = time.perf_counter()
-        await read_through_cache(cache, client, message, 0, FILE_BYTES, cache_dir=root)
+        await read_through_cache(cache, client, message, 0, FILE_BYTES, cache_dir=root, part_length=FILE_BYTES)
         hot_seconds = time.perf_counter() - started
         hot_rpc = client.rpc_calls - before[0]
         hot_wire = client.wire_bytes - before[1]
+        cache_hits_after = cache.hits
+        cache_misses_after = cache.misses
 
-        # Cold seek workload: three 4 KiB reads across a fresh cache.
-        seek_root = root / "seek"
-        seek_client = CountingClient(payload)
-        seek_cache = ChunkCache(
-            seek_root, max_bytes=512 * 1024 * 1024, chunk_bytes=chunk_bytes, min_free_bytes=0
-        )
-        seek_offsets = [0, FILE_BYTES // 2, FILE_BYTES - 4096]
+        # Fresh-cache non-aligned short seek and alternating first/tail reads.
+        seek_cache, seek_client = make_cache("seek")
         before = (seek_client.rpc_calls, seek_client.wire_bytes)
         started = time.perf_counter()
-        for offset in seek_offsets:
+        for offset in [0, HALF, FILE_BYTES - 4096]:
             got = await read_through_cache(
-                seek_cache, seek_client, message, offset, 4096, cache_dir=seek_root
+                seek_cache, seek_client, message, offset, 4096, cache_dir=root, part_length=FILE_BYTES
             )
             assert got == payload[offset:offset + 4096]
         seek_seconds = time.perf_counter() - started
         seek_rpc = seek_client.rpc_calls - before[0]
         seek_wire = seek_client.wire_bytes - before[1]
 
+        short_cache, short_client = make_cache("short")
+        before = (short_client.rpc_calls, short_client.wire_bytes)
+        short_offset = 12345  # deliberately not aligned to any chunk size
+        got = await read_through_cache(
+            short_cache, short_client, message, short_offset, 4099,
+            cache_dir=root, part_length=FILE_BYTES,
+        )
+        assert got == payload[short_offset:short_offset + 4099]
+        short_rpc = short_client.rpc_calls - before[0]
+        short_wire = short_client.wire_bytes - before[1]
+
+        alt_cache, alt_client = make_cache("alternate")
+        before = (alt_client.rpc_calls, alt_client.wire_bytes)
+        for offset in [0, FILE_BYTES - 4096, 0, FILE_BYTES - 4096]:
+            got = await read_through_cache(
+                alt_cache, alt_client, message, offset, 4096, cache_dir=root, part_length=FILE_BYTES
+            )
+            assert got == payload[offset:offset + 4096]
+        alt_rpc = alt_client.rpc_calls - before[0]
+        alt_wire = alt_client.wire_bytes - before[1]
+
+        # Two application parts (two documents), read across the boundary.
+        cross_cache, cross_client = make_cache("cross")
+        cross_client_right = CountingClient(payload[HALF:])
+        left = await read_through_cache(
+            cross_cache, cross_client, message, HALF - 2048, 2048,
+            cache_dir=root, part_length=HALF, part_idx=0, part_offset=0, channel_id=100,
+        )
+        right = await read_through_cache(
+            cross_cache, cross_client_right, message_two, 0, 2048,
+            cache_dir=root, part_length=HALF, part_idx=1, part_offset=0,
+            channel_id=100, version=VERSION + ":part2",
+        )
+        combined = left + right
+        assert combined == payload[HALF - 2048:HALF + 2048]
+        cross_rpc = cross_client.rpc_calls + cross_client_right.rpc_calls
+        cross_wire = cross_client.wire_bytes + cross_client_right.wire_bytes
+
+        # Different source version must not hit the old namespace.
+        version_cache, version_client = make_cache("version")
+        await read_through_cache(
+            version_cache, version_client, message, 0, 4096,
+            cache_dir=root, part_length=FILE_BYTES, version="v1",
+        )
+        before = version_client.rpc_calls
+        await read_through_cache(
+            version_cache, version_client, message, 0, 4096,
+            cache_dir=root, part_length=FILE_BYTES, version="v2",
+        )
+        version_isolation_rpc = version_client.rpc_calls - before
+
+        # 8 concurrent gets of one chunk must issue one upstream load.
+        concurrent_cache, concurrent_client = make_cache("concurrent")
+        concurrent_loads = 0
+
+        async def slow_loader():
+            nonlocal concurrent_loads
+            concurrent_loads += 1
+            await asyncio.sleep(0.02)
+            return b"x"
+
+        results = await asyncio.gather(
+            *[
+                concurrent_cache.get(
+                    library_id=1, sha256=SHA, part_idx=0, chunk_idx=0,
+                    loader=slow_loader, expected=1, version="v1", message_id=7,
+                    channel_id=100, document_id="99", offset=0, part_length=1,
+                )
+                for _ in range(8)
+            ]
+        )
+        assert results == [b"x"] * 8
+        assert concurrent_loads == 1
+
+        # Cancel one waiter while the owner completes: the owner still succeeds.
+        cancel_cache, _cancel_client = make_cache("cancel")
+        started_owner = asyncio.Event()
+        release_owner = asyncio.Event()
+
+        async def gated_loader():
+            started_owner.set()
+            await release_owner.wait()
+            return b"y"
+
+        async def owner():
+            return await cancel_cache.get(
+                library_id=1, sha256=SHA, part_idx=0, chunk_idx=0,
+                loader=gated_loader, expected=1, version="v1", message_id=7,
+                channel_id=100, document_id="99", offset=0, part_length=1,
+            )
+
+        owner_task = asyncio.create_task(owner())
+        await started_owner.wait()
+        waiter_task = asyncio.create_task(
+            cancel_cache.get(
+                library_id=1, sha256=SHA, part_idx=0, chunk_idx=0,
+                loader=gated_loader, expected=1, version="v1", message_id=7,
+                channel_id=100, document_id="99", offset=0, part_length=1,
+            )
+        )
+        await asyncio.sleep(0)
+        waiter_task.cancel()
+        cancelled = False
+        try:
+            await waiter_task
+        except asyncio.CancelledError:
+            cancelled = True
+        release_owner.set()
+        owner_value = await owner_task
+        assert owner_value == b"y" and cancelled
+
+        # Low free space bypasses disk writes but still returns bytes.
+        low_cache = ChunkCache(
+            root / "low", max_bytes=1024 * 1024, chunk_bytes=64 * 1024, min_free_bytes=10**18
+        )
+        low_client = CountingClient(payload)
+        low_result = await read_through_cache(
+            low_cache, low_client, message, 0, 4099, cache_dir=root, part_length=FILE_BYTES
+        )
+        assert low_result == payload[:4099]
+        low_disk_bytes = sum(p.stat().st_size for p in (root / "low").rglob("*.bin"))
+
         disk_bytes = sum(p.stat().st_size for p in root.rglob("*.bin"))
+        inode_count, dir_count = dir_stats(root)
         return {
             "chunk_bytes": chunk_bytes,
             "file_bytes": FILE_BYTES,
@@ -136,12 +292,34 @@ async def one_case(chunk_bytes: int, scratch: str) -> dict:
             "hot_seconds": round(hot_seconds, 4),
             "hot_rpc_calls": hot_rpc,
             "hot_wire_bytes": hot_wire,
+            "hot_logical_bytes": FILE_BYTES,
+            "cache_hits": cache_hits_after,
+            "cache_misses": cache_misses_after,
             "seek_seconds": round(seek_seconds, 4),
             "seek_rpc_calls": seek_rpc,
             "seek_wire_bytes": seek_wire,
-            "rpc_per_gib_cold": round(cold_rpc / (FILE_BYTES / (1024 ** 3)), 1),
-            "cache_hit_ratio_hot": 1.0 if hot_rpc == 0 else 0.0,
-            "cache_disk_bytes": disk_bytes,
+            "seek_logical_bytes": 3 * 4096,
+            "short_seek_requested_bytes": 4099,
+            "short_seek_rpc_calls": short_rpc,
+            "short_seek_wire_bytes": short_wire,
+            "short_seek_read_amplification": round(short_wire / 4099, 2),
+            "alternate_rpc_calls": alt_rpc,
+            "alternate_wire_bytes": alt_wire,
+            "cross_part_rpc_calls": cross_rpc,
+            "cross_part_wire_bytes": cross_wire,
+            "cross_part_requested_bytes": 4096,
+            "version_isolation_rpc_calls": version_isolation_rpc,
+            "singleflight_concurrent_readers": 8,
+            "singleflight_upstream_loads": concurrent_loads,
+            "waiter_cancel_owner_survived": True,
+            "low_disk_requested_bytes": 4099,
+            "low_disk_rpc_calls": low_client.rpc_calls,
+            "low_disk_cache_bytes": low_disk_bytes,
+            "cache_evictions": cache.evictions,
+            "cache_disk_bytes_all": disk_bytes,
+            "cache_files": inode_count,
+            "cache_documents": dir_count,
+            "metadata_requests": 0,
             "rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
             "cpu_seconds": round(
                 resource.getrusage(resource.RUSAGE_SELF).ru_utime
@@ -155,10 +333,11 @@ async def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--scratch", default=".tmp")
     parser.add_argument("--out", default="")
+    parser.add_argument("--chunk-sizes", default="65536,524288,1048576,4194304")
     args = parser.parse_args()
     Path(args.scratch).mkdir(parents=True, exist_ok=True)
     rows = []
-    for chunk in (64 * 1024, 512 * 1024, 1024 * 1024, 4 * 1024 * 1024):
+    for chunk in (int(value) for value in args.chunk_sizes.split(",")):
         rows.append(await one_case(chunk, args.scratch))
     payload = {"file_bytes": FILE_BYTES, "runs": rows}
     text = json.dumps(payload, ensure_ascii=False, indent=2)

@@ -214,6 +214,10 @@ class Settings(BaseSettings):
     # Stop writing cache chunks below this free-space watermark. The cache is
     # disposable; reading from Telegram is slower, but a full disk is fatal.
     library_cache_min_free_bytes: int = 8 * 1024 * 1024 * 1024
+    # Keep the cache below the same free-space reserve as the host capacity
+    # guard.  Set this equal to CAPACITY_RESERVE_BYTES when both share a
+    # filesystem; zero preserves the standalone minimum above.
+    library_cache_guard_reserve_bytes: int = 0
     # One file at a time by default: a library upload competes with the delivery
     # workers for the same account flood budget.
     library_upload_concurrency: int = 1

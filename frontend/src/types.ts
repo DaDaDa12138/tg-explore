@@ -526,6 +526,24 @@ export interface LibraryFileRow {
   storage?: LibraryFileStorage;
 }
 
+export interface LibraryFileCheck {
+  id: number;
+  mode: string;
+  result: string;
+  job_id: number | null;
+  job_status: string | null;
+  job_done: number | null;
+  job_failed: number | null;
+  job_next_run_at: string | null;
+  error_category: string | null;
+  error_message: string | null;
+  bytes_checked: number;
+  created_at: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  stale: boolean;
+}
+
 export interface LibraryFileStorage {
   parts_expected: number;
   parts_stored: number;
@@ -534,7 +552,7 @@ export interface LibraryFileStorage {
   covered_bytes: number;
   coverage: "complete" | "partial" | "none";
   message_count: number;
-  remote_state: "verified" | "partial" | "unchecked";
+  remote_state: "verified" | "partial" | "checking" | "checked_failed" | "unchecked";
   content_state: "size_match" | "sample_match" | "full_match" | "partial" | "unknown";
   verified_at: string | null;
   verify_mode: string;
@@ -552,6 +570,11 @@ export interface LibraryFileStorage {
   verify_job_created_at: string | null;
   verify_job_finished_at: string | null;
   verify_job_next_run_at: string | null;
+  latest_check: LibraryFileCheck | null;
+  latest_success: LibraryFileCheck | null;
+  latest_metadata_success: LibraryFileCheck | null;
+  latest_content_success: LibraryFileCheck | null;
+  current_content_success: LibraryFileCheck | null;
 }
 
 export interface LibraryDav {
