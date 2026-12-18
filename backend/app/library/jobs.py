@@ -1704,8 +1704,6 @@ class LibraryWorker:
                     )
                 )
             ).scalar_one()
-            if active:
-                return []
             for item, target in items:
                 row = (
                     await session.execute(
@@ -1716,6 +1714,10 @@ class LibraryWorker:
                     )
                 ).scalars().first()
                 if row is not None:
+                    if active:
+                        # Scanning may create rows for new paths, but an active
+                        # upload's file rows must not be re-armed or unbound.
+                        continue
                     if row.watch_source_id not in (None, source.id):
                         source.last_error = f"target path is owned by another source: {target}"
                         continue
