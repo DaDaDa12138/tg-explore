@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useSearchParams } from "react-router";
 import { AlertTriangle, Download, RefreshCw, X } from "lucide-react";
@@ -367,7 +367,7 @@ export function ArchiveExceptionsWorkbench({
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [expanded, setExpanded] = useState<Record<number, boolean>>({});
   const [reviewStatus, setReviewStatus] = useState("seen");
-  const reviewNoteRef = useRef<HTMLTextAreaElement>(null);
+  const [reviewNote, setReviewNote] = useState("");
   const [reviewNotice, setReviewNotice] = useState("");
   const [reviewError, setReviewError] = useState("");
   const [saving, setSaving] = useState(false);
@@ -450,12 +450,18 @@ export function ArchiveExceptionsWorkbench({
     refetchInterval: false,
   });
 
+  const reviewTarget = detail.data
+    ? `${detail.data.file_id}:${detail.data.candidate?.version_uuid ?? "cleanup"}`
+    : "";
   useEffect(() => {
-    if (detail.data) {
-      setReviewNotice("");
-      setReviewError("");
-    }
-  }, [detail.data?.file_id, detail.data?.candidate?.version_uuid, detail.data?.evidence_fingerprint]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (!detail.data) return;
+    setReviewNotice("");
+    setReviewError("");
+    setReviewNote(detail.data.review?.note ?? "");
+    setReviewStatus("seen");
+    // Only reset when the reviewed target changes; background refetches must
+    // keep the note the operator is typing.
+  }, [reviewTarget]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (!libraryId) return null;
 
@@ -561,12 +567,13 @@ export function ArchiveExceptionsWorkbench({
             version_uuid: version,
             action,
             status: action === "review" ? reviewStatus : "seen",
-            note: action === "review" ? (reviewNoteRef.current?.value ?? "") : "",
+            note: action === "review" ? reviewNote : "",
             expected_fingerprint: data.evidence_fingerprint,
             expected_revision: data.review?.revision ?? 0,
           },
         },
       );
+      setReviewNote(result.review?.note ?? "");
       setReviewNotice(
         result.changed
           ? action === "reopen"
@@ -1060,11 +1067,10 @@ export function ArchiveExceptionsWorkbench({
                 <label className="space-y-1 text-xs text-fg-muted">
                   备注（限 2000 字，可选）
                   <Textarea
-                    key={`${d.file_id}:${d.candidate?.version_uuid ?? "cleanup"}`}
-                    ref={reviewNoteRef}
                     rows={2}
                     maxLength={2000}
-                    defaultValue={d.review?.note ?? ""}
+                    value={reviewNote}
+                    onChange={(event) => setReviewNote(event.target.value)}
                     placeholder="例如：待进一步确认候选失败原因；当前索引暂保留"
                   />
                 </label>
