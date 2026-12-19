@@ -1446,7 +1446,7 @@ class LibraryWorker:
             row = await session.get(LibraryFile, file_id)
             if row is None:
                 return
-            if version_uuid and row.version_uuid and str(row.version_uuid) != str(version_uuid):
+            if version_uuid and str(row.version_uuid or "") != str(version_uuid):
                 return
             for key, value in fields.items():
                 setattr(row, key, value)
@@ -1560,8 +1560,26 @@ class LibraryWorker:
                 ).scalars().all()
             )
             for intent in unrecorded:
-                # A crash after unlink but before the final receipt must not
-                # be silently promoted to success or keep blocking as deleted.
+                # A legacy/successful delete may have its final receipt but an
+                # older intent row without the deleted_recorded marker.  Only
+                # a missing receipt is a crash window.
+                receipt = None
+                if intent.file_id:
+                    receipt = await session.scalar(
+                        select(LibrarySourceCleanup.id)
+                        .where(
+                            LibrarySourceCleanup.file_id == int(intent.file_id),
+                            LibrarySourceCleanup.version_uuid == str(intent.version_uuid or ""),
+                            LibrarySourceCleanup.state == "deleted",
+                            LibrarySourceCleanup.created_at >= intent.created_at,
+                        )
+                        .limit(1)
+                    )
+                if receipt is not None:
+                    await self._update_quarantine_intent(
+                        intent.attempt_id, outcome="deleted_recorded"
+                    )
+                    continue
                 await self._update_quarantine_intent(
                     intent.attempt_id,
                     state="unknown",
@@ -1575,6 +1593,60 @@ class LibraryWorker:
                         cleanup_reason="deletion receipt missing after restart",
                         cleanup_error="unlink completed but the final cleanup receipt was not committed; review required",
                     )
+            # v0.1.41 startup reconciliation could misclassify an already
+            # receipted deletion as a missing-object conflict.  Repair only
+            # when a durable deleted receipt proves the outcome, and only for
+            # the exact generated conflict detail.
+            false_conflicts = list(
+                (
+                    await session.execute(
+                        select(LibraryQuarantineIntent)
+                        .where(
+                            LibraryQuarantineIntent.state == "quarantine_conflict",
+                            LibraryQuarantineIntent.outcome == "missing",
+                            LibraryQuarantineIntent.detail == "unfinished quarantine intent has no source or quarantine object; review required",
+                        )
+                        .order_by(LibraryQuarantineIntent.id)
+                        .limit(100)
+                    )
+                ).scalars().all()
+            )
+            repairs: list[tuple[str, int, str, str, str]] = []
+            for intent in false_conflicts:
+                if not intent.file_id:
+                    continue
+                receipt = await session.scalar(
+                    select(LibrarySourceCleanup.id)
+                    .where(
+                        LibrarySourceCleanup.file_id == int(intent.file_id),
+                        LibrarySourceCleanup.version_uuid == str(intent.version_uuid or ""),
+                        LibrarySourceCleanup.state == "deleted",
+                        LibrarySourceCleanup.created_at >= intent.created_at,
+                    )
+                    .limit(1)
+                )
+                if receipt is None:
+                    continue
+                row = await session.get(LibraryFile, int(intent.file_id))
+                if row is None or str(row.cleanup_state or "") != "quarantine_conflict":
+                    continue
+                if not str(row.cleanup_reason or "").startswith("unfinished quarantine intent"):
+                    continue
+                if intent.version_uuid and str(row.version_uuid or "") != str(intent.version_uuid):
+                    continue
+                repairs.append((
+                    intent.attempt_id, int(intent.file_id), str(intent.version_uuid or ""),
+                    "cleaned" if row.watch_source_id else "deleted",
+                    str(intent.quarantine_path or ""),
+                ))
+            for attempt_id, file_id, version_uuid, cleanup_state, quarantine_path in repairs:
+                await self._update_quarantine_intent(
+                    attempt_id, state="deleted", outcome="deleted_recorded", detail=quarantine_path
+                )
+                await self._set_cleanup_file(
+                    file_id, version_uuid,
+                    cleanup_state=cleanup_state, cleanup_reason="", cleanup_error="",
+                )
             urgent = list(
                 (
                     await session.execute(
