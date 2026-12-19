@@ -2145,9 +2145,51 @@ def _archive_job_out(row: LibraryJob, cleanup: dict) -> LibraryArchiveJobOut:
     )
 
 
+class ArchiveReviewIn(BaseModel):
+    """Register or reopen one human review conclusion (never an archive action)."""
+
+    kind: Literal["verified_unpublished", "failed_candidate", "cleanup_issue"] = "verified_unpublished"
+    version_uuid: str = Field(default="", max_length=64)
+    action: Literal["review", "reopen"] = "review"
+    status: Literal["seen", "reviewed", "conflict"] = "seen"
+    note: str = Field(default="", max_length=2000)
+    expected_fingerprint: str = Field(min_length=64, max_length=64)
+    expected_revision: int | None = Field(default=None, ge=0)
+
+
+def _exception_query(
+    *,
+    group: str,
+    kind: str,
+    scope: str,
+    review: str,
+    q: str,
+    job_id: int | None,
+    sort: str,
+    candidate_state: str,
+    manifest_evidence: str,
+    limit: int,
+    offset: int,
+):
+    return dict(
+        group=group,
+        kind=kind,
+        scope=scope,
+        review=review,
+        q=q,
+        job_id=job_id,
+        sort=sort,
+        candidate_state=candidate_state,
+        manifest_evidence=manifest_evidence,
+        limit=limit,
+        offset=offset,
+    )
+
+
 @router.get("/libraries/{library_id}/exceptions")
 async def list_library_exceptions(
     library_id: int,
+    group: Literal["files", "versions"] = Query(default="files"),
     kind: Literal[
         "all",
         "verified_unpublished",
@@ -2155,114 +2197,159 @@ async def list_library_exceptions(
         "cleanup_issue",
         "historical_unknown",
     ] = Query(default="all"),
-    scope: Literal["open", "active", "history", "all"] = Query(default="open"),
+    scope: Literal["open", "active", "history", "reviewed", "all"] = Query(default="open"),
+    review: Literal["", "all", "pending", "reviewed", "stale", "seen", "conflict", "reopened"] = Query(default=""),
     q: str = Query(default="", max_length=200),
     job_id: int | None = Query(default=None, ge=1),
     sort: Literal["recent", "name", "job", "size"] = Query(default="recent"),
+    candidate_state: Literal["", "verified", "failed"] = Query(default=""),
+    manifest_evidence: Literal["", "member", "conflict", "pointer", "none"] = Query(default=""),
     limit: int = Query(default=30, ge=1, le=100),
     offset: int = Query(default=0, ge=0, le=1_000_000),
     db: Database = Depends(get_db),
     _user=Depends(current_user),
 ):
-    """Read-only archive exception workbench (library-scoped)."""
+    """Library-scoped archive exception workbench.
+
+    The default ``group=files`` returns one row per logical file, with candidate
+    versions nested and never merged or deleted.  ``group=versions`` preserves
+    the flat 056 API for older clients.
+    """
     await _get_library(db, library_id)
     async with db.read() as session:
-        items = await library_exceptions.collect_exceptions(session, library_id)
-    summary = library_exceptions.summarize(items, library_id)
-    filtered = library_exceptions.filter_exceptions(
-        items, kind=kind, scope=scope, q=q, job_id=job_id, sort=sort
-    )
-    page = filtered[offset : offset + limit]
+        if group == "files":
+            groups, filtered, summary = await library_exceptions.collect_groups(
+                session, library_id, kind=kind, scope=scope, q=q, job_id=job_id,
+                sort=sort, review=review, candidate_state=candidate_state,
+                manifest_evidence=manifest_evidence,
+            )
+            page = groups[offset : offset + limit]
+            total = len(groups)
+            payload_items = page
+            matched_items = len(filtered)
+        else:
+            filtered, summary = await library_exceptions.collect_version_view(
+                session, library_id, kind=kind, scope=scope, q=q, job_id=job_id,
+                sort=sort, review=review, candidate_state=candidate_state,
+                manifest_evidence=manifest_evidence,
+            )
+            total = len(filtered)
+            payload_items = filtered[offset : offset + limit]
+            groups = None
+            matched_items = len(filtered)
     return {
         "generated_at": summary["generated_at"],
         "library_id": library_id,
+        "view": group,
         "summary": summary,
         "filters": {
-            "kind": kind,
-            "scope": scope,
-            "q": q,
-            "job_id": job_id,
-            "sort": sort,
+            "group": group, "kind": kind, "scope": scope, "review": review, "q": q,
+            "job_id": job_id, "sort": sort, "candidate_state": candidate_state,
+            "manifest_evidence": manifest_evidence,
         },
         "pagination": {
-            "limit": limit,
-            "offset": offset,
-            "total": len(filtered),
-            "has_more": offset + limit < len(filtered),
+            "limit": limit, "offset": offset, "total": total,
+            "matched_candidates": matched_items,
+            "has_more": offset + limit < total,
         },
-        "items": page,
+        "items": payload_items,
     }
 
 
 @router.get("/libraries/{library_id}/exceptions/export")
 async def export_library_exceptions(
     library_id: int,
+    group: Literal["files", "versions"] = Query(default="files"),
     kind: Literal[
-        "all",
-        "verified_unpublished",
-        "failed_candidate",
-        "cleanup_issue",
-        "historical_unknown",
+        "all", "verified_unpublished", "failed_candidate", "cleanup_issue", "historical_unknown",
     ] = Query(default="all"),
-    scope: Literal["open", "active", "history", "all"] = Query(default="open"),
+    scope: Literal["open", "active", "history", "reviewed", "all"] = Query(default="open"),
+    review: Literal["", "all", "pending", "reviewed", "stale", "seen", "conflict", "reopened"] = Query(default=""),
     q: str = Query(default="", max_length=200),
     job_id: int | None = Query(default=None, ge=1),
     sort: Literal["recent", "name", "job", "size"] = Query(default="recent"),
+    candidate_state: Literal["", "verified", "failed"] = Query(default=""),
+    manifest_evidence: Literal["", "member", "conflict", "pointer", "none"] = Query(default=""),
+    file_id: int | None = Query(default=None, ge=1),
     format: Literal["csv", "json"] = Query(default="csv"),
+    limit: int = Query(default=5000, ge=1, le=10000),
     db: Database = Depends(get_db),
     _user=Depends(current_user),
 ):
-    """Sanitized, read-only export of the current filtered exception view."""
+    """Sanitized read-only export; refuses to silently truncate a large scope."""
     await _get_library(db, library_id)
     async with db.read() as session:
-        items = await library_exceptions.collect_exceptions(session, library_id)
-    filtered = library_exceptions.filter_exceptions(
-        items, kind=kind, scope=scope, q=q, job_id=job_id, sort=sort
-    )
-    rows = library_exceptions.export_rows(filtered)
+        if group == "files":
+            groups, _filtered, summary = await library_exceptions.collect_groups(
+                session, library_id, kind=kind, scope=scope, q=q, job_id=job_id,
+                sort=sort, review=review, candidate_state=candidate_state,
+                manifest_evidence=manifest_evidence,
+            )
+            selected = groups
+            if file_id is not None:
+                selected = [g for g in groups if int(g["file_id"]) == file_id]
+            if len(selected) > limit:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=f"export matches {len(selected)} files; narrow filters or raise limit (max 10000)",
+                )
+            rows = library_exceptions.export_group_rows(selected, sanitize=format == "csv")
+            matched = len(selected)
+        else:
+            filtered, summary = await library_exceptions.collect_version_view(
+                session, library_id, kind=kind, scope=scope, q=q, job_id=job_id,
+                sort=sort, review=review, candidate_state=candidate_state,
+                manifest_evidence=manifest_evidence,
+            )
+            if file_id is not None:
+                filtered = [i for i in filtered if int(i["file_id"]) == file_id]
+            if len(filtered) > limit:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=f"export matches {len(filtered)} versions; narrow filters or raise limit (max 10000)",
+                )
+            rows = library_exceptions.export_rows(filtered, sanitize=format == "csv")
+            matched = len(filtered)
+    scope_label = f"library-{library_id}-{group}-{kind}-{scope}-{matched}"
     if format == "json":
         body = json.dumps(
             {
-                "generated_at": utc_iso(now()),
-                "library_id": library_id,
+                "generated_at": utc_iso(now()), "library_id": library_id,
                 "filters": {
-                    "kind": kind,
-                    "scope": scope,
-                    "q": q,
-                    "job_id": job_id,
-                    "sort": sort,
+                    "group": group, "kind": kind, "scope": scope, "review": review,
+                    "q": q, "job_id": job_id, "sort": sort,
+                    "candidate_state": candidate_state, "manifest_evidence": manifest_evidence,
+                    "file_id": file_id,
                 },
-                "total": len(rows),
-                "items": rows,
+                "total": matched, "items": rows,
             },
-            ensure_ascii=False,
-            indent=2,
+            ensure_ascii=False, indent=2,
         )
         return Response(
-            content=body,
-            media_type="application/json; charset=utf-8",
+            content=body, media_type="application/json; charset=utf-8",
             headers={
-                "Content-Disposition": f'attachment; filename="library-{library_id}-exceptions.json"'
+                "Content-Disposition": f'attachment; filename="library-{library_id}-exceptions.json"',
+                "X-Export-Rows": str(matched),
+                "X-Export-Scope": scope_label,
             },
         )
     buffer = io.StringIO()
     writer = csv.writer(buffer)
-    fields = list(rows[0].keys()) if rows else list(library_exceptions.export_rows([{}])[0].keys())
+    fields = list(rows[0].keys()) if rows else list(library_exceptions.export_group_rows([])[0].keys() if group == "files" else library_exceptions.export_rows([{}])[0].keys())
     writer.writerow(fields)
     for row in rows:
-        writer.writerow(
-            [
-                json.dumps(row.get(field), ensure_ascii=False)
-                if isinstance(row.get(field), (list, dict))
-                else row.get(field)
-                for field in fields
-            ]
-        )
+        writer.writerow([
+            json.dumps(row.get(field), ensure_ascii=False)
+            if isinstance(row.get(field), (list, dict))
+            else row.get(field)
+            for field in fields
+        ])
     return Response(
-        content=buffer.getvalue(),
-        media_type="text/csv; charset=utf-8",
+        content=buffer.getvalue(), media_type="text/csv; charset=utf-8",
         headers={
-            "Content-Disposition": f'attachment; filename="library-{library_id}-exceptions.csv"'
+            "Content-Disposition": f'attachment; filename="library-{library_id}-exceptions.csv"',
+            "X-Export-Rows": str(matched),
+            "X-Export-Scope": scope_label,
         },
     )
 
@@ -2278,12 +2365,142 @@ async def get_library_exception(
     """Version-level read-only review plan and evidence for one exception."""
     await _get_library(db, library_id)
     async with db.read() as session:
-        detail = await library_exceptions.exception_detail(
-            session, library_id, file_id, version_uuid
-        )
+        detail = await library_exceptions.exception_detail(session, library_id, file_id, version_uuid)
     if detail is None:
-        raise HTTPException(status_code=404, detail="exception file not found")
+        raise HTTPException(status_code=404, detail="exception file or version not found")
     return detail
+
+
+@router.post("/libraries/{library_id}/exceptions/{file_id}/reviews")
+async def review_library_exception(
+    library_id: int,
+    file_id: int,
+    payload: ArchiveReviewIn,
+    db: Database = Depends(get_db),
+    user=Depends(current_user),
+):
+    """Append a human review conclusion; never publish, retry or delete."""
+    await _get_library(db, library_id)
+    from sqlalchemy import select as sa_select
+
+    from app.db.models import LibraryArchiveReview, LibraryArchiveReviewEvent
+
+    async with db.write() as session:
+        file_row = (await session.execute(
+            sa_select(LibraryFile).where(LibraryFile.id == file_id, LibraryFile.library_id == library_id, LibraryFile.deleted_at.is_(None))
+        )).scalar_one_or_none()
+        if file_row is None:
+            raise HTTPException(status_code=404, detail="exception file not found")
+        items = await library_exceptions.collect_file_exceptions(session, library_id, file_id)
+        def _review_target(i):
+            if int(i["file_id"]) != file_id or i["kind"] != payload.kind:
+                return False
+            if payload.kind == "cleanup_issue":
+                return True
+            return str(i.get("candidate_version_uuid") or "") == payload.version_uuid
+
+        item = next((i for i in items if _review_target(i)), None)
+        if item is None:
+            raise HTTPException(status_code=404, detail="exception target or version not found")
+        if item["kind"] == "historical_unknown":
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="historical evidence unknown is retained for traceability and cannot be manually reviewed",
+            )
+        current_fp = str(item.get("evidence_fingerprint") or "")
+        if payload.expected_fingerprint != current_fp:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": "EVIDENCE_CHANGED", "message": "证据已变化，请刷新后重新登记", "current_fingerprint": current_fp},
+            )
+        issue_key = library_exceptions._issue_key(item)
+        review = (await session.execute(
+            sa_select(LibraryArchiveReview).where(
+                LibraryArchiveReview.library_id == library_id,
+                LibraryArchiveReview.file_id == file_id,
+                LibraryArchiveReview.issue_key == issue_key,
+            )
+        )).scalar_one_or_none()
+        if payload.expected_revision is not None and int(review.revision if review is not None else 0) != payload.expected_revision:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": "REVIEW_CHANGED", "message": "核查结论已被更新，请刷新", "current_revision": int(review.revision or 0) if review else 0},
+            )
+        now = datetime.now(timezone.utc)
+        changed = True
+        if payload.action == "reopen":
+            if review is None:
+                raise HTTPException(status_code=404, detail="review not found")
+            if str(review.status) == "reopened":
+                changed = False
+            else:
+                review.status = "reopened"
+                # Reopening keeps the prior human note; history records the event.
+                review.revision = int(review.revision or 0) + 1
+                review.reviewer_id = int(user.id)
+                review.reviewer_name = str(user.username or "")
+                review.reopened_at = now
+                review.evidence_fingerprint = current_fp
+                session.add(LibraryArchiveReviewEvent(
+                    review_id=review.id, library_id=library_id, file_id=file_id,
+                    issue_key=issue_key, action="reopen", status="reopened",
+                    note=payload.note, evidence_fingerprint=current_fp,
+                    revision=review.revision, reviewer_id=int(user.id),
+                    reviewer_name=str(user.username or ""),
+                ))
+        else:
+            if payload.status == "reviewed":
+                # A conclusion is a human statement about the local index, not
+                # a remote readability assertion.
+                pass
+            if review is not None and review.evidence_fingerprint == current_fp and str(review.status) == payload.status and (review.note or "") == payload.note:
+                changed = False  # idempotent repeat click
+            else:
+                action_name = "create" if review is None else "change"
+                if review is None:
+                    review = LibraryArchiveReview(
+                        library_id=library_id, file_id=file_id, issue_key=issue_key,
+                        target_kind=payload.kind, version_uuid=payload.version_uuid,
+                        status=payload.status, note=payload.note,
+                        evidence_fingerprint=current_fp, revision=1,
+                        reviewer_id=int(user.id), reviewer_name=str(user.username or ""),
+                        reviewed_at=now if payload.status == "reviewed" else None,
+                    )
+                    session.add(review)
+                    await session.flush()
+                else:
+                    review.status = payload.status
+                    review.note = payload.note
+                    review.revision = int(review.revision or 0) + 1
+                    review.reviewer_id = int(user.id)
+                    review.reviewer_name = str(user.username or "")
+                    review.evidence_fingerprint = current_fp
+                    if payload.status == "reviewed":
+                        review.reviewed_at = now
+                    review.reopened_at = None
+                session.add(LibraryArchiveReviewEvent(
+                    review_id=review.id, library_id=library_id, file_id=file_id,
+                    issue_key=issue_key, action=action_name, status=payload.status,
+                    note=payload.note, evidence_fingerprint=current_fp,
+                    revision=int(review.revision or 0), reviewer_id=int(user.id),
+                    reviewer_name=str(user.username or ""),
+                ))
+        await session.flush()
+        return {
+            "ok": True,
+            "library_id": library_id,
+            "file_id": file_id,
+            "issue_key": issue_key,
+            "evidence_fingerprint": current_fp,
+            "review": {
+                "id": int(review.id), "status": str(review.status), "note": review.note or "",
+                "revision": int(review.revision or 0), "reviewer_name": review.reviewer_name or "",
+                "evidence_fingerprint": review.evidence_fingerprint,
+                "created_at": utc_iso(review.created_at), "updated_at": utc_iso(review.updated_at),
+            },
+            "action": payload.action,
+            "changed": changed,
+        }
 
 
 @router.get(

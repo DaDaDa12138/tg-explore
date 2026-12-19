@@ -1733,7 +1733,11 @@ export interface paths {
         };
         /**
          * List Library Exceptions
-         * @description Read-only archive exception workbench (library-scoped).
+         * @description Library-scoped archive exception workbench.
+         *
+         *     The default ``group=files`` returns one row per logical file, with candidate
+         *     versions nested and never merged or deleted.  ``group=versions`` preserves
+         *     the flat 056 API for older clients.
          */
         get: operations["list_library_exceptions_api_library_libraries__library_id__exceptions_get"];
         put?: never;
@@ -1753,7 +1757,7 @@ export interface paths {
         };
         /**
          * Export Library Exceptions
-         * @description Sanitized, read-only export of the current filtered exception view.
+         * @description Sanitized read-only export; refuses to silently truncate a large scope.
          */
         get: operations["export_library_exceptions_api_library_libraries__library_id__exceptions_export_get"];
         put?: never;
@@ -1778,6 +1782,26 @@ export interface paths {
         get: operations["get_library_exception_api_library_libraries__library_id__exceptions__file_id__get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/library/libraries/{library_id}/exceptions/{file_id}/reviews": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Review Library Exception
+         * @description Append a human review conclusion; never publish, retry or delete.
+         */
+        post: operations["review_library_exception_api_library_libraries__library_id__exceptions__file_id__reviews_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2455,6 +2479,44 @@ export interface components {
             api_id: number;
             /** Public Api */
             public_api: boolean;
+        };
+        /**
+         * ArchiveReviewIn
+         * @description Register or reopen one human review conclusion (never an archive action).
+         */
+        ArchiveReviewIn: {
+            /**
+             * Kind
+             * @default verified_unpublished
+             * @enum {string}
+             */
+            kind: "verified_unpublished" | "failed_candidate" | "cleanup_issue";
+            /**
+             * Version Uuid
+             * @default
+             */
+            version_uuid: string;
+            /**
+             * Action
+             * @default review
+             * @enum {string}
+             */
+            action: "review" | "reopen";
+            /**
+             * Status
+             * @default seen
+             * @enum {string}
+             */
+            status: "seen" | "reviewed" | "conflict";
+            /**
+             * Note
+             * @default
+             */
+            note: string;
+            /** Expected Fingerprint */
+            expected_fingerprint: string;
+            /** Expected Revision */
+            expected_revision?: number | null;
         };
         /**
          * AuthStateOut
@@ -8437,11 +8499,15 @@ export interface operations {
     list_library_exceptions_api_library_libraries__library_id__exceptions_get: {
         parameters: {
             query?: {
+                group?: "files" | "versions";
                 kind?: "all" | "verified_unpublished" | "failed_candidate" | "cleanup_issue" | "historical_unknown";
-                scope?: "open" | "active" | "history" | "all";
+                scope?: "open" | "active" | "history" | "reviewed" | "all";
+                review?: "" | "all" | "pending" | "reviewed" | "stale" | "seen" | "conflict" | "reopened";
                 q?: string;
                 job_id?: number | null;
                 sort?: "recent" | "name" | "job" | "size";
+                candidate_state?: "" | "verified" | "failed";
+                manifest_evidence?: "" | "member" | "conflict" | "pointer" | "none";
                 limit?: number;
                 offset?: number;
             };
@@ -8476,12 +8542,18 @@ export interface operations {
     export_library_exceptions_api_library_libraries__library_id__exceptions_export_get: {
         parameters: {
             query?: {
+                group?: "files" | "versions";
                 kind?: "all" | "verified_unpublished" | "failed_candidate" | "cleanup_issue" | "historical_unknown";
-                scope?: "open" | "active" | "history" | "all";
+                scope?: "open" | "active" | "history" | "reviewed" | "all";
+                review?: "" | "all" | "pending" | "reviewed" | "stale" | "seen" | "conflict" | "reopened";
                 q?: string;
                 job_id?: number | null;
                 sort?: "recent" | "name" | "job" | "size";
+                candidate_state?: "" | "verified" | "failed";
+                manifest_evidence?: "" | "member" | "conflict" | "pointer" | "none";
+                file_id?: number | null;
                 format?: "csv" | "json";
+                limit?: number;
             };
             header?: never;
             path: {
@@ -8524,6 +8596,42 @@ export interface operations {
             cookie?: never;
         };
         requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    review_library_exception_api_library_libraries__library_id__exceptions__file_id__reviews_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                library_id: number;
+                file_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ArchiveReviewIn"];
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {

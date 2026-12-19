@@ -21,7 +21,7 @@ from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
-from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from telethon import errors
 from telethon.tl import types
@@ -101,7 +101,10 @@ VERIFY_RANK = {"": 0, "size": 1, "sample": 2, "full": 3}
 # Cleanup requires content evidence, never metadata alone.
 CLEANUP_MIN_VERIFY_RANK = VERIFY_RANK["sample"]
 TERMINAL_CLEANUP_STATES = frozenset(
-    {"cleaned", "deleted", "external_missing", "quarantine_conflict"}
+    {"cleaned", "deleted", "external_missing", "quarantine_conflict", "unknown"}
+)
+UNRESOLVED_INTENT_STATES = frozenset(
+    {"pending", "quarantined", "quarantine_conflict", "unknown"}
 )
 
 
@@ -954,6 +957,26 @@ class LibraryWorker:
                 return False, "source already deleted", {}
             if str(row.cleanup_state or "") in TERMINAL_CLEANUP_STATES:
                 return False, f"cleanup already terminal: {row.cleanup_state}", {}
+            unresolved = await session.scalar(
+                select(LibraryQuarantineIntent.id)
+                .where(
+                    LibraryQuarantineIntent.state.in_(tuple(UNRESOLVED_INTENT_STATES)),
+                    or_(
+                        and_(
+                            LibraryQuarantineIntent.file_id == row.id,
+                            LibraryQuarantineIntent.version_uuid == str(row.version_uuid or ""),
+                        ),
+                        and_(
+                            LibraryQuarantineIntent.source_ino == int(row.source_ino or 0),
+                            LibraryQuarantineIntent.source_dev == int(row.source_dev or 0),
+                            LibraryQuarantineIntent.source_path == str(path),
+                        ),
+                    ),
+                )
+                .limit(1)
+            )
+            if unresolved is not None:
+                return False, "unresolved quarantine intent requires review", {}
             if row.status != LIB_FILE_DONE:
                 return False, "upload is not complete", {}
             if not str(row.version_uuid or ""):
@@ -1346,6 +1369,23 @@ class LibraryWorker:
                 )
                 .limit(1)
             )
+            if state == "deleted" and version_uuid:
+                # The unlink was observed before this receipt was durable.  A
+                # matching intent only becomes "recorded" once the final
+                # receipt exists, so a crash between the two is recoverable.
+                intent = await session.scalar(
+                    select(LibraryQuarantineIntent)
+                    .where(
+                        LibraryQuarantineIntent.file_id == file_id,
+                        LibraryQuarantineIntent.version_uuid == version_uuid,
+                        LibraryQuarantineIntent.state == "deleted",
+                        LibraryQuarantineIntent.outcome == "deleted",
+                    )
+                    .order_by(LibraryQuarantineIntent.id.desc())
+                    .limit(1)
+                )
+                if intent is not None:
+                    intent.outcome = "deleted_recorded"
             if existing is None:
                 entry = LibrarySourceCleanup(
                     file_id=file_id,
@@ -1424,6 +1464,7 @@ class LibraryWorker:
         expected_ino: int,
         expected_dev: int,
         expected_ctime_ns: int,
+        retry_count: int = 0,
     ) -> None:
         data = receipt or {}
         library_id = data.get("library_id") or (file_row.library_id if file_row is not None else None)
@@ -1450,6 +1491,7 @@ class LibraryWorker:
                     source_ino=int(expected_ino),
                     source_dev=int(expected_dev),
                     source_ctime_ns=int(expected_ctime_ns or 0),
+                    retry_count=int(retry_count or 0),
                     state="pending",
                 )
             )
@@ -1502,23 +1544,81 @@ class LibraryWorker:
         )
 
     async def _recover_quarantine_intents(self) -> None:
-        """Reconcile quarantine intents left by a crash; never claim deletion."""
+        """Bounded, fair reconciliation; conflicts never starve fresh intents."""
         async with self.db.read() as session:
-            intents = list(
+            unrecorded = list(
                 (
                     await session.execute(
                         select(LibraryQuarantineIntent)
                         .where(
-                            LibraryQuarantineIntent.state.in_(
-                                ("pending", "quarantined", "quarantine_conflict", "unknown")
-                            )
+                            LibraryQuarantineIntent.state == "deleted",
+                            LibraryQuarantineIntent.outcome == "deleted",
                         )
                         .order_by(LibraryQuarantineIntent.id)
                         .limit(100)
                     )
                 ).scalars().all()
             )
-        for intent in intents:
+            for intent in unrecorded:
+                # A crash after unlink but before the final receipt must not
+                # be silently promoted to success or keep blocking as deleted.
+                await self._update_quarantine_intent(
+                    intent.attempt_id,
+                    state="unknown",
+                    outcome="deleted_receipt_missing",
+                    detail="unlink completed but the final cleanup receipt was not committed; review required",
+                )
+                if intent.file_id:
+                    await self._set_cleanup_file(
+                        int(intent.file_id), str(intent.version_uuid or ""),
+                        cleanup_state="unknown",
+                        cleanup_reason="deletion receipt missing after restart",
+                        cleanup_error="unlink completed but the final cleanup receipt was not committed; review required",
+                    )
+            urgent = list(
+                (
+                    await session.execute(
+                        select(LibraryQuarantineIntent)
+                        .where(LibraryQuarantineIntent.state.in_(("pending", "quarantined")))
+                        .order_by(LibraryQuarantineIntent.id)
+                        .limit(100)
+                    )
+                ).scalars().all()
+            )
+            parked = []
+            remaining = max(0, 100 - len(urgent))
+            if remaining:
+                cursor = int(getattr(self, "_quarantine_recovery_cursor", 0) or 0)
+                parked = list(
+                    (
+                        await session.execute(
+                            select(LibraryQuarantineIntent)
+                            .where(
+                                LibraryQuarantineIntent.state.in_(("quarantine_conflict", "unknown")),
+                                LibraryQuarantineIntent.id > cursor,
+                            )
+                            .order_by(LibraryQuarantineIntent.id)
+                            .limit(remaining)
+                        )
+                    ).scalars().all()
+                )
+                if not parked and cursor:
+                    parked = list(
+                        (
+                            await session.execute(
+                                select(LibraryQuarantineIntent)
+                                .where(
+                                    LibraryQuarantineIntent.state.in_(("quarantine_conflict", "unknown")),
+                                    LibraryQuarantineIntent.id <= cursor,
+                                )
+                                .order_by(LibraryQuarantineIntent.id)
+                                .limit(remaining)
+                            )
+                        ).scalars().all()
+                    )
+                if parked:
+                    self._quarantine_recovery_cursor = int(parked[-1].id)
+        for intent in urgent + parked:
             await self._reconcile_quarantine_intent(intent)
 
     async def _reconcile_quarantine_intent(self, intent: LibraryQuarantineIntent) -> None:
@@ -1596,7 +1696,12 @@ class LibraryWorker:
         await self._mark_quarantine_file(intent, "quarantine_conflict", detail)
 
     def _restore_quarantine(self, quarantine: Path, path: Path) -> bool:
-        """Restore a moved object without overwriting a newer path occupant."""
+        """Restore without clobbering; partial restores stay conflicts.
+
+        os.link is atomic and fails if the original path is occupied.  If the
+        follow-up unlink fails, both names exist: that is a locatable partial
+        restore, not a completed recovery, and the caller keeps the intent.
+        """
         try:
             os.link(quarantine, path)
         except FileExistsError:
@@ -1606,7 +1711,7 @@ class LibraryWorker:
         try:
             os.unlink(quarantine)
         except OSError:
-            pass
+            return False
         return True
 
     def _remove_owned_claim(
@@ -1643,6 +1748,62 @@ class LibraryWorker:
             moved.unlink(missing_ok=True)
         except OSError:
             self._restore_quarantine(moved, claim)
+
+    async def _quarantine_block(
+        self,
+        file_row: LibraryFile | None,
+        version_uuid: str,
+        path: Path,
+        expected_ino: int,
+        expected_dev: int,
+    ) -> tuple[str, str, int]:
+        """Return a block outcome, detail and retry counter for this identity.
+
+        Unresolved attempts freeze the same file/version or inode/device/path
+        across generations.  A recorded failed attempt backs off instead of
+        creating an unbounded stream of identical failed intents.
+        """
+        if not file_row or not expected_ino or not expected_dev:
+            return "", "", 0
+        async with self.db.read() as session:
+            unresolved = await session.scalar(
+                select(LibraryQuarantineIntent).where(
+                    LibraryQuarantineIntent.state.in_(tuple(UNRESOLVED_INTENT_STATES)),
+                    or_(
+                        and_(
+                            LibraryQuarantineIntent.file_id == file_row.id,
+                            LibraryQuarantineIntent.version_uuid == (version_uuid or ""),
+                        ),
+                        and_(
+                            LibraryQuarantineIntent.source_ino == int(expected_ino),
+                            LibraryQuarantineIntent.source_dev == int(expected_dev),
+                            LibraryQuarantineIntent.source_path == str(path),
+                        ),
+                    ),
+                ).order_by(LibraryQuarantineIntent.id.desc()).limit(1)
+            )
+            if unresolved is not None:
+                return (
+                    "quarantine_conflict",
+                    f"unresolved quarantine intent {unresolved.attempt_id} ({unresolved.state}); review required",
+                    0,
+                )
+            previous = await session.scalar(
+                select(LibraryQuarantineIntent)
+                .where(
+                    LibraryQuarantineIntent.state == "failed",
+                    LibraryQuarantineIntent.file_id == file_row.id,
+                    LibraryQuarantineIntent.version_uuid == (version_uuid or ""),
+                    LibraryQuarantineIntent.source_path == str(path),
+                )
+                .order_by(LibraryQuarantineIntent.id.desc())
+                .limit(1)
+            )
+        if previous is not None:
+            if previous.next_retry_at is not None and previous.next_retry_at > now():
+                return "busy", "previous quarantine failure is cooling down", 0
+            return "", "", int(previous.retry_count or 0) + 1
+        return "", "", 0
 
     async def _delete_quarantined(
         self,
@@ -1683,6 +1844,16 @@ class LibraryWorker:
             or not expected_dev
         ):
             return "changed", "source identity changed before cleanup"
+        version_uuid = str(
+            (file_row.version_uuid if file_row is not None else "")
+            or (cleanup_receipt or {}).get("version_uuid", "")
+            or ""
+        )
+        blocked, block_detail, retry_count = await self._quarantine_block(
+            file_row, version_uuid, path, expected_ino, expected_dev
+        )
+        if blocked:
+            return blocked, block_detail
         attempt_id = uuid.uuid4().hex
         quarantine = path.with_name(f".tgcopy-cleanup-{attempt_id[:16]}")
         await self._create_quarantine_intent(
@@ -1696,6 +1867,7 @@ class LibraryWorker:
             expected_ino=expected_ino,
             expected_dev=expected_dev,
             expected_ctime_ns=expected_ctime_ns,
+            retry_count=retry_count,
         )
         try:
             os.rename(path, quarantine)
@@ -1706,7 +1878,12 @@ class LibraryWorker:
             return "external_missing", "source disappeared before cleanup"
         except OSError as exc:
             await self._update_quarantine_intent(
-                attempt_id, state="failed", outcome="failed", detail=str(exc)
+                attempt_id,
+                state="failed",
+                outcome="failed",
+                detail=str(exc),
+                last_error=str(exc)[:2000],
+                next_retry_at=now() + timedelta(seconds=min(3600, 30 * (2 ** min(7, retry_count)))),
             )
             return "failed", str(exc)
         await self._update_quarantine_intent(
@@ -2059,6 +2236,27 @@ class LibraryWorker:
                         # qB with preserved mtime).  Re-arm cleanup only when the
                         # recorded inode/device still matches; a same-size/mtime
                         # replacement is a new candidate, not the old source.
+                        unresolved = await session.scalar(
+                            select(LibraryQuarantineIntent.id)
+                            .where(
+                                LibraryQuarantineIntent.state.in_(tuple(UNRESOLVED_INTENT_STATES)),
+                                or_(
+                                    and_(
+                                        LibraryQuarantineIntent.file_id == row.id,
+                                        LibraryQuarantineIntent.version_uuid == (row.version_uuid or ""),
+                                    ),
+                                    and_(
+                                        LibraryQuarantineIntent.source_ino == int(getattr(item, "ino", 0) or 0),
+                                        LibraryQuarantineIntent.source_dev == int(getattr(item, "dev", 0) or 0),
+                                    ),
+                                ),
+                            )
+                            .limit(1)
+                        )
+                        if unresolved is not None:
+                            # An unresolved rename/restore keeps this identity
+                            # frozen; a later watch generation must not erase it.
+                            continue
                         if row.source_deleted_at is not None or str(row.cleanup_state or "") in TERMINAL_CLEANUP_STATES:
                             row.source_deleted_at = None
                             row.cleanup_state = "retained"
@@ -2231,6 +2429,10 @@ class LibraryWorker:
             # refuses to create a second job, but new files must enter the
             # settle window now so they are ready as soon as the active job ends.
             await self._cleanup_source(source)
+            try:
+                await self._recover_quarantine_intents()
+            except Exception:
+                log.exception("library: quarantine recovery tick failed")
             try:
                 source_root = await self._watch_source_root(source)
             except ValueError as exc:

@@ -113,6 +113,7 @@
   "POST /api/library/jobs/{job_id}/pause": null,
   "POST /api/library/jobs/{job_id}/resume": null,
   "POST /api/library/libraries": null,
+  "POST /api/library/libraries/{library_id}/exceptions/{file_id}/reviews": null,
   "POST /api/library/libraries/{library_id}/import": null,
   "POST /api/library/libraries/{library_id}/reindex": null,
   "POST /api/library/libraries/{library_id}/token": null,

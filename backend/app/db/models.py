@@ -1012,10 +1012,69 @@ class LibraryQuarantineIntent(Base, TimestampMixin):
     state: Mapped[str] = mapped_column(String(24), default="pending", nullable=False, server_default=text("'pending'"))
     outcome: Mapped[str] = mapped_column(String(32), default="", nullable=False, server_default=text("''"))
     detail: Mapped[str] = mapped_column(Text, default="", nullable=False, server_default=text("''"))
+    retry_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False, server_default=text("0"))
+    next_retry_at: Mapped[datetime | None] = mapped_column(DateTime)
+    last_error: Mapped[str] = mapped_column(Text, default="", nullable=False, server_default=text("''"))
 
     __table_args__ = (
         UniqueConstraint("attempt_id", name="uq_quarantine_attempt"),
     )
+
+
+class LibraryArchiveReview(Base, TimestampMixin):
+    """Latest human review for one exact archive exception target.
+
+    The evidence fingerprint captures the facts a reviewer looked at.  When
+    those facts change the review becomes stale instead of silently claiming
+    the new state was reviewed.  Events below retain every transition.
+    """
+
+    __tablename__ = "library_archive_reviews"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    library_id: Mapped[int] = mapped_column(
+        ForeignKey("libraries.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    file_id: Mapped[int] = mapped_column(
+        ForeignKey("library_files.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    issue_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    target_kind: Mapped[str] = mapped_column(String(24), nullable=False)
+    version_uuid: Mapped[str] = mapped_column(String(64), default="", nullable=False, server_default=text("''"))
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    note: Mapped[str] = mapped_column(Text, default="", nullable=False, server_default=text("''"))
+    evidence_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    revision: Mapped[int] = mapped_column(Integer, default=1, nullable=False, server_default=text("1"))
+    reviewer_id: Mapped[int | None] = mapped_column(Integer)
+    reviewer_name: Mapped[str] = mapped_column(String(128), default="", nullable=False, server_default=text("''"))
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime)
+    reopened_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+    __table_args__ = (
+        UniqueConstraint("file_id", "issue_key", name="uq_archive_review_target"),
+    )
+
+
+class LibraryArchiveReviewEvent(Base):
+    """Append-only record of human review registrations and reopens."""
+
+    __tablename__ = "library_archive_review_events"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    review_id: Mapped[int] = mapped_column(
+        ForeignKey("library_archive_reviews.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    library_id: Mapped[int] = mapped_column(Integer, index=True, nullable=False)
+    file_id: Mapped[int] = mapped_column(Integer, index=True, nullable=False)
+    issue_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    action: Mapped[str] = mapped_column(String(16), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    note: Mapped[str] = mapped_column(Text, default="", nullable=False, server_default=text("''"))
+    evidence_fingerprint: Mapped[str] = mapped_column(String(64), default="", nullable=False, server_default=text("''"))
+    revision: Mapped[int] = mapped_column(Integer, default=1, nullable=False, server_default=text("1"))
+    reviewer_id: Mapped[int | None] = mapped_column(Integer)
+    reviewer_name: Mapped[str] = mapped_column(String(128), default="", nullable=False, server_default=text("''"))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now, nullable=False)
 
 
 class LibraryManifestGeneration(Base, TimestampMixin):
