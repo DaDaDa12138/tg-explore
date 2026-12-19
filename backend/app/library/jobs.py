@@ -1684,7 +1684,7 @@ class LibraryWorker:
         ):
             return "changed", "source identity changed before cleanup"
         attempt_id = uuid.uuid4().hex
-        quarantine = path.with_name(f".tgcopy-cleanup-{attempt_id}.{path.name}")
+        quarantine = path.with_name(f".tgcopy-cleanup-{attempt_id[:16]}")
         await self._create_quarantine_intent(
             file_row,
             cleanup_receipt,

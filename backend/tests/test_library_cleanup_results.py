@@ -1471,6 +1471,45 @@ async def test_cleanup_gate_rejects_an_unknown_manifest_result(client, tmp_path)
     assert "manifest is not published" in (row.cleanup_reason or "")
 
 
+async def test_quarantine_uses_a_short_name_for_long_source_names(client, tmp_path):
+    _seed_library(client)
+    source_root = tmp_path / "watch"
+    source_root.mkdir()
+    target = source_root / ("长" * 70 + ".mkv")
+    target.write_bytes(b"payload")
+    before = target.stat()
+    worker = _worker(client)
+    outcome, detail = client.portal.call(
+        functools.partial(
+            worker._delete_quarantined,
+            target,
+            expected_size=int(before.st_size),
+            expected_mtime=int(before.st_mtime_ns),
+            expected_ino=int(before.st_ino),
+            expected_dev=int(before.st_dev),
+            expected_ctime_ns=int(before.st_ctime_ns),
+            ext="mkv",
+            integrity_mode="off",
+        )
+    )
+    assert outcome == "deleted", detail
+    assert not target.exists()
+
+    async def load():
+        async with client.app.state.db.read() as session:
+            return (
+                await session.execute(
+                    select(LibraryQuarantineIntent).order_by(LibraryQuarantineIntent.id.desc())
+                )
+            ).scalars().first()
+
+    intent = client.portal.call(load)
+    assert intent is not None
+    assert intent.state == "deleted"
+    assert len(Path(intent.quarantine_path).name.encode()) <= 35
+    assert not Path(intent.quarantine_path).exists()
+
+
 async def test_quarantine_lstat_failure_preserves_a_locatable_intent(
     client, tmp_path, monkeypatch
 ):
