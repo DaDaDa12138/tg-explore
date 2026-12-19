@@ -310,8 +310,8 @@ test("real backend: versioned file shows old current, failed candidate and retai
   await row.getByTitle("文件详情").click();
   const dialog = page.getByRole("dialog");
   await expect(dialog).toContainText("版本与源保留");
-  await expect(dialog).toContainText("current 版本");
-  await expect(dialog).toContainText("候选失败；旧 current 仍保留索引");
+  await expect(dialog).toContainText("当前可读版本");
+  await expect(dialog).toContainText("候选版本失败（旧版仍可读）");
   await expect(dialog).toContainText("源文件保留");
   await expect(dialog).toContainText("candidate version failed; old version remains readable");
   await expect(dialog).toContainText("上传时绑定本地原始内容");

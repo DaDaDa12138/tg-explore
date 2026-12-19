@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useSearchParams } from "react-router";
 import { AlertTriangle, Download, ExternalLink, RefreshCw, X } from "lucide-react";
 import { api, errorMessage } from "../api";
 import { useUrlState, useClearUrlState } from "../lib/use-url-state";
@@ -279,8 +280,9 @@ export function ArchiveExceptionsWorkbench({
   const [q, setQ] = useUrlState("xq");
   const [jobParam, setJobParam] = useUrlState("xjob");
   const [sort, setSort] = useUrlState("xsort");
-  const [fileParam, setFileParam] = useUrlState("xfile");
-  const [versionParam, setVersionParam] = useUrlState("xver");
+  const [fileParam] = useUrlState("xfile");
+  const [versionParam] = useUrlState("xver");
+  const [, setSearchParams] = useSearchParams();
   const clearFilters = useClearUrlState(["xkind", "xscope", "xq", "xjob", "xsort"]);
   const [queryInput, setQueryInput] = useState(q);
   const [jobInput, setJobInput] = useState(jobParam);
@@ -385,13 +387,28 @@ export function ArchiveExceptionsWorkbench({
   }
 
   function openDetail(item: ExceptionItem) {
-    setFileParam(String(item.file_id));
-    setVersionParam(item.candidate_version_uuid || "");
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.set("xfile", String(item.file_id));
+        if (item.candidate_version_uuid) next.set("xver", item.candidate_version_uuid);
+        else next.delete("xver");
+        return next;
+      },
+      { replace: true }
+    );
   }
 
   function closeDetail() {
-    setFileParam("");
-    setVersionParam("");
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.delete("xfile");
+        next.delete("xver");
+        return next;
+      },
+      { replace: true }
+    );
   }
 
   function setKindFilter(next: ExceptionKind) {
