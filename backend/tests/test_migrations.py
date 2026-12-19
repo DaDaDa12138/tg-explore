@@ -78,7 +78,7 @@ async def test_a_fresh_database_is_created_by_the_initial_revision(tmp_path):
     database = Database(f"sqlite+aiosqlite:///{tmp_path}/fresh.db")
     try:
         await database.migrate()
-        assert await _revision(database) == "0015"
+        assert await _revision(database) == "0016"
         assert set(Base.metadata.tables) <= await _tables(database)
     finally:
         await database.close()
@@ -98,7 +98,7 @@ async def test_a_pre_alembic_database_keeps_its_rows_and_is_stamped(tmp_path):
 
         await database.migrate()
 
-        assert await _revision(database) == "0015"
+        assert await _revision(database) == "0016"
         async with database.read() as session:
             user = (await session.scalars(select(AdminUser))).one()
         assert user.username == "admin"
@@ -117,7 +117,7 @@ async def test_restarting_does_not_replay_the_initial_revision(tmp_path):
         await database.migrate()
         async with database.read() as session:
             assert len((await session.scalars(select(Account))).all()) == 1
-        assert await _revision(database) == "0015"
+        assert await _revision(database) == "0016"
     finally:
         await database.close()
 
@@ -130,7 +130,7 @@ async def test_the_initial_revision_can_be_rolled_back(tmp_path):
         assert set(Base.metadata.tables).isdisjoint(await _tables(database))
         await database.migrate()
         assert set(Base.metadata.tables) <= await _tables(database)
-        assert await _revision(database) == "0015"
+        assert await _revision(database) == "0016"
     finally:
         await database.close()
 
@@ -175,7 +175,7 @@ async def test_0014_preserves_0013_rows_and_rolls_back(tmp_path):
             )
 
         await database.migrate()
-        assert await _revision(database) == "0015"
+        assert await _revision(database) == "0016"
         async with database.engine.connect() as conn:
             row = (
                 await conn.exec_driver_sql(
@@ -194,7 +194,7 @@ async def test_0014_preserves_0013_rows_and_rolls_back(tmp_path):
         assert count == 1
 
         await database.migrate()
-        assert await _revision(database) == "0015"
+        assert await _revision(database) == "0016"
     finally:
         await database.close()
 
@@ -229,7 +229,7 @@ async def test_0015_backfills_version_parts_and_rolls_back(tmp_path):
             )
 
         await database.migrate()
-        assert await _revision(database) == "0015"
+        assert await _revision(database) == "0016"
         async with database.engine.connect() as conn:
             part = (
                 await conn.exec_driver_sql(
@@ -271,7 +271,31 @@ async def test_0015_backfills_version_parts_and_rolls_back(tmp_path):
         assert count == 1
 
         await database.migrate()
+        assert await _revision(database) == "0016"
+    finally:
+        await database.close()
+
+
+async def test_0016_creates_quarantine_intents_and_rolls_back(tmp_path):
+    database = Database(f"sqlite+aiosqlite:///{tmp_path}/upgrade0016.db")
+    try:
+        await database.migrate()
+        assert await _revision(database) == "0016"
+        assert "library_quarantine_intents" in await _tables(database)
+        async with database.engine.begin() as conn:
+            await conn.exec_driver_sql(
+                "INSERT INTO library_quarantine_intents"
+                " (attempt_id, state, outcome, detail, manifest_generation,"
+                "  source_size, source_mtime_ns, source_ino, source_dev, source_ctime_ns,"
+                "  created_at, updated_at)"
+                " VALUES ('a1', 'pending', '', '', 0, 1, 1, 1, 1, 1,"
+                "  CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+            )
+        await asyncio.to_thread(command.downgrade, database._alembic_config(), "0015")
         assert await _revision(database) == "0015"
+        assert "library_quarantine_intents" not in await _tables(database)
+        await database.migrate()
+        assert await _revision(database) == "0016"
     finally:
         await database.close()
 

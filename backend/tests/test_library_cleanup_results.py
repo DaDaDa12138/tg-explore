@@ -24,6 +24,7 @@ from app.db.models import (
     LibraryJob,
     LibraryManifestGeneration,
     LibraryPart,
+    LibraryQuarantineIntent,
     LibrarySourceCleanup,
     LibraryWatchSource,
 )
@@ -1468,3 +1469,176 @@ async def test_cleanup_gate_rejects_an_unknown_manifest_result(client, tmp_path)
     assert target.exists()
     row = await _load(client, row_id)
     assert "manifest is not published" in (row.cleanup_reason or "")
+
+
+async def test_quarantine_lstat_failure_preserves_a_locatable_intent(
+    client, tmp_path, monkeypatch
+):
+    _seed_library(client)
+    source_root = tmp_path / "watch"
+    source_root.mkdir()
+    target = source_root / "lstat-race.mkv"
+    target.write_bytes(b"payload")
+    before = target.stat()
+    worker = _worker(client)
+    real_lstat = jobs.os.lstat
+
+    def failing_lstat(path):
+        if Path(path).name.startswith(".tgcopy-cleanup-"):
+            raise OSError("injected post-rename lstat failure")
+        return real_lstat(path)
+
+    monkeypatch.setattr(jobs.os, "lstat", failing_lstat)
+    monkeypatch.setattr(worker, "_restore_quarantine", lambda *_args: False)
+    outcome, detail = client.portal.call(
+        functools.partial(
+            worker._delete_quarantined,
+            target,
+            expected_size=int(before.st_size),
+            expected_mtime=int(before.st_mtime_ns),
+            expected_ino=int(before.st_ino),
+            expected_dev=int(before.st_dev),
+            expected_ctime_ns=int(before.st_ctime_ns),
+            ext="mkv",
+            integrity_mode="off",
+        )
+    )
+    assert outcome == "quarantine_conflict", detail
+    assert not target.exists()
+    preserved = list(source_root.glob(".tgcopy-cleanup-*"))
+    assert len(preserved) == 1
+    assert preserved[0].read_bytes() == b"payload"
+
+    async def load():
+        async with client.app.state.db.read() as session:
+            return (
+                await session.execute(
+                    select(LibraryQuarantineIntent).order_by(LibraryQuarantineIntent.id.desc())
+                )
+            ).scalars().first()
+
+    intent = client.portal.call(load)
+    assert intent is not None
+    assert intent.state == "quarantine_conflict"
+    assert Path(intent.quarantine_path) == preserved[0]
+
+
+async def test_quarantine_recovery_never_overwrites_a_new_occupant(client, tmp_path):
+    _seed_library(client)
+    source_root = tmp_path / "watch"
+    source_root.mkdir()
+    target = source_root / "occupied.mkv"
+    target.write_bytes(b"old-payload")
+    before = target.stat()
+    quarantine = source_root / ".tgcopy-cleanup-intent-1.occupied.mkv"
+    os.rename(target, quarantine)
+    target.write_bytes(b"new-occupant")
+    worker = _worker(client)
+
+    async def seed():
+        async with client.app.state.db.write() as session:
+            session.add(
+                LibraryQuarantineIntent(
+                    attempt_id="intent-1",
+                    state="pending",
+                    outcome="moved",
+                    source_path=str(target),
+                    quarantine_path=str(quarantine),
+                    source_size=int(before.st_size),
+                    source_mtime_ns=int(before.st_mtime_ns),
+                    source_ino=int(before.st_ino),
+                    source_dev=int(before.st_dev),
+                    source_ctime_ns=int(before.st_ctime_ns),
+                )
+            )
+
+    client.portal.call(seed)
+    client.portal.call(worker._recover_quarantine_intents)
+
+    async def load():
+        async with client.app.state.db.read() as session:
+            return await session.get(LibraryQuarantineIntent, 1)
+
+    intent = client.portal.call(load)
+    assert intent.state == "quarantine_conflict"
+    assert intent.outcome == "path_occupied"
+    assert target.read_bytes() == b"new-occupant"
+    assert quarantine.exists()
+    assert quarantine.read_bytes() == b"old-payload"
+
+
+async def test_unfinished_quarantine_intent_is_restored_and_not_reported_deleted(
+    client, tmp_path
+):
+    library_id = _seed_library(client)
+    source_root = tmp_path / "watch"
+    source_root.mkdir()
+    target = source_root / "unfinished.mkv"
+    target.write_bytes(b"payload")
+    before = target.stat()
+    quarantine = source_root / ".tgcopy-cleanup-intent-2.unfinished.mkv"
+    os.rename(target, quarantine)
+    worker = _worker(client)
+
+    async def seed():
+        async with client.app.state.db.write() as session:
+            row = LibraryFile(
+                library_id=library_id,
+                rel_path="unfinished.mkv",
+                name="unfinished.mkv",
+                size=int(before.st_size),
+                mtime_ns=int(before.st_mtime_ns),
+                sha256="b" * 64,
+                hash_provenance="original_local_bound",
+                version_uuid="v-unfinished",
+                status=LIB_FILE_DONE,
+                cleanup_state="deleting",
+                cleanup_reason="cleanup started",
+            )
+            session.add(row)
+            await session.flush()
+            session.add(
+                LibraryQuarantineIntent(
+                    attempt_id="intent-2",
+                    library_id=library_id,
+                    file_id=row.id,
+                    version_uuid="v-unfinished",
+                    state="pending",
+                    outcome="moved",
+                    source_path=str(target),
+                    quarantine_path=str(quarantine),
+                    source_size=int(before.st_size),
+                    source_mtime_ns=int(before.st_mtime_ns),
+                    source_ino=int(before.st_ino),
+                    source_dev=int(before.st_dev),
+                    source_ctime_ns=int(before.st_ctime_ns),
+                )
+            )
+            return row.id
+
+    row_id = client.portal.call(seed)
+    client.portal.call(worker._recover_quarantine_intents)
+
+    async def load():
+        async with client.app.state.db.read() as session:
+            row = await session.get(LibraryFile, row_id)
+            intents = (
+                await session.execute(
+                    select(LibraryQuarantineIntent).order_by(LibraryQuarantineIntent.id)
+                )
+            ).scalars().all()
+            receipts = (
+                await session.execute(
+                    select(LibrarySourceCleanup).where(LibrarySourceCleanup.file_id == row_id)
+                )
+            ).scalars().all()
+            return row, intents[-1], receipts
+
+    row, intent, receipts = client.portal.call(load)
+    assert intent.state == "restored"
+    assert target.exists()
+    assert target.read_bytes() == b"payload"
+    assert not quarantine.exists()
+    assert row.cleanup_state == "unknown"
+    assert not any(item.state in {"deleted", "cleaned"} for item in receipts)
+    assert any(item.state == "unknown" for item in receipts)

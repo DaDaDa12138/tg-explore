@@ -1,7 +1,7 @@
 # Storage architecture review (tg-copy)
 
-- Date: 2026-12-18
-- App version: 0.1.38 (iteration 055 cleanup gate R2, per-version parts and recovery consistency)
+- Date: 2026-12-19
+- App version: 0.1.39 (iteration 056 archive exceptions workbench and quarantine intents)
 - Scope: compare Telegram-backed file storage designs and record the evolution decision for tg-copy. No production migration, new account, purchase, or upload destination was introduced.
 
 - v0.1.37 (iteration 055) turns the version table into the read/write boundary: `library_parts` is keyed by `(file_id, version_uuid, idx)`, a candidate gets its own UUID and parts, and `_publish_file_version` switches the `LibraryFile` current pointer in one transaction while the previous current stays readable. Cleanup now verifies the manifest generation ledger (sent state, receipt message/document, UUID, payload digest, size, source hash), captured upload policy/ephemeral source, and all checks for the exact version/layout/account/peer; a newer failed/interrupted/rate_limit/queued/running check blocks an older success. Automatic deletion uses a durable `deleting` receipt, a same-directory quarantine rename, post-rename identity/writer/integrity verification, and only then unlink; a missing path is recorded as `external_missing`, never as an application-confirmed `deleted`. Migration 0015 adds per-version parts, source ctime, version job id, and append-only manifest events.
@@ -207,3 +207,10 @@ All tiers had hot-cache 0 RPC, one upstream load for 8 concurrent readers, zero 
 - Full cross-version crash/fault matrix (crash between quarantine rename and unlink, two workers, network loss at every manifest transition) is covered by targeted tests and receipts, not by a formal exhaustive model check.
 - The production evidence is limited to natural upload jobs observed after deployment; no real “candidate failed while old current plays” sample has been forced in production.
 - The 055 synthetic benchmark is not run in this iteration; 054 numbers remain the only measured mock baseline and are not a production latency claim.
+
+
+## Iteration 056: archive exceptions workbench and quarantine intents (v0.1.39)
+
+- Read-only exception projection (`backend/app/library/exceptions.py`) lists per-version failures, verified candidates that are not current, cleanup/source-retention issues and historical unknowns. `GET /api/library/libraries/{id}/exceptions` supports server-side kind/scope/job/q filtering, sorting and pagination; `GET .../exceptions/export` returns sanitized CSV/JSON; `GET .../exceptions/{file_id}` returns current/candidate/version/job/manifest/check/cleanup/quarantine evidence and a read-only review plan. Absolute host paths are redacted to `<path>`.
+- Migration 0016 adds `library_quarantine_intents`. Cleanup persists an intent (file/version/job/check/manifest generation, source identity, original and quarantine paths, attempt id) before the quarantine rename. Post-rename lstat/identity/writer/integrity/unlink failures restore only when the original path is free; otherwise the object stays at the recorded quarantine path and the file becomes `quarantine_conflict`/`unknown`, never `deleted`/`external_missing`. Startup reconciliation of unfinished intents restores only a verified identity into an unoccupied path, records an `unknown` cleanup receipt, and never claims deletion.
+- The workbench performs no upload, no Telegram call, no source deletion and no candidate creation. Historical objects without a persisted intent are not retroactively classified as deleted or quarantined.

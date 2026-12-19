@@ -63,6 +63,7 @@ from app.db.models import (
     LibraryManifestEvent,
     LibraryManifestGeneration,
     LibraryPart,
+    LibraryQuarantineIntent,
     LibrarySourceCleanup,
     LibraryTraffic,
     LibraryWatchSource,
@@ -681,6 +682,10 @@ class LibraryWorker:
             await self._recover_cleanups()
         except Exception:
             log.exception("library: cleanup recovery failed")
+        try:
+            await self._recover_quarantine_intents()
+        except Exception:
+            log.exception("library: quarantine intent recovery failed")
         while self._running:
             try:
                 job_id = await self._claim()
@@ -1314,13 +1319,19 @@ class LibraryWorker:
         stamp = now()
         async with self.db.write() as session:
             row = await session.get(LibraryFile, file_row.id)
-            if row is not None:
+            file_id = int(receipt.get("file_id", file_row.id))
+            version_uuid = str(receipt.get("version_uuid", ""))
+            stale = bool(
+                row is not None
+                and version_uuid
+                and row.version_uuid
+                and str(row.version_uuid) != version_uuid
+            )
+            if row is not None and not stale:
                 row.cleanup_state = state
                 row.cleanup_reason = reason[:255]
                 row.cleanup_receipt = receipt
                 row.cleanup_checked_at = stamp
-            file_id = int(receipt.get("file_id", file_row.id))
-            version_uuid = str(receipt.get("version_uuid", ""))
             check_id = receipt.get("check_id")
             generation = int(receipt.get("manifest_generation", 0) or 0)
             existing = await session.scalar(
@@ -1389,6 +1400,201 @@ class LibraryWorker:
         for row in rows:
             await self._delete_watch_source(row, source)
 
+    async def _set_cleanup_file(self, file_id: int, version_uuid: str, **fields) -> None:
+        """Update cleanup fields only while this worker still owns the version."""
+        async with self.db.write() as session:
+            row = await session.get(LibraryFile, file_id)
+            if row is None:
+                return
+            if version_uuid and row.version_uuid and str(row.version_uuid) != str(version_uuid):
+                return
+            for key, value in fields.items():
+                setattr(row, key, value)
+
+    async def _create_quarantine_intent(
+        self,
+        file_row: LibraryFile | None,
+        receipt: dict | None,
+        *,
+        attempt_id: str,
+        path: Path,
+        quarantine: Path,
+        expected_size: int,
+        expected_mtime: int,
+        expected_ino: int,
+        expected_dev: int,
+        expected_ctime_ns: int,
+    ) -> None:
+        data = receipt or {}
+        library_id = data.get("library_id") or (file_row.library_id if file_row is not None else None)
+        file_id = data.get("file_id") or (file_row.id if file_row is not None else None)
+        job_id = data.get("job_id") or (file_row.job_id if file_row is not None else None)
+        async with self.db.write() as session:
+            session.add(
+                LibraryQuarantineIntent(
+                    attempt_id=attempt_id,
+                    library_id=int(library_id) if library_id else None,
+                    file_id=int(file_id) if file_id else None,
+                    version_uuid=str(
+                        data.get("version_uuid")
+                        or (file_row.version_uuid if file_row is not None else "")
+                        or ""
+                    ),
+                    job_id=int(job_id) if job_id else None,
+                    check_id=int(data["check_id"]) if data.get("check_id") else None,
+                    manifest_generation=int(data.get("manifest_generation", 0) or 0),
+                    source_path=str(path),
+                    quarantine_path=str(quarantine),
+                    source_size=int(expected_size),
+                    source_mtime_ns=int(expected_mtime),
+                    source_ino=int(expected_ino),
+                    source_dev=int(expected_dev),
+                    source_ctime_ns=int(expected_ctime_ns or 0),
+                    state="pending",
+                )
+            )
+
+    async def _update_quarantine_intent(self, attempt_id: str, **fields) -> None:
+        async with self.db.write() as session:
+            await session.execute(
+                update(LibraryQuarantineIntent)
+                .where(LibraryQuarantineIntent.attempt_id == attempt_id)
+                .values(**fields)
+            )
+
+    def _intent_receipt(self, intent: LibraryQuarantineIntent) -> dict:
+        return {
+            "file_id": intent.file_id,
+            "library_id": intent.library_id,
+            "job_id": intent.job_id,
+            "version_uuid": intent.version_uuid or "",
+            "check_id": intent.check_id,
+            "manifest_generation": int(intent.manifest_generation or 0),
+            "source_path": intent.source_path,
+            "source_size": int(intent.source_size or 0),
+            "source_mtime_ns": int(intent.source_mtime_ns or 0),
+            "source_ino": int(intent.source_ino or 0),
+            "source_dev": int(intent.source_dev or 0),
+            "source_ctime_ns": int(intent.source_ctime_ns or 0),
+        }
+
+    async def _mark_quarantine_file(self, intent: LibraryQuarantineIntent, state: str, detail: str) -> None:
+        if not intent.file_id:
+            return
+        async with self.db.read() as session:
+            row = await session.get(LibraryFile, intent.file_id)
+            if row is None:
+                return
+            if intent.version_uuid and row.version_uuid and row.version_uuid != intent.version_uuid:
+                return
+            session.expunge(row)
+        await self._record_cleanup_receipt(
+            row,
+            None,
+            self._intent_receipt(intent),
+            state=state,
+            reason=detail,
+        )
+        await self._set_cleanup_file(
+            row.id,
+            intent.version_uuid or "",
+            cleanup_error=detail[:2000],
+        )
+
+    async def _recover_quarantine_intents(self) -> None:
+        """Reconcile quarantine intents left by a crash; never claim deletion."""
+        async with self.db.read() as session:
+            intents = list(
+                (
+                    await session.execute(
+                        select(LibraryQuarantineIntent)
+                        .where(
+                            LibraryQuarantineIntent.state.in_(
+                                ("pending", "quarantined", "quarantine_conflict", "unknown")
+                            )
+                        )
+                        .order_by(LibraryQuarantineIntent.id)
+                        .limit(100)
+                    )
+                ).scalars().all()
+            )
+        for intent in intents:
+            await self._reconcile_quarantine_intent(intent)
+
+    async def _reconcile_quarantine_intent(self, intent: LibraryQuarantineIntent) -> None:
+        if intent.state in {"deleted", "restored", "cancelled", "external_missing"}:
+            return
+        path = Path(intent.source_path)
+        quarantine = Path(intent.quarantine_path)
+        try:
+            qstat = await asyncio.to_thread(os.lstat, quarantine)
+        except FileNotFoundError:
+            qstat = None
+        except OSError as exc:
+            await self._update_quarantine_intent(
+                intent.attempt_id, state="quarantine_conflict", outcome="unknown", detail=str(exc)
+            )
+            await self._mark_quarantine_file(intent, "quarantine_conflict", f"quarantine cannot be inspected: {exc}")
+            return
+        try:
+            pstat = await asyncio.to_thread(os.lstat, path)
+        except FileNotFoundError:
+            pstat = None
+        except OSError as exc:
+            await self._update_quarantine_intent(
+                intent.attempt_id, state="quarantine_conflict", outcome="unknown", detail=str(exc)
+            )
+            await self._mark_quarantine_file(intent, "quarantine_conflict", f"source path cannot be inspected: {exc}")
+            return
+        if qstat is not None:
+            identity_ok = (
+                stat.S_ISREG(qstat.st_mode)
+                and int(qstat.st_size) == int(intent.source_size or 0)
+                and int(qstat.st_mtime_ns) == int(intent.source_mtime_ns or 0)
+                and int(qstat.st_ino) == int(intent.source_ino or 0)
+                and int(qstat.st_dev) == int(intent.source_dev or 0)
+            )
+            if not identity_ok:
+                detail = f"quarantine identity mismatch; preserved at {quarantine}"
+                await self._update_quarantine_intent(
+                    intent.attempt_id, state="quarantine_conflict", outcome="identity_mismatch", detail=detail
+                )
+                await self._mark_quarantine_file(intent, "quarantine_conflict", detail)
+                return
+            if pstat is not None:
+                detail = f"original path is occupied; quarantine preserved at {quarantine}"
+                await self._update_quarantine_intent(
+                    intent.attempt_id, state="quarantine_conflict", outcome="path_occupied", detail=detail
+                )
+                await self._mark_quarantine_file(intent, "quarantine_conflict", detail)
+                return
+            restored = await asyncio.to_thread(self._restore_quarantine, quarantine, path)
+            if restored:
+                detail = f"unfinished quarantine intent restored from {quarantine}; cleanup needs review"
+                await self._update_quarantine_intent(
+                    intent.attempt_id, state="restored", outcome="restored", detail=detail
+                )
+                await self._mark_quarantine_file(intent, "unknown", detail)
+            else:
+                detail = f"quarantine restore failed; preserved at {quarantine}"
+                await self._update_quarantine_intent(
+                    intent.attempt_id, state="quarantine_conflict", outcome="restore_failed", detail=detail
+                )
+                await self._mark_quarantine_file(intent, "quarantine_conflict", detail)
+            return
+        if pstat is not None:
+            detail = "unfinished quarantine intent has no quarantine object; source still present"
+            await self._update_quarantine_intent(
+                intent.attempt_id, state="restored", outcome="source_present", detail=detail
+            )
+            await self._mark_quarantine_file(intent, "unknown", detail)
+            return
+        detail = "unfinished quarantine intent has no source or quarantine object; review required"
+        await self._update_quarantine_intent(
+            intent.attempt_id, state="quarantine_conflict", outcome="missing", detail=detail
+        )
+        await self._mark_quarantine_file(intent, "quarantine_conflict", detail)
+
     def _restore_quarantine(self, quarantine: Path, path: Path) -> bool:
         """Restore a moved object without overwriting a newer path occupant."""
         try:
@@ -1449,13 +1655,15 @@ class LibraryWorker:
         expected_ctime_ns: int = 0,
         ext: str,
         integrity_mode: str,
+        file_row: LibraryFile | None = None,
+        cleanup_receipt: dict | None = None,
     ) -> tuple[str, str]:
-        """Compare-and-delete through a same-directory private rename.
+        """Compare-and-delete through a persisted quarantine intent.
 
-        The path is never unlinked after a racy stat.  The object is first
-        moved to an unguessable sibling; its inode/device/size/mtime are then
-        checked on the moved object, open writers and integrity are rechecked,
-        and only that exact object is unlinked.
+        The intent is committed before the rename.  Every later failure that
+        leaves the moved object behind is recorded as a locatable quarantine
+        conflict/unknown state; only an observed successful unlink is
+        reported as deleted.
         """
         try:
             before = await asyncio.to_thread(os.lstat, path)
@@ -1475,17 +1683,49 @@ class LibraryWorker:
             or not expected_dev
         ):
             return "changed", "source identity changed before cleanup"
-        quarantine = path.with_name(f".tgcopy-cleanup-{uuid.uuid4().hex}.{path.name}")
+        attempt_id = uuid.uuid4().hex
+        quarantine = path.with_name(f".tgcopy-cleanup-{attempt_id}.{path.name}")
+        await self._create_quarantine_intent(
+            file_row,
+            cleanup_receipt,
+            attempt_id=attempt_id,
+            path=path,
+            quarantine=quarantine,
+            expected_size=expected_size,
+            expected_mtime=expected_mtime,
+            expected_ino=expected_ino,
+            expected_dev=expected_dev,
+            expected_ctime_ns=expected_ctime_ns,
+        )
         try:
             os.rename(path, quarantine)
         except FileNotFoundError:
+            await self._update_quarantine_intent(
+                attempt_id, state="external_missing", outcome="external_missing", detail="source disappeared before cleanup"
+            )
             return "external_missing", "source disappeared before cleanup"
         except OSError as exc:
+            await self._update_quarantine_intent(
+                attempt_id, state="failed", outcome="failed", detail=str(exc)
+            )
             return "failed", str(exc)
+        await self._update_quarantine_intent(
+            attempt_id, state="quarantined", outcome="moved", detail=str(quarantine)
+        )
         try:
             moved = await asyncio.to_thread(os.lstat, quarantine)
         except OSError as exc:
-            return "failed", str(exc)
+            restored = await asyncio.to_thread(self._restore_quarantine, quarantine, path)
+            if restored:
+                await self._update_quarantine_intent(
+                    attempt_id, state="restored", outcome="failed", detail=f"{exc}; restored"
+                )
+                return "failed", f"{exc}; restored"
+            detail = f"quarantine lstat failed: {exc}; preserved at {quarantine}"
+            await self._update_quarantine_intent(
+                attempt_id, state="quarantine_conflict", outcome="lstat_failed", detail=detail
+            )
+            return "quarantine_conflict", detail
         # rename() updates the moved inode's ctime; only the immutable
         # inode/device/size/mtime identity is comparable after the move.
         if (
@@ -1496,18 +1736,28 @@ class LibraryWorker:
             or int(moved.st_dev) != int(expected_dev)
         ):
             restored = await asyncio.to_thread(self._restore_quarantine, quarantine, path)
-            detail = (
-                "source changed during cleanup; moved object restored"
-                if restored
-                else f"source changed during cleanup; preserved at {quarantine}"
+            if restored:
+                await self._update_quarantine_intent(
+                    attempt_id, state="restored", outcome="changed", detail="source changed during cleanup; restored"
+                )
+                return "changed", "source changed during cleanup; moved object restored"
+            detail = f"source changed during cleanup; preserved at {quarantine}"
+            await self._update_quarantine_intent(
+                attempt_id, state="quarantine_conflict", outcome="changed", detail=detail
             )
-            return "changed", detail
+            return "quarantine_conflict", detail
         if await asyncio.to_thread(open_for_write, quarantine):
             restored = await asyncio.to_thread(self._restore_quarantine, quarantine, path)
-            detail = "source still has an open writer; source kept"
-            if not restored:
-                detail = f"source still has an open writer; preserved at {quarantine}"
-            return "busy", detail
+            if restored:
+                await self._update_quarantine_intent(
+                    attempt_id, state="restored", outcome="busy", detail="source still has an open writer; source kept"
+                )
+                return "busy", "source still has an open writer; source kept"
+            detail = f"source still has an open writer; preserved at {quarantine}"
+            await self._update_quarantine_intent(
+                attempt_id, state="quarantine_conflict", outcome="busy", detail=detail
+            )
+            return "quarantine_conflict", detail
         try:
             reason = await asyncio.to_thread(
                 integrity.problem,
@@ -1517,24 +1767,52 @@ class LibraryWorker:
                 mode=integrity_mode,
             )
         except OSError as exc:
-            await asyncio.to_thread(self._restore_quarantine, quarantine, path)
-            return "failed", str(exc)
+            restored = await asyncio.to_thread(self._restore_quarantine, quarantine, path)
+            if restored:
+                await self._update_quarantine_intent(
+                    attempt_id, state="restored", outcome="failed", detail=f"{exc}; restored"
+                )
+                return "failed", f"{exc}; restored"
+            detail = f"integrity check failed: {exc}; preserved at {quarantine}"
+            await self._update_quarantine_intent(
+                attempt_id, state="quarantine_conflict", outcome="integrity_failed", detail=detail
+            )
+            return "quarantine_conflict", detail
         if reason:
             restored = await asyncio.to_thread(self._restore_quarantine, quarantine, path)
-            detail = (
-                f"integrity: {reason}; source kept"
-                if restored
-                else f"integrity: {reason}; preserved at {quarantine}"
+            if restored:
+                await self._update_quarantine_intent(
+                    attempt_id, state="restored", outcome="integrity", detail=f"integrity: {reason}; source kept"
+                )
+                return "integrity", f"integrity: {reason}; source kept"
+            detail = f"integrity: {reason}; preserved at {quarantine}"
+            await self._update_quarantine_intent(
+                attempt_id, state="quarantine_conflict", outcome="integrity", detail=detail
             )
-            return "integrity", detail
+            return "quarantine_conflict", detail
         try:
             await asyncio.to_thread(os.unlink, quarantine)
         except FileNotFoundError:
-            return "external_missing", "moved object disappeared"
+            detail = "moved object disappeared during unlink; no deletion receipt recorded"
+            await self._update_quarantine_intent(
+                attempt_id, state="unknown", outcome="unknown", detail=detail
+            )
+            return "unknown", detail
         except OSError as exc:
             restored = await asyncio.to_thread(self._restore_quarantine, quarantine, path)
-            detail = str(exc) if restored else f"{exc}; preserved at {quarantine}"
-            return "failed", detail
+            if restored:
+                await self._update_quarantine_intent(
+                    attempt_id, state="restored", outcome="failed", detail=f"{exc}; restored"
+                )
+                return "failed", f"{exc}; restored"
+            detail = f"{exc}; preserved at {quarantine}"
+            await self._update_quarantine_intent(
+                attempt_id, state="quarantine_conflict", outcome="unlink_failed", detail=detail
+            )
+            return "quarantine_conflict", detail
+        await self._update_quarantine_intent(
+            attempt_id, state="deleted", outcome="deleted", detail=str(quarantine)
+        )
         await asyncio.to_thread(
             self._remove_owned_claim, path, int(expected_size), int(expected_mtime)
         )
@@ -1572,6 +1850,7 @@ class LibraryWorker:
                 cleanup_error=f"{reason}; refusing to delete",
             )
             return "changed" if "changed" in reason else "skipped"
+        version_uuid = str(receipt.get("version_uuid", "") or "")
         expected_size = int(receipt.get("source_size", 0) or 0)
         expected_mtime = int(receipt.get("source_mtime_ns", 0) or 0)
         expected_ino = int(receipt.get("source_ino", 0) or 0)
@@ -1626,6 +1905,8 @@ class LibraryWorker:
             expected_ctime_ns=int(receipt.get("source_ctime_ns", 0) or 0),
             ext=str(file_row.ext or ""),
             integrity_mode=str(getattr(self.settings, "library_watch_integrity", "off") or "off"),
+            file_row=file_row,
+            cleanup_receipt=receipt,
         )
         if outcome == "deleted":
             await self._record_cleanup_receipt(
@@ -1635,8 +1916,9 @@ class LibraryWorker:
                 state="deleted",
                 reason=detail or "source removed after gate",
             )
-            await self._set_file(
+            await self._set_cleanup_file(
                 file_row.id,
+                version_uuid,
                 source_deleted_at=now(),
                 cleanup_error="",
                 cleanup_state="cleaned",
@@ -1663,17 +1945,45 @@ class LibraryWorker:
             )
             return "already_missing"
         if outcome in {"changed", "busy", "integrity"}:
-            await self._set_file(
+            await self._record_cleanup_receipt(
+                file_row, None, receipt, state=outcome, reason=detail
+            )
+            await self._set_cleanup_file(
                 file_row.id,
+                version_uuid,
                 cleanup_state="retained",
                 cleanup_reason=detail[:255],
                 cleanup_error=f"{detail}; refusing to delete",
             )
             return outcome
+        if outcome == "quarantine_conflict":
+            await self._record_cleanup_receipt(
+                file_row, None, receipt, state="quarantine_conflict", reason=detail
+            )
+            await self._set_cleanup_file(
+                file_row.id,
+                version_uuid,
+                cleanup_state="quarantine_conflict",
+                cleanup_reason=detail[:255],
+                cleanup_error=detail[:2000],
+            )
+            return outcome
+        if outcome == "unknown":
+            await self._record_cleanup_receipt(
+                file_row, None, receipt, state="unknown", reason=detail
+            )
+            await self._set_cleanup_file(
+                file_row.id,
+                version_uuid,
+                cleanup_state="unknown",
+                cleanup_reason=detail[:255],
+                cleanup_error=detail[:2000],
+            )
+            return outcome
         await self._record_cleanup_receipt(
             file_row, None, receipt, state="failed", reason=detail
         )
-        await self._set_file(file_row.id, cleanup_error=detail)
+        await self._set_cleanup_file(file_row.id, version_uuid, cleanup_error=detail)
         return "failed"
 
     def _target_rel(self, source: LibraryWatchSource, rel_path: str) -> str:
@@ -2806,6 +3116,7 @@ class LibraryWorker:
                 cleanup_error=f"{reason}; source kept",
             )
             return "skipped"
+        version_uuid = str(receipt.get("version_uuid", "") or "")
         expected_size = int(receipt.get("source_size", 0) or 0)
         expected_mtime = int(receipt.get("source_mtime_ns", 0) or 0)
         expected_ino = int(receipt.get("source_ino", 0) or 0)
@@ -2831,6 +3142,8 @@ class LibraryWorker:
             expected_ctime_ns=int(receipt.get("source_ctime_ns", 0) or 0),
             ext=str(file_row.ext or ""),
             integrity_mode=str(getattr(self.settings, "library_watch_integrity", "off") or "off"),
+            file_row=file_row,
+            cleanup_receipt=receipt,
         )
         if outcome == "deleted":
             await self._record_cleanup_receipt(
@@ -2840,8 +3153,9 @@ class LibraryWorker:
                 state="deleted",
                 reason=detail or "source removed after gate",
             )
-            await self._set_file(
+            await self._set_cleanup_file(
                 file_row.id,
+                version_uuid,
                 source_deleted_at=now(),
                 cleanup_error="",
                 cleanup_state="cleaned",
@@ -2867,17 +3181,45 @@ class LibraryWorker:
             )
             return "already_missing"
         if outcome in {"changed", "busy", "integrity"}:
-            await self._set_file(
+            await self._record_cleanup_receipt(
+                file_row, library, receipt, state=outcome, reason=detail
+            )
+            await self._set_cleanup_file(
                 file_row.id,
+                version_uuid,
                 cleanup_state="retained",
                 cleanup_reason=detail[:255],
                 cleanup_error=f"{detail}; refusing to delete",
             )
             return outcome
+        if outcome == "quarantine_conflict":
+            await self._record_cleanup_receipt(
+                file_row, library, receipt, state="quarantine_conflict", reason=detail
+            )
+            await self._set_cleanup_file(
+                file_row.id,
+                version_uuid,
+                cleanup_state="quarantine_conflict",
+                cleanup_reason=detail[:255],
+                cleanup_error=detail[:2000],
+            )
+            return outcome
+        if outcome == "unknown":
+            await self._record_cleanup_receipt(
+                file_row, library, receipt, state="unknown", reason=detail
+            )
+            await self._set_cleanup_file(
+                file_row.id,
+                version_uuid,
+                cleanup_state="unknown",
+                cleanup_reason=detail[:255],
+                cleanup_error=detail[:2000],
+            )
+            return outcome
         await self._record_cleanup_receipt(
             file_row, library, receipt, state="failed", reason=detail
         )
-        await self._set_file(file_row.id, cleanup_error=detail)
+        await self._set_cleanup_file(file_row.id, version_uuid, cleanup_error=detail)
         return "failed"
 
     async def _ensure_parts(

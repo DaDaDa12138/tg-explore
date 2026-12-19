@@ -2,6 +2,7 @@ import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useLocation } from "react-router";
 import {
+  AlertTriangle,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -34,6 +35,7 @@ import { EmptyState, ErrorState, SkeletonList } from "../components/ui/feedback"
 import { Field, Input, Select } from "../components/ui/input";
 import { PageHeader } from "../components/ui/page-header";
 import { ProgressBar } from "../components/ui/progress";
+import { ArchiveExceptionsWorkbench } from "../components/archive-exceptions-workbench";
 import { ArchiveReceiptsCard } from "../components/archive-receipts-card";
 import { ReviewMediaCard } from "../components/review-media-card";
 import { JobLifecycleTimeline } from "../components/job-lifecycle";
@@ -78,7 +80,7 @@ const ERROR_CATEGORY_LABEL: Record<string, string> = {
   unknown: "校验未完成",
 };
 
-type TabKey = "upload" | "content" | "access" | "jobs";
+type TabKey = "upload" | "content" | "access" | "jobs" | "exceptions";
 
 const ACTIVE_JOB = new Set(["queued", "scanning", "running", "paused"]);
 const STATUS_TONE: Record<string, "neutral" | "primary" | "success" | "warn" | "danger" | "info"> = {
@@ -404,6 +406,15 @@ export default function LibraryPage() {
   const [jobStatus, setJobStatus] = useUrlState("status");
   const [jobKind, setJobKind] = useUrlState("kind");
   const clearJobFilters = useClearUrlState(["status", "kind"]);
+  const clearExceptionParams = useClearUrlState([
+    "xkind",
+    "xscope",
+    "xq",
+    "xjob",
+    "xsort",
+    "xfile",
+    "xver",
+  ]);
   const deepJobId = parseJobId(jobParam);
   const invalidJobLink = Boolean(jobParam) && !deepJobId;
   const appliedJobRef = useRef("");
@@ -433,6 +444,12 @@ export default function LibraryPage() {
     if (jobParam) return;
     if (["cq", "cstatus", "ckind", "csort", "file"].some((key) => params.get(key))) {
       setTab("content");
+    } else if (
+      ["xkind", "xscope", "xq", "xjob", "xsort", "xfile", "xver"].some((key) =>
+        params.get(key),
+      )
+    ) {
+      setTab("exceptions");
     }
   }, [location.search, jobParam]);
 
@@ -631,6 +648,7 @@ export default function LibraryPage() {
     { value: "content", label: "内容", icon: Database, count: stats.data?.files?.done ?? library?.files },
     { value: "access", label: "接入", icon: Link2 },
     { value: "jobs", label: "任务", icon: ListChecks, count: jobTotal },
+    { value: "exceptions", label: "归档异常", icon: AlertTriangle },
   ];
 
   const statusCards = (
@@ -643,6 +661,7 @@ export default function LibraryPage() {
   function changeTab(value: string) {
     const next = value as TabKey;
     setTab(next);
+    if (next !== "exceptions") clearExceptionParams();
     if (next === "content") {
       setJobParam("");
     } else if (next === "jobs") {
@@ -669,6 +688,7 @@ export default function LibraryPage() {
                 setJobParam("");
                 setFileParam("");
                 setLibParam("");
+                clearExceptionParams();
                 setLibraryId(next);
               }}
               onCreate={() => setCreateOpen(true)}
@@ -730,7 +750,9 @@ export default function LibraryPage() {
               watchTotal={watchRows.length}
             />
           ) : null}
-          {tab !== "content" ? <div className="mb-4">{statusCards}</div> : null}
+          {tab === "upload" || tab === "access" || tab === "jobs" ? (
+            <div className="mb-4">{statusCards}</div>
+          ) : null}
           <Tabs items={tabs} value={tab} onChange={changeTab} className="mb-4" />
           {tab === "upload" ? (
             <UploadTab
@@ -755,6 +777,20 @@ export default function LibraryPage() {
               onDelete={() => {
                 setDeleteChannel(true);
                 setDeleteOpen(true);
+              }}
+            />
+          ) : tab === "exceptions" ? (
+            <ArchiveExceptionsWorkbench
+              libraryId={activeLibraryId}
+              onOpenFile={(fileId) => {
+                setJobParam("");
+                setFileParam(String(fileId));
+                setTab("content");
+              }}
+              onOpenJob={(jobId) => {
+                setFileParam("");
+                setJobParam(String(jobId));
+                setTab("jobs");
               }}
             />
           ) : (
