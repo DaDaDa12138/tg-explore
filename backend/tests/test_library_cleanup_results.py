@@ -30,6 +30,7 @@ from app.db.models import (
 )
 from app.library import jobs, uploader, verification
 from app.library.source_roles import source_category
+from app.utils import now
 from sqlalchemy import select
 
 
@@ -1977,3 +1978,145 @@ async def test_deleted_intent_without_final_receipt_is_not_promoted_to_success(c
     assert row.cleanup_receipt is None
     assert row.source_deleted_at is None
     assert receipts == []
+
+
+async def test_receipted_deleted_intent_is_not_misclassified_on_recovery(client):
+    """Legacy deleted intents with a durable receipt stay recorded, not conflicts."""
+    library_id = _seed_library(client)
+    worker = _worker(client)
+
+    async def seed():
+        async with client.app.state.db.write() as session:
+            row = LibraryFile(
+                library_id=library_id, rel_path="done/ok.mkv", name="ok.mkv",
+                size=7, mtime_ns=1, sha256="a" * 64,
+                hash_provenance="original_local_bound", version_uuid="v-ok",
+                status=LIB_FILE_DONE, cleanup_state="cleaned",
+                source_deleted_at=now(),
+            )
+            session.add(row)
+            await session.flush()
+            session.add(LibraryQuarantineIntent(
+                attempt_id="receipted-delete", library_id=library_id, file_id=row.id,
+                version_uuid="v-ok", state="deleted", outcome="deleted",
+                source_path="/srv/watch/done/ok.mkv",
+                quarantine_path="/srv/watch/done/.tgcopy-cleanup-ok",
+                created_at=now() - timedelta(seconds=2),
+            ))
+            session.add(LibrarySourceCleanup(
+                file_id=row.id, library_id=library_id, version_uuid="v-ok",
+                state="deleted", reason="/srv/watch/done/.tgcopy-cleanup-ok",
+                created_at=now() - timedelta(seconds=1),
+            ))
+            return row.id
+
+    row_id = client.portal.call(seed)
+    await worker._recover_quarantine_intents()
+
+    async def load():
+        async with client.app.state.db.read() as session:
+            row = await session.get(LibraryFile, row_id)
+            intent = (await session.execute(
+                select(LibraryQuarantineIntent).where(
+                    LibraryQuarantineIntent.attempt_id == "receipted-delete"
+                )
+            )).scalar_one()
+            return row, intent
+
+    row, intent = await load()
+    assert intent.state == "deleted"
+    assert intent.outcome == "deleted_recorded"
+    assert row.cleanup_state == "cleaned"
+    assert row.cleanup_reason == ""
+
+
+async def test_false_missing_conflict_with_deleted_receipt_is_repaired(client):
+    """The v0.1.41 reconciliation bug is repaired only from a matching receipt."""
+    library_id = _seed_library(client)
+    worker = _worker(client)
+
+    async def seed():
+        async with client.app.state.db.write() as session:
+            source = LibraryWatchSource(
+                library_id=library_id, path="/srv/watch/fixed", label="Fixed",
+                target_prefix="Movies", include_mode="all", recursive=True,
+                delete_after_upload=True, completion_mode="settle",
+                settle_seconds=0, enabled=True, last_error="",
+            )
+            session.add(source)
+            await session.flush()
+            row = LibraryFile(
+                library_id=library_id, watch_source_id=source.id,
+                rel_path="Movies/fixed.mkv", name="fixed.mkv", size=7,
+                mtime_ns=1, sha256="b" * 64,
+                hash_provenance="original_local_bound", version_uuid="v-fixed",
+                status=LIB_FILE_DONE, cleanup_state="quarantine_conflict",
+                cleanup_reason="unfinished quarantine intent has no source or quarantine object; review required",
+                cleanup_receipt={"file_id": 0, "version_uuid": "v-fixed"},
+                source_deleted_at=now(),
+            )
+            session.add(row)
+            await session.flush()
+            row.cleanup_receipt = {**row.cleanup_receipt, "file_id": row.id}
+            session.add(LibraryQuarantineIntent(
+                attempt_id="false-missing", library_id=library_id, file_id=row.id,
+                version_uuid="v-fixed", state="quarantine_conflict", outcome="missing",
+                detail="unfinished quarantine intent has no source or quarantine object; review required",
+                source_path="/srv/watch/fixed/Movies/fixed.mkv",
+                quarantine_path="/srv/watch/fixed/Movies/.tgcopy-cleanup-fixed",
+                created_at=now() - timedelta(seconds=2),
+            ))
+            session.add(LibrarySourceCleanup(
+                file_id=row.id, library_id=library_id, version_uuid="v-fixed",
+                state="deleted", reason="/srv/watch/fixed/Movies/.tgcopy-cleanup-fixed",
+                created_at=now() - timedelta(seconds=1),
+            ))
+            return row.id
+
+    row_id = client.portal.call(seed)
+    await worker._recover_quarantine_intents()
+
+    async def load():
+        async with client.app.state.db.read() as session:
+            row = await session.get(LibraryFile, row_id)
+            intent = (await session.execute(
+                select(LibraryQuarantineIntent).where(
+                    LibraryQuarantineIntent.attempt_id == "false-missing"
+                )
+            )).scalar_one()
+            return row, intent
+
+    row, intent = await load()
+    assert intent.state == "deleted"
+    assert intent.outcome == "deleted_recorded"
+    assert row.cleanup_state == "cleaned"
+    assert row.cleanup_reason == ""
+
+
+async def test_cleanup_cas_does_not_write_to_an_empty_or_changed_version(client):
+    """A receipt from another version cannot mutate the current file row."""
+    library_id = _seed_library(client)
+    worker = _worker(client)
+
+    async def seed():
+        async with client.app.state.db.write() as session:
+            row = LibraryFile(
+                library_id=library_id, rel_path="cas/empty.mkv", name="empty.mkv",
+                size=1, mtime_ns=1, sha256="c" * 64,
+                hash_provenance="original_local_bound", version_uuid="",
+                status=LIB_FILE_DONE, cleanup_state="retained",
+            )
+            session.add(row)
+            await session.flush()
+            return row.id
+
+    row_id = client.portal.call(seed)
+    await worker._set_cleanup_file(row_id, "v-old", cleanup_state="cleaned")
+    await worker._set_cleanup_file(row_id, "v-other", cleanup_state="cleaned")
+
+    async def load():
+        async with client.app.state.db.read() as session:
+            return await session.get(LibraryFile, row_id)
+
+    row = await load()
+    assert row.cleanup_state == "retained"
