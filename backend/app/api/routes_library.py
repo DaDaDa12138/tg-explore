@@ -2402,6 +2402,11 @@ async def review_library_exception(
         item = next((i for i in items if _review_target(i)), None)
         if item is None:
             raise HTTPException(status_code=404, detail="exception target or version not found")
+        if item["kind"] == "historical_unknown":
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="historical evidence unknown is retained for traceability and cannot be manually reviewed",
+            )
         current_fp = str(item.get("evidence_fingerprint") or "")
         if payload.expected_fingerprint != current_fp:
             raise HTTPException(

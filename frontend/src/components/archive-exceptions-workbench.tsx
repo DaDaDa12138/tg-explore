@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useSearchParams } from "react-router";
 import { AlertTriangle, Download, RefreshCw, X } from "lucide-react";
@@ -149,6 +149,9 @@ type ExceptionDetail = {
   generated_at: string;
   library_id: number;
   file_id: number;
+  kind: string;
+  issue_key: string;
+  reason_code: string;
   rel_path: string;
   file: {
     name: string;
@@ -397,7 +400,7 @@ export function ArchiveExceptionsWorkbench({
     setOffset(0);
     setExpanded({});
   }, [libraryId, group, kind, scope, reviewFilter, q, jobParam, sort, candidateState, manifestFilter]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!fileId) {
       setReviewStatus("seen");
       setReviewNote("");
@@ -448,7 +451,7 @@ export function ArchiveExceptionsWorkbench({
     refetchInterval: false,
   });
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (detail.data) {
       setReviewNote(detail.data.review?.note ?? "");
       setReviewNotice("");
@@ -1039,7 +1042,11 @@ export function ArchiveExceptionsWorkbench({
               </section>
             </div>
 
-            <section className="rounded-control border border-primary/30 bg-primary/5 p-3">
+            {d.kind === "historical_unknown" ? (
+              <p className="rounded-control border border-line bg-surface-2 p-3 text-xs text-fg-muted">
+                历史证据未知仅保留追溯：未持久化的历史对象不追认，不参与人工核查，也不会被登记为已删除或已核查。
+              </p>
+            ) : (<section className="rounded-control border border-primary/30 bg-primary/5 p-3">
               <h3 className="text-sm font-medium text-fg">登记核查结论（仅登记，不改变索引/清理/发布/远端）</h3>
               <p className="mt-1 text-xs text-fg-muted">
                 目标：{d.candidate ? `候选版本 ${shortId(d.candidate.version_uuid)}（${d.candidate.state}）` : "文件级清理/隔离异常"}。证据不足时也可以登记“已查看”或“证据冲突”，不会标成“已确认远端可读”。
@@ -1073,7 +1080,7 @@ export function ArchiveExceptionsWorkbench({
               {d.review ? (
                 <p className="mt-2 text-[11px] text-fg-muted">撤销/重开只追加事件并保留历史结论，不会恢复或删除任何文件。</p>
               ) : null}
-            </section>
+            </section>)}
           </div>
         ) : null}
       </Dialog>

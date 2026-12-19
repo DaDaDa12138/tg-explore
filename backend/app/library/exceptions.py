@@ -1341,10 +1341,14 @@ async def exception_detail(session, library_id: int, file_id: int, version_uuid:
             "created_at": _iso(getattr(j, "created_at", None)),
             "finished_at": _iso(getattr(j, "finished_at", None)),
         }
+    primary_item = cleanup_item or candidate_item or {}
     return {
         "generated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "library_id": int(library_id),
         "file_id": int(file_id),
+        "kind": primary_item.get("kind"),
+        "issue_key": primary_item.get("issue_key"),
+        "reason_code": primary_item.get("reason_code"),
         "rel_path": str(row.rel_path or ""),
         "file": {
             "name": str(row.name or ""), "size": int(row.size or 0), "status": str(row.status or ""),
