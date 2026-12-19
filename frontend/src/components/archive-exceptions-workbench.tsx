@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useSearchParams } from "react-router";
-import { AlertTriangle, Download, ExternalLink, RefreshCw, X } from "lucide-react";
+import { AlertTriangle, Download, RefreshCw, X } from "lucide-react";
 import { api, errorMessage } from "../api";
 import { useUrlState, useClearUrlState } from "../lib/use-url-state";
 import { fmtBytes, fmtDate, fmtNumber } from "../lib/format";
@@ -10,27 +10,45 @@ import { Button } from "./ui/button";
 import { Card, CardBody, CardHeader } from "./ui/card";
 import { Dialog } from "./ui/dialog";
 import { EmptyState, ErrorState, SkeletonList } from "./ui/feedback";
-import { Input, Select } from "./ui/input";
+import { Input, Select, Textarea } from "./ui/input";
 
-type ExceptionKind =
-  | "all"
-  | "verified_unpublished"
-  | "failed_candidate"
-  | "cleanup_issue"
-  | "historical_unknown";
-type ExceptionScope = "open" | "active" | "history" | "all";
+type ExceptionKind = "all" | "verified_unpublished" | "failed_candidate" | "cleanup_issue" | "historical_unknown";
+type ExceptionScope = "open" | "active" | "history" | "reviewed" | "all";
+type ReviewFilter = "" | "all" | "pending" | "reviewed" | "stale" | "seen" | "conflict" | "reopened";
 type ExceptionSort = "recent" | "name" | "job" | "size";
 
-type ExceptionItem = {
+type ReviewView = {
+  id: number;
+  status: string;
+  status_label: string;
+  note: string;
+  revision: number;
+  reviewer_name: string;
+  reviewed_at: string | null;
+  reopened_at: string | null;
+  fresh: boolean;
+  stale: boolean;
+  evidence_fingerprint: string;
+};
+
+type LatestCheck = {
+  id: number;
+  result: string;
+  mode: string;
+  version_uuid: string;
+  error_message: string;
+  created_at: string | null;
+};
+
+type VersionItem = {
   id: string;
   kind: Exclude<ExceptionKind, "all">;
   kind_label: string;
   reason_code: string;
   reason_label: string;
   active: boolean;
-  bucket: "active" | "history";
-  library_id: number;
   file_id: number;
+  library_id: number;
   rel_path: string;
   name: string;
   media_kind: string;
@@ -44,196 +62,182 @@ type ExceptionItem = {
   job_status: string | null;
   job_kind: string | null;
   manifest_state: string;
+  manifest_evidence: string;
+  manifest_evidence_label: string;
   manifest_generation: number;
   manifest_message_id: number | null;
-  cleanup_state: string;
-  source_deleted_at: string | null;
   candidate_size: number;
   candidate_provenance: string;
   candidate_part_count: number;
+  cleanup_state: string;
   cleanup_reason: string;
+  source_deleted_at: string | null;
+  latest_check: LatestCheck | null;
+  review: ReviewView | null;
+  reviewed: boolean;
+  needs_review: boolean;
+  review_stale?: boolean;
   created_at: string | null;
   updated_at: string | null;
   next_step: string;
 };
 
-type ExceptionSummary = {
+type FileGroup = {
+  group_id: string;
+  file_id: number;
+  library_id: number;
+  rel_path: string;
+  name: string;
+  media_kind: string;
+  size: number;
+  current: { exists: boolean; version_uuid: string | null; state: string };
+  candidate_count: number;
+  candidate_total: number;
+  job_ids: number[];
+  job_count: number;
+  primary_kind: Exclude<ExceptionKind, "all">;
+  primary_reason_code: string;
+  primary_reason_label: string;
+  latest_at: string | null;
+  review_progress: string;
+  reviewed: boolean;
+  needs_review: boolean;
+  active: boolean;
+  next_step: string;
+  items: VersionItem[];
+};
+
+type Summary = {
   generated_at: string;
   library_id: number;
   total: number;
   open: number;
   active: number;
   history: number;
+  needs_review_files: number;
+  needs_review_versions: number;
+  reviewed_files: number;
+  reviewed_versions: number;
+  active_files: number;
+  active_versions: number;
+  history_files: number;
+  history_items: number;
+  total_files: number;
   by_kind: Record<string, number>;
 };
 
-type ExceptionListResponse = {
+type FilesResponse = {
   generated_at: string;
-  summary: ExceptionSummary;
-  pagination: { limit: number; offset: number; total: number; has_more: boolean };
-  items: ExceptionItem[];
+  summary: Summary;
+  view: "files" | "versions";
+  pagination: { limit: number; offset: number; total: number; matched_candidates: number; has_more: boolean };
+  items: FileGroup[];
 };
 
-type ManifestLedger = {
-  job_id: number;
-  generation: number;
+type VersionCandidateSummary = {
+  version_uuid: string;
+  job_id: number | null;
   state: string;
-  uuid: string | null;
-  message_id: number | null;
-  document_id: number | null;
-  document_size: number;
-  sha256: string | null;
   size: number;
-  created_at: string | null;
+  part_count: number;
+  manifest_evidence: string;
+  manifest_member: boolean;
+  latest_check: LatestCheck | null;
 };
 
-type ExceptionDetailResponse = {
+type ExceptionDetail = {
   generated_at: string;
   library_id: number;
-  library_name: string | null;
+  file_id: number;
+  rel_path: string;
   file: {
-    id: number;
-    rel_path: string;
     name: string;
-    media_kind: string;
     size: number;
     status: string;
-    version_uuid: string | null;
-    hash_provenance: string;
-    part_count: number;
-    verified_at: string | null;
-    uploaded_at: string | null;
-    error: string;
-  };
-  current: {
-    exists: boolean;
-    version_uuid: string | null;
-    state: string | null;
-    size: number;
-    sha256: string | null;
-    hash_provenance: string;
-    part_count: number;
-    published_at: string | null;
-    job_id: number | null;
-    job_status: string | null;
-  };
-  candidate: {
-    version_uuid: string;
-    state: string;
-    size: number;
-    sha256: string | null;
-    hash_provenance: string;
-    part_count: number;
-    job_id: number | null;
-    job_status: string | null;
-    created_at: string | null;
-    published_at: string | null;
-  } | null;
-  job: {
-    id: number;
-    kind: string;
-    status: string;
-    total: number;
-    done: number;
-    failed: number;
-    manifest_state: string;
-    manifest_generation: number;
-    manifest_message_id: number | null;
-    manifest_size: number;
-    created_at: string | null;
-    finished_at: string | null;
-  } | null;
-  manifest: {
-    state: string;
-    generation: number;
-    message_id: number | null;
-    ledger: ManifestLedger[];
-    events: Array<{
-      job_id: number;
-      generation: number;
-      state: string;
-      message_id: number | null;
-      error: string;
-      created_at: string | null;
-    }>;
-  };
-  checks: Array<{
-    id: number;
-    mode: string;
-    result: string;
-    version_uuid: string | null;
-    job_id: number | null;
-    error_message: string;
-    created_at: string | null;
-    finished_at: string | null;
-  }>;
-  cleanup: {
-    state: string;
-    reason: string;
-    checked_at: string | null;
-    source_deleted_at: string | null;
-    receipts: Array<{
-      id: number;
-      state: string;
-      reason: string;
-      version_uuid: string | null;
-      job_id: number | null;
-      manifest_generation: number;
-      created_at: string | null;
-    }>;
-  };
-  quarantine: Array<{
-    attempt_id: string;
-    state: string;
-    outcome: string;
-    detail: string;
-    quarantine_locator: string;
-    source_locator: string;
-    version_uuid: string | null;
-    job_id: number | null;
-    check_id: number | null;
-    manifest_generation: number;
-    source_size: number;
-    created_at: string | null;
-    updated_at: string | null;
-  }>;
-  history: {
-    source_deleted_at: string | null;
+    current_version_uuid: string | null;
     cleanup_state: string;
     cleanup_reason: string;
-    cleanup_receipt_present: boolean;
-    hash_provenance: string;
-    version_count: number;
+    parts_present: boolean;
   };
-  plan: {
+  current: {
+    version_uuid: string;
+    job_id: number | null;
+    job_status: string | null;
+    job_kind: string | null;
+    size: number;
+    sha256: string;
+    hash_provenance: string;
+    hash_trusted: boolean;
+    part_count: number;
+    state: string;
+    manifest: { evidence: string; sent: boolean; member: boolean; generation: number; message_id: number; ledger_present: boolean };
+    latest_check: LatestCheck | null;
+    exists: boolean;
+    source_index_matches: boolean;
+  } | null;
+  candidate: {
+    version_uuid: string;
+    job_id: number | null;
+    job_status: string | null;
+    job_kind: string | null;
+    size: number;
+    sha256: string;
+    hash_provenance: string;
+    hash_trusted: boolean;
+    part_count: number;
+    state: string;
+    manifest: { manifest_evidence: string; manifest_evidence_label: string; manifest_generation: number; manifest_member: boolean; manifest_message_id: number | null; manifest_state: string };
+    latest_check: LatestCheck | null;
     reason_code: string;
     reason_label: string;
-    explanation: string;
-    forbidden_actions: string[];
-    next_step: string;
-  };
+    plan: { reason_code: string; reason_label: string; explanation: string; forbidden_actions: string[]; next_step: string };
+  } | null;
+  candidates: VersionCandidateSummary[];
+  compare: { result: string; label: string; verified_remote: boolean };
+  job: { id: number; kind: string; status: string; total: number; done: number; failed: number; manifest_state: string; manifest_generation: number; manifest_message_id: number | null; created_at: string | null; finished_at: string | null } | null;
+  manifest: { ledger: { id: number; generation: number; state: string; message_id: number | null; uuid: string | null; size: number; sha256: string | null; created_at: string | null } | null; candidate_evidence: unknown };
+  checks: LatestCheck[];
+  cleanup: { source_state: string; cleanup_state: string; reason: string; checked_at: string | null };
+  receipts: Array<{ id: number; state: string; reason: string; version_uuid: string | null; job_id: number | null; created_at: string | null }>;
+  quarantine: Array<{ attempt_id: string; state: string; outcome: string; detail: string; retry_count: number; next_retry_at: string | null; last_error: string; source_locator: string; quarantine_locator: string; version_uuid: string; created_at: string | null }>;
+  reviews: Array<{ id: number; status: string; note: string; revision: number; reviewer_name: string; evidence_fingerprint: string; created_at: string | null; updated_at: string | null }>;
+  review_events: Array<{ id: number; action: string; status: string; note: string; revision: number; reviewer_name: string; created_at: string | null }>;
+  plan: { reason_code: string; reason_label: string; explanation: string; forbidden_actions: string[]; next_step: string };
+  evidence_fingerprint: string | null;
+  review: ReviewView | null;
 };
 
 const KIND_OPTIONS: Array<{ value: ExceptionKind; label: string }> = [
-  { value: "all", label: "全部异常" },
-  { value: "verified_unpublished", label: "未发布 verified" },
+  { value: "all", label: "全部类型" },
+  { value: "verified_unpublished", label: "未发布 verified 候选" },
   { value: "failed_candidate", label: "失败候选" },
-  { value: "cleanup_issue", label: "清理异常 / 源保留" },
+  { value: "cleanup_issue", label: "源保留 / 清理异常" },
   { value: "historical_unknown", label: "历史证据未知" },
 ];
 
 const SCOPE_OPTIONS: Array<{ value: ExceptionScope; label: string }> = [
-  { value: "open", label: "待核查（不含历史）" },
-  { value: "active", label: "活跃" },
-  { value: "history", label: "历史 / 已结束" },
-  { value: "all", label: "全部" },
+  { value: "open", label: "需人工核查（不含历史）" },
+  { value: "active", label: "正常处理中" },
+  { value: "reviewed", label: "已核查" },
+  { value: "history", label: "历史证据未知" },
+  { value: "all", label: "全部记录" },
+];
+
+const REVIEW_FILTER_OPTIONS: Array<{ value: ReviewFilter; label: string }> = [
+  { value: "", label: "全部核查状态" },
+  { value: "pending", label: "尚未核查 / 待重查" },
+  { value: "reviewed", label: "已核查（fresh）" },
+  { value: "stale", label: "证据变化（stale）" },
+  { value: "seen", label: "已查看，待确认" },
+  { value: "conflict", label: "证据冲突，待核查" },
+  { value: "reopened", label: "已重新打开" },
 ];
 
 const SORT_OPTIONS: Array<{ value: ExceptionSort; label: string }> = [
-  { value: "recent", label: "最近更新" },
+  { value: "recent", label: "最近证据时间" },
   { value: "name", label: "路径名称" },
   { value: "job", label: "关联任务" },
-  { value: "size", label: "候选大小" },
+  { value: "size", label: "文件大小" },
 ];
 
 const KIND_TONE: Record<string, Tone> = {
@@ -243,25 +247,87 @@ const KIND_TONE: Record<string, Tone> = {
   historical_unknown: "neutral",
 };
 
+const REVIEW_STATUS_OPTIONS = [
+  { value: "seen", label: "已查看，待进一步确认" },
+  { value: "reviewed", label: "已核查，保留当前索引" },
+  { value: "conflict", label: "证据冲突，继续待核查" },
+];
+
 function shortId(value: string | null | undefined): string {
   if (!value) return "—";
-  return value.length > 12 ? `${value.slice(0, 8)}…${value.slice(-4)}` : value;
+  return value.length > 14 ? `${value.slice(0, 8)}…${value.slice(-4)}` : value;
 }
 
 function safeTime(value: string | null | undefined): string {
   return value ? fmtDate(value) : "—";
 }
 
+function useMobile(): boolean {
+  const [mobile, setMobile] = useState(() => typeof window !== "undefined" && window.matchMedia("(max-width: 767px)").matches);
+  useEffect(() => {
+    const query = window.matchMedia("(max-width: 767px)");
+    const update = () => setMobile(query.matches);
+    query.addEventListener("change", update);
+    return () => query.removeEventListener("change", update);
+  }, []);
+  return mobile;
+}
+
 function JobLink({ jobId, onOpenJob }: { jobId: number | null; onOpenJob: (jobId: number) => void }) {
   if (!jobId) return <span className="text-fg-subtle">—</span>;
   return (
-    <button
-      type="button"
-      className="text-primary underline-offset-2 hover:underline"
-      onClick={() => onOpenJob(jobId)}
-    >
+    <button type="button" className="text-primary underline-offset-2 hover:underline" onClick={() => onOpenJob(jobId)}>
       #{jobId}
     </button>
+  );
+}
+
+function SummaryTile({
+  label,
+  value,
+  sub,
+  tone,
+  onClick,
+  active,
+}: {
+  label: string;
+  value: number | string;
+  sub?: string;
+  tone: Tone;
+  onClick: () => void;
+  active?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={`min-w-0 rounded-control border px-3 py-2 text-left transition-colors hover:border-primary/50 ${active ? "border-primary bg-primary/5" : "border-line bg-surface-2/40"}`}
+    >
+      <span className="block truncate text-[11px] text-fg-muted">{label}</span>
+      <span className="mt-0.5 flex items-baseline gap-1 text-fg">
+        <span className="text-lg font-semibold tabular-nums">{fmtNumber(Number(value))}</span>
+        <Badge tone={tone}>{sub ?? "项"}</Badge>
+      </span>
+    </button>
+  );
+}
+
+function StatusBadges({ item }: { item: VersionItem }) {
+  return (
+    <div className="flex flex-wrap items-center gap-1">
+      <Badge tone={KIND_TONE[item.kind] ?? "neutral"}>{item.kind_label}</Badge>
+      {item.kind === "historical_unknown" ? (
+        <Badge tone="neutral">历史记录</Badge>
+      ) : item.review?.stale ? (
+        <Badge tone="warn">证据变化 · 待重查</Badge>
+      ) : item.reviewed ? (
+        <Badge tone="success">已核查</Badge>
+      ) : item.active ? (
+        <Badge tone="info">处理中</Badge>
+      ) : (
+        <Badge tone={item.review ? "neutral" : "warn"}>{item.review?.status_label ?? "待核查"}</Badge>
+      )}
+    </div>
   );
 }
 
@@ -275,33 +341,44 @@ export function ArchiveExceptionsWorkbench({
   onOpenJob: (jobId: number) => void;
 }) {
   const client = useQueryClient();
+  const mobile = useMobile();
+  const limit = mobile ? 12 : 25;
+  const [group, setGroup] = useUrlState("xgroup");
   const [kind, setKind] = useUrlState("xkind");
   const [scope, setScope] = useUrlState("xscope");
+  const [reviewFilter, setReviewFilter] = useUrlState("xreview");
   const [q, setQ] = useUrlState("xq");
   const [jobParam, setJobParam] = useUrlState("xjob");
   const [sort, setSort] = useUrlState("xsort");
+  const [candidateState, setCandidateState] = useUrlState("xcand");
+  const [manifestFilter, setManifestFilter] = useUrlState("xmanifest");
   const [fileParam] = useUrlState("xfile");
   const [versionParam] = useUrlState("xver");
   const [, setSearchParams] = useSearchParams();
-  const clearFilters = useClearUrlState(["xkind", "xscope", "xq", "xjob", "xsort"]);
+  const clearFilters = useClearUrlState([
+    "xkind", "xscope", "xreview", "xq", "xjob", "xsort", "xcand", "xmanifest", "xfile", "xver",
+  ]);
   const [queryInput, setQueryInput] = useState(q);
   const [jobInput, setJobInput] = useState(jobParam);
   const [offset, setOffset] = useState(0);
   const [filtersOpen, setFiltersOpen] = useState(false);
-  const limit = 30;
+  const [expanded, setExpanded] = useState<Record<number, boolean>>({});
+  const [reviewStatus, setReviewStatus] = useState("seen");
+  const [reviewNote, setReviewNote] = useState("");
+  const [reviewNotice, setReviewNotice] = useState("");
+  const [reviewError, setReviewError] = useState("");
+  const [saving, setSaving] = useState(false);
 
+  const effectiveGroup = group === "versions" ? "versions" : "files";
   const effectiveKind = (kind || "all") as ExceptionKind;
   const effectiveScope = (scope || "open") as ExceptionScope;
+  const effectiveReview = (reviewFilter || "") as ReviewFilter;
   const effectiveSort = (sort || "recent") as ExceptionSort;
   const jobId = /^\d+$/.test(jobParam) ? Number(jobParam) : null;
   const fileId = /^\d+$/.test(fileParam) ? Number(fileParam) : null;
 
-  useEffect(() => {
-    setQueryInput(q);
-  }, [q]);
-  useEffect(() => {
-    setJobInput(jobParam);
-  }, [jobParam]);
+  useEffect(() => setQueryInput(q), [q]);
+  useEffect(() => setJobInput(jobParam), [jobParam]);
   useEffect(() => {
     const timer = window.setTimeout(() => {
       const next = queryInput.trim();
@@ -318,37 +395,66 @@ export function ArchiveExceptionsWorkbench({
   }, [jobInput, jobParam, setJobParam]);
   useEffect(() => {
     setOffset(0);
-  }, [libraryId, kind, scope, q, jobParam, sort]);
+    setExpanded({});
+  }, [libraryId, group, kind, scope, reviewFilter, q, jobParam, sort, candidateState, manifestFilter]);
+  useEffect(() => {
+    if (!fileId) {
+      setReviewStatus("seen");
+      setReviewNote("");
+      setReviewNotice("");
+      setReviewError("");
+    }
+  }, [fileId]);
 
   const list = useQuery({
-    queryKey: ["library-exceptions", libraryId, effectiveKind, effectiveScope, q, jobParam, effectiveSort, offset],
+    queryKey: ["library-exceptions", libraryId, effectiveGroup, effectiveKind, effectiveScope, effectiveReview, q, jobParam, effectiveSort, candidateState, manifestFilter, limit, offset],
     queryFn: ({ signal }) =>
-      api<ExceptionListResponse>(`/api/library/libraries/${libraryId}/exceptions`, {
+      api<FilesResponse>(`/api/library/libraries/${libraryId}/exceptions`, {
         query: {
+          group: effectiveGroup,
           kind: effectiveKind,
           scope: effectiveScope,
+          review: effectiveReview || undefined,
           q: q || undefined,
           job_id: jobId ?? undefined,
           sort: effectiveSort,
+          candidate_state: candidateState || undefined,
+          manifest_evidence: manifestFilter || undefined,
           limit,
           offset,
         },
         signal,
       }),
     enabled: Boolean(libraryId),
-    refetchInterval: 15000,
+    refetchInterval: (query) => {
+      // Poll only while the foreground view has real active evidence; history
+      // and manually-reviewed rows do not justify continuous global polling.
+      const items = query.state.data?.items ?? [];
+      const active = items.some((entry) => entry.active || entry.items?.some((item) => item.active));
+      return active ? 15000 : 60000;
+    },
+    refetchIntervalInBackground: false,
   });
 
   const detail = useQuery({
     queryKey: ["library-exception-detail", libraryId, fileId, versionParam],
     queryFn: ({ signal }) =>
-      api<ExceptionDetailResponse>(
-        `/api/library/libraries/${libraryId}/exceptions/${fileId}`,
-        { query: { version_uuid: versionParam || undefined }, signal }
-      ),
+      api<ExceptionDetail>(`/api/library/libraries/${libraryId}/exceptions/${fileId}`, {
+        query: { version_uuid: versionParam || undefined },
+        signal,
+      }),
     enabled: Boolean(libraryId && fileId),
     retry: false,
+    refetchInterval: false,
   });
+
+  useEffect(() => {
+    if (detail.data) {
+      setReviewNote(detail.data.review?.note ?? "");
+      setReviewNotice("");
+      setReviewError("");
+    }
+  }, [detail.data?.file_id, detail.data?.candidate?.version_uuid, detail.data?.evidence_fingerprint]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (!libraryId) return null;
 
@@ -359,6 +465,7 @@ export function ArchiveExceptionsWorkbench({
   const pages = Math.max(1, Math.ceil(total / limit));
 
   function refresh() {
+    setReviewNotice("");
     void client.invalidateQueries({ queryKey: ["library-exceptions", libraryId] });
     void client.invalidateQueries({ queryKey: ["library-exception-detail", libraryId] });
   }
@@ -368,16 +475,22 @@ export function ArchiveExceptionsWorkbench({
     setOffset(0);
   }
 
-  function exportView(format: "csv" | "json") {
+  function exportView(format: "csv" | "json", onlyFileId?: number) {
     if (!libraryId) return;
     const params = new URLSearchParams({
+      group: effectiveGroup,
       kind: effectiveKind,
       scope: effectiveScope,
       sort: effectiveSort,
       format,
+      limit: "5000",
     });
+    if (effectiveReview) params.set("review", effectiveReview);
     if (q) params.set("q", q);
     if (jobId) params.set("job_id", String(jobId));
+    if (candidateState) params.set("candidate_state", candidateState);
+    if (manifestFilter) params.set("manifest_evidence", manifestFilter);
+    if (onlyFileId) params.set("file_id", String(onlyFileId));
     const anchor = document.createElement("a");
     anchor.href = `/api/library/libraries/${libraryId}/exceptions/export?${params.toString()}`;
     anchor.download = `library-${libraryId}-exceptions.${format}`;
@@ -386,16 +499,19 @@ export function ArchiveExceptionsWorkbench({
     anchor.remove();
   }
 
-  function openDetail(item: ExceptionItem) {
+  function openDetail(item: Pick<VersionItem, "file_id" | "kind" | "candidate_version_uuid">) {
     setSearchParams(
       (prev) => {
         const next = new URLSearchParams(prev);
         next.set("xfile", String(item.file_id));
-        if (item.candidate_version_uuid) next.set("xver", item.candidate_version_uuid);
-        else next.delete("xver");
+        if ((item.kind === "verified_unpublished" || item.kind === "failed_candidate") && item.candidate_version_uuid) {
+          next.set("xver", item.candidate_version_uuid);
+        } else {
+          next.delete("xver");
+        }
         return next;
       },
-      { replace: true }
+      { replace: true },
     );
   }
 
@@ -407,100 +523,163 @@ export function ArchiveExceptionsWorkbench({
         next.delete("xver");
         return next;
       },
-      { replace: true }
+      { replace: true },
     );
   }
 
-  function setKindFilter(next: ExceptionKind) {
-    setKind(next === "all" ? "" : next);
-    setOffset(0);
+  function selectCandidate(versionUuid: string) {
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.set("xver", versionUuid);
+        return next;
+      },
+      { replace: true },
+    );
   }
 
-  const activeFilterCount = [kind, scope, q, jobParam, sort].filter(Boolean).length;
+  async function submitReview(action: "review" | "reopen") {
+    const data = detail.data;
+    if (!data?.evidence_fingerprint) return;
+    const kind =
+      data.candidate
+        ? data.candidate.state === "failed"
+          ? "failed_candidate"
+          : "verified_unpublished"
+        : "cleanup_issue";
+    const version = data.candidate?.version_uuid ?? "";
+    setSaving(true);
+    setReviewError("");
+    setReviewNotice("");
+    try {
+      const result = await api<{ changed: boolean; review: ReviewView }>(
+        `/api/library/libraries/${libraryId}/exceptions/${data.file_id}/reviews`,
+        {
+          json: {
+            kind,
+            version_uuid: version,
+            action,
+            status: action === "review" ? reviewStatus : "seen",
+            note: action === "review" ? reviewNote : "",
+            expected_fingerprint: data.evidence_fingerprint,
+            expected_revision: data.review?.revision ?? 0,
+          },
+        },
+      );
+      setReviewNotice(
+        result.changed
+          ? action === "reopen"
+            ? "已重新打开该核查项；原结论与备注保留在事件历史中。"
+            : "已登记人工核查结论；未改变归档、清理、发布或远端内容。"
+          : "相同结论已存在，本次未重复追加事件。",
+      );
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ["library-exceptions", libraryId] }),
+        client.invalidateQueries({ queryKey: ["library-exception-detail", libraryId, fileId] }),
+      ]);
+    } catch (error) {
+      setReviewError(errorMessage(error));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const activeFilterCount = [kind, scope, reviewFilter, q, jobParam, sort, candidateState, manifestFilter, effectiveGroup !== "files" ? effectiveGroup : ""].filter(Boolean).length;
+  const d = detail.data;
+  const trendTone: Tone = d?.compare.result === "identical_digest" ? "success" : d?.compare.result === "different" ? "danger" : "neutral";
 
   return (
     <>
       <Card>
         <CardHeader
           title="归档异常"
-          description="只读核查未发布候选、失败候选、源保留与清理异常。异常行按版本/任务独立列出；这里不会创建候选、重传或删除源文件。"
+          description="按文件聚合查看异常：一个文件可展开多个候选版本并逐个对比、登记人工核查结论。此页只读展示证据，不创建候选、不重传、不发布版本、不删除源文件。"
           icon={AlertTriangle}
           actions={
             <div className="flex flex-wrap items-center gap-2">
               <Button size="sm" variant="ghost" onClick={refresh} disabled={list.isFetching}>
                 <RefreshCw className={`h-4 w-4 ${list.isFetching ? "animate-spin" : ""}`} />
-                刷新核查
+                刷新
               </Button>
               <Button size="sm" variant="secondary" onClick={() => exportView("csv")}>
                 <Download className="h-4 w-4" />
                 导出 CSV
               </Button>
               <Button size="sm" variant="secondary" onClick={() => exportView("json")}>
-                导出 JSON
+                JSON
               </Button>
             </div>
           }
         />
         <CardBody className="space-y-4">
           {summary ? (
-            <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5">
               <SummaryTile
-                label="待核查"
-                value={summary.open}
+                label="需人工核查文件"
+                value={summary.needs_review_files}
+                sub={`${summary.needs_review_versions} 版本`}
                 tone="warn"
+                active={effectiveScope === "open" && !effectiveReview}
                 onClick={() => {
                   setScope("open");
                   setKind("");
+                  setReviewFilter("");
                 }}
               />
               <SummaryTile
-                label="活跃"
-                value={summary.active}
+                label="已核查文件"
+                value={summary.reviewed_files}
+                sub={`${summary.reviewed_versions} 版本`}
+                tone="success"
+                active={effectiveScope === "reviewed"}
+                onClick={() => {
+                  setScope("reviewed");
+                  setKind("");
+                  setReviewFilter("");
+                }}
+              />
+              <SummaryTile
+                label="处理中文件"
+                value={summary.active_files}
+                sub={`${summary.active_versions} 版本`}
                 tone="info"
-                onClick={() => setScope("active")}
-              />
-              <SummaryTile
-                label="历史 / 已结束"
-                value={summary.history}
-                tone="neutral"
-                onClick={() => setScope("history")}
-              />
-              <SummaryTile
-                label="未发布 verified"
-                value={summary.by_kind.verified_unpublished ?? 0}
-                tone="warn"
+                active={effectiveScope === "active"}
                 onClick={() => {
-                  setScope("open");
-                  setKindFilter("verified_unpublished");
+                  setScope("active");
+                  setKind("");
+                  setReviewFilter("");
                 }}
               />
               <SummaryTile
-                label="失败候选"
-                value={summary.by_kind.failed_candidate ?? 0}
+                label="清理 / 隔离异常"
+                value={summary.by_kind.cleanup_issue ?? 0}
+                sub="项"
                 tone="danger"
-                onClick={() => {
-                  setScope("open");
-                  setKindFilter("failed_candidate");
-                }}
-              />
-              <SummaryTile
-                label="清理 / 历史未知"
-                value={(summary.by_kind.cleanup_issue ?? 0) + (summary.by_kind.historical_unknown ?? 0)}
-                tone="neutral"
+                active={effectiveKind === "cleanup_issue" && effectiveScope !== "history"}
                 onClick={() => {
                   setScope("all");
-                  setKindFilter("cleanup_issue");
+                  setKind("cleanup_issue");
+                  setReviewFilter("");
+                }}
+              />
+              <SummaryTile
+                label="历史证据未知"
+                value={summary.history_files}
+                sub={`${summary.history_items} 历史标记`}
+                tone="neutral"
+                active={effectiveScope === "history"}
+                onClick={() => {
+                  setScope("history");
+                  setKind("");
+                  setReviewFilter("");
                 }}
               />
             </div>
           ) : null}
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-fg-muted">
-            <span>
-              库范围 #{libraryId} · 统计时间 {summary ? safeTime(summary.generated_at) : "—"} · 当前筛选{" "}
-              {fmtNumber(total)} 条
-            </span>
-            <span>同文件多候选按版本 / 任务独立</span>
-          </div>
+          <p className="text-xs text-fg-muted">
+            库范围 #{libraryId} · 统计时间 {summary ? safeTime(summary.generated_at) : "—"} · 当前筛选 {fmtNumber(total)}{" "}
+            {effectiveGroup === "files" ? "个文件" : "个版本"} · 历史未知与当前告警分开统计；人工核查不会让活跃、清理冲突或 unknown 消失。
+          </p>
 
           <div className="flex items-center gap-2">
             <Input
@@ -525,57 +704,70 @@ export function ArchiveExceptionsWorkbench({
 
           <div
             id="exception-advanced-filters"
-            className={`${filtersOpen ? "grid" : "hidden"} grid-cols-1 gap-2 sm:grid sm:grid-cols-2 lg:grid-cols-5`}
+            className={`${filtersOpen ? "grid" : "hidden"} grid-cols-1 gap-2 sm:grid sm:grid-cols-2 lg:grid-cols-4`}
           >
             <label className="space-y-1 text-xs text-fg-muted">
-              类型
-              <Select
-                value={effectiveKind}
-                onChange={(event) => setKindFilter(event.target.value as ExceptionKind)}
-              >
+              视图
+              <Select value={effectiveGroup} onChange={(event) => setGroup(event.target.value === "files" ? "" : event.target.value)} aria-label="分组视图">
+                <option value="files">按文件聚合</option>
+                <option value="versions">按版本展开（旧接口视图）</option>
+              </Select>
+            </label>
+            <label className="space-y-1 text-xs text-fg-muted">
+              异常类型
+              <Select value={effectiveKind} onChange={(event) => setKind(event.target.value === "all" ? "" : event.target.value)}>
                 {KIND_OPTIONS.map((option) => (
-                  <option key={option.value} value={option.value}>
-                    {option.label}
-                  </option>
+                  <option key={option.value} value={option.value}>{option.label}</option>
                 ))}
               </Select>
             </label>
             <label className="space-y-1 text-xs text-fg-muted">
               范围
-              <Select
-                value={effectiveScope}
-                onChange={(event) => setScope(event.target.value)}
-              >
+              <Select value={effectiveScope} onChange={(event) => setScope(event.target.value)}>
                 {SCOPE_OPTIONS.map((option) => (
-                  <option key={option.value} value={option.value}>
-                    {option.label}
-                  </option>
+                  <option key={option.value} value={option.value}>{option.label}</option>
                 ))}
+              </Select>
+            </label>
+            <label className="space-y-1 text-xs text-fg-muted">
+              人工核查
+              <Select value={effectiveReview} onChange={(event) => setReviewFilter(event.target.value)}>
+                {REVIEW_FILTER_OPTIONS.map((option) => (
+                  <option key={option.value} value={option.value}>{option.label}</option>
+                ))}
+              </Select>
+            </label>
+            <label className="space-y-1 text-xs text-fg-muted">
+              候选状态
+              <Select value={candidateState} onChange={(event) => setCandidateState(event.target.value)}>
+                <option value="">全部候选状态</option>
+                <option value="verified">verified</option>
+                <option value="failed">failed</option>
+              </Select>
+            </label>
+            <label className="space-y-1 text-xs text-fg-muted">
+              Manifest 证据
+              <Select value={manifestFilter} onChange={(event) => setManifestFilter(event.target.value)}>
+                <option value="">全部证据</option>
+                <option value="member">已发送且收录候选</option>
+                <option value="conflict">未收录 / payload 不匹配</option>
+                <option value="pointer">仅消息指针 / 无 ledger</option>
+                <option value="none">未发送 / 无任务</option>
               </Select>
             </label>
             <label className="space-y-1 text-xs text-fg-muted">
               关联任务 ID
-              <Input
-                inputMode="numeric"
-                placeholder="例如 1506"
-                value={jobInput}
-                onChange={(event) => setJobInput(event.target.value.replace(/[^\d]/g, ""))}
-              />
+              <Input inputMode="numeric" placeholder="例如 1506" value={jobInput} onChange={(event) => setJobInput(event.target.value.replace(/[^\d]/g, ""))} />
             </label>
             <label className="space-y-1 text-xs text-fg-muted">
               排序
-              <Select
-                value={effectiveSort}
-                onChange={(event) => setSort(event.target.value)}
-              >
+              <Select value={effectiveSort} onChange={(event) => setSort(event.target.value === "recent" ? "" : event.target.value)}>
                 {SORT_OPTIONS.map((option) => (
-                  <option key={option.value} value={option.value}>
-                    {option.label}
-                  </option>
+                  <option key={option.value} value={option.value}>{option.label}</option>
                 ))}
               </Select>
             </label>
-            <div className="flex items-end">
+            <div className="flex items-end sm:col-span-2">
               <Button variant="ghost" size="sm" className="w-full" onClick={clearAll}>
                 <X className="h-4 w-4" />
                 清除筛选
@@ -584,134 +776,71 @@ export function ArchiveExceptionsWorkbench({
           </div>
 
           {list.isLoading ? (
-            <SkeletonList rows={4} />
+            <SkeletonList rows={5} />
           ) : list.error ? (
             <ErrorState message={errorMessage(list.error)} onRetry={() => void list.refetch()} />
           ) : items.length === 0 ? (
             <EmptyState
               icon={AlertTriangle}
               title="当前筛选没有归档异常"
-              description="可以放宽类型/范围，或清除筛选后重新核查。历史证据未知只会在“全部/历史”范围显示。"
-              action={
-                <Button variant="secondary" onClick={clearAll}>
-                  清除筛选
-                </Button>
-              }
+              description="默认只显示需人工核查项，不包含历史证据未知与已核查项；可切换范围、核查状态或清除筛选。"
+              action={<Button variant="secondary" onClick={clearAll}>清除筛选</Button>}
             />
           ) : (
             <>
-              <div className="hidden overflow-x-auto md:block">
-                <table className="w-full min-w-[920px] text-left text-sm">
+              <div className="hidden lg:block">
+                <table className="w-full table-fixed text-left text-sm">
                   <thead className="border-b border-line text-xs text-fg-muted">
                     <tr>
-                      <th className="px-2 py-2 font-medium">文件 / 原因</th>
-                      <th className="px-2 py-2 font-medium">候选 / 任务</th>
-                      <th className="px-2 py-2 font-medium">current</th>
-                      <th className="px-2 py-2 font-medium">manifest / cleanup</th>
-                      <th className="px-2 py-2 font-medium">下一步</th>
+                      <th className="px-2 py-2 font-medium">文件 / 当前索引</th>
+                      <th className="px-2 py-2 font-medium">异常与核查进度</th>
+                      <th className="px-2 py-2 font-medium">候选版本</th>
+                      <th className="px-2 py-2 font-medium">关联任务</th>
+                      <th className="px-2 py-2 font-medium">最近证据 / 下一步</th>
                       <th className="px-2 py-2 font-medium" />
                     </tr>
                   </thead>
                   <tbody>
-                    {items.map((item) => (
-                      <tr key={item.id} className="border-b border-line/60 align-top">
-                        <td className="max-w-[260px] px-2 py-3">
-                          <p className="truncate font-medium text-fg" title={item.rel_path}>
-                            {item.rel_path}
-                          </p>
-                          <div className="mt-1 flex flex-wrap items-center gap-1">
-                            <Badge tone={KIND_TONE[item.kind] ?? "neutral"}>{item.kind_label}</Badge>
-                            <Badge tone={item.active ? "info" : "neutral"}>
-                              {item.active ? "活跃" : "历史"}
-                            </Badge>
-                          </div>
-                          <p className="mt-1 text-xs text-fg-muted">{item.reason_label}</p>
-                          {item.cleanup_reason ? (
-                            <p className="mt-1 line-clamp-2 text-xs text-fg-subtle">{item.cleanup_reason}</p>
-                          ) : null}
-                        </td>
-                        <td className="px-2 py-3 text-xs text-fg-muted">
-                          <p className="font-mono text-fg">{shortId(item.candidate_version_uuid)}</p>
-                          <p>{item.candidate_state ?? "—"} · {fmtBytes(item.candidate_size)}</p>
-                          <p>任务 <JobLink jobId={item.job_id} onOpenJob={onOpenJob} /></p>
-                          <p>{item.candidate_provenance}</p>
-                        </td>
-                        <td className="px-2 py-3 text-xs text-fg-muted">
-                          <p>{item.current_exists ? "存在" : "不存在"}</p>
-                          <p className="font-mono">{shortId(item.current_version_uuid)}</p>
-                          <p>{item.source_deleted_at ? "源已标记删除" : "源记录保留"}</p>
-                        </td>
-                        <td className="px-2 py-3 text-xs text-fg-muted">
-                          <p>manifest: {item.manifest_state} · g{item.manifest_generation}</p>
-                          <p>cleanup: {item.cleanup_state}</p>
-                          <p>{safeTime(item.updated_at)}</p>
-                        </td>
-                        <td className="max-w-[220px] px-2 py-3 text-xs text-fg-muted">{item.next_step}</td>
-                        <td className="px-2 py-3 text-right">
-                          <Button size="sm" variant="secondary" onClick={() => openDetail(item)}>
-                            查看核查方案
-                          </Button>
-                        </td>
-                      </tr>
+                    {items.map((groupItem) => (
+                      <GroupRows
+                        key={groupItem.group_id}
+                        groupItem={groupItem}
+                        expanded={Boolean(expanded[groupItem.file_id])}
+                        onToggle={() => setExpanded((prev) => ({ ...prev, [groupItem.file_id]: !prev[groupItem.file_id] }))}
+                        onOpenDetail={openDetail}
+                        onOpenFile={onOpenFile}
+                        onOpenJob={onOpenJob}
+                        mobile={false}
+                      />
                     ))}
                   </tbody>
                 </table>
               </div>
 
-              <div className="space-y-3 md:hidden">
-                {items.map((item) => (
-                  <article key={item.id} className="rounded-control border border-line p-3">
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <p className="truncate font-medium text-fg">{item.rel_path}</p>
-                        <p className="mt-1 text-xs text-fg-muted">{item.reason_label}</p>
-                      </div>
-                      <Badge tone={KIND_TONE[item.kind] ?? "neutral"}>{item.kind_label}</Badge>
-                    </div>
-                    <dl className="mt-3 grid grid-cols-2 gap-x-3 gap-y-1 text-xs">
-                      <dt className="text-fg-muted">候选</dt>
-                      <dd className="text-right font-mono">{shortId(item.candidate_version_uuid)}</dd>
-                      <dt className="text-fg-muted">任务</dt>
-                      <dd className="text-right"><JobLink jobId={item.job_id} onOpenJob={onOpenJob} /></dd>
-                      <dt className="text-fg-muted">current</dt>
-                      <dd className="text-right">{item.current_exists ? "存在" : "不存在"}</dd>
-                      <dt className="text-fg-muted">manifest</dt>
-                      <dd className="text-right">{item.manifest_state} · g{item.manifest_generation}</dd>
-                      <dt className="text-fg-muted">cleanup</dt>
-                      <dd className="text-right">{item.cleanup_state}</dd>
-                    </dl>
-                    <p className="mt-2 text-xs text-fg-muted">{item.next_step}</p>
-                    <div className="mt-3 flex flex-wrap gap-2">
-                      <Button size="sm" variant="secondary" className="flex-1" onClick={() => openDetail(item)}>
-                        查看核查方案
-                      </Button>
-                      <Button size="sm" variant="ghost" onClick={() => onOpenFile(item.file_id)}>
-                        文件详情
-                      </Button>
-                    </div>
-                  </article>
+              <div className="space-y-2 lg:hidden">
+                {items.map((groupItem) => (
+                  <GroupRows
+                    key={groupItem.group_id}
+                    groupItem={groupItem}
+                    expanded={Boolean(expanded[groupItem.file_id])}
+                    onToggle={() => setExpanded((prev) => ({ ...prev, [groupItem.file_id]: !prev[groupItem.file_id] }))}
+                    onOpenDetail={openDetail}
+                    onOpenFile={onOpenFile}
+                    onOpenJob={onOpenJob}
+                    mobile
+                  />
                 ))}
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3 text-xs text-fg-muted">
                 <span>
-                  第 {page} / {pages} 页 · 共 {fmtNumber(total)} 条
+                  第 {page} / {pages} 页 · 共 {fmtNumber(total)} {effectiveGroup === "files" ? "个文件" : "个版本"}
                 </span>
                 <div className="flex items-center gap-2">
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    disabled={offset === 0}
-                    onClick={() => setOffset(Math.max(0, offset - limit))}
-                  >
+                  <Button size="sm" variant="secondary" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - limit))}>
                     上一页
                   </Button>
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    disabled={offset + limit >= total}
-                    onClick={() => setOffset(offset + limit)}
-                  >
+                  <Button size="sm" variant="secondary" disabled={offset + limit >= total} onClick={() => setOffset(offset + limit)}>
                     下一页
                   </Button>
                 </div>
@@ -725,8 +854,8 @@ export function ArchiveExceptionsWorkbench({
         open={Boolean(fileId)}
         onClose={closeDetail}
         size="xl"
-        title="归档异常核查方案"
-        description="只读预演：以下动作仅展示证据与下一步，不会自动创建候选、重传、发送 Telegram 或删除源文件。"
+        title="版本对比与核查结论"
+        description="只读预演：证据来自持久化索引、manifest ledger、检查与隔离记录；不访问 Telegram、不读取媒体字节。登记结论仅记录人工判断，不改变归档、清理、发布或远端可读性。"
         footer={
           <>
             {fileId ? (
@@ -734,16 +863,22 @@ export function ArchiveExceptionsWorkbench({
                 打开文件详情
               </Button>
             ) : null}
-            {detail.data?.candidate?.job_id || detail.data?.current?.job_id ? (
+            {d?.candidate?.job_id || d?.current?.job_id ? (
               <Button
                 size="sm"
                 variant="secondary"
                 onClick={() => {
-                  const target = detail.data?.candidate?.job_id ?? detail.data?.current?.job_id;
+                  const target = d?.candidate?.job_id ?? d?.current?.job_id;
                   if (target) onOpenJob(target);
                 }}
               >
                 打开所属任务
+              </Button>
+            ) : null}
+            {fileId ? (
+              <Button size="sm" variant="ghost" onClick={() => exportView("csv", fileId)}>
+                <Download className="h-4 w-4" />
+                导出本文件组
               </Button>
             ) : null}
             <Button size="sm" variant="ghost" onClick={refresh} disabled={detail.isFetching}>
@@ -754,182 +889,191 @@ export function ArchiveExceptionsWorkbench({
         }
       >
         {detail.isLoading ? (
-          <SkeletonList rows={4} />
+          <SkeletonList rows={5} />
         ) : detail.error ? (
           <ErrorState message={errorMessage(detail.error)} onRetry={() => void detail.refetch()} />
-        ) : detail.data ? (
+        ) : d ? (
           <div className="space-y-4 text-sm">
-            <div className="rounded-control border border-warn/30 bg-warn/5 p-3">
-              <div className="flex flex-wrap items-center gap-2">
-                <Badge tone="warn">{detail.data.plan.reason_label}</Badge>
-                <code className="text-xs text-fg-muted">{detail.data.plan.reason_code}</code>
+            <div className="rounded-control border border-line bg-surface-2/40 p-3">
+              <p className="break-words font-medium text-fg">{d.rel_path}</p>
+              <p className="mt-1 text-xs text-fg-muted">
+                {d.file.name} · {fmtBytes(d.file.size)} · 文件状态 {d.file.status} · 当前索引 {d.current?.exists ? "有 current" : "无 current"}
+              </p>
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <Badge tone={trendTone}>{d.compare.label}</Badge>
+                <span className="text-xs text-fg-muted">只读比较（非实时远端校验）</span>
               </div>
-              <p className="mt-2 text-fg">{detail.data.plan.explanation}</p>
-              <p className="mt-1 text-xs text-fg-muted">下一步：{detail.data.plan.next_step}</p>
-              <ul className="mt-2 list-disc space-y-0.5 pl-5 text-xs text-fg-muted">
-                {detail.data.plan.forbidden_actions.map((action) => (
-                  <li key={action}>{action}</li>
-                ))}
-              </ul>
             </div>
 
-            <section>
-              <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-fg-muted">文件</h3>
-              <p className="break-all font-medium text-fg">{detail.data.file.rel_path}</p>
-              <dl className="mt-2 grid grid-cols-1 gap-x-4 gap-y-1 text-xs sm:grid-cols-2">
-                <KeyValue label="文件 ID" value={String(detail.data.file.id)} />
-                <KeyValue label="媒体类型 / 大小" value={`${detail.data.file.media_kind || "—"} · ${fmtBytes(detail.data.file.size)}`} />
-                <KeyValue label="状态 / 分片" value={`${detail.data.file.status} · ${detail.data.file.part_count} 片`} />
-                <KeyValue label="provenance" value={detail.data.file.hash_provenance} />
-                <KeyValue label="校验时间" value={safeTime(detail.data.file.verified_at)} />
-                <KeyValue label="上传时间" value={safeTime(detail.data.file.uploaded_at)} />
-              </dl>
-            </section>
-
-            <section className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div className="rounded-control border border-line p-3">
-                <h3 className="mb-2 text-xs font-semibold text-fg-muted">current 版本</h3>
-                <KeyValue label="存在" value={detail.data.current.exists ? "是" : "否"} />
-                <KeyValue label="版本" value={shortId(detail.data.current.version_uuid)} mono />
-                <KeyValue label="状态" value={detail.data.current.state ?? "—"} />
-                <KeyValue label="大小 / 分片" value={`${fmtBytes(detail.data.current.size)} · ${detail.data.current.part_count}`} />
-                <KeyValue label="provenance" value={detail.data.current.hash_provenance} />
-                <KeyValue label="任务" value={detail.data.current.job_id ? `#${detail.data.current.job_id}` : "—"} />
+            {d.plan ? (
+              <div className="rounded-control border border-warn/40 bg-warn/5 p-3">
+                <p className="text-xs font-medium text-warn">只读预演：{d.plan.reason_code}</p>
+                <p className="mt-1 text-sm text-fg">{d.plan.reason_label}</p>
+                <p className="mt-1 text-xs text-fg-muted">{d.plan.explanation}</p>
+                <p className="mt-2 text-xs text-fg-muted">下一步：{d.plan.next_step}</p>
+                <ul className="mt-2 list-disc space-y-0.5 pl-5 text-xs text-fg-muted">
+                  {d.plan.forbidden_actions.map((action) => <li key={action}>{action}</li>)}
+                </ul>
               </div>
-              <div className="rounded-control border border-line p-3">
-                <h3 className="mb-2 text-xs font-semibold text-fg-muted">候选版本</h3>
-                {detail.data.candidate ? (
+            ) : null}
+
+            <div className="grid min-w-0 gap-3 sm:grid-cols-2">
+              <section className="min-w-0 rounded-control border border-line p-3">
+                <h3 className="text-xs font-medium text-fg-muted">当前索引（immutable current）</h3>
+                {d.current ? (
+                  <dl className="mt-2 grid grid-cols-[auto,minmax(0,1fr)] gap-x-3 gap-y-1 text-xs">
+                    <dt className="text-fg-muted">UUID</dt><dd className="break-all font-mono">{shortId(d.current.version_uuid)}</dd>
+                    <dt className="text-fg-muted">上传任务</dt><dd><JobLink jobId={d.current.job_id} onOpenJob={onOpenJob} /> · {d.current.job_status ?? "未知"}</dd>
+                    <dt className="text-fg-muted">大小 / 分片</dt><dd>{fmtBytes(d.current.size)} · {d.current.part_count} 片</dd>
+                    <dt className="text-fg-muted">哈希</dt><dd className="break-all">{shortId(d.current.sha256)} · {d.current.hash_provenance}{d.current.hash_trusted ? "" : "（不可信/未确认）"}</dd>
+                    <dt className="text-fg-muted">Manifest</dt><dd>{d.current.manifest.evidence} · g{d.current.manifest.generation}{d.current.manifest.member ? " · 收录" : ""}</dd>
+                    <dt className="text-fg-muted">最新检查</dt><dd>{d.current.latest_check ? `${d.current.latest_check.result} / ${d.current.latest_check.mode}` : "无"}</dd>
+                    <dt className="text-fg-muted">索引一致</dt><dd>{d.current.source_index_matches ? "索引与 current 版本一致" : "索引未指向该 current（需核查）"}</dd>
+                  </dl>
+                ) : (
+                  <p className="mt-2 text-xs text-fg-muted">数据库中没有 current 版本记录。</p>
+                )}
+              </section>
+              <section className="min-w-0 rounded-control border border-line p-3">
+                <h3 className="text-xs font-medium text-fg-muted">候选版本</h3>
+                {d.candidate ? (
                   <>
-                    <KeyValue label="版本" value={shortId(detail.data.candidate.version_uuid)} mono />
-                    <KeyValue label="状态" value={detail.data.candidate.state} />
-                    <KeyValue label="大小 / 分片" value={`${fmtBytes(detail.data.candidate.size)} · ${detail.data.candidate.part_count}`} />
-                    <KeyValue label="provenance" value={detail.data.candidate.hash_provenance} />
-                    <KeyValue label="任务" value={detail.data.candidate.job_id ? `#${detail.data.candidate.job_id}` : "—"} />
-                    <KeyValue label="创建时间" value={safeTime(detail.data.candidate.created_at)} />
+                    <p className="mt-1 break-words text-xs text-fg">{d.candidate.reason_label}</p>
+                    <dl className="mt-2 grid grid-cols-[auto,minmax(0,1fr)] gap-x-3 gap-y-1 text-xs">
+                      <dt className="text-fg-muted">UUID</dt><dd className="break-all font-mono">{shortId(d.candidate.version_uuid)}</dd>
+                      <dt className="text-fg-muted">状态 / 任务</dt><dd>{d.candidate.state} · <JobLink jobId={d.candidate.job_id} onOpenJob={onOpenJob} /> · {d.candidate.job_status ?? "未知"}</dd>
+                      <dt className="text-fg-muted">大小 / 分片</dt><dd>{fmtBytes(d.candidate.size)} · {d.candidate.part_count} 片</dd>
+                      <dt className="text-fg-muted">可信哈希</dt><dd className="break-all">{shortId(d.candidate.sha256)} · {d.candidate.hash_provenance}{d.candidate.hash_trusted ? "" : "（不参与摘要确认）"}</dd>
+                      <dt className="text-fg-muted">Manifest</dt><dd>{d.candidate.manifest.manifest_evidence_label} · g{d.candidate.manifest.manifest_generation}</dd>
+                      <dt className="text-fg-muted">最新检查</dt><dd>{d.candidate.latest_check ? `${d.candidate.latest_check.result} / ${d.candidate.latest_check.mode} · ${safeTime(d.candidate.latest_check.created_at)}` : "该候选版本暂无检查"}</dd>
+                      <dt className="text-fg-muted">最新否定</dt><dd className="break-words">{d.candidate.latest_check?.error_message || "无"}</dd>
+                    </dl>
                   </>
                 ) : (
-                  <p className="text-xs text-fg-muted">该行是清理 / 历史异常，没有候选版本。</p>
+                  <p className="mt-2 text-xs text-fg-muted">当前查看的是文件级清理/隔离异常；可在下方候选版本列表切换到精确版本对比。</p>
                 )}
-              </div>
-            </section>
+              </section>
+            </div>
 
-            <section className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            {d.candidates.length ? (
               <div className="rounded-control border border-line p-3">
-                <h3 className="mb-2 text-xs font-semibold text-fg-muted">所属任务</h3>
-                {detail.data.job ? (
-                  <>
-                    <KeyValue label="任务" value={`#${detail.data.job.id} · ${detail.data.job.kind} · ${detail.data.job.status}`} />
-                    <KeyValue label="完成 / 总数" value={`${detail.data.job.done} / ${detail.data.job.total}（失败 ${detail.data.job.failed}）`} />
-                    <KeyValue label="manifest" value={`${detail.data.job.manifest_state} · g${detail.data.job.manifest_generation}`} />
-                    <KeyValue label="消息 / 文档" value={`${detail.data.job.manifest_message_id ?? "—"} / ${fmtBytes(detail.data.job.manifest_size)}`} />
-                    <KeyValue label="结束时间" value={safeTime(detail.data.job.finished_at)} />
-                  </>
-                ) : (
-                  <p className="text-xs text-fg-muted">没有关联任务（可能已被清理或属于历史行）。</p>
-                )}
+                <h3 className="text-xs font-medium text-fg-muted">本文件全部候选版本（{d.candidates.length}）</h3>
+                <div className="mt-2 flex flex-wrap gap-2">
+                  {d.candidates.map((candidate) => (
+                    <Button
+                      key={candidate.version_uuid}
+                      size="sm"
+                      variant={d.candidate?.version_uuid === candidate.version_uuid ? "primary" : "secondary"}
+                      onClick={() => selectCandidate(candidate.version_uuid)}
+                    >
+                      {shortId(candidate.version_uuid)} · {candidate.state}
+                      {candidate.manifest_member ? " · manifest 收录" : ""}
+                    </Button>
+                  ))}
+                </div>
+                <p className="mt-2 text-xs text-fg-muted">同文件多个候选各自按版本与任务独立对比，不合并内容，不会删除或替换任何版本。</p>
               </div>
-              <div className="rounded-control border border-line p-3">
-                <h3 className="mb-2 text-xs font-semibold text-fg-muted">清理 / 源</h3>
-                <KeyValue label="状态" value={detail.data.cleanup.state} />
-                <KeyValue label="源标记删除" value={safeTime(detail.data.cleanup.source_deleted_at)} />
-                <KeyValue label="检查时间" value={safeTime(detail.data.cleanup.checked_at)} />
-                {detail.data.cleanup.reason ? (
-                  <p className="mt-1 break-words text-xs text-fg-muted">{detail.data.cleanup.reason}</p>
-                ) : null}
-              </div>
-            </section>
+            ) : null}
 
-            <section>
-              <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-fg-muted">Manifest 账本与发送证据</h3>
-              <div className="overflow-x-auto rounded-control border border-line">
-                <table className="w-full min-w-[620px] text-left text-xs">
-                  <thead className="border-b border-line bg-surface-2 text-fg-muted">
-                    <tr>
-                      <th className="px-2 py-1.5">任务 / 代</th>
-                      <th className="px-2 py-1.5">状态</th>
-                      <th className="px-2 py-1.5">消息 / 文档</th>
-                      <th className="px-2 py-1.5">大小</th>
-                      <th className="px-2 py-1.5">时间</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {detail.data.manifest.ledger.length === 0 ? (
-                      <tr><td className="px-2 py-2 text-fg-muted" colSpan={5}>没有 manifest 账本记录。</td></tr>
-                    ) : detail.data.manifest.ledger.map((row) => (
-                      <tr key={`${row.job_id}-${row.generation}`} className="border-b border-line/60">
-                        <td className="px-2 py-1.5">#{row.job_id} · g{row.generation}</td>
-                        <td className="px-2 py-1.5">{row.state}</td>
-                        <td className="px-2 py-1.5">{row.message_id ?? "—"} / {row.document_id ?? "—"}</td>
-                        <td className="px-2 py-1.5">{fmtBytes(row.size)}</td>
-                        <td className="px-2 py-1.5">{safeTime(row.created_at)}</td>
-                      </tr>
+            <div className="grid min-w-0 gap-3 sm:grid-cols-2">
+              <section className="min-w-0 rounded-control border border-line p-3">
+                <h3 className="text-xs font-medium text-fg-muted">Manifest / 发送证据</h3>
+                <div className="mt-2 space-y-1 text-xs">
+                  {d.candidate ? <p>候选证据：{d.candidate.manifest.manifest_evidence_label}</p> : null}
+                  <p>
+                    Ledger：{d.manifest.ledger ? `g${d.manifest.ledger.generation} · ${d.manifest.ledger.state} · 消息 ${d.manifest.ledger.message_id ?? "—"} · ${safeTime(d.manifest.ledger.created_at)}` : "无 sent ledger（不能仅凭任务状态推导候选可恢复）"}
+                  </p>
+                  {d.job ? <p>任务 #{d.job.id} {d.job.status} · manifest {d.job.manifest_state} g{d.job.manifest_generation}</p> : null}
+                </div>
+              </section>
+              <section className="min-w-0 rounded-control border border-line p-3">
+                <h3 className="text-xs font-medium text-fg-muted">检查证据（精确版本）</h3>
+                {d.checks.length ? (
+                  <ul className="mt-2 space-y-1 text-xs">
+                    {d.checks.slice(0, 3).map((check) => (
+                      <li key={check.id}>#{check.id} · {check.result} / {check.mode} · {safeTime(check.created_at)}<br /><span className="text-fg-muted">{check.error_message || "无错误文本"}</span></li>
                     ))}
-                  </tbody>
-                </table>
+                  </ul>
+                ) : <p className="mt-2 text-xs text-fg-muted">该精确候选版本暂无 check 记录。</p>}
+              </section>
+            </div>
+
+            <div className="grid min-w-0 gap-3 sm:grid-cols-2">
+              <section className="min-w-0 rounded-control border border-line p-3">
+                <h3 className="text-xs font-medium text-fg-muted">清理 / 隔离定位</h3>
+                <p className="mt-2 text-xs">清理状态：{d.cleanup.cleanup_state || d.cleanup.source_state || "未记录"} · {d.cleanup.reason || "无原因文本"}</p>
+                {d.quarantine.length ? (
+                  <ul className="mt-2 space-y-2 text-xs">
+                    {d.quarantine.slice(0, 5).map((entry) => (
+                      <li key={entry.attempt_id} className="break-words">
+                        {entry.state}/{entry.outcome} · 重试 {entry.retry_count}{entry.next_retry_at ? ` · 下次 ${safeTime(entry.next_retry_at)}` : ""}<br />
+                        原位置 {entry.source_locator || "—"} · 隔离定位 {entry.quarantine_locator || "—"}<br />
+                        {entry.last_error || entry.detail || "无错误文本"}
+                      </li>
+                    ))}
+                  </ul>
+                ) : <p className="mt-2 text-xs text-fg-muted">无隔离 intent 记录；未持久化的历史对象不追认。</p>}
+                {d.receipts.length ? <p className="mt-2 text-xs text-fg-muted">最近回执：#{d.receipts[0].id} {d.receipts[0].state} · {safeTime(d.receipts[0].created_at)}</p> : null}
+              </section>
+              <section className="min-w-0 rounded-control border border-line p-3">
+                <h3 className="text-xs font-medium text-fg-muted">人工核查结论</h3>
+                {d.review ? (
+                  <div className="mt-2 space-y-1 text-xs">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Badge tone={d.review.stale ? "warn" : d.review.status === "reviewed" ? "success" : "neutral"}>
+                        {d.review.status_label}{d.review.stale ? "（证据已变化）" : ""}
+                      </Badge>
+                      <span className="text-fg-muted">rev {d.review.revision} · {d.review.reviewer_name || "—"}</span>
+                    </div>
+                    <p className="break-words text-fg">{d.review.note || "（无备注）"}</p>
+                    {d.review.stale ? <p className="text-warn">证据指纹已变化，旧结论已标记 stale；旧备注保留，请重新核查后登记。</p> : null}
+                  </div>
+                ) : <p className="mt-2 text-xs text-fg-muted">该异常尚无人工核查结论。</p>}
+                {d.review_events.length ? (
+                  <ul className="mt-2 space-y-1 text-xs text-fg-muted">
+                    {d.review_events.slice(0, 3).map((event) => (
+                      <li key={event.id}>{event.action} → {event.status} · rev {event.revision} · {event.reviewer_name} · {safeTime(event.created_at)}</li>
+                    ))}
+                  </ul>
+                ) : null}
+              </section>
+            </div>
+
+            <section className="rounded-control border border-primary/30 bg-primary/5 p-3">
+              <h3 className="text-sm font-medium text-fg">登记核查结论（仅登记，不改变索引/清理/发布/远端）</h3>
+              <p className="mt-1 text-xs text-fg-muted">
+                目标：{d.candidate ? `候选版本 ${shortId(d.candidate.version_uuid)}（${d.candidate.state}）` : "文件级清理/隔离异常"}。证据不足时也可以登记“已查看”或“证据冲突”，不会标成“已确认远端可读”。
+              </p>
+              {d.review?.stale ? <p className="mt-1 text-xs text-warn">当前显示的是 stale 旧结论；重新登记将追加新版本事件并保留旧备注。</p> : null}
+              <div className="mt-3 grid gap-2 sm:grid-cols-[minmax(0,220px),minmax(0,1fr)]">
+                <label className="space-y-1 text-xs text-fg-muted">
+                  结论
+                  <Select value={reviewStatus} onChange={(event) => setReviewStatus(event.target.value)} aria-label="人工核查结论">
+                    {REVIEW_STATUS_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+                  </Select>
+                </label>
+                <label className="space-y-1 text-xs text-fg-muted">
+                  备注（限 2000 字，可选）
+                  <Textarea rows={2} maxLength={2000} value={reviewNote} onChange={(event) => setReviewNote(event.target.value)} placeholder="例如：待进一步确认候选失败原因；当前索引暂保留" />
+                </label>
               </div>
-              {detail.data.manifest.events.length ? (
-                <p className="mt-1 text-xs text-fg-muted">
-                  事件：{detail.data.manifest.events.slice(0, 4).map((event) => `${event.state}@g${event.generation}`).join(" → ")}
-                </p>
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <Button size="sm" loading={saving} disabled={saving || !d.evidence_fingerprint} onClick={() => void submitReview("review")}>
+                  登记核查结论
+                </Button>
+                {d.review ? (
+                  <Button size="sm" variant="secondary" disabled={saving} onClick={() => void submitReview("reopen")}>
+                    重新打开
+                  </Button>
+                ) : null}
+                <span className="text-[11px] text-fg-muted">证据指纹 {shortId(d.evidence_fingerprint)}</span>
+              </div>
+              {reviewNotice ? <p className="mt-2 text-xs text-success" role="status">{reviewNotice}</p> : null}
+              {reviewError ? <p className="mt-2 break-words text-xs text-danger" role="alert">{reviewError}</p> : null}
+              {d.review ? (
+                <p className="mt-2 text-[11px] text-fg-muted">撤销/重开只追加事件并保留历史结论，不会恢复或删除任何文件。</p>
               ) : null}
             </section>
-
-            <section className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div className="rounded-control border border-line p-3">
-                <h3 className="mb-2 text-xs font-semibold text-fg-muted">校验 / 最新否定证据</h3>
-                {detail.data.checks.length === 0 ? (
-                  <p className="text-xs text-fg-muted">没有 check 记录。</p>
-                ) : (
-                  <ul className="space-y-2 text-xs">
-                    {detail.data.checks.slice(0, 5).map((check) => (
-                      <li key={check.id} className="border-b border-line/60 pb-1 last:border-0">
-                        <span className="font-medium text-fg">{check.mode} · {check.result}</span>
-                        <span className="text-fg-muted"> · {shortId(check.version_uuid)} · 任务 {check.job_id ?? "—"}</span>
-                        {check.error_message ? <p className="text-danger">{check.error_message}</p> : null}
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </div>
-              <div className="rounded-control border border-line p-3">
-                <h3 className="mb-2 text-xs font-semibold text-fg-muted">隔离 / 清理回执</h3>
-                {detail.data.quarantine.length === 0 ? (
-                  <p className="text-xs text-fg-muted">没有持久化隔离 intent。</p>
-                ) : (
-                  <ul className="space-y-2 text-xs">
-                    {detail.data.quarantine.map((intent) => (
-                      <li key={intent.attempt_id} className="border-b border-line/60 pb-1 last:border-0">
-                        <span className="font-medium text-fg">{intent.state} · {intent.outcome}</span>
-                        <p className="font-mono text-fg-muted">attempt {shortId(intent.attempt_id)}</p>
-                        {intent.quarantine_locator ? (
-                          <p className="break-all text-fg-muted">隔离定位：{intent.quarantine_locator}</p>
-                        ) : null}
-                        {intent.source_locator ? (
-                          <p className="break-all text-fg-muted">原位置：{intent.source_locator}</p>
-                        ) : null}
-                        {intent.detail ? <p className="break-words text-fg-muted">{intent.detail}</p> : null}
-                      </li>
-                    ))}
-                  </ul>
-                )}
-                {detail.data.cleanup.receipts.length ? (
-                  <p className="mt-2 text-xs text-fg-muted">
-                    最近回执：{detail.data.cleanup.receipts.slice(0, 3).map((receipt) => `${receipt.state} (${shortId(receipt.version_uuid)})`).join("、")}
-                  </p>
-                ) : null}
-              </div>
-            </section>
-
-            <section className="rounded-control border border-line p-3 text-xs text-fg-muted">
-              <h3 className="mb-1 text-xs font-semibold text-fg-muted">历史证据</h3>
-              <p>版本数 {detail.data.history.version_count} · 源标记删除 {safeTime(detail.data.history.source_deleted_at)} · cleanup receipt {detail.data.history.cleanup_receipt_present ? "有" : "无"}</p>
-              <p>hash provenance：{detail.data.history.hash_provenance}</p>
-            </section>
-
-            <p className="flex items-center gap-1 text-xs text-fg-subtle">
-              <ExternalLink className="h-3.5 w-3.5" />
-              只读核查；导出会按当前筛选生成脱敏 CSV / JSON。
-            </p>
           </div>
         ) : null}
       </Dialog>
@@ -937,37 +1081,155 @@ export function ArchiveExceptionsWorkbench({
   );
 }
 
-function SummaryTile({
-  label,
-  value,
-  tone,
-  onClick,
+function GroupRows({
+  groupItem,
+  expanded,
+  onToggle,
+  onOpenDetail,
+  onOpenFile,
+  onOpenJob,
+  mobile,
 }: {
-  label: string;
-  value: number;
-  tone: Tone;
-  onClick: () => void;
+  groupItem: FileGroup;
+  expanded: boolean;
+  onToggle: () => void;
+  onOpenDetail: (item: Pick<VersionItem, "file_id" | "kind" | "candidate_version_uuid">) => void;
+  onOpenFile: (fileId: number) => void;
+  onOpenJob: (jobId: number) => void;
+  mobile: boolean;
 }) {
+  const primaryCandidate = groupItem.items.find((item) => item.candidate_version_uuid && item.kind !== "cleanup_issue");
+  const primaryJob = primaryCandidate?.candidate_job_id ?? primaryCandidate?.job_id ?? groupItem.job_ids[0] ?? null;
+  const badge = groupItem.items.some((item) => item.review?.stale) ? (
+    <Badge tone="warn">证据变化 · 待重查</Badge>
+  ) : groupItem.reviewed ? (
+    <Badge tone="success">已核查</Badge>
+  ) : groupItem.active ? (
+    <Badge tone="info">处理中</Badge>
+  ) : groupItem.needs_review ? (
+    <Badge tone="warn">待核查</Badge>
+  ) : (
+    <Badge tone="neutral">{groupItem.primary_kind === "historical_unknown" ? "历史记录" : "已查看待确认"}</Badge>
+  );
+  const progress = `${groupItem.review_progress} 已核查`;
+  if (mobile) {
+    return (
+      <article className="min-w-0 rounded-control border border-line p-3">
+        <div className="flex items-start justify-between gap-2">
+          <div className="min-w-0">
+            <p className="break-words text-sm font-medium text-fg">{groupItem.rel_path}</p>
+            <p className="mt-1 text-xs text-fg-muted">{groupItem.primary_reason_label}</p>
+          </div>
+          {badge}
+        </div>
+        <div className="mt-2 flex flex-wrap items-center gap-1">
+          <Badge tone={KIND_TONE[groupItem.primary_kind] ?? "neutral"}>{groupItem.primary_kind === "failed_candidate" ? "失败候选" : groupItem.primary_kind === "cleanup_issue" ? "清理异常" : groupItem.primary_kind === "verified_unpublished" ? "未发布候选" : "历史证据未知"}</Badge>
+          <Badge tone="neutral">候选 {groupItem.candidate_count}/{groupItem.candidate_total}</Badge>
+          <Badge tone="neutral">任务 {groupItem.job_count}</Badge>
+        </div>
+        <p className="mt-2 text-xs text-fg-muted">
+          {groupItem.current.exists ? "当前索引有 current" : "没有 current"} · 核查进度 {groupItem.review_progress} · {safeTime(groupItem.latest_at)}
+        </p>
+        <p className="mt-1 text-xs text-fg-muted">{groupItem.next_step}</p>
+        <div className="mt-3 flex flex-wrap gap-2">
+          <Button size="sm" variant="primary" className="flex-1" onClick={() => onOpenDetail(groupItem.items[0]?.kind === "historical_unknown" ? groupItem.items[0] : (groupItem.items.find((item) => item.kind === groupItem.primary_kind) ?? groupItem.items[0]))}>
+            核查方案
+          </Button>
+          <Button size="sm" variant="ghost" onClick={() => onOpenFile(groupItem.file_id)}>
+            文件
+          </Button>
+          {primaryJob ? <Button size="sm" variant="ghost" onClick={() => onOpenJob(primaryJob)}>任务 #{primaryJob}</Button> : null}
+        </div>
+        {groupItem.items.length > 1 ? (
+          <button type="button" className="mt-2 text-xs text-primary underline-offset-2 hover:underline" onClick={onToggle} aria-expanded={expanded}>
+            {expanded ? "收起候选版本" : `展开 ${groupItem.items.length} 个记录`}
+          </button>
+        ) : null}
+        {expanded ? (
+          <ul className="mt-2 space-y-2 border-t border-line pt-2 text-xs">
+            {groupItem.items.map((item) => (
+              <li key={item.id} className="min-w-0">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="break-words">{item.kind_label} · {shortId(item.candidate_version_uuid)}</p>
+                    <p className="text-fg-muted">{item.reason_label}</p>
+                    <p className="text-fg-muted">manifest {item.manifest_evidence_label} · 清理 {item.cleanup_state || "—"}</p>
+                    {item.latest_check?.error_message ? <p className="break-words text-danger">{item.latest_check.error_message}</p> : null}
+                  </div>
+                  <Button size="sm" variant="secondary" onClick={() => onOpenDetail(item)}>查看</Button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        ) : null}
+      </article>
+    );
+  }
   return (
-    <button
-      type="button"
-      onClick={onClick}
-      className="rounded-control border border-line bg-surface-2/60 p-2 text-left transition hover:border-primary/50 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-primary/70"
-    >
-      <span className="flex items-center gap-1.5 text-[11px] text-fg-muted">
-        <span className={`h-1.5 w-1.5 rounded-full ${tone === "danger" ? "bg-danger" : tone === "warn" ? "bg-warn" : tone === "info" ? "bg-info" : "bg-fg-subtle"}`} />
-        {label}
-      </span>
-      <span className="mt-1 block text-lg font-semibold text-fg">{fmtNumber(value)}</span>
-    </button>
+    <>
+      <tr className="border-b border-line/60 align-top">
+        <td className="w-[24%] px-2 py-3">
+          <p className="break-words font-medium text-fg">{groupItem.rel_path}</p>
+          <p className="mt-1 text-xs text-fg-muted">{groupItem.media_kind} · {fmtBytes(groupItem.size)} · {groupItem.current.exists ? `current ${shortId(groupItem.current.version_uuid)}` : "无 current"}</p>
+        </td>
+        <td className="w-[23%] px-2 py-3 text-xs">
+          <div className="flex flex-wrap items-center gap-1">
+            {badge}
+            <Badge tone={KIND_TONE[groupItem.primary_kind] ?? "neutral"}>{groupItem.primary_kind === "historical_unknown" ? "历史证据未知" : groupItem.primary_kind === "cleanup_issue" ? "清理异常" : groupItem.primary_kind === "failed_candidate" ? "失败候选" : "未发布候选"}</Badge>
+          </div>
+          <p className="mt-1 max-w-[250px] break-words text-fg-muted">{groupItem.primary_reason_label}</p>
+          <p className="mt-1 text-fg-muted">核查进度 {progress}</p>
+        </td>
+        <td className="w-[11%] px-2 py-3 text-xs text-fg-muted">
+          <p>候选 {groupItem.candidate_count}/{groupItem.candidate_total}{groupItem.candidate_count !== groupItem.candidate_total ? "（匹配/全部）" : ""}</p>
+          {groupItem.items.length !== 1 ? (
+            <button type="button" className="mt-1 text-primary hover:underline" onClick={onToggle} aria-expanded={expanded}>
+              {expanded ? "收起" : `展开 ${groupItem.items.length}`}
+            </button>
+          ) : null}
+        </td>
+        <td className="w-[11%] px-2 py-3 text-xs text-fg-muted">
+          <p>{groupItem.job_count} 个任务</p>
+          <p className="truncate">{groupItem.job_ids.slice(0, 3).map((id) => `#${id}`).join(" · ") || "—"}</p>
+        </td>
+        <td className="w-[20%] px-2 py-3 text-xs text-fg-muted">
+          <p>{safeTime(groupItem.latest_at)}</p>
+          <p className="mt-1 break-words">{groupItem.next_step}</p>
+        </td>
+        <td className="w-[11%] px-2 py-3 text-right">
+          <div className="flex flex-wrap justify-end gap-1">
+            <Button size="sm" variant="secondary" onClick={() => openGroupDetail(groupItem, onOpenDetail)}>核查方案</Button>
+            <Button size="sm" variant="ghost" onClick={() => onOpenFile(groupItem.file_id)}>文件</Button>
+            {primaryJob ? <Button size="sm" variant="ghost" onClick={() => onOpenJob(primaryJob)}>任务</Button> : null}
+          </div>
+        </td>
+      </tr>
+      {expanded ? (
+        <tr className="border-b border-line/60 bg-surface-2/30">
+          <td colSpan={6} className="px-3 py-2">
+            <ul className="space-y-2 text-xs">
+              {groupItem.items.map((item) => (
+                <li key={item.id} className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-1"><StatusBadges item={item} /><span className="font-mono">{shortId(item.candidate_version_uuid)}</span></div>
+                    <p className="mt-1 break-words text-fg-muted">{item.reason_label} · 任务 <JobLink jobId={item.candidate_job_id ?? item.job_id} onOpenJob={onOpenJob} /> · manifest {item.manifest_evidence_label} · 清理 {item.cleanup_state || "—"}</p>
+                    {item.latest_check?.error_message ? <p className="mt-0.5 break-words text-danger">{item.latest_check.error_message}</p> : null}
+                  </div>
+                  <Button size="sm" variant="secondary" onClick={() => onOpenDetail(item)}>查看该版本</Button>
+                </li>
+              ))}
+            </ul>
+          </td>
+        </tr>
+      ) : null}
+    </>
   );
 }
 
-function KeyValue({ label, value, mono = false }: { label: string; value: string; mono?: boolean }) {
-  return (
-    <div className="flex items-baseline justify-between gap-3 py-0.5 text-xs">
-      <span className="shrink-0 text-fg-muted">{label}</span>
-      <span className={`min-w-0 break-words text-right text-fg ${mono ? "font-mono" : ""}`}>{value}</span>
-    </div>
-  );
+function openGroupDetail(groupItem: FileGroup, onOpenDetail: (item: Pick<VersionItem, "file_id" | "kind" | "candidate_version_uuid">) => void) {
+  const target =
+    groupItem.items.find((item) => item.kind === groupItem.primary_kind && item.kind !== "historical_unknown") ??
+    groupItem.items.find((item) => item.kind === "cleanup_issue") ??
+    groupItem.items[0];
+  if (target) onOpenDetail(target);
 }

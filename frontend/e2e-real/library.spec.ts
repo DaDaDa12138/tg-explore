@@ -336,7 +336,7 @@ test("real backend: versioned file shows old current, failed candidate and retai
   await expect(dialog).not.toBeVisible();
 });
 
-test("real backend: archive exceptions filters, explains, opens job/file and exports", async ({ page }, testInfo) => {
+test("real backend: archive exceptions groups files, compares versions, persists reviews and exports", async ({ page }, testInfo) => {
   await page.goto("/library");
   await page.getByRole("textbox", { name: "密码" }).fill("e2e-password");
   await page.getByRole("button", { name: /^登录$/ }).click();
@@ -344,63 +344,82 @@ test("real backend: archive exceptions filters, explains, opens job/file and exp
 
   await page.getByRole("tab", { name: /归档异常/ }).click();
   await expect(page.getByRole("heading", { name: "归档异常" })).toBeVisible();
-  await expect(page.getByText("versioned.mkv").first()).toBeVisible();
-  await expect(page.getByText("候选失败；旧 current 仍保留索引").first()).toBeVisible();
+  await expect(page.getByText("按文件聚合查看异常")).toBeVisible();
+  await expect(page.getByText("Shows/TASK-42/versioned.mkv").first()).toBeVisible();
+  await expect(page.getByText("候选 1/1").first()).toBeVisible();
   await expect(page.getByText(/库范围 #\d+ · 统计时间/)).toBeVisible();
-  await expect(page.getByText(/同文件多候选按版本 \/ 任务独立/)).toBeVisible();
+  await expect(page.getByText("需人工核查文件")).toBeVisible();
+  await expect(page.getByText("历史证据未知").first()).toBeVisible();
 
   await page.getByLabel("搜索归档异常").fill("versioned");
-  await page.getByLabel("类型").selectOption("failed_candidate");
-  await expect(page.getByText(/当前筛选 1 条/)).toBeVisible();
-  await expect(page.getByRole("button", { name: "查看核查方案" })).toBeVisible();
+  await expect(page.getByText(/当前筛选 1 个文件/)).toBeVisible();
   await page.screenshot({ path: testInfo.outputPath("real-exceptions-1440.png"), fullPage: true });
 
-  await page.getByRole("button", { name: "查看核查方案" }).click();
+  await page.getByRole("button", { name: "核查方案", exact: true }).click();
   let dialog = page.getByRole("dialog");
-  await expect(dialog).toContainText("归档异常核查方案");
+  await expect(dialog).toContainText("版本对比与核查结论");
+  await expect(dialog).toContainText("只读预演");
   await expect(dialog).toContainText("failed_candidate_old_current");
-  await expect(dialog).toContainText("current 版本");
-  await expect(dialog).toContainText("候选失败；旧 current 仍保留索引");
-  await expect(dialog).toContainText("candidate version failed; old version remains readable");
+  await expect(dialog).toContainText("旧 current 仍保留索引");
+  await expect(dialog).toContainText("大小不同，内容摘要不同");
+  await expect(dialog).toContainText("当前索引（immutable current）");
   await page.screenshot({ path: testInfo.outputPath("real-exceptions-detail-1440.png"), fullPage: true });
 
-  await dialog.getByRole("button", { name: "打开所属任务" }).click();
-  await expect(page.getByText("已定位任务 #42")).toBeVisible();
+  await dialog.getByLabel("人工核查结论").selectOption("reviewed");
+  await dialog.getByPlaceholder(/待进一步确认候选失败原因/).fill("E2E 核查：保留当前索引，等待源清理");
+  await dialog.getByRole("button", { name: "登记核查结论" }).click();
+  await expect(dialog).toContainText("已登记人工核查结论");
+  await expect(dialog).toContainText("已核查，保留当前索引");
+  const reviewUrl = page.url();
+  expect(reviewUrl).toContain("xfile=");
+  expect(reviewUrl).toContain("xver=22222222-3333-4444-8555-666666666666");
 
-  await page.goto("/library?xkind=failed_candidate&xscope=open&xq=versioned");
-  await expect(page.getByText("versioned.mkv").first()).toBeVisible();
+  await page.reload();
+  dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("版本对比与核查结论");
+  await expect(dialog).toContainText("已核查，保留当前索引");
+  await expect(dialog).toContainText("E2E 核查：保留当前索引，等待源清理");
+  await dialog.getByRole("button", { name: "重新打开" }).click();
+  await expect(dialog).toContainText("已重新打开该核查项");
+  await page.reload();
+  dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("版本对比与核查结论");
+  await expect(dialog).toContainText("已查看，待进一步确认");
+  await page.keyboard.press("Escape");
+  await expect(dialog).not.toBeVisible();
+
+  await page.goto("/library?xkind=failed_candidate&xscope=all&xq=versioned");
+  await expect(page.getByText("Shows/TASK-42/versioned.mkv").first()).toBeVisible();
   const downloadPromise = page.waitForEvent("download");
-  await page.getByRole("button", { name: "导出 CSV" }).click();
+  await page.getByRole("button", { name: "导出 CSV", exact: true }).click();
   const download = await downloadPromise;
   expect(download.suggestedFilename()).toMatch(/library-\d+-exceptions\.csv/);
   const path = await download.path();
   expect(path).toBeTruthy();
   const { readFile } = await import("node:fs/promises");
   const csv = await readFile(path!, "utf8");
-  expect(csv).toContain("versioned.mkv");
+  expect(csv).toContain("Shows/TASK-42/versioned.mkv");
   expect(csv).toContain("failed_candidate_old_current");
   expect(csv).not.toContain("/tmp/");
 
-  await page.getByRole("button", { name: "查看核查方案" }).click();
+  await page.getByRole("button", { name: "核查方案", exact: true }).click();
   dialog = page.getByRole("dialog");
-  await dialog.getByRole("button", { name: "打开文件详情" }).click();
-  await expect(page.getByRole("dialog")).toContainText("版本与源保留");
-  await expect(page.getByRole("dialog")).toContainText("源文件保留");
+  await expect(dialog).toContainText("版本对比与核查结论");
+  await dialog.getByRole("button", { name: "打开所属任务", exact: true }).click();
+  await expect(page.getByText("已定位任务 #42")).toBeVisible();
 
-  await page.goto("/library?xkind=failed_candidate&xscope=open&xq=versioned");
-  await expect(page.getByRole("button", { name: "查看核查方案" })).toBeVisible();
+  await page.goto("/library?xkind=failed_candidate&xscope=all&xq=versioned");
+  await expect(page.getByRole("button", { name: "核查方案", exact: true })).toBeVisible();
   await page.setViewportSize({ width: 390, height: 900 });
+  await expect(page.getByText("Shows/TASK-42/versioned.mkv").last()).toBeVisible();
   await page.screenshot({ path: testInfo.outputPath("real-exceptions-390.png"), fullPage: true });
-  expect(
-    await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth),
-  ).toBeLessThanOrEqual(1);
-  await page.getByRole("button", { name: /^筛选/ }).click();
-  await page.getByRole("button", { name: "查看核查方案" }).click();
-  await expect(page.getByRole("dialog")).toContainText("归档异常核查方案");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
+  await page.getByRole("button", { name: "核查方案", exact: true }).click();
+  await expect(page.getByRole("dialog")).toContainText("版本对比与核查结论");
+  await expect(page.getByRole("dialog")).toContainText("只读预演：failed_candidate_old_current");
   await page.screenshot({ path: testInfo.outputPath("real-exceptions-detail-390.png"), fullPage: true });
+  await page.getByRole("dialog").screenshot({ path: testInfo.outputPath("real-exceptions-dialog-390.png") });
   await page.setViewportSize({ width: 320, height: 760 });
-  expect(
-    await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth),
-  ).toBeLessThanOrEqual(1);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
   await page.screenshot({ path: testInfo.outputPath("real-exceptions-320.png"), fullPage: true });
 });

@@ -1681,3 +1681,299 @@ async def test_unfinished_quarantine_intent_is_restored_and_not_reported_deleted
     assert row.cleanup_state == "unknown"
     assert not any(item.state in {"deleted", "cleaned"} for item in receipts)
     assert any(item.state == "unknown" for item in receipts)
+
+
+async def test_unresolved_intent_blocks_missing_cleanup_and_watch_rearm(
+    client, tmp_path
+):
+    from app.library import scanner
+
+    library_id = _seed_library(client)
+    source_root = tmp_path / "watch"
+    source_root.mkdir()
+    target = source_root / "frozen.mkv"
+    target.write_bytes(b"payload")
+    row_id, source_id = await _add_file(client, library_id, source_root, "frozen.mkv")
+    worker = _worker(client)
+
+    async def add_unresolved():
+        async with client.app.state.db.write() as session:
+            row = await session.get(LibraryFile, row_id)
+            session.add(
+                LibraryQuarantineIntent(
+                    attempt_id="unresolved-057",
+                    library_id=library_id,
+                    file_id=row.id,
+                    version_uuid=str(row.version_uuid),
+                    state="unknown",
+                    outcome="unknown",
+                    source_path=str(target),
+                    quarantine_path=str(source_root / ".tgcopy-cleanup-unknown"),
+                    source_ino=int(row.source_ino),
+                    source_dev=int(row.source_dev),
+                )
+            )
+            source = await session.get(LibraryWatchSource, source_id)
+            return source
+
+    source = client.portal.call(add_unresolved)
+    await worker._cleanup_source(source)
+    row = await _load(client, row_id)
+    assert target.exists()
+    assert row.cleanup_state != "external_missing"
+    assert row.source_deleted_at is None
+
+    # Even when the source is gone, an unresolved attempt must not be
+    # reclassified as an external deletion.
+    target.unlink()
+    await worker._cleanup_source(source)
+    row = await _load(client, row_id)
+    assert row.cleanup_state != "external_missing"
+    assert row.source_deleted_at is None
+
+    async def arm_identity():
+        async with client.app.state.db.write() as session:
+            row = await session.get(LibraryFile, row_id)
+            row.source_ctime_ns = 0
+            library = await session.get(Library, library_id)
+            source = await session.get(LibraryWatchSource, source_id)
+            return library, source, row
+
+    library, source, row = client.portal.call(arm_identity)
+    target.write_bytes(b"payload")
+    item = scanner.ScanItem(
+        rel_path="Movies/frozen.mkv", abs_path=target, size=int(row.size),
+        mtime_ns=int(row.mtime_ns), ext="mkv", media_kind="video",
+        ino=int(row.source_ino), dev=int(row.source_dev), ctime_ns=0,
+    )
+    paths = await worker._queue_watch_items(library, source, [(item, "Movies/frozen.mkv")])
+    assert paths == []
+    after = await _load(client, row_id)
+    assert after.cleanup_state != "cleaned"
+    assert after.job_id is not None
+
+
+async def test_quarantine_failure_backoff_and_retry_after_cooldown(
+    client, tmp_path, monkeypatch
+):
+    library_id = _seed_library(client)
+    source_root = tmp_path / "watch"
+    source_root.mkdir()
+    target = source_root / "retry.mkv"
+    target.write_bytes(b"payload")
+    before = target.stat()
+    row_id, _source_id = await _add_file(client, library_id, source_root, "retry.mkv")
+    row = await _load(client, row_id)
+    worker = _worker(client)
+    kwargs = dict(
+        expected_size=int(before.st_size), expected_mtime=int(before.st_mtime_ns),
+        expected_ino=int(before.st_ino), expected_dev=int(before.st_dev),
+        expected_ctime_ns=int(before.st_ctime_ns), ext="mkv", integrity_mode="off",
+    )
+    real_rename = jobs.os.rename
+
+    def failing_rename(*args, **kwargs):
+        raise OSError(36, "File name too long")
+
+    monkeypatch.setattr(jobs.os, "rename", failing_rename)
+    outcome, detail = await worker._delete_quarantined(target, file_row=row, **kwargs)
+    assert outcome == "failed" and "File name too long" in detail
+    assert target.exists()
+
+    # The immediate retry is blocked by the persisted cooldown and does not
+    # create another failed intent.
+    blocked = await worker._delete_quarantined(target, file_row=await _load(client, row_id), **kwargs)
+    assert blocked[0] == "busy"
+
+    async def intents():
+        async with client.app.state.db.read() as session:
+            return list((await session.execute(
+                select(LibraryQuarantineIntent).order_by(LibraryQuarantineIntent.id)
+            )).scalars().all())
+
+    first = await intents()
+    assert len(first) == 1
+    assert first[0].state == "failed"
+    assert first[0].retry_count == 0
+    assert first[0].next_retry_at is not None
+    assert not first[0].quarantine_path.endswith("retry.mkv")
+
+    async def cool_down():
+        async with client.app.state.db.write() as session:
+            intent = await session.get(LibraryQuarantineIntent, first[0].id)
+            intent.next_retry_at = jobs.now() - timedelta(seconds=1)
+
+    await cool_down()
+    monkeypatch.setattr(jobs.os, "rename", real_rename)
+    outcome, _detail = await worker._delete_quarantined(target, file_row=await _load(client, row_id), **kwargs)
+    assert outcome == "deleted"
+    assert not target.exists()
+    second = await intents()
+    assert len(second) == 2
+    assert second[1].state == "deleted"
+    assert second[1].retry_count == 1
+
+
+async def test_partial_restore_keeps_both_paths_as_conflict(
+    client, tmp_path, monkeypatch
+):
+    library_id = _seed_library(client)
+    source_root = tmp_path / "watch"
+    source_root.mkdir()
+    target = source_root / "partial.mkv"
+    target.write_bytes(b"payload")
+    before = target.stat()
+    quarantine = source_root / ".tgcopy-cleanup-partial"
+    os.rename(target, quarantine)
+    worker = _worker(client)
+
+    async def seed():
+        async with client.app.state.db.write() as session:
+            row = LibraryFile(
+                library_id=library_id, rel_path="partial.mkv", name="partial.mkv",
+                size=int(before.st_size), mtime_ns=int(before.st_mtime_ns),
+                sha256="e" * 64, hash_provenance="original_local_bound",
+                version_uuid="v-partial", status=LIB_FILE_DONE,
+                cleanup_state="deleting", cleanup_reason="cleanup started",
+            )
+            session.add(row)
+            await session.flush()
+            session.add(LibraryQuarantineIntent(
+                attempt_id="partial-057", library_id=library_id, file_id=row.id,
+                version_uuid="v-partial", state="pending", outcome="moved",
+                source_path=str(target), quarantine_path=str(quarantine),
+                source_size=int(before.st_size), source_mtime_ns=int(before.st_mtime_ns),
+                source_ino=int(before.st_ino), source_dev=int(before.st_dev),
+                source_ctime_ns=int(before.st_ctime_ns),
+            ))
+            return row.id
+
+    row_id = client.portal.call(seed)
+    real_unlink = jobs.os.unlink
+
+    def failing_unlink(path, *args, **kwargs):
+        if Path(path) == quarantine:
+            raise OSError("injected unlink failure")
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(jobs.os, "unlink", failing_unlink)
+    await worker._recover_quarantine_intents()
+
+    async def load():
+        async with client.app.state.db.read() as session:
+            row = await session.get(LibraryFile, row_id)
+            intent = (await session.execute(
+                select(LibraryQuarantineIntent).where(
+                    LibraryQuarantineIntent.attempt_id == "partial-057"
+                )
+            )).scalar_one()
+            receipts = list((await session.execute(
+                select(LibrarySourceCleanup).where(LibrarySourceCleanup.file_id == row_id)
+            )).scalars().all())
+            return row, intent, receipts
+
+    row, intent, receipts = await load()
+    assert intent.state == "quarantine_conflict"
+    assert intent.outcome == "restore_failed"
+    assert target.exists() and quarantine.exists()
+    assert row.cleanup_state == "quarantine_conflict"
+    assert not any(item.state in {"deleted", "cleaned"} for item in receipts)
+    assert any(item.state == "quarantine_conflict" for item in receipts)
+
+
+async def test_pending_recovery_is_not_starved_by_persistent_conflicts(
+    client, tmp_path
+):
+    library_id = _seed_library(client)
+    source_root = tmp_path / "watch"
+    source_root.mkdir()
+    target = source_root / "new.mkv"
+    target.write_bytes(b"payload")
+    before = target.stat()
+    quarantine = source_root / ".tgcopy-cleanup-new"
+    os.rename(target, quarantine)
+    worker = _worker(client)
+
+    async def seed():
+        async with client.app.state.db.write() as session:
+            for i in range(101):
+                session.add(LibraryQuarantineIntent(
+                    attempt_id=f"stuck-{i:03d}", library_id=library_id,
+                    state="quarantine_conflict", outcome="path_occupied",
+                    source_path=str(source_root / f"stuck-{i}.mkv"),
+                    quarantine_path=str(source_root / f".tgcopy-cleanup-stuck-{i}"),
+                ))
+            session.add(LibraryQuarantineIntent(
+                attempt_id="pending-new", library_id=library_id, state="pending",
+                outcome="moved", source_path=str(target),
+                quarantine_path=str(quarantine),
+                source_size=int(before.st_size), source_mtime_ns=int(before.st_mtime_ns),
+                source_ino=int(before.st_ino), source_dev=int(before.st_dev),
+                source_ctime_ns=int(before.st_ctime_ns),
+            ))
+
+    client.portal.call(seed)
+    await worker._recover_quarantine_intents()
+
+    async def states():
+        async with client.app.state.db.read() as session:
+            rows = list((await session.execute(
+                select(LibraryQuarantineIntent)
+            )).scalars().all())
+            return {row.attempt_id: row.state for row in rows}, worker._quarantine_recovery_cursor
+
+    states_by_attempt, cursor = await states()
+    assert states_by_attempt["pending-new"] == "restored"
+    assert target.exists()
+    assert not quarantine.exists()
+    assert states_by_attempt["stuck-000"] == "quarantine_conflict"
+    assert cursor is not None
+
+
+async def test_deleted_intent_without_final_receipt_is_not_promoted_to_success(client):
+    """A crash after unlink but before the final receipt stays unresolved."""
+    library_id = _seed_library(client)
+    worker = _worker(client)
+
+    async def seed():
+        async with client.app.state.db.write() as session:
+            row = LibraryFile(
+                library_id=library_id, rel_path="gone/lost.mkv", name="lost.mkv",
+                size=7, mtime_ns=1, sha256="f" * 64,
+                hash_provenance="original_local_bound", version_uuid="v-lost",
+                status=LIB_FILE_DONE, cleanup_state="deleting",
+                cleanup_reason="cleanup gate passed",
+            )
+            session.add(row)
+            await session.flush()
+            session.add(LibraryQuarantineIntent(
+                attempt_id="lost-receipt", library_id=library_id, file_id=row.id,
+                version_uuid="v-lost", state="deleted", outcome="deleted",
+                source_path="/srv/watch/gone/lost.mkv",
+                quarantine_path="/srv/watch/gone/.tgcopy-cleanup-lost",
+            ))
+            return row.id
+
+    row_id = client.portal.call(seed)
+    await worker._recover_quarantine_intents()
+
+    async def load():
+        async with client.app.state.db.read() as session:
+            row = await session.get(LibraryFile, row_id)
+            intent = (await session.execute(
+                select(LibraryQuarantineIntent).where(
+                    LibraryQuarantineIntent.attempt_id == "lost-receipt"
+                )
+            )).scalar_one()
+            receipts = list((await session.execute(
+                select(LibrarySourceCleanup).where(LibrarySourceCleanup.file_id == row_id)
+            )).scalars().all())
+            return row, intent, receipts
+
+    row, intent, receipts = await load()
+    assert intent.state == "unknown"
+    assert intent.outcome == "deleted_receipt_missing"
+    assert row.cleanup_state == "unknown"
+    assert row.cleanup_receipt is None
+    assert row.source_deleted_at is None
+    assert receipts == []

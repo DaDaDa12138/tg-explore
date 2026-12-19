@@ -173,7 +173,7 @@ def _seed(client):
 
 def test_exception_workbench_lists_filters_and_details(client, admin):
     library_id, file_id, active_job, failed_job = _seed(client)
-    response = client.get(f"/api/library/libraries/{library_id}/exceptions")
+    response = client.get(f"/api/library/libraries/{library_id}/exceptions", params={"group": "versions", "scope": "all"})
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["summary"]["total"] == 3
@@ -195,7 +195,7 @@ def test_exception_workbench_lists_filters_and_details(client, admin):
 
     verified = client.get(
         f"/api/library/libraries/{library_id}/exceptions",
-        params={"kind": "verified_unpublished", "scope": "active", "job_id": active_job},
+        params={"group": "versions", "kind": "verified_unpublished", "scope": "active", "job_id": active_job},
     ).json()
     assert verified["pagination"]["total"] == 1
     assert verified["items"][0]["candidate_version_uuid"] == "v2"
@@ -204,7 +204,7 @@ def test_exception_workbench_lists_filters_and_details(client, admin):
 
     failed = client.get(
         f"/api/library/libraries/{library_id}/exceptions",
-        params={"kind": "failed_candidate", "q": "异常 文件"},
+        params={"group": "versions", "kind": "failed_candidate", "q": "异常 文件"},
     ).json()
     assert failed["pagination"]["total"] == 1
     assert failed["items"][0]["reason_code"] == "failed_candidate_old_current"
@@ -212,7 +212,7 @@ def test_exception_workbench_lists_filters_and_details(client, admin):
 
     history = client.get(
         f"/api/library/libraries/{library_id}/exceptions",
-        params={"scope": "history", "kind": "failed_candidate", "job_id": failed_job},
+        params={"group": "versions", "scope": "open", "kind": "failed_candidate", "job_id": failed_job},
     ).json()
     assert history["pagination"]["total"] == 1
 
@@ -228,15 +228,16 @@ def test_exception_workbench_lists_filters_and_details(client, admin):
     assert data["job"]["id"] == active_job
     assert data["plan"]["reason_code"] == "verified_manifest_pending"
     assert data["plan"]["forbidden_actions"]
-    assert data["manifest"]["ledger"]
-    assert data["checks"]
+    assert data["manifest"]["ledger"] is None
+    assert data["candidate"]["manifest"]["manifest_evidence"] == "not_sent"
+    assert data["checks"] == []
     assert data["quarantine"][0]["attempt_id"] == "attempt-056"
     assert "/data/secret" not in detail.text
     assert "/srv/media" not in detail.text
 
     csv_response = client.get(
         f"/api/library/libraries/{library_id}/exceptions/export",
-        params={"format": "csv", "kind": "verified_unpublished"},
+        params={"format": "csv", "kind": "verified_unpublished", "group": "versions", "scope": "all"},
     )
     assert csv_response.status_code == 200
     assert "text/csv" in csv_response.headers["content-type"]
@@ -247,7 +248,7 @@ def test_exception_workbench_lists_filters_and_details(client, admin):
 
     json_response = client.get(
         f"/api/library/libraries/{library_id}/exceptions/export",
-        params={"format": "json"},
+        params={"format": "json", "group": "versions", "scope": "all"},
     )
     assert json_response.status_code == 200
     exported = json.loads(json_response.text)
@@ -271,7 +272,7 @@ def test_unknown_cleanup_is_an_open_cleanup_exception(client, admin):
     client.portal.call(mark_unknown)
     body = client.get(
         f"/api/library/libraries/{library_id}/exceptions",
-        params={"kind": "cleanup_issue", "scope": "open"},
+        params={"group": "versions", "kind": "cleanup_issue", "scope": "open"},
     ).json()
     reasons = {item["reason_code"] for item in body["items"]}
     assert "cleanup_unknown" in reasons

@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "TG Copy",
-    "version": "0.1.40"
+    "version": "0.1.41"
   },
   "paths": {
     "/healthz": {
@@ -4580,7 +4580,7 @@
           "library"
         ],
         "summary": "List Library Exceptions",
-        "description": "Read-only archive exception workbench (library-scoped).",
+        "description": "Library-scoped archive exception workbench.\n\nThe default ``group=files`` returns one row per logical file, with candidate\nversions nested and never merged or deleted.  ``group=versions`` preserves\nthe flat 056 API for older clients.",
         "operationId": "list_library_exceptions_api_library_libraries__library_id__exceptions_get",
         "parameters": [
           {
@@ -4590,6 +4590,20 @@
             "schema": {
               "type": "integer",
               "title": "Library Id"
+            }
+          },
+          {
+            "name": "group",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "files",
+                "versions"
+              ],
+              "type": "string",
+              "default": "files",
+              "title": "Group"
             }
           },
           {
@@ -4618,11 +4632,32 @@
                 "open",
                 "active",
                 "history",
+                "reviewed",
                 "all"
               ],
               "type": "string",
               "default": "open",
               "title": "Scope"
+            }
+          },
+          {
+            "name": "review",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "",
+                "all",
+                "pending",
+                "reviewed",
+                "stale",
+                "seen",
+                "conflict",
+                "reopened"
+              ],
+              "type": "string",
+              "default": "",
+              "title": "Review"
             }
           },
           {
@@ -4667,6 +4702,38 @@
               "type": "string",
               "default": "recent",
               "title": "Sort"
+            }
+          },
+          {
+            "name": "candidate_state",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "",
+                "verified",
+                "failed"
+              ],
+              "type": "string",
+              "default": "",
+              "title": "Candidate State"
+            }
+          },
+          {
+            "name": "manifest_evidence",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "",
+                "member",
+                "conflict",
+                "pointer",
+                "none"
+              ],
+              "type": "string",
+              "default": "",
+              "title": "Manifest Evidence"
             }
           },
           {
@@ -4722,7 +4789,7 @@
           "library"
         ],
         "summary": "Export Library Exceptions",
-        "description": "Sanitized, read-only export of the current filtered exception view.",
+        "description": "Sanitized read-only export; refuses to silently truncate a large scope.",
         "operationId": "export_library_exceptions_api_library_libraries__library_id__exceptions_export_get",
         "parameters": [
           {
@@ -4732,6 +4799,20 @@
             "schema": {
               "type": "integer",
               "title": "Library Id"
+            }
+          },
+          {
+            "name": "group",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "files",
+                "versions"
+              ],
+              "type": "string",
+              "default": "files",
+              "title": "Group"
             }
           },
           {
@@ -4760,11 +4841,32 @@
                 "open",
                 "active",
                 "history",
+                "reviewed",
                 "all"
               ],
               "type": "string",
               "default": "open",
               "title": "Scope"
+            }
+          },
+          {
+            "name": "review",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "",
+                "all",
+                "pending",
+                "reviewed",
+                "stale",
+                "seen",
+                "conflict",
+                "reopened"
+              ],
+              "type": "string",
+              "default": "",
+              "title": "Review"
             }
           },
           {
@@ -4812,6 +4914,55 @@
             }
           },
           {
+            "name": "candidate_state",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "",
+                "verified",
+                "failed"
+              ],
+              "type": "string",
+              "default": "",
+              "title": "Candidate State"
+            }
+          },
+          {
+            "name": "manifest_evidence",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "",
+                "member",
+                "conflict",
+                "pointer",
+                "none"
+              ],
+              "type": "string",
+              "default": "",
+              "title": "Manifest Evidence"
+            }
+          },
+          {
+            "name": "file_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "File Id"
+            }
+          },
+          {
             "name": "format",
             "in": "query",
             "required": false,
@@ -4823,6 +4974,18 @@
               "type": "string",
               "default": "csv",
               "title": "Format"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 10000,
+              "minimum": 1,
+              "default": 5000,
+              "title": "Limit"
             }
           }
         ],
@@ -4887,6 +5050,66 @@
             }
           }
         ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/library/libraries/{library_id}/exceptions/{file_id}/reviews": {
+      "post": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Review Library Exception",
+        "description": "Append a human review conclusion; never publish, retry or delete.",
+        "operationId": "review_library_exception_api_library_libraries__library_id__exceptions__file_id__reviews_post",
+        "parameters": [
+          {
+            "name": "library_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Library Id"
+            }
+          },
+          {
+            "name": "file_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "File Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ArchiveReviewIn"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -6995,6 +7218,75 @@
           "public_api"
         ],
         "title": "ApiInfoOut"
+      },
+      "ArchiveReviewIn": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "verified_unpublished",
+              "failed_candidate",
+              "cleanup_issue"
+            ],
+            "title": "Kind",
+            "default": "verified_unpublished"
+          },
+          "version_uuid": {
+            "type": "string",
+            "maxLength": 64,
+            "title": "Version Uuid",
+            "default": ""
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "review",
+              "reopen"
+            ],
+            "title": "Action",
+            "default": "review"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "seen",
+              "reviewed",
+              "conflict"
+            ],
+            "title": "Status",
+            "default": "seen"
+          },
+          "note": {
+            "type": "string",
+            "maxLength": 2000,
+            "title": "Note",
+            "default": ""
+          },
+          "expected_fingerprint": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 64,
+            "title": "Expected Fingerprint"
+          },
+          "expected_revision": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Revision"
+          }
+        },
+        "type": "object",
+        "required": [
+          "expected_fingerprint"
+        ],
+        "title": "ArchiveReviewIn",
+        "description": "Register or reopen one human review conclusion (never an archive action)."
       },
       "AuthStateOut": {
         "properties": {

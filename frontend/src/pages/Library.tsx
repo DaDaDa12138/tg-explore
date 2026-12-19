@@ -407,13 +407,8 @@ export default function LibraryPage() {
   const [jobKind, setJobKind] = useUrlState("kind");
   const clearJobFilters = useClearUrlState(["status", "kind"]);
   const clearExceptionParams = useClearUrlState([
-    "xkind",
-    "xscope",
-    "xq",
-    "xjob",
-    "xsort",
-    "xfile",
-    "xver",
+    "xgroup", "xkind", "xscope", "xreview", "xq", "xjob", "xsort",
+    "xcand", "xmanifest", "xfile", "xver",
   ]);
   const deepJobId = parseJobId(jobParam);
   const invalidJobLink = Boolean(jobParam) && !deepJobId;
@@ -445,7 +440,7 @@ export default function LibraryPage() {
     if (["cq", "cstatus", "ckind", "csort", "file"].some((key) => params.get(key))) {
       setTab("content");
     } else if (
-      ["xkind", "xscope", "xq", "xjob", "xsort", "xfile", "xver"].some((key) =>
+      ["xgroup", "xkind", "xscope", "xreview", "xq", "xjob", "xsort", "xcand", "xmanifest", "xfile", "xver"].some((key) =>
         params.get(key),
       )
     ) {
