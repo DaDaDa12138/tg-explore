@@ -310,8 +310,8 @@ test("real backend: versioned file shows old current, failed candidate and retai
   await row.getByTitle("文件详情").click();
   const dialog = page.getByRole("dialog");
   await expect(dialog).toContainText("版本与源保留");
-  await expect(dialog).toContainText("当前可读版本");
-  await expect(dialog).toContainText("候选版本失败（旧版仍可读）");
+  await expect(dialog).toContainText("current 版本");
+  await expect(dialog).toContainText("候选失败；旧 current 仍保留索引");
   await expect(dialog).toContainText("源文件保留");
   await expect(dialog).toContainText("candidate version failed; old version remains readable");
   await expect(dialog).toContainText("上传时绑定本地原始内容");
@@ -345,7 +345,7 @@ test("real backend: archive exceptions filters, explains, opens job/file and exp
   await page.getByRole("tab", { name: /归档异常/ }).click();
   await expect(page.getByRole("heading", { name: "归档异常" })).toBeVisible();
   await expect(page.getByText("versioned.mkv").first()).toBeVisible();
-  await expect(page.getByText("候选版本失败（旧版仍可读）").first()).toBeVisible();
+  await expect(page.getByText("候选失败；旧 current 仍保留索引").first()).toBeVisible();
   await expect(page.getByText(/库范围 #\d+ · 统计时间/)).toBeVisible();
   await expect(page.getByText(/同文件多候选按版本 \/ 任务独立/)).toBeVisible();
 
@@ -359,8 +359,8 @@ test("real backend: archive exceptions filters, explains, opens job/file and exp
   let dialog = page.getByRole("dialog");
   await expect(dialog).toContainText("归档异常核查方案");
   await expect(dialog).toContainText("failed_candidate_old_current");
-  await expect(dialog).toContainText("当前可读版本");
-  await expect(dialog).toContainText("候选版本失败（旧版仍可读）");
+  await expect(dialog).toContainText("current 版本");
+  await expect(dialog).toContainText("候选失败；旧 current 仍保留索引");
   await expect(dialog).toContainText("candidate version failed; old version remains readable");
   await page.screenshot({ path: testInfo.outputPath("real-exceptions-detail-1440.png"), fullPage: true });
 
