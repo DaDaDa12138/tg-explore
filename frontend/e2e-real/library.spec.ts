@@ -367,6 +367,7 @@ test("real backend: archive exceptions groups files, compares versions, persists
 
   await dialog.getByLabel("人工核查结论").selectOption("reviewed");
   await dialog.getByPlaceholder(/待进一步确认候选失败原因/).fill("E2E 核查：保留当前索引，等待源清理");
+  await expect(dialog.getByPlaceholder(/待进一步确认候选失败原因/)).toHaveValue("E2E 核查：保留当前索引，等待源清理");
   await dialog.getByRole("button", { name: "登记核查结论" }).click();
   await expect(dialog).toContainText("已登记人工核查结论");
   await expect(dialog).toContainText("已核查，保留当前索引");

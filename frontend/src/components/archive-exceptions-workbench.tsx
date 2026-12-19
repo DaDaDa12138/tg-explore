@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useSearchParams } from "react-router";
 import { AlertTriangle, Download, RefreshCw, X } from "lucide-react";
@@ -367,7 +367,7 @@ export function ArchiveExceptionsWorkbench({
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [expanded, setExpanded] = useState<Record<number, boolean>>({});
   const [reviewStatus, setReviewStatus] = useState("seen");
-  const [reviewNote, setReviewNote] = useState("");
+  const reviewNoteRef = useRef<HTMLTextAreaElement>(null);
   const [reviewNotice, setReviewNotice] = useState("");
   const [reviewError, setReviewError] = useState("");
   const [saving, setSaving] = useState(false);
@@ -400,10 +400,9 @@ export function ArchiveExceptionsWorkbench({
     setOffset(0);
     setExpanded({});
   }, [libraryId, group, kind, scope, reviewFilter, q, jobParam, sort, candidateState, manifestFilter]);
-  useLayoutEffect(() => {
+  useEffect(() => {
     if (!fileId) {
       setReviewStatus("seen");
-      setReviewNote("");
       setReviewNotice("");
       setReviewError("");
     }
@@ -451,9 +450,8 @@ export function ArchiveExceptionsWorkbench({
     refetchInterval: false,
   });
 
-  useLayoutEffect(() => {
+  useEffect(() => {
     if (detail.data) {
-      setReviewNote(detail.data.review?.note ?? "");
       setReviewNotice("");
       setReviewError("");
     }
@@ -563,7 +561,7 @@ export function ArchiveExceptionsWorkbench({
             version_uuid: version,
             action,
             status: action === "review" ? reviewStatus : "seen",
-            note: action === "review" ? reviewNote : "",
+            note: action === "review" ? (reviewNoteRef.current?.value ?? "") : "",
             expected_fingerprint: data.evidence_fingerprint,
             expected_revision: data.review?.revision ?? 0,
           },
@@ -1061,7 +1059,14 @@ export function ArchiveExceptionsWorkbench({
                 </label>
                 <label className="space-y-1 text-xs text-fg-muted">
                   备注（限 2000 字，可选）
-                  <Textarea rows={2} maxLength={2000} value={reviewNote} onChange={(event) => setReviewNote(event.target.value)} placeholder="例如：待进一步确认候选失败原因；当前索引暂保留" />
+                  <Textarea
+                    key={`${d.file_id}:${d.candidate?.version_uuid ?? "cleanup"}`}
+                    ref={reviewNoteRef}
+                    rows={2}
+                    maxLength={2000}
+                    defaultValue={d.review?.note ?? ""}
+                    placeholder="例如：待进一步确认候选失败原因；当前索引暂保留"
+                  />
                 </label>
               </div>
               <div className="mt-3 flex flex-wrap items-center gap-2">
