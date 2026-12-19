@@ -1724,6 +1724,66 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/library/libraries/{library_id}/exceptions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Library Exceptions
+         * @description Read-only archive exception workbench (library-scoped).
+         */
+        get: operations["list_library_exceptions_api_library_libraries__library_id__exceptions_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/library/libraries/{library_id}/exceptions/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Export Library Exceptions
+         * @description Sanitized, read-only export of the current filtered exception view.
+         */
+        get: operations["export_library_exceptions_api_library_libraries__library_id__exceptions_export_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/library/libraries/{library_id}/exceptions/{file_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Library Exception
+         * @description Version-level read-only review plan and evidence for one exception.
+         */
+        get: operations["get_library_exception_api_library_libraries__library_id__exceptions__file_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/library/libraries/{library_id}/archive-receipts": {
         parameters: {
             query?: never;
@@ -8349,6 +8409,117 @@ export interface operations {
             header?: never;
             path: {
                 library_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_library_exceptions_api_library_libraries__library_id__exceptions_get: {
+        parameters: {
+            query?: {
+                kind?: "all" | "verified_unpublished" | "failed_candidate" | "cleanup_issue" | "historical_unknown";
+                scope?: "open" | "active" | "history" | "all";
+                q?: string;
+                job_id?: number | null;
+                sort?: "recent" | "name" | "job" | "size";
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path: {
+                library_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    export_library_exceptions_api_library_libraries__library_id__exceptions_export_get: {
+        parameters: {
+            query?: {
+                kind?: "all" | "verified_unpublished" | "failed_candidate" | "cleanup_issue" | "historical_unknown";
+                scope?: "open" | "active" | "history" | "all";
+                q?: string;
+                job_id?: number | null;
+                sort?: "recent" | "name" | "job" | "size";
+                format?: "csv" | "json";
+            };
+            header?: never;
+            path: {
+                library_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_library_exception_api_library_libraries__library_id__exceptions__file_id__get: {
+        parameters: {
+            query?: {
+                version_uuid?: string;
+            };
+            header?: never;
+            path: {
+                library_id: number;
+                file_id: number;
             };
             cookie?: never;
         };

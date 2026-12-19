@@ -980,6 +980,44 @@ class LibrarySourceCleanup(Base, TimestampMixin):
     reason: Mapped[str] = mapped_column(String(255), default="", nullable=False, server_default=text("''"))
 
 
+class LibraryQuarantineIntent(Base, TimestampMixin):
+    """Durable intent for moving a source into the private cleanup quarantine.
+
+    The row is committed before the rename, so a crash, lstat failure or a
+    failed restore leaves a locatable object instead of an unexplained
+    disappearance.  ``attempt_id`` is also the quarantine filename token.
+    """
+
+    __tablename__ = "library_quarantine_intents"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    attempt_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    library_id: Mapped[int | None] = mapped_column(
+        ForeignKey("libraries.id", ondelete="SET NULL"), index=True
+    )
+    file_id: Mapped[int | None] = mapped_column(
+        ForeignKey("library_files.id", ondelete="SET NULL"), index=True
+    )
+    version_uuid: Mapped[str] = mapped_column(String(64), default="", nullable=False, server_default=text("''"))
+    job_id: Mapped[int | None] = mapped_column(Integer, index=True)
+    check_id: Mapped[int | None] = mapped_column(Integer)
+    manifest_generation: Mapped[int] = mapped_column(Integer, default=0, nullable=False, server_default=text("0"))
+    source_path: Mapped[str] = mapped_column(String(2048), default="", nullable=False, server_default=text("''"))
+    quarantine_path: Mapped[str] = mapped_column(String(2048), default="", nullable=False, server_default=text("''"))
+    source_size: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False, server_default=text("0"))
+    source_mtime_ns: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False, server_default=text("0"))
+    source_ino: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False, server_default=text("0"))
+    source_dev: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False, server_default=text("0"))
+    source_ctime_ns: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False, server_default=text("0"))
+    state: Mapped[str] = mapped_column(String(24), default="pending", nullable=False, server_default=text("'pending'"))
+    outcome: Mapped[str] = mapped_column(String(32), default="", nullable=False, server_default=text("''"))
+    detail: Mapped[str] = mapped_column(Text, default="", nullable=False, server_default=text("''"))
+
+    __table_args__ = (
+        UniqueConstraint("attempt_id", name="uq_quarantine_attempt"),
+    )
+
+
 class LibraryManifestGeneration(Base, TimestampMixin):
     """Append-only manifest intent/receipt ledger.
 

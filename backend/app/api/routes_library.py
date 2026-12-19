@@ -8,7 +8,9 @@ admin's laptop.
 from __future__ import annotations
 
 import asyncio
+import csv
 import hashlib
+import io
 import json
 import os
 import secrets
@@ -21,7 +23,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, Field
 from sqlalchemy import and_, case, delete, func, or_, select
 from sqlalchemy.exc import IntegrityError
@@ -59,6 +61,7 @@ from app.db.models import (
     Route,
 )
 from app.db.session import Database
+from app.library import exceptions as library_exceptions
 from app.library import importer, scanner, uploader, verification
 from app.library.origin import normalize_amane_origin, normalize_origin_payload
 from app.library.runtime import AccountMismatch, library_runtime
@@ -2140,6 +2143,147 @@ def _archive_job_out(row: LibraryJob, cleanup: dict) -> LibraryArchiveJobOut:
         created_at=utc_iso(row.created_at),
         finished_at=utc_iso(row.finished_at),
     )
+
+
+@router.get("/libraries/{library_id}/exceptions")
+async def list_library_exceptions(
+    library_id: int,
+    kind: Literal[
+        "all",
+        "verified_unpublished",
+        "failed_candidate",
+        "cleanup_issue",
+        "historical_unknown",
+    ] = Query(default="all"),
+    scope: Literal["open", "active", "history", "all"] = Query(default="open"),
+    q: str = Query(default="", max_length=200),
+    job_id: int | None = Query(default=None, ge=1),
+    sort: Literal["recent", "name", "job", "size"] = Query(default="recent"),
+    limit: int = Query(default=30, ge=1, le=100),
+    offset: int = Query(default=0, ge=0, le=1_000_000),
+    db: Database = Depends(get_db),
+    _user=Depends(current_user),
+):
+    """Read-only archive exception workbench (library-scoped)."""
+    await _get_library(db, library_id)
+    async with db.read() as session:
+        items = await library_exceptions.collect_exceptions(session, library_id)
+    summary = library_exceptions.summarize(items, library_id)
+    filtered = library_exceptions.filter_exceptions(
+        items, kind=kind, scope=scope, q=q, job_id=job_id, sort=sort
+    )
+    page = filtered[offset : offset + limit]
+    return {
+        "generated_at": summary["generated_at"],
+        "library_id": library_id,
+        "summary": summary,
+        "filters": {
+            "kind": kind,
+            "scope": scope,
+            "q": q,
+            "job_id": job_id,
+            "sort": sort,
+        },
+        "pagination": {
+            "limit": limit,
+            "offset": offset,
+            "total": len(filtered),
+            "has_more": offset + limit < len(filtered),
+        },
+        "items": page,
+    }
+
+
+@router.get("/libraries/{library_id}/exceptions/export")
+async def export_library_exceptions(
+    library_id: int,
+    kind: Literal[
+        "all",
+        "verified_unpublished",
+        "failed_candidate",
+        "cleanup_issue",
+        "historical_unknown",
+    ] = Query(default="all"),
+    scope: Literal["open", "active", "history", "all"] = Query(default="open"),
+    q: str = Query(default="", max_length=200),
+    job_id: int | None = Query(default=None, ge=1),
+    sort: Literal["recent", "name", "job", "size"] = Query(default="recent"),
+    format: Literal["csv", "json"] = Query(default="csv"),
+    db: Database = Depends(get_db),
+    _user=Depends(current_user),
+):
+    """Sanitized, read-only export of the current filtered exception view."""
+    await _get_library(db, library_id)
+    async with db.read() as session:
+        items = await library_exceptions.collect_exceptions(session, library_id)
+    filtered = library_exceptions.filter_exceptions(
+        items, kind=kind, scope=scope, q=q, job_id=job_id, sort=sort
+    )
+    rows = library_exceptions.export_rows(filtered)
+    if format == "json":
+        body = json.dumps(
+            {
+                "generated_at": utc_iso(now()),
+                "library_id": library_id,
+                "filters": {
+                    "kind": kind,
+                    "scope": scope,
+                    "q": q,
+                    "job_id": job_id,
+                    "sort": sort,
+                },
+                "total": len(rows),
+                "items": rows,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        return Response(
+            content=body,
+            media_type="application/json; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="library-{library_id}-exceptions.json"'
+            },
+        )
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    fields = list(rows[0].keys()) if rows else list(library_exceptions.export_rows([{}])[0].keys())
+    writer.writerow(fields)
+    for row in rows:
+        writer.writerow(
+            [
+                json.dumps(row.get(field), ensure_ascii=False)
+                if isinstance(row.get(field), (list, dict))
+                else row.get(field)
+                for field in fields
+            ]
+        )
+    return Response(
+        content=buffer.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="library-{library_id}-exceptions.csv"'
+        },
+    )
+
+
+@router.get("/libraries/{library_id}/exceptions/{file_id}")
+async def get_library_exception(
+    library_id: int,
+    file_id: int,
+    version_uuid: str = Query(default="", max_length=64),
+    db: Database = Depends(get_db),
+    _user=Depends(current_user),
+):
+    """Version-level read-only review plan and evidence for one exception."""
+    await _get_library(db, library_id)
+    async with db.read() as session:
+        detail = await library_exceptions.exception_detail(
+            session, library_id, file_id, version_uuid
+        )
+    if detail is None:
+        raise HTTPException(status_code=404, detail="exception file not found")
+    return detail
 
 
 @router.get(
