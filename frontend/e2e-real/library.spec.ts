@@ -388,7 +388,7 @@ test("real backend: archive exceptions filters, explains, opens job/file and exp
   await expect(page.getByRole("dialog")).toContainText("源文件保留");
 
   await page.goto("/library?xkind=failed_candidate&xscope=open&xq=versioned");
-  await expect(page.getByText("versioned.mkv").first()).toBeVisible();
+  await expect(page.getByRole("button", { name: "查看核查方案" })).toBeVisible();
   await page.setViewportSize({ width: 390, height: 900 });
   await page.screenshot({ path: testInfo.outputPath("real-exceptions-390.png"), fullPage: true });
   expect(
