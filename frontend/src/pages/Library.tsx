@@ -407,6 +407,7 @@ export default function LibraryPage() {
   const [jobStatus, setJobStatus] = useUrlState("status");
   const [jobKind, setJobKind] = useUrlState("kind");
   const clearJobFilters = useClearUrlState(["status", "kind"]);
+  const clearContentParams = useClearUrlState(["cq", "cstatus", "ckind", "csort"]);
   const clearExceptionParams = useClearUrlState([
     "xgroup", "xkind", "xscope", "xreview", "xq", "xjob", "xsort",
     "xcand", "xmanifest", "xfile", "xver",
@@ -438,14 +439,14 @@ export default function LibraryPage() {
   useEffect(() => {
     const params = new URLSearchParams(location.search);
     if (jobParam) return;
-    if (["cq", "cstatus", "ckind", "csort", "file"].some((key) => params.get(key))) {
-      setTab("content");
-    } else if (
+    if (
       ["xgroup", "xkind", "xscope", "xreview", "xq", "xjob", "xsort", "xcand", "xmanifest", "xfile", "xver"].some((key) =>
         params.get(key),
       )
     ) {
       setTab("exceptions");
+    } else if (["cq", "cstatus", "ckind", "csort", "file"].some((key) => params.get(key))) {
+      setTab("content");
     }
   }, [location.search, jobParam]);
 
@@ -658,6 +659,7 @@ export default function LibraryPage() {
     const next = value as TabKey;
     setTab(next);
     if (next !== "exceptions") clearExceptionParams();
+    if (next !== "content") clearContentParams();
     if (next === "content") {
       setJobParam("");
     } else if (next === "jobs") {
@@ -685,6 +687,7 @@ export default function LibraryPage() {
                 setFileParam("");
                 setLibParam("");
                 clearExceptionParams();
+                clearContentParams();
                 setLibraryId(next);
               }}
               onCreate={() => setCreateOpen(true)}
