@@ -628,7 +628,7 @@ test("real backend: remote probe selection, preview, queue, cancellation and res
     await queueDialog.getByRole("button", { name: "取消本批未开始" }).first().click();
     await expect(queueDialog.locator("ul > li").filter({ hasText: "已取消" })).toHaveCount(3, { timeout: 10_000 });
     await page.screenshot({ path: testInfo.outputPath("real-probe-queue-cancelled-1440.png"), fullPage: true });
-    await queueDialog.getByRole("button", { name: "关闭", exact: true }).click();
+    await queueDialog.getByRole("button", { name: "关闭", exact: true }).last().click();
     await expect(queueDialog).not.toBeVisible();
 
     expect(await setAccountPaused(false)).toBe(200);
@@ -662,7 +662,7 @@ test("real backend: remote probe selection, preview, queue, cancellation and res
     await expect(queueDialog.locator("ul > li")).toHaveCount(1);
     await queueDialog.getByLabel("筛选检查状态").selectOption("all");
     await expect(queueDialog.locator("ul > li")).toHaveCount(6);
-    await queueDialog.getByRole("button", { name: "关闭", exact: true }).click();
+    await queueDialog.getByRole("button", { name: "关闭", exact: true }).last().click();
 
     await page.reload();
     await expect(page.getByRole("heading", { name: "媒体库" })).toBeVisible({ timeout: 15_000 });
@@ -671,7 +671,7 @@ test("real backend: remote probe selection, preview, queue, cancellation and res
     await queueDialog.getByLabel("搜索检查记录").fill("batch-target");
     await expect(queueDialog.locator("ul > li").filter({ hasText: "当时一致" })).toHaveCount(2, { timeout: 10_000 });
     await expect(queueDialog.locator("ul > li").filter({ hasText: "异常" })).toHaveCount(1);
-    await queueDialog.getByRole("button", { name: "关闭", exact: true }).click();
+    await queueDialog.getByRole("button", { name: "关闭", exact: true }).last().click();
 
     await page.goto("/library?lib=1&xqueue=1");
     queueDialog = page.getByRole("dialog").filter({ hasText: "远端元数据检查队列与记录" });

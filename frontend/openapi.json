@@ -4957,6 +4957,215 @@
         }
       }
     },
+    "/api/library/libraries/{library_id}/exceptions": {
+      "get": {
+        "tags": [
+          "library"
+        ],
+        "summary": "List Library Exceptions",
+        "description": "Library-scoped archive exception workbench.\n\nThe default ``group=files`` returns one row per logical file, with candidate\nversions nested and never merged or deleted.  ``group=versions`` preserves\nthe flat 056 API for older clients.",
+        "operationId": "list_library_exceptions_api_library_libraries__library_id__exceptions_get",
+        "parameters": [
+          {
+            "name": "library_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Library Id"
+            }
+          },
+          {
+            "name": "group",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "files",
+                "versions"
+              ],
+              "type": "string",
+              "default": "files",
+              "title": "Group"
+            }
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "all",
+                "verified_unpublished",
+                "failed_candidate",
+                "cleanup_issue",
+                "historical_unknown"
+              ],
+              "type": "string",
+              "default": "all",
+              "title": "Kind"
+            }
+          },
+          {
+            "name": "scope",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "open",
+                "active",
+                "history",
+                "reviewed",
+                "all"
+              ],
+              "type": "string",
+              "default": "open",
+              "title": "Scope"
+            }
+          },
+          {
+            "name": "review",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "",
+                "all",
+                "pending",
+                "reviewed",
+                "stale",
+                "seen",
+                "conflict",
+                "reopened"
+              ],
+              "type": "string",
+              "default": "",
+              "title": "Review"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 200,
+              "default": "",
+              "title": "Q"
+            }
+          },
+          {
+            "name": "job_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Job Id"
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "recent",
+                "name",
+                "job",
+                "size"
+              ],
+              "type": "string",
+              "default": "recent",
+              "title": "Sort"
+            }
+          },
+          {
+            "name": "candidate_state",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "",
+                "verified",
+                "failed"
+              ],
+              "type": "string",
+              "default": "",
+              "title": "Candidate State"
+            }
+          },
+          {
+            "name": "manifest_evidence",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "",
+                "member",
+                "conflict",
+                "pointer",
+                "none"
+              ],
+              "type": "string",
+              "default": "",
+              "title": "Manifest Evidence"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100,
+              "minimum": 1,
+              "default": 30,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 1000000,
+              "minimum": 0,
+              "default": 0,
+              "title": "Offset"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/library/libraries/{library_id}/entries/{file_id}/remote-probes": {
       "post": {
         "tags": [

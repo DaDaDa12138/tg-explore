@@ -46,6 +46,7 @@
   "GET /api/library/libraries/{library_id}/archive-receipts": "LibraryArchiveOut",
   "GET /api/library/libraries/{library_id}/entries/{file_id}/remote-probes/latest": "LatestRemoteProbeOut",
   "GET /api/library/libraries/{library_id}/entries/{file_id}/remote-probes/{probe_id}": "RemoteProbeOut",
+  "GET /api/library/libraries/{library_id}/exceptions": null,
   "GET /api/library/libraries/{library_id}/exceptions/export": null,
   "GET /api/library/libraries/{library_id}/exceptions/{file_id}": null,
   "GET /api/library/libraries/{library_id}/remote-probes": "RemoteProbeListOut",

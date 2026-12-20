@@ -1844,6 +1844,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/library/libraries/{library_id}/exceptions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Library Exceptions
+         * @description Library-scoped archive exception workbench.
+         *
+         *     The default ``group=files`` returns one row per logical file, with candidate
+         *     versions nested and never merged or deleted.  ``group=versions`` preserves
+         *     the flat 056 API for older clients.
+         */
+        get: operations["list_library_exceptions_api_library_libraries__library_id__exceptions_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/library/libraries/{library_id}/entries/{file_id}/remote-probes": {
         parameters: {
             query?: never;
@@ -9150,6 +9174,49 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RemoteProbeListOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_library_exceptions_api_library_libraries__library_id__exceptions_get: {
+        parameters: {
+            query?: {
+                group?: "files" | "versions";
+                kind?: "all" | "verified_unpublished" | "failed_candidate" | "cleanup_issue" | "historical_unknown";
+                scope?: "open" | "active" | "history" | "reviewed" | "all";
+                review?: "" | "all" | "pending" | "reviewed" | "stale" | "seen" | "conflict" | "reopened";
+                q?: string;
+                job_id?: number | null;
+                sort?: "recent" | "name" | "job" | "size";
+                candidate_state?: "" | "verified" | "failed";
+                manifest_evidence?: "" | "member" | "conflict" | "pointer" | "none";
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path: {
+                library_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
                 };
             };
             /** @description Validation Error */
