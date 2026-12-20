@@ -1748,6 +1748,66 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/library/libraries/{library_id}/entries/{file_id}/remote-probes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create Remote Probe
+         * @description Queue one exact-version metadata-only Telegram probe (never a download).
+         */
+        post: operations["create_remote_probe_api_library_libraries__library_id__entries__file_id__remote_probes_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/library/libraries/{library_id}/entries/{file_id}/remote-probes/latest": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Latest Remote Probe
+         * @description Return the persisted latest probe for one exact version; never calls Telegram.
+         */
+        get: operations["get_latest_remote_probe_api_library_libraries__library_id__entries__file_id__remote_probes_latest_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/library/libraries/{library_id}/entries/{file_id}/remote-probes/{probe_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Remote Probe
+         * @description Return one persisted exact-version probe; never calls Telegram.
+         */
+        get: operations["get_remote_probe_api_library_libraries__library_id__entries__file_id__remote_probes__probe_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/library/libraries/{library_id}/exceptions/export": {
         parameters: {
             query?: never;
@@ -3263,6 +3323,12 @@ export interface components {
             /** Verify Mode */
             verify_mode?: string | null;
         };
+        /** LatestRemoteProbeOut */
+        LatestRemoteProbeOut: {
+            /** Version Uuid */
+            version_uuid: string;
+            probe: components["schemas"]["RemoteProbeOut"] | null;
+        };
         /** LibraryArchiveItemOut */
         LibraryArchiveItemOut: {
             job: components["schemas"]["LibraryArchiveJobOut"];
@@ -4048,6 +4114,59 @@ export interface components {
             root_id: string;
             /** Paths */
             paths?: string[];
+        };
+        /** RemoteProbeIn */
+        RemoteProbeIn: {
+            /** Version Uuid */
+            version_uuid: string;
+            /**
+             * Target Role
+             * @default current
+             * @enum {string}
+             */
+            target_role: "current" | "candidate";
+        };
+        /** RemoteProbeOut */
+        RemoteProbeOut: {
+            /** Id */
+            id: number;
+            /** Library Id */
+            library_id: number;
+            /** File Id */
+            file_id: number;
+            /** Version Uuid */
+            version_uuid: string;
+            /** Target Role */
+            target_role: string;
+            /** Account Id */
+            account_id: number;
+            /** State */
+            state: string;
+            /** Result Code */
+            result_code: string;
+            /** Detail */
+            detail: string;
+            /** Total Parts */
+            total_parts: number;
+            /** Checked Parts */
+            checked_parts: number;
+            /** Failed Part */
+            failed_part: number | null;
+            /** Retry After Seconds */
+            retry_after_seconds: number | null;
+            /** Created At */
+            created_at: string;
+            /** Started At */
+            started_at: string | null;
+            /** Finished At */
+            finished_at: string | null;
+            /** Requested By */
+            requested_by: string;
+            /**
+             * Reused
+             * @default false
+             */
+            reused: boolean;
         };
         /**
          * RetryOut
@@ -8526,6 +8645,109 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_remote_probe_api_library_libraries__library_id__entries__file_id__remote_probes_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                library_id: number;
+                file_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RemoteProbeIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RemoteProbeOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_latest_remote_probe_api_library_libraries__library_id__entries__file_id__remote_probes_latest_get: {
+        parameters: {
+            query: {
+                version_uuid: string;
+            };
+            header?: never;
+            path: {
+                library_id: number;
+                file_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LatestRemoteProbeOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_remote_probe_api_library_libraries__library_id__entries__file_id__remote_probes__probe_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                library_id: number;
+                file_id: number;
+                probe_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RemoteProbeOut"];
                 };
             };
             /** @description Validation Error */

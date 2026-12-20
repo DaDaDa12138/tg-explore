@@ -2157,6 +2157,60 @@ class ArchiveReviewIn(BaseModel):
     expected_revision: int | None = Field(default=None, ge=0)
 
 
+class RemoteProbeIn(BaseModel):
+    version_uuid: str = Field(min_length=1, max_length=64)
+    target_role: Literal["current", "candidate"] = "current"
+
+
+class RemoteProbeOut(BaseModel):
+    id: int
+    library_id: int
+    file_id: int
+    version_uuid: str
+    target_role: str
+    account_id: int
+    state: str
+    result_code: str
+    detail: str
+    total_parts: int
+    checked_parts: int
+    failed_part: int | None
+    retry_after_seconds: int | None
+    created_at: str
+    started_at: str | None
+    finished_at: str | None
+    requested_by: str
+    reused: bool = False
+
+
+class LatestRemoteProbeOut(BaseModel):
+    version_uuid: str
+    probe: RemoteProbeOut | None
+
+
+def _remote_probe_out(row, *, reused: bool = False) -> RemoteProbeOut:
+    return RemoteProbeOut(
+        id=int(row.id),
+        library_id=int(row.library_id),
+        file_id=int(row.file_id),
+        version_uuid=str(row.version_uuid or ""),
+        target_role=str(row.target_role or "current"),
+        account_id=int(row.account_id or 0),
+        state=str(row.state or ""),
+        result_code=str(row.result_code or ""),
+        detail=str(row.detail or ""),
+        total_parts=int(row.total_parts or 0),
+        checked_parts=int(row.checked_parts or 0),
+        failed_part=row.failed_part,
+        retry_after_seconds=row.retry_after_seconds,
+        created_at=utc_iso(row.created_at) or "",
+        started_at=utc_iso(row.started_at),
+        finished_at=utc_iso(row.finished_at),
+        requested_by=str(row.created_by_name or ""),
+        reused=reused,
+    )
+
+
 def _exception_query(
     *,
     group: str,
@@ -2254,6 +2308,240 @@ async def list_library_exceptions(
         },
         "items": payload_items,
     }
+
+
+@router.post(
+    "/libraries/{library_id}/entries/{file_id}/remote-probes",
+    status_code=status.HTTP_202_ACCEPTED,
+    response_model=RemoteProbeOut,
+)
+async def create_remote_probe(
+    library_id: int,
+    file_id: int,
+    payload: RemoteProbeIn,
+    request: Request,
+    db: Database = Depends(get_db),
+    user=Depends(current_user),
+):
+    """Queue one exact-version metadata-only Telegram probe (never a download)."""
+    from app.db.models import LibraryRemoteProbe
+    from app.library import remote_probe
+
+    version_uuid = str(payload.version_uuid or "").strip()
+    async with db.write() as session:
+        library = await session.get(Library, library_id)
+        if library is None:
+            raise HTTPException(status_code=404, detail="library not found")
+        try:
+            snapshot = await remote_probe.load_target(
+                session, library_id=library_id, file_id=file_id,
+                version_uuid=version_uuid, target_role=payload.target_role,
+            )
+        except remote_probe.ProbeTargetError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+        active = (
+            await session.execute(
+                select(LibraryRemoteProbe)
+                .where(
+                    LibraryRemoteProbe.library_id == library_id,
+                    LibraryRemoteProbe.file_id == file_id,
+                    LibraryRemoteProbe.version_uuid == version_uuid,
+                    LibraryRemoteProbe.state.in_(remote_probe.ACTIVE_STATES),
+                )
+                .order_by(LibraryRemoteProbe.id.desc())
+                .limit(1)
+            )
+        ).scalars().first()
+        if active is not None:
+            return _remote_probe_out(active, reused=True)
+
+        account_active = (
+            await session.execute(
+                select(LibraryRemoteProbe)
+                .where(
+                    LibraryRemoteProbe.account_id == snapshot.account_id,
+                    LibraryRemoteProbe.state.in_(remote_probe.ACTIVE_STATES),
+                )
+                .limit(1)
+            )
+        ).scalars().first()
+        if account_active is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="该账号已有远端检查任务进行中，请等它结束后再发起",
+            )
+        active_count = int(
+            await session.scalar(
+                select(func.count()).select_from(LibraryRemoteProbe).where(
+                    LibraryRemoteProbe.state.in_(remote_probe.ACTIVE_STATES)
+                )
+            )
+            or 0
+        )
+        if active_count >= remote_probe.MAX_GLOBAL_ACTIVE:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="远端检查队列已满，请稍后再试",
+            )
+        latest = (
+            await session.execute(
+                select(LibraryRemoteProbe)
+                .where(
+                    LibraryRemoteProbe.library_id == library_id,
+                    LibraryRemoteProbe.file_id == file_id,
+                    LibraryRemoteProbe.version_uuid == version_uuid,
+                    LibraryRemoteProbe.target_role == payload.target_role,
+                )
+                .order_by(LibraryRemoteProbe.id.desc())
+                .limit(1)
+            )
+        ).scalars().first()
+        if latest is not None and latest.finished_at is not None:
+            age = (now() - latest.finished_at).total_seconds()
+            if 0 <= age < remote_probe.COOLDOWN_SECONDS:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="刚完成一次检查，请稍候再重新发起",
+                )
+        probe = LibraryRemoteProbe(
+            library_id=library_id,
+            file_id=file_id,
+            version_uuid=version_uuid,
+            target_role=payload.target_role,
+            account_id=snapshot.account_id,
+            state="queued",
+            result_code="",
+            detail="等待执行；若已有上传或校验任务会先等其结束",
+            total_parts=len(snapshot.parts),
+            checked_parts=0,
+            layout_hash=snapshot.layout_hash,
+            target_fingerprint=snapshot.fingerprint,
+            attempt_count=0,
+            created_by=int(user.id),
+            created_by_name=str(user.username or ""),
+        )
+        try:
+            async with session.begin_nested():
+                session.add(probe)
+                await session.flush()
+        except IntegrityError:
+            active = (
+                await session.execute(
+                    select(LibraryRemoteProbe)
+                    .where(
+                        LibraryRemoteProbe.account_id == snapshot.account_id,
+                        LibraryRemoteProbe.state.in_(remote_probe.ACTIVE_STATES),
+                    )
+                    .order_by(LibraryRemoteProbe.id.desc())
+                    .limit(1)
+                )
+            ).scalars().first()
+            if active is not None and active.file_id == file_id and active.version_uuid == version_uuid:
+                return _remote_probe_out(active, reused=True)
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="该账号已有远端检查任务进行中，请等它结束后再发起",
+            ) from None
+        out = _remote_probe_out(probe)
+    worker = getattr(request.app.state, "library_worker", None)
+    if worker is not None and hasattr(worker, "notify_probe"):
+        worker.notify_probe()
+    return out
+
+
+@router.get(
+    "/libraries/{library_id}/entries/{file_id}/remote-probes/latest",
+    response_model=LatestRemoteProbeOut,
+)
+async def get_latest_remote_probe(
+    library_id: int,
+    file_id: int,
+    version_uuid: str = Query(..., min_length=1, max_length=64),
+    db: Database = Depends(get_db),
+    _user=Depends(current_user),
+):
+    """Return the persisted latest probe for one exact version; never calls Telegram."""
+    from app.db.models import LibraryRemoteProbe
+
+    async with db.read() as session:
+        file_row = (
+            await session.execute(
+                select(LibraryFile).where(
+                    LibraryFile.id == file_id,
+                    LibraryFile.library_id == library_id,
+                    LibraryFile.deleted_at.is_(None),
+                )
+            )
+        ).scalar_one_or_none()
+        if file_row is None:
+            raise HTTPException(status_code=404, detail="file not found in library")
+        version = (
+            await session.execute(
+                select(LibraryFileVersion).where(
+                    LibraryFileVersion.file_id == file_id,
+                    LibraryFileVersion.version_uuid == version_uuid,
+                )
+            )
+        ).scalar_one_or_none()
+        if version is None:
+            raise HTTPException(status_code=404, detail="exact version not found")
+        probe = (
+            await session.execute(
+                select(LibraryRemoteProbe)
+                .where(
+                    LibraryRemoteProbe.library_id == library_id,
+                    LibraryRemoteProbe.file_id == file_id,
+                    LibraryRemoteProbe.version_uuid == version_uuid,
+                )
+                .order_by(LibraryRemoteProbe.id.desc())
+                .limit(1)
+            )
+        ).scalars().first()
+        return LatestRemoteProbeOut(
+            version_uuid=version_uuid,
+            probe=_remote_probe_out(probe) if probe is not None else None,
+        )
+
+
+@router.get(
+    "/libraries/{library_id}/entries/{file_id}/remote-probes/{probe_id}",
+    response_model=RemoteProbeOut,
+)
+async def get_remote_probe(
+    library_id: int,
+    file_id: int,
+    probe_id: int,
+    db: Database = Depends(get_db),
+    _user=Depends(current_user),
+):
+    """Return one persisted exact-version probe; never calls Telegram."""
+    from app.db.models import LibraryRemoteProbe
+
+    async with db.read() as session:
+        file_row = (
+            await session.execute(
+                select(LibraryFile.id).where(
+                    LibraryFile.id == file_id,
+                    LibraryFile.library_id == library_id,
+                    LibraryFile.deleted_at.is_(None),
+                )
+            )
+        ).scalar_one_or_none()
+        if file_row is None:
+            raise HTTPException(status_code=404, detail="file not found in library")
+        probe = (
+            await session.execute(
+                select(LibraryRemoteProbe).where(
+                    LibraryRemoteProbe.id == probe_id,
+                    LibraryRemoteProbe.library_id == library_id,
+                    LibraryRemoteProbe.file_id == file_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if probe is None:
+            raise HTTPException(status_code=404, detail="remote probe not found for this file")
+        return _remote_probe_out(probe)
 
 
 @router.get("/libraries/{library_id}/exceptions/export")

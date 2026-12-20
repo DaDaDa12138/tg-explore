@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "TG Copy",
-    "version": "0.1.42"
+    "version": "0.1.43"
   },
   "paths": {
     "/healthz": {
@@ -4783,6 +4783,192 @@
         }
       }
     },
+    "/api/library/libraries/{library_id}/entries/{file_id}/remote-probes": {
+      "post": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Create Remote Probe",
+        "description": "Queue one exact-version metadata-only Telegram probe (never a download).",
+        "operationId": "create_remote_probe_api_library_libraries__library_id__entries__file_id__remote_probes_post",
+        "parameters": [
+          {
+            "name": "library_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Library Id"
+            }
+          },
+          {
+            "name": "file_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "File Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RemoteProbeIn"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RemoteProbeOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/library/libraries/{library_id}/entries/{file_id}/remote-probes/latest": {
+      "get": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Get Latest Remote Probe",
+        "description": "Return the persisted latest probe for one exact version; never calls Telegram.",
+        "operationId": "get_latest_remote_probe_api_library_libraries__library_id__entries__file_id__remote_probes_latest_get",
+        "parameters": [
+          {
+            "name": "library_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Library Id"
+            }
+          },
+          {
+            "name": "file_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "File Id"
+            }
+          },
+          {
+            "name": "version_uuid",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "title": "Version Uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LatestRemoteProbeOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/library/libraries/{library_id}/entries/{file_id}/remote-probes/{probe_id}": {
+      "get": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Get Remote Probe",
+        "description": "Return one persisted exact-version probe; never calls Telegram.",
+        "operationId": "get_remote_probe_api_library_libraries__library_id__entries__file_id__remote_probes__probe_id__get",
+        "parameters": [
+          {
+            "name": "library_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Library Id"
+            }
+          },
+          {
+            "name": "file_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "File Id"
+            }
+          },
+          {
+            "name": "probe_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Probe Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RemoteProbeOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/library/libraries/{library_id}/exceptions/export": {
       "get": {
         "tags": [
@@ -9280,6 +9466,30 @@
         ],
         "title": "JobCreate"
       },
+      "LatestRemoteProbeOut": {
+        "properties": {
+          "version_uuid": {
+            "type": "string",
+            "title": "Version Uuid"
+          },
+          "probe": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RemoteProbeOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "version_uuid",
+          "probe"
+        ],
+        "title": "LatestRemoteProbeOut"
+      },
       "LibraryArchiveItemOut": {
         "properties": {
           "job": {
@@ -11306,6 +11516,156 @@
           "root_id"
         ],
         "title": "ReindexRequest"
+      },
+      "RemoteProbeIn": {
+        "properties": {
+          "version_uuid": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Version Uuid"
+          },
+          "target_role": {
+            "type": "string",
+            "enum": [
+              "current",
+              "candidate"
+            ],
+            "title": "Target Role",
+            "default": "current"
+          }
+        },
+        "type": "object",
+        "required": [
+          "version_uuid"
+        ],
+        "title": "RemoteProbeIn"
+      },
+      "RemoteProbeOut": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "library_id": {
+            "type": "integer",
+            "title": "Library Id"
+          },
+          "file_id": {
+            "type": "integer",
+            "title": "File Id"
+          },
+          "version_uuid": {
+            "type": "string",
+            "title": "Version Uuid"
+          },
+          "target_role": {
+            "type": "string",
+            "title": "Target Role"
+          },
+          "account_id": {
+            "type": "integer",
+            "title": "Account Id"
+          },
+          "state": {
+            "type": "string",
+            "title": "State"
+          },
+          "result_code": {
+            "type": "string",
+            "title": "Result Code"
+          },
+          "detail": {
+            "type": "string",
+            "title": "Detail"
+          },
+          "total_parts": {
+            "type": "integer",
+            "title": "Total Parts"
+          },
+          "checked_parts": {
+            "type": "integer",
+            "title": "Checked Parts"
+          },
+          "failed_part": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failed Part"
+          },
+          "retry_after_seconds": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Retry After Seconds"
+          },
+          "created_at": {
+            "type": "string",
+            "title": "Created At"
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Started At"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          },
+          "requested_by": {
+            "type": "string",
+            "title": "Requested By"
+          },
+          "reused": {
+            "type": "boolean",
+            "title": "Reused",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "library_id",
+          "file_id",
+          "version_uuid",
+          "target_role",
+          "account_id",
+          "state",
+          "result_code",
+          "detail",
+          "total_parts",
+          "checked_parts",
+          "failed_part",
+          "retry_after_seconds",
+          "created_at",
+          "started_at",
+          "finished_at",
+          "requested_by"
+        ],
+        "title": "RemoteProbeOut"
       },
       "RetryOut": {
         "properties": {

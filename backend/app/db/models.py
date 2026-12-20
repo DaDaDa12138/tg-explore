@@ -1077,6 +1077,51 @@ class LibraryArchiveReviewEvent(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now, nullable=False)
 
 
+class LibraryRemoteProbe(Base, TimestampMixin):
+    """Persisted metadata-only Telegram check for one exact file version.
+
+    This is separate from LibraryFileCheck: it never changes the current
+    pointer, archive evidence, cleanup state, or publishing behaviour.
+    """
+
+    __tablename__ = "library_remote_probes"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    library_id: Mapped[int] = mapped_column(
+        ForeignKey("libraries.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    file_id: Mapped[int] = mapped_column(
+        ForeignKey("library_files.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    version_uuid: Mapped[str] = mapped_column(String(64), nullable=False)
+    target_role: Mapped[str] = mapped_column(String(16), default="current", nullable=False, server_default=text("'current'"))
+    account_id: Mapped[int] = mapped_column(Integer, index=True, nullable=False)
+    state: Mapped[str] = mapped_column(String(16), default="queued", nullable=False, server_default=text("'queued'"))
+    result_code: Mapped[str] = mapped_column(String(32), default="", nullable=False, server_default=text("''"))
+    detail: Mapped[str] = mapped_column(Text, default="", nullable=False, server_default=text("''"))
+    total_parts: Mapped[int] = mapped_column(Integer, default=0, nullable=False, server_default=text("0"))
+    checked_parts: Mapped[int] = mapped_column(Integer, default=0, nullable=False, server_default=text("0"))
+    failed_part: Mapped[int | None] = mapped_column(Integer)
+    retry_after_seconds: Mapped[int | None] = mapped_column(Integer)
+    layout_hash: Mapped[str] = mapped_column(String(64), default="", nullable=False, server_default=text("''"))
+    target_fingerprint: Mapped[str] = mapped_column(String(64), default="", nullable=False, server_default=text("''"))
+    attempt_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False, server_default=text("0"))
+    created_by: Mapped[int | None] = mapped_column(Integer)
+    created_by_name: Mapped[str] = mapped_column(String(128), default="", nullable=False, server_default=text("''"))
+    started_at: Mapped[datetime | None] = mapped_column(DateTime)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+    __table_args__ = (
+        Index(
+            "uq_library_remote_probe_active_account",
+            "account_id",
+            unique=True,
+            sqlite_where=text("state IN ('queued','running')"),
+        ),
+        Index("ix_library_remote_probes_exact_target", "library_id", "file_id", "version_uuid", "id"),
+    )
+
+
 class LibraryManifestGeneration(Base, TimestampMixin):
     """Append-only manifest intent/receipt ledger.
 

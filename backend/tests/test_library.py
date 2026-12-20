@@ -3858,7 +3858,10 @@ async def test_process_file_reuses_random_id_after_lost_send_and_records_mode(cl
     )
     # Keep the test deterministic: no video probe and one small part.
     client.app.state.settings.library_hash_max_bytes = 0
-    result = await worker._process_file(file_id, job_id, lib_id, root)
+    # Run on the application's loop: the TestClient lifespan already owns the
+    # async database write lock on that loop, and this upload retries after a
+    # two-second backoff while the background worker can be waking up.
+    result = client.portal.call(lambda: worker._process_file(file_id, job_id, lib_id, root))
     assert result == {"status": "done", "bytes": 10}
     assert len(sender.random_ids) == 2
     assert sender.random_ids[0] == sender.random_ids[1]

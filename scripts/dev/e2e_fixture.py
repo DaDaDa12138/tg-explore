@@ -259,6 +259,7 @@ def main() -> None:
                         verified_at=stamp,
                         uploaded_at=stamp,
                         version_uuid=version_uuid,
+                        sha256=("a" * 64) if versioned else "",
                         hash_provenance="original_local_bound" if versioned else "legacy_unknown",
                         cleanup_state="retained" if versioned else "cleaned",
                         cleanup_reason="candidate version failed; old version remains readable"
@@ -287,6 +288,19 @@ def main() -> None:
                                     size=length,
                                     sha256=("a" if state == "current" else "b") * 64,
                                     hash_provenance="original_local_bound",
+                                    parts_json=[
+                                        {
+                                            "idx": 0,
+                                            "offset": 0,
+                                            "length": length,
+                                            "message_id": msg_id,
+                                            "channel_id": 9001,
+                                            "remote_account_id": account.id,
+                                            "document_id": doc_id,
+                                            "document_size": length,
+                                            "status": LIB_PART_VERIFIED,
+                                        }
+                                    ],
                                     state=state,
                                 )
                             )
@@ -533,6 +547,31 @@ def main() -> None:
         ),
         encoding="utf-8",
     )
+
+    # External Telegram is unavailable in this disposable fixture.  Keep the
+    # real probe queue, validation, persistence and worker path; substitute
+    # only the Telegram metadata boundary so the UI can exercise both a match
+    # (current) and a mismatch (candidate) without touching any network.
+    import types as _types
+
+    from app.library import jobs as _library_jobs
+    from app.library import remote_probe as _remote_probe
+
+    _real_library_runtime = _library_jobs.library_runtime
+
+    def _fixture_library_runtime(runtimes, account_id):
+        task = asyncio.current_task()
+        if task is not None and task.get_name() == "library-remote-probe":
+            return _types.SimpleNamespace(account_id=int(account_id), client=object())
+        return _real_library_runtime(runtimes, account_id)
+
+    async def _fixture_fetch_metadata(runtime, snapshot, part):
+        if snapshot.target_role == "candidate":
+            raise _remote_probe.ProbeFailure("mismatch", "fixture: 远端文档大小与候选记录不一致")
+        return None
+
+    _library_jobs.library_runtime = _fixture_library_runtime
+    _remote_probe.fetch_remote_metadata = _fixture_fetch_metadata
 
     app = create_app(settings)
     runtime_dir.joinpath("lifecycle.json").write_text(

@@ -78,7 +78,7 @@ async def test_a_fresh_database_is_created_by_the_initial_revision(tmp_path):
     database = Database(f"sqlite+aiosqlite:///{tmp_path}/fresh.db")
     try:
         await database.migrate()
-        assert await _revision(database) == "0017"
+        assert await _revision(database) == "0018"
         assert set(Base.metadata.tables) <= await _tables(database)
     finally:
         await database.close()
@@ -98,7 +98,7 @@ async def test_a_pre_alembic_database_keeps_its_rows_and_is_stamped(tmp_path):
 
         await database.migrate()
 
-        assert await _revision(database) == "0017"
+        assert await _revision(database) == "0018"
         async with database.read() as session:
             user = (await session.scalars(select(AdminUser))).one()
         assert user.username == "admin"
@@ -117,7 +117,7 @@ async def test_restarting_does_not_replay_the_initial_revision(tmp_path):
         await database.migrate()
         async with database.read() as session:
             assert len((await session.scalars(select(Account))).all()) == 1
-        assert await _revision(database) == "0017"
+        assert await _revision(database) == "0018"
     finally:
         await database.close()
 
@@ -130,7 +130,7 @@ async def test_the_initial_revision_can_be_rolled_back(tmp_path):
         assert set(Base.metadata.tables).isdisjoint(await _tables(database))
         await database.migrate()
         assert set(Base.metadata.tables) <= await _tables(database)
-        assert await _revision(database) == "0017"
+        assert await _revision(database) == "0018"
     finally:
         await database.close()
 
@@ -175,7 +175,7 @@ async def test_0014_preserves_0013_rows_and_rolls_back(tmp_path):
             )
 
         await database.migrate()
-        assert await _revision(database) == "0017"
+        assert await _revision(database) == "0018"
         async with database.engine.connect() as conn:
             row = (
                 await conn.exec_driver_sql(
@@ -194,7 +194,7 @@ async def test_0014_preserves_0013_rows_and_rolls_back(tmp_path):
         assert count == 1
 
         await database.migrate()
-        assert await _revision(database) == "0017"
+        assert await _revision(database) == "0018"
     finally:
         await database.close()
 
@@ -229,7 +229,7 @@ async def test_0015_backfills_version_parts_and_rolls_back(tmp_path):
             )
 
         await database.migrate()
-        assert await _revision(database) == "0017"
+        assert await _revision(database) == "0018"
         async with database.engine.connect() as conn:
             part = (
                 await conn.exec_driver_sql(
@@ -271,7 +271,7 @@ async def test_0015_backfills_version_parts_and_rolls_back(tmp_path):
         assert count == 1
 
         await database.migrate()
-        assert await _revision(database) == "0017"
+        assert await _revision(database) == "0018"
     finally:
         await database.close()
 
@@ -280,7 +280,7 @@ async def test_0016_creates_quarantine_intents_and_rolls_back(tmp_path):
     database = Database(f"sqlite+aiosqlite:///{tmp_path}/upgrade0016.db")
     try:
         await database.migrate()
-        assert await _revision(database) == "0017"
+        assert await _revision(database) == "0018"
         assert "library_quarantine_intents" in await _tables(database)
         async with database.engine.begin() as conn:
             await conn.exec_driver_sql(
@@ -295,7 +295,7 @@ async def test_0016_creates_quarantine_intents_and_rolls_back(tmp_path):
         assert await _revision(database) == "0015"
         assert "library_quarantine_intents" not in await _tables(database)
         await database.migrate()
-        assert await _revision(database) == "0017"
+        assert await _revision(database) == "0018"
     finally:
         await database.close()
 
@@ -316,7 +316,7 @@ async def test_0017_creates_archive_reviews_and_rolls_back(tmp_path):
     database = Database(f"sqlite+aiosqlite:///{tmp_path}/upgrade0017.db")
     try:
         await database.migrate()
-        assert await _revision(database) == "0017"
+        assert await _revision(database) == "0018"
         tables = await _tables(database)
         assert "library_archive_reviews" in tables
         assert "library_archive_review_events" in tables
@@ -329,6 +329,24 @@ async def test_0017_creates_archive_reviews_and_rolls_back(tmp_path):
         assert "library_archive_review_events" not in tables
         assert "retry_count" not in await _columns(database, "library_quarantine_intents")
         await database.migrate()
+        assert await _revision(database) == "0018"
+    finally:
+        await database.close()
+
+
+async def test_0018_creates_remote_probes_and_rolls_back(tmp_path):
+    database = Database(f"sqlite+aiosqlite:///{tmp_path}/upgrade0018.db")
+    try:
+        await database.migrate()
+        assert await _revision(database) == "0018"
+        assert "library_remote_probes" in await _tables(database)
+        indexes = await _index_names(database, "library_remote_probes")
+        assert "uq_library_remote_probe_active_account" in indexes
+        await asyncio.to_thread(command.downgrade, database._alembic_config(), "0017")
         assert await _revision(database) == "0017"
+        assert "library_remote_probes" not in await _tables(database)
+        assert "library_archive_reviews" in await _tables(database)
+        await database.migrate()
+        assert await _revision(database) == "0018"
     finally:
         await database.close()

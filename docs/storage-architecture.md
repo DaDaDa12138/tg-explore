@@ -1,7 +1,7 @@
 # Storage architecture review (tg-copy)
 
-- Date: 2026-12-19
-- App version: 0.1.42 (iteration 057 cleanup recovery receipt reconciliation hotfix)
+- Date: 2026-12-20
+- App version: 0.1.43 (iteration 058 exact-version remote metadata probes)
 - Scope: compare Telegram-backed file storage designs and record the evolution decision for tg-copy. No production migration, new account, purchase, or upload destination was introduced.
 
 - v0.1.37 (iteration 055) turns the version table into the read/write boundary: `library_parts` is keyed by `(file_id, version_uuid, idx)`, a candidate gets its own UUID and parts, and `_publish_file_version` switches the `LibraryFile` current pointer in one transaction while the previous current stays readable. Cleanup now verifies the manifest generation ledger (sent state, receipt message/document, UUID, payload digest, size, source hash), captured upload policy/ephemeral source, and all checks for the exact version/layout/account/peer; a newer failed/interrupted/rate_limit/queued/running check blocks an older success. Automatic deletion uses a durable `deleting` receipt, a same-directory quarantine rename, post-rename identity/writer/integrity verification, and only then unlink; a missing path is recorded as `external_missing`, never as an application-confirmed `deleted`. Migration 0015 adds per-version parts, source ctime, version job id, and append-only manifest events.
@@ -225,3 +225,17 @@ All tiers had hot-cache 0 RPC, one upstream load for 8 concurrent readers, zero 
 - Cleanup hardening: unresolved intents (`pending`, `quarantined`, `quarantine_conflict`, `unknown`) block the cleanup gate and watch-source re-arm for the same version or source identity. A same-attempt retry waits for bounded exponential backoff instead of creating unbounded failed intents. `_restore_quarantine` reports partial recovery when unlink of the quarantine path fails, leaving both paths recorded as a conflict. Recovery prioritizes pending/quarantined intents and sweeps persistent conflicts/unknown entries with a cursor, so they cannot starve new work.
 - CSV export sanitizes spreadsheet formula prefixes in all whitelisted text fields; JSON keeps the same whitelist without CSV quoting. Exports above the explicit limit are refused rather than silently truncated. No Telegram reads or media byte reads occur in the workbench.
 - Known limits: comparison is index/digest based; evidence drift is detected by fingerprint at write/read time, not by a live Telegram inspection. Production review writes were not performed; persistence is exercised through the real backend fixture E2E and API tests.
+
+## Iteration 058: exact-version remote metadata probes (v0.1.43)
+
+- Migration `0018_remote_probes` adds `library_remote_probes`: an append-only record of a user-requested metadata-only Telegram probe for one exact library/file/version/target role. A partial unique index allows at most one queued/running probe per account; the worker allows one running probe globally and never overlaps an active upload/verification job.
+- `POST /api/library/libraries/{id}/entries/{file_id}/remote-probes` validates the exact immutable version and its exact `library_parts` rows (no legacy empty-UUID fallback), requires complete channel/document/account identity and a valid `check_layout`, then queues at most 32 parts with a 60-second budget, short cooldown and bounded queue. `GET .../remote-probes/latest?version_uuid=` and `GET .../remote-probes/{probe_id}` return persisted evidence without contacting Telegram.
+- The probe reads only message metadata via `get_messages(InputPeerChannel(...), ids=...)`; it never downloads, streams or hashes media bytes. Before execution and before completion it reloads the target and compares a fingerprint over library, file, version, exact parts, target role and account; a changed target completes as `target_changed`. Results distinguish metadata match, remote missing, identity/size mismatch, permission/rate-limit/offline/timeout/network and unknown. They never assert content integrity or playability and never mutate current index, official checks, manifests, cleanup, or reviews.
+- The file detail adds a compact “远端元数据” card for the exact current version; the archive-exception comparison mounts separate cards for the current and candidate versions. Review drafts keep their baseline fingerprint/revision: when evidence or another reviewer changes in the background the draft is preserved, submission is blocked, and re-confirmation is explicit.
+- Cleanup receipt reconciliation now requires non-zero matching library/file/version plus sufficient job/check or source identity. A receipt with an `attempt_id` only settles the matching attempt; a legacy receipt without one settles only when it is the unique identity match. Ambiguous receipts leave conflicts unknown; the repair path never promotes an unverified deleted intent.
+
+### Known limits
+
+- Production remote probes are not executed without explicit operator authorization for external Telegram reads; production checks are limited to read-only UI/API entry and untouched persisted state. The full queue/result flow is exercised against the real backend fixture with only the Telegram metadata boundary stubbed.
+- A matching metadata probe is evidence for the inspected parts only; it does not prove media bytes, hash, playability, or recoverability.
+- Local resource gate was below 1 GiB during part of this iteration; full CI is the authoritative validation, with targeted fixture tests recorded where resources allowed.

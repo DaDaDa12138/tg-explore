@@ -2000,12 +2000,15 @@ async def test_receipted_deleted_intent_is_not_misclassified_on_recovery(client)
                 attempt_id="receipted-delete", library_id=library_id, file_id=row.id,
                 version_uuid="v-ok", state="deleted", outcome="deleted",
                 source_path="/srv/watch/done/ok.mkv",
+                source_size=7, source_ino=5, source_dev=6,
                 quarantine_path="/srv/watch/done/.tgcopy-cleanup-ok",
                 created_at=now() - timedelta(seconds=2),
             ))
             session.add(LibrarySourceCleanup(
                 file_id=row.id, library_id=library_id, version_uuid="v-ok",
                 state="deleted", reason="/srv/watch/done/.tgcopy-cleanup-ok",
+                source_path="/srv/watch/done/ok.mkv", source_size=7,
+                source_ino=5, source_dev=6,
                 created_at=now() - timedelta(seconds=1),
             ))
             return row.id
@@ -2063,12 +2066,15 @@ async def test_false_missing_conflict_with_deleted_receipt_is_repaired(client):
                 version_uuid="v-fixed", state="quarantine_conflict", outcome="missing",
                 detail="unfinished quarantine intent has no source or quarantine object; review required",
                 source_path="/srv/watch/fixed/Movies/fixed.mkv",
+                source_size=7, source_ino=15, source_dev=16,
                 quarantine_path="/srv/watch/fixed/Movies/.tgcopy-cleanup-fixed",
                 created_at=now() - timedelta(seconds=2),
             ))
             session.add(LibrarySourceCleanup(
                 file_id=row.id, library_id=library_id, version_uuid="v-fixed",
                 state="deleted", reason="/srv/watch/fixed/Movies/.tgcopy-cleanup-fixed",
+                source_path="/srv/watch/fixed/Movies/fixed.mkv", source_size=7,
+                source_ino=15, source_dev=16,
                 created_at=now() - timedelta(seconds=1),
             ))
             return row.id
@@ -2120,3 +2126,59 @@ async def test_cleanup_cas_does_not_write_to_an_empty_or_changed_version(client)
 
     row = await load()
     assert row.cleanup_state == "retained"
+
+
+async def test_ambiguous_legacy_receipt_does_not_repair_a_conflict(client):
+    """Path-only legacy receipts are not enough to rewrite a conflict."""
+    library_id = _seed_library(client)
+    worker = _worker(client)
+
+    async def seed():
+        async with client.app.state.db.write() as session:
+            row = LibraryFile(
+                library_id=library_id,
+                rel_path="Movies/legacy.mkv", name="legacy.mkv", size=7,
+                mtime_ns=1, sha256="d" * 64,
+                hash_provenance="original_local_bound", version_uuid="v-legacy",
+                status=LIB_FILE_DONE, cleanup_state="quarantine_conflict",
+                cleanup_reason="unfinished quarantine intent has no source or quarantine object; review required",
+                cleanup_receipt={"file_id": 0, "version_uuid": "v-legacy"},
+                source_deleted_at=now(),
+            )
+            session.add(row)
+            await session.flush()
+            row.cleanup_receipt = {**row.cleanup_receipt, "file_id": row.id}
+            session.add(LibraryQuarantineIntent(
+                attempt_id="legacy-ambiguous", library_id=library_id, file_id=row.id,
+                version_uuid="v-legacy", state="quarantine_conflict", outcome="missing",
+                detail="unfinished quarantine intent has no source or quarantine object; review required",
+                source_path="/srv/watch/Movies/legacy.mkv",
+                source_size=7,
+                quarantine_path="/srv/watch/Movies/.tgcopy-cleanup-legacy",
+                created_at=now() - timedelta(seconds=2),
+            ))
+            session.add(LibrarySourceCleanup(
+                file_id=row.id, library_id=library_id, version_uuid="v-legacy",
+                state="deleted", reason="/srv/watch/Movies/.tgcopy-cleanup-legacy",
+                source_path="/srv/watch/Movies/legacy.mkv",
+                created_at=now() - timedelta(seconds=1),
+            ))
+            return row.id
+
+    row_id = client.portal.call(seed)
+    await worker._recover_quarantine_intents()
+
+    async def load():
+        async with client.app.state.db.read() as session:
+            row = await session.get(LibraryFile, row_id)
+            intent = (await session.execute(
+                select(LibraryQuarantineIntent).where(
+                    LibraryQuarantineIntent.attempt_id == "legacy-ambiguous"
+                )
+            )).scalar_one()
+            return row, intent
+
+    row, intent = await load()
+    assert intent.state == "quarantine_conflict"
+    assert row.cleanup_state == "quarantine_conflict"
+    assert row.source_deleted_at is not None

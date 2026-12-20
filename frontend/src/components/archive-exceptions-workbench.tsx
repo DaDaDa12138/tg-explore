@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useSearchParams } from "react-router";
 import { AlertTriangle, Download, RefreshCw, X } from "lucide-react";
@@ -11,11 +11,13 @@ import { Card, CardBody, CardHeader } from "./ui/card";
 import { Dialog } from "./ui/dialog";
 import { EmptyState, ErrorState, SkeletonList } from "./ui/feedback";
 import { Input, Select, Textarea } from "./ui/input";
+import { RemoteMetadataProbe } from "./remote-metadata-probe";
 
 type ExceptionKind = "all" | "verified_unpublished" | "failed_candidate" | "cleanup_issue" | "historical_unknown";
 type ExceptionScope = "open" | "active" | "history" | "reviewed" | "all";
 type ReviewFilter = "" | "all" | "pending" | "reviewed" | "stale" | "seen" | "conflict" | "reopened";
 type ExceptionSort = "recent" | "name" | "job" | "size";
+type ReviewBaseline = { key: string; fingerprint: string; revision: number };
 
 type ReviewView = {
   id: number;
@@ -368,9 +370,11 @@ export function ArchiveExceptionsWorkbench({
   const [expanded, setExpanded] = useState<Record<number, boolean>>({});
   const [reviewStatus, setReviewStatus] = useState("seen");
   const [reviewNote, setReviewNote] = useState("");
+  const [reviewBaseline, setReviewBaseline] = useState<ReviewBaseline | null>(null);
   const [reviewNotice, setReviewNotice] = useState("");
   const [reviewError, setReviewError] = useState("");
   const [saving, setSaving] = useState(false);
+  const reviewTargetRef = useRef("");
 
   const effectiveGroup = group === "versions" ? "versions" : "files";
   const effectiveKind = (kind || "all") as ExceptionKind;
@@ -403,6 +407,7 @@ export function ArchiveExceptionsWorkbench({
   useEffect(() => {
     if (!fileId) {
       setReviewStatus("seen");
+      setReviewBaseline(null);
       setReviewNotice("");
       setReviewError("");
     }
@@ -451,16 +456,32 @@ export function ArchiveExceptionsWorkbench({
   });
 
   const reviewTarget = detail.data
-    ? `${detail.data.file_id}:${detail.data.candidate?.version_uuid ?? "cleanup"}`
+    ? `${libraryId}:${detail.data.file_id}:${detail.data.candidate?.version_uuid ?? "cleanup"}`
     : "";
+  reviewTargetRef.current = reviewTarget;
+  const currentReviewFingerprint = detail.data?.evidence_fingerprint ?? "";
+  const currentReviewRevision = detail.data?.review?.revision ?? 0;
+  const reviewDrifted = Boolean(
+    detail.data &&
+      reviewBaseline?.key === reviewTarget &&
+      (reviewBaseline.fingerprint !== currentReviewFingerprint ||
+        // A revision behind our just-saved baseline only means the detail query
+        // has not caught up yet.  A newer revision means someone else changed it.
+        currentReviewRevision > reviewBaseline.revision),
+  );
   useEffect(() => {
-    if (!detail.data) return;
+    if (!detail.data || !reviewTarget) return;
     setReviewNotice("");
     setReviewError("");
     setReviewNote(detail.data.review?.note ?? "");
     setReviewStatus("seen");
+    setReviewBaseline({
+      key: reviewTarget,
+      fingerprint: detail.data.evidence_fingerprint ?? "",
+      revision: detail.data.review?.revision ?? 0,
+    });
     // Only reset when the reviewed target changes; background refetches must
-    // keep the note the operator is typing.
+    // keep the note the operator is typing and must not silently re-bind it.
   }, [reviewTarget]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (!libraryId) return null;
@@ -545,9 +566,25 @@ export function ArchiveExceptionsWorkbench({
     );
   }
 
+  function confirmCurrentEvidence() {
+    const data = detail.data;
+    if (!data) return;
+    setReviewBaseline({
+      key: reviewTarget,
+      fingerprint: data.evidence_fingerprint ?? "",
+      revision: data.review?.revision ?? 0,
+    });
+    setReviewError("");
+    setReviewNotice("已确认当前显示的版本与核查修订；草稿备注仍保留，可继续登记。");
+  }
+
   async function submitReview(action: "review" | "reopen") {
     const data = detail.data;
     if (!data?.evidence_fingerprint) return;
+    if (!reviewBaseline || reviewBaseline.key !== reviewTarget || reviewDrifted) {
+      setReviewError("当前显示的版本证据或核查修订已变化，请先点“重新确认当前证据”后再登记。");
+      return;
+    }
     const kind =
       data.candidate
         ? data.candidate.state === "failed"
@@ -555,6 +592,8 @@ export function ArchiveExceptionsWorkbench({
           : "verified_unpublished"
         : "cleanup_issue";
     const version = data.candidate?.version_uuid ?? "";
+    const targetAtSubmit = reviewTarget;
+    const submittedNote = action === "review" ? reviewNote : "";
     setSaving(true);
     setReviewError("");
     setReviewNotice("");
@@ -567,26 +606,39 @@ export function ArchiveExceptionsWorkbench({
             version_uuid: version,
             action,
             status: action === "review" ? reviewStatus : "seen",
-            note: action === "review" ? reviewNote : "",
-            expected_fingerprint: data.evidence_fingerprint,
-            expected_revision: data.review?.revision ?? 0,
+            note: submittedNote,
+            // Bound to the opened/confirmed draft, never to a silent background refresh.
+            expected_fingerprint: reviewBaseline.fingerprint,
+            expected_revision: reviewBaseline.revision,
           },
         },
       );
-      setReviewNote(result.review?.note ?? "");
-      setReviewNotice(
-        result.changed
-          ? action === "reopen"
-            ? "已重新打开该核查项；原结论与备注保留在事件历史中。"
-            : "已登记人工核查结论；未改变归档、清理、发布或远端内容。"
-          : "相同结论已存在，本次未重复追加事件。",
-      );
+      if (reviewTargetRef.current === targetAtSubmit) {
+        setReviewNote(result.review?.note ?? submittedNote);
+        setReviewNotice(
+          result.changed
+            ? action === "reopen"
+              ? "已重新打开该核查项；原结论与备注保留在事件历史中。"
+              : "已登记人工核查结论；未改变归档、清理、发布或远端内容。"
+            : "相同结论已存在，本次未重复追加事件。",
+        );
+        setReviewBaseline((previous) =>
+          previous?.key === targetAtSubmit
+            ? { ...previous, revision: result.review?.revision ?? previous.revision }
+            : previous,
+        );
+      }
       await Promise.all([
         client.invalidateQueries({ queryKey: ["library-exceptions", libraryId] }),
         client.invalidateQueries({ queryKey: ["library-exception-detail", libraryId, fileId] }),
       ]);
     } catch (error) {
-      setReviewError(errorMessage(error));
+      if (reviewTargetRef.current === targetAtSubmit) {
+        setReviewError(errorMessage(error));
+      }
+      // Keep the draft visible and refresh evidence so the operator can
+      // explicitly re-confirm; never resubmit with the newer values.
+      void client.invalidateQueries({ queryKey: ["library-exception-detail", libraryId, fileId] });
     } finally {
       setSaving(false);
     }
@@ -941,6 +993,16 @@ export function ArchiveExceptionsWorkbench({
                 ) : (
                   <p className="mt-2 text-xs text-fg-muted">数据库中没有 current 版本记录。</p>
                 )}
+                {d.current ? (
+                  <RemoteMetadataProbe
+                    libraryId={libraryId}
+                    fileId={d.file_id}
+                    versionUuid={d.current.version_uuid}
+                    targetRole="current"
+                    embedded
+                    compact
+                  />
+                ) : null}
               </section>
               <section className="min-w-0 rounded-control border border-line p-3">
                 <h3 className="text-xs font-medium text-fg-muted">候选版本</h3>
@@ -960,6 +1022,16 @@ export function ArchiveExceptionsWorkbench({
                 ) : (
                   <p className="mt-2 text-xs text-fg-muted">当前查看的是文件级清理/隔离异常；可在下方候选版本列表切换到精确版本对比。</p>
                 )}
+                {d.candidate ? (
+                  <RemoteMetadataProbe
+                    libraryId={libraryId}
+                    fileId={d.file_id}
+                    versionUuid={d.candidate.version_uuid}
+                    targetRole="candidate"
+                    embedded
+                    compact
+                  />
+                ) : null}
               </section>
             </div>
 
@@ -1057,6 +1129,22 @@ export function ArchiveExceptionsWorkbench({
                 目标：{d.candidate ? `候选版本 ${shortId(d.candidate.version_uuid)}（${d.candidate.state}）` : "文件级清理/隔离异常"}。证据不足时也可以登记“已查看”或“证据冲突”，不会标成“已确认远端可读”。
               </p>
               {d.review?.stale ? <p className="mt-1 text-xs text-warn">当前显示的是 stale 旧结论；重新登记将追加新版本事件并保留旧备注。</p> : null}
+              {reviewDrifted ? (
+                <div
+                  role="alert"
+                  className="mt-2 rounded-control border border-warn/50 bg-warn/5 p-2.5 text-xs text-fg"
+                >
+                  <p className="font-medium text-warn">后台证据或核查修订已变化，草稿已保留但不会自动重绑。</p>
+                  <p className="mt-1 text-fg-muted">
+                    打开/确认时：指纹 {shortId(reviewBaseline?.fingerprint)} · rev {reviewBaseline?.revision ?? "—"}
+                    {" → "}
+                    当前：指纹 {shortId(d.evidence_fingerprint)} · rev {d.review?.revision ?? 0}
+                  </p>
+                  <Button size="sm" variant="secondary" className="mt-2" onClick={confirmCurrentEvidence}>
+                    重新确认当前证据
+                  </Button>
+                </div>
+              ) : null}
               <div className="mt-3 grid gap-2 sm:grid-cols-[minmax(0,220px),minmax(0,1fr)]">
                 <label className="space-y-1 text-xs text-fg-muted">
                   结论
@@ -1076,15 +1164,29 @@ export function ArchiveExceptionsWorkbench({
                 </label>
               </div>
               <div className="mt-3 flex flex-wrap items-center gap-2">
-                <Button size="sm" loading={saving} disabled={saving || !d.evidence_fingerprint} onClick={() => void submitReview("review")}>
+                <Button
+                  size="sm"
+                  loading={saving}
+                  disabled={saving || reviewDrifted || !reviewBaseline || !d.evidence_fingerprint}
+                  onClick={() => void submitReview("review")}
+                >
                   登记核查结论
                 </Button>
                 {d.review ? (
-                  <Button size="sm" variant="secondary" disabled={saving} onClick={() => void submitReview("reopen")}>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={saving || reviewDrifted || !reviewBaseline}
+                    onClick={() => void submitReview("reopen")}
+                  >
                     重新打开
                   </Button>
                 ) : null}
-                <span className="text-[11px] text-fg-muted">证据指纹 {shortId(d.evidence_fingerprint)}</span>
+                <span className="text-[11px] text-fg-muted">
+                  草稿绑定指纹 {shortId(reviewBaseline?.fingerprint ?? d.evidence_fingerprint)} · rev{" "}
+                  {reviewBaseline?.revision ?? d.review?.revision ?? 0}（当前显示 {shortId(d.evidence_fingerprint)} · rev{" "}
+                  {d.review?.revision ?? 0}）
+                </span>
               </div>
               {reviewNotice ? <p className="mt-2 text-xs text-success" role="status">{reviewNotice}</p> : null}
               {reviewError ? <p className="mt-2 break-words text-xs text-danger" role="alert">{reviewError}</p> : null}
