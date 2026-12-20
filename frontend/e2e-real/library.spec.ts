@@ -501,8 +501,8 @@ test("real backend: exact-version remote metadata probes stay isolated and persi
 
   const probeCards = dialog.locator('div[aria-label^="远端元数据检查"]');
   await expect(probeCards).toHaveCount(2);
-  const currentCard = probeCards.filter({ hasText: "当前版本" });
-  const candidateCard = probeCards.filter({ hasText: "候选版本" });
+  const currentCard = dialog.getByLabel(/^远端元数据检查 当前版本 /);
+  const candidateCard = dialog.getByLabel(/^远端元数据检查 候选版本 /);
   await expect(currentCard).toContainText("远端元数据一致（1/1 分片已查）", { timeout: 20_000 });
   await expect(candidateCard).toContainText("该精确版本尚无远端元数据检查记录");
   await candidateCard.scrollIntoViewIfNeeded();
@@ -516,9 +516,9 @@ test("real backend: exact-version remote metadata probes stay isolated and persi
   await page.reload();
   dialog = page.getByRole("dialog");
   await expect(dialog).toContainText("版本对比与核查结论");
-  await expect(dialog.locator('div[aria-label^="远端元数据检查"]').filter({ hasText: "当前版本" }))
+  await expect(dialog.getByLabel(/^远端元数据检查 当前版本 /))
     .toContainText("远端元数据一致（1/1 分片已查）", { timeout: 20_000 });
-  await expect(dialog.locator('div[aria-label^="远端元数据检查"]').filter({ hasText: "候选版本" }))
+  await expect(dialog.getByLabel(/^远端元数据检查 候选版本 /))
     .toContainText("远端身份或大小不一致（已查 0/1）");
   await page.keyboard.press("Escape");
   await expect(dialog).not.toBeVisible();

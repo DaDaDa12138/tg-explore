@@ -159,8 +159,9 @@ export function RemoteMetadataProbe({
     );
   }
 
+  const roleLabel = targetRole === "current" ? "当前版本" : "候选版本";
   return (
-    <div className={wrapperClass} aria-label={`远端元数据检查 ${versionUuid.slice(0, 12)}`}>
+    <div className={wrapperClass} aria-label={`远端元数据检查 ${roleLabel} ${versionUuid.slice(0, 12)}`}>
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0">
           <p className={cn("font-medium text-fg", compact ? "text-[11px]" : "text-xs")}>
@@ -168,7 +169,7 @@ export function RemoteMetadataProbe({
           </p>
           <p className="mt-0.5 break-all font-mono text-[11px] text-fg-muted">
             {versionUuid.length > 18 ? `${versionUuid.slice(0, 12)}…` : versionUuid} ·{" "}
-            {targetRole === "current" ? "当前版本" : "候选版本"}
+            {roleLabel}
           </p>
         </div>
         <Button
