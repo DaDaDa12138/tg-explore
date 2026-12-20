@@ -64,11 +64,12 @@ from app.db.models import (
     LibraryManifestGeneration,
     LibraryPart,
     LibraryQuarantineIntent,
+    LibraryRemoteProbe,
     LibrarySourceCleanup,
     LibraryTraffic,
     LibraryWatchSource,
 )
-from app.library import importer, integrity, scanner, uploader, verification
+from app.library import importer, integrity, remote_probe, scanner, uploader, verification
 from app.library.origin import parse_origin_claim, read_completion_claim_with_root
 from app.library.runtime import library_runtime
 from app.library.source_roles import source_category
@@ -77,6 +78,57 @@ from app.telegram.send_ack import SendAckUnknownError
 from app.utils import human_bytes, now, utc_iso
 
 log = logging.getLogger(__name__)
+
+def _receipt_identity_matches(intent: LibraryQuarantineIntent, receipt) -> bool:
+    """Whether a durable receipt proves this exact intent, not just its file.
+
+    Matching file/version alone is not enough: two quarantine attempts can
+    exist for one version.  The receipt must carry the intent's library and
+    either an exact job/check binding or at least two independent source
+    identity fields captured with the intent.
+    """
+    def val(name: str):
+        if isinstance(receipt, dict):
+            return receipt.get(name)
+        return getattr(receipt, name, None)
+
+    intent_library = int(intent.library_id or 0)
+    receipt_library = int(val("library_id") or 0)
+    if not intent_library or receipt_library != intent_library:
+        return False
+    if not int(intent.file_id or 0) or int(val("file_id") or 0) != int(intent.file_id):
+        return False
+    if not str(intent.version_uuid or "") or str(val("version_uuid") or "") != str(intent.version_uuid):
+        return False
+
+    strong = False
+    for name in ("job_id", "check_id"):
+        expected = getattr(intent, name, None)
+        if expected is not None:
+            if val(name) != expected:
+                return False
+            strong = True
+    intent_generation = int(intent.manifest_generation or 0)
+    receipt_generation = int(val("manifest_generation") or 0)
+    if intent_generation and receipt_generation != intent_generation:
+        return False
+
+    source_proof = 0
+    intent_path = str(intent.source_path or "")
+    receipt_path = str(val("source_path") or "")
+    if intent_path:
+        if receipt_path != intent_path:
+            return False
+        source_proof += 1
+    for name in ("source_size", "source_mtime_ns", "source_ino", "source_dev", "source_ctime_ns"):
+        expected = int(getattr(intent, name, 0) or 0)
+        actual = int(val(name) or 0)
+        if expected and actual != expected:
+            return False
+        if expected and actual:
+            source_proof += 1
+    return strong or source_proof >= 2
+
 
 SAMPLE_BYTES = 1024 * 1024
 PART_ATTEMPTS = 4
@@ -554,6 +606,8 @@ class LibraryWorker:
         self.cache = cache
         self._task: asyncio.Task | None = None
         self._watch_task: asyncio.Task | None = None
+        self._probe_task: asyncio.Task | None = None
+        self._probe_event: asyncio.Event | None = None
         self._running = False
         self._last_send = 0.0
         # (watch_source_id, relative_path) -> (size, mtime_ns, first_seen_monotonic)
@@ -565,18 +619,27 @@ class LibraryWorker:
         if self._task is not None:
             return
         self._running = True
+        self._probe_event = asyncio.Event()
         self._task = asyncio.create_task(self._run_forever(), name="library-worker")
         self._watch_task = asyncio.create_task(self._watch_forever(), name="library-watch")
+        self._probe_task = asyncio.create_task(self._probe_forever(), name="library-remote-probe")
+
+    def notify_probe(self) -> None:
+        """Wake the probe loop after a manual request; safe before start."""
+        if self._probe_event is not None:
+            self._probe_event.set()
 
     async def stop(self) -> None:
         self._running = False
-        tasks = [task for task in (self._task, self._watch_task) if task is not None]
+        tasks = [task for task in (self._task, self._watch_task, self._probe_task) if task is not None]
         for task in tasks:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._task = None
         self._watch_task = None
+        self._probe_task = None
+        self._probe_event = None
 
     async def _recover_stale_jobs(self) -> None:
         """A job cannot survive a restart, but its sent parts can.
@@ -675,6 +738,216 @@ class LibraryWorker:
             finished += 1
         if finished:
             log.info("library: closed %s interrupted delete intent(s)", finished)
+
+    async def _recover_remote_probes(self) -> None:
+        """Never replay an in-flight network probe across a restart."""
+        async with self.db.write() as session:
+            result = await session.execute(
+                update(LibraryRemoteProbe)
+                .where(LibraryRemoteProbe.state == "running")
+                .values(
+                    state="interrupted",
+                    result_code="interrupted",
+                    detail="服务重启导致检查中断，可重新发起检查",
+                    finished_at=now(),
+                )
+            )
+        if result.rowcount:
+            log.info("library: interrupted %s unfinished remote probe(s)", result.rowcount)
+
+    async def _probe_forever(self) -> None:
+        await asyncio.sleep(5)
+        try:
+            await self._recover_remote_probes()
+        except Exception:
+            log.exception("library: remote probe recovery failed")
+        while self._running:
+            try:
+                worked = await self._process_remote_probe()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("library: remote probe loop failed")
+                worked = False
+            if worked:
+                continue
+            event = self._probe_event
+            if event is None:
+                return
+            event.clear()
+            try:
+                await asyncio.wait_for(event.wait(), timeout=3.0)
+            except TimeoutError:
+                pass
+
+    async def _process_remote_probe(self) -> bool:
+        async with self.db.write() as session:
+            active_job = await session.scalar(
+                select(LibraryJob.id)
+                .where(LibraryJob.status.in_(ACTIVE_JOB_STATUSES))
+                .limit(1)
+            )
+            if active_job is not None:
+                return False
+            running = await session.scalar(
+                select(LibraryRemoteProbe.id)
+                .where(LibraryRemoteProbe.state == "running")
+                .limit(1)
+            )
+            if running is not None:
+                return False
+            probe = (
+                await session.execute(
+                    select(LibraryRemoteProbe)
+                    .where(LibraryRemoteProbe.state == "queued")
+                    .order_by(LibraryRemoteProbe.id)
+                    .limit(1)
+                )
+            ).scalars().first()
+            if probe is None:
+                return False
+            probe.state = "running"
+            probe.result_code = ""
+            probe.detail = ""
+            probe.failed_part = None
+            probe.retry_after_seconds = None
+            probe.started_at = now()
+            probe.finished_at = None
+            probe.attempt_count = int(probe.attempt_count or 0) + 1
+            await session.flush()
+            probe_id = int(probe.id)
+            expected = str(probe.target_fingerprint or "")
+            library_id = int(probe.library_id)
+            file_id = int(probe.file_id)
+            version_uuid = str(probe.version_uuid or "")
+            target_role = str(probe.target_role or "current")
+            total_parts = int(probe.total_parts or 0)
+            account_id = int(probe.account_id or 0)
+        try:
+            await self._execute_remote_probe(
+                probe_id, library_id, file_id, version_uuid, target_role,
+                account_id, expected, total_parts,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("library: remote probe %s execution failed", probe_id)
+            await self._complete_remote_probe(
+                probe_id, library_id, file_id, version_uuid, target_role,
+                expected, result_code="unknown",
+                detail="检查未完成，远端元数据无法确认",
+                checked_parts=0, failed_part=None, retry_after_seconds=None,
+            )
+        return True
+
+    async def _execute_remote_probe(
+        self, probe_id: int, library_id: int, file_id: int, version_uuid: str,
+        target_role: str, account_id: int, expected: str, total_parts: int,
+    ) -> None:
+        checked = 0
+        failed_part: int | None = None
+        current_part = None
+        result_code = "unknown"
+        detail = "检查未完成，远端元数据无法确认"
+        retry_after: int | None = None
+        try:
+            async with self.db.read() as session:
+                snapshot = await remote_probe.load_target(
+                    session, library_id=library_id, file_id=file_id,
+                    version_uuid=version_uuid, target_role=target_role,
+                )
+            if str(snapshot.fingerprint) != expected:
+                result_code = "target_changed"
+                detail = "目标版本或当前索引已变化，请重新发起检查"
+            else:
+                total_parts = len(snapshot.parts)
+                if int(snapshot.account_id) != account_id:
+                    result_code = "offline"
+                    detail = "媒体库账号已变化或未连接"
+                else:
+                    runtime = None
+                    try:
+                        runtime = library_runtime(self.runtimes, account_id)
+                    except Exception:
+                        runtime = None
+                    if runtime is None or getattr(runtime, "client", None) is None:
+                        result_code = "offline"
+                        detail = "账号未连接"
+                    else:
+                        async with asyncio.timeout(remote_probe.TOTAL_BUDGET_SECONDS):
+                            for part in snapshot.parts:
+                                current_part = part
+                                await remote_probe.fetch_remote_metadata(runtime, snapshot, part)
+                                checked += 1
+                                current_part = None
+                        result_code = "metadata_match"
+                        detail = f"已核对 {checked}/{total_parts} 个分片的远端消息与文档元数据"
+        except remote_probe.ProbeTargetError:
+            result_code = "target_changed"
+            detail = "目标版本或当前索引已变化，请重新发起检查"
+            checked = 0
+        except remote_probe.ProbeFailure as exc:
+            result_code = exc.code
+            detail = exc.detail
+            retry_after = exc.retry_after_seconds
+            failed_part = int(current_part.idx) if current_part is not None else None
+        except TimeoutError:
+            result_code = "timeout"
+            detail = "远端元数据检查超过 60 秒预算，未完成"
+            failed_part = int(current_part.idx) if current_part is not None else None
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("library: remote probe %s fetch failed", probe_id)
+            result_code = "unknown"
+            detail = "检查未完成，远端元数据无法确认"
+            failed_part = int(current_part.idx) if current_part is not None else None
+
+        await self._complete_remote_probe(
+            probe_id, library_id, file_id, version_uuid, target_role,
+            expected, result_code=result_code, detail=detail,
+            checked_parts=checked, failed_part=failed_part,
+            retry_after_seconds=retry_after,
+        )
+
+    async def _complete_remote_probe(
+        self, probe_id: int, library_id: int, file_id: int, version_uuid: str,
+        target_role: str, expected: str, *, result_code: str, detail: str,
+        checked_parts: int, failed_part: int | None, retry_after_seconds: int | None,
+    ) -> None:
+        async with self.db.write() as session:
+            row = await session.get(LibraryRemoteProbe, probe_id)
+            if row is None or str(row.state or "") != "running":
+                return
+            # A target change invalidates even a partial remote observation.
+            still_same = False
+            try:
+                fresh = await remote_probe.load_target(
+                    session, library_id=library_id, file_id=file_id,
+                    version_uuid=version_uuid, target_role=target_role,
+                )
+                still_same = str(fresh.fingerprint) == expected
+            except remote_probe.ProbeTargetError:
+                still_same = False
+            except Exception:
+                log.exception("library: remote probe %s target recheck failed", probe_id)
+                still_same = False
+            if not still_same:
+                row.state = "completed"
+                row.result_code = "target_changed"
+                row.detail = "目标版本或当前索引已变化，请重新发起检查"
+                row.checked_parts = 0
+                row.failed_part = None
+                row.retry_after_seconds = None
+                row.finished_at = now()
+                return
+            row.state = "completed"
+            row.result_code = result_code
+            row.detail = detail
+            row.checked_parts = max(0, int(checked_parts))
+            row.failed_part = failed_part
+            row.retry_after_seconds = retry_after_seconds
+            row.finished_at = now()
 
     async def _run_forever(self) -> None:
         # Account runtimes connect in the lifespan just before this worker starts;
@@ -1347,8 +1620,7 @@ class LibraryWorker:
             stale = bool(
                 row is not None
                 and version_uuid
-                and row.version_uuid
-                and str(row.version_uuid) != version_uuid
+                and str(row.version_uuid or "") != version_uuid
             )
             if row is not None and not stale:
                 row.cleanup_state = state
@@ -1370,22 +1642,28 @@ class LibraryWorker:
                 .limit(1)
             )
             if state == "deleted" and version_uuid:
-                # The unlink was observed before this receipt was durable.  A
-                # matching intent only becomes "recorded" once the final
-                # receipt exists, so a crash between the two is recoverable.
-                intent = await session.scalar(
-                    select(LibraryQuarantineIntent)
-                    .where(
-                        LibraryQuarantineIntent.file_id == file_id,
-                        LibraryQuarantineIntent.version_uuid == version_uuid,
-                        LibraryQuarantineIntent.state == "deleted",
-                        LibraryQuarantineIntent.outcome == "deleted",
-                    )
-                    .order_by(LibraryQuarantineIntent.id.desc())
-                    .limit(1)
+                # Bind the marker to the exact attempt when the deletion path
+                # supplied it.  Legacy receipts without an attempt id may only
+                # settle a single identity-consistent intent.
+                attempt_id = str(receipt.get("attempt_id") or "")
+                candidates = list(
+                    (
+                        await session.execute(
+                            select(LibraryQuarantineIntent).where(
+                                LibraryQuarantineIntent.file_id == file_id,
+                                LibraryQuarantineIntent.version_uuid == version_uuid,
+                                LibraryQuarantineIntent.state == "deleted",
+                                LibraryQuarantineIntent.outcome == "deleted",
+                            )
+                        )
+                    ).scalars().all()
                 )
-                if intent is not None:
-                    intent.outcome = "deleted_recorded"
+                if attempt_id:
+                    matches = [i for i in candidates if i.attempt_id == attempt_id]
+                else:
+                    matches = [i for i in candidates if _receipt_identity_matches(i, receipt)]
+                if len(matches) == 1:
+                    matches[0].outcome = "deleted_recorded"
             if existing is None:
                 entry = LibrarySourceCleanup(
                     file_id=file_id,
@@ -1563,19 +1841,22 @@ class LibraryWorker:
                 # A legacy/successful delete may have its final receipt but an
                 # older intent row without the deleted_recorded marker.  Only
                 # a missing receipt is a crash window.
-                receipt = None
+                receipts = []
                 if intent.file_id:
-                    receipt = await session.scalar(
-                        select(LibrarySourceCleanup.id)
-                        .where(
-                            LibrarySourceCleanup.file_id == int(intent.file_id),
-                            LibrarySourceCleanup.version_uuid == str(intent.version_uuid or ""),
-                            LibrarySourceCleanup.state == "deleted",
-                            LibrarySourceCleanup.created_at >= intent.created_at,
-                        )
-                        .limit(1)
+                    receipts = list(
+                        (
+                            await session.execute(
+                                select(LibrarySourceCleanup).where(
+                                    LibrarySourceCleanup.file_id == int(intent.file_id),
+                                    LibrarySourceCleanup.version_uuid == str(intent.version_uuid or ""),
+                                    LibrarySourceCleanup.state == "deleted",
+                                    LibrarySourceCleanup.created_at >= intent.created_at,
+                                )
+                            )
+                        ).scalars().all()
                     )
-                if receipt is not None:
+                matches = [r for r in receipts if _receipt_identity_matches(intent, r)]
+                if len(matches) == 1:
                     await self._update_quarantine_intent(
                         intent.attempt_id, outcome="deleted_recorded"
                     )
@@ -1615,17 +1896,20 @@ class LibraryWorker:
             for intent in false_conflicts:
                 if not intent.file_id:
                     continue
-                receipt = await session.scalar(
-                    select(LibrarySourceCleanup.id)
-                    .where(
-                        LibrarySourceCleanup.file_id == int(intent.file_id),
-                        LibrarySourceCleanup.version_uuid == str(intent.version_uuid or ""),
-                        LibrarySourceCleanup.state == "deleted",
-                        LibrarySourceCleanup.created_at >= intent.created_at,
-                    )
-                    .limit(1)
+                receipts = list(
+                    (
+                        await session.execute(
+                            select(LibrarySourceCleanup).where(
+                                LibrarySourceCleanup.file_id == int(intent.file_id),
+                                LibrarySourceCleanup.version_uuid == str(intent.version_uuid or ""),
+                                LibrarySourceCleanup.state == "deleted",
+                                LibrarySourceCleanup.created_at >= intent.created_at,
+                            )
+                        )
+                    ).scalars().all()
                 )
-                if receipt is None:
+                matches = [r for r in receipts if _receipt_identity_matches(intent, r)]
+                if len(matches) != 1:
                     continue
                 row = await session.get(LibraryFile, int(intent.file_id))
                 if row is None or str(row.cleanup_state or "") != "quarantine_conflict":
@@ -2065,6 +2349,8 @@ class LibraryWorker:
         await asyncio.to_thread(
             self._remove_owned_claim, path, int(expected_size), int(expected_mtime)
         )
+        if isinstance(cleanup_receipt, dict):
+            cleanup_receipt["attempt_id"] = attempt_id
         return "deleted", str(quarantine)
 
     async def _delete_watch_source(self, file_row: LibraryFile, source: LibraryWatchSource) -> str:
@@ -2629,6 +2915,15 @@ class LibraryWorker:
 
     async def _claim(self) -> int | None:
         async with self.db.write() as session:
+            # A metadata probe is short and must never overlap an upload or
+            # verify job; queued probes wait for existing jobs instead.
+            active_probe = await session.scalar(
+                select(LibraryRemoteProbe.id)
+                .where(LibraryRemoteProbe.state == "running")
+                .limit(1)
+            )
+            if active_probe is not None:
+                return None
             job = (
                 await session.execute(
                     select(LibraryJob)

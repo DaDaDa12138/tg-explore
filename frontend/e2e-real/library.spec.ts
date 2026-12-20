@@ -365,6 +365,47 @@ test("real backend: archive exceptions groups files, compares versions, persists
   await expect(dialog).toContainText("当前索引（immutable current）");
   await page.screenshot({ path: testInfo.outputPath("real-exceptions-detail-1440.png"), fullPage: true });
 
+  // Review drafts are bound to the fingerprint/revision the operator opened.
+  // A concurrent server-side update must keep the draft and require an
+  // explicit re-confirmation instead of silently rebinding the save.
+  const exceptionFileId = new URL(page.url()).searchParams.get("xfile");
+  expect(exceptionFileId).toBeTruthy();
+  const draftNote = "草稿：保留待确认，不自动重绑";
+  await dialog.getByPlaceholder(/待进一步确认候选失败原因/).fill(draftNote);
+  const backgroundReview = await page.evaluate(async ({ fileId }) => {
+    const detailResponse = await fetch(
+      `/api/library/libraries/1/exceptions/${fileId}?version_uuid=22222222-3333-4444-8555-666666666666`,
+      { credentials: "same-origin" },
+    );
+    const detail = await detailResponse.json();
+    const csrfCookie = document.cookie.match(/(?:^|;\s*)tgc_csrf=([^;]+)/);
+    const csrf = csrfCookie ? decodeURIComponent(csrfCookie[1]) : "";
+    const response = await fetch(`/api/library/libraries/1/exceptions/${fileId}/reviews`, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "content-type": "application/json", "x-csrf-token": csrf },
+      body: JSON.stringify({
+        kind: "failed_candidate",
+        version_uuid: "22222222-3333-4444-8555-666666666666",
+        action: "review",
+        status: "seen",
+        note: "后台会话更新",
+        expected_fingerprint: detail.evidence_fingerprint,
+        expected_revision: detail.review?.revision ?? 0,
+      }),
+    });
+    return { status: response.status, body: await response.text() };
+  }, { fileId: exceptionFileId! });
+  expect(backgroundReview.status).toBe(200);
+  await dialog.getByRole("button", { name: "刷新核查" }).click();
+  await expect(dialog.getByRole("alert").filter({ hasText: "草稿已保留但不会自动重绑" })).toBeVisible();
+  await expect(dialog.getByPlaceholder(/待进一步确认候选失败原因/)).toHaveValue(draftNote);
+  await expect(dialog.getByRole("button", { name: "登记核查结论" })).toBeDisabled();
+  await page.screenshot({ path: testInfo.outputPath("real-exceptions-cas-drift-1440.png"), fullPage: true });
+  await dialog.getByRole("button", { name: "重新确认当前证据" }).click();
+  await expect(dialog.getByText("草稿已保留但不会自动重绑")).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: "登记核查结论" })).toBeEnabled();
+
   await dialog.getByLabel("人工核查结论").selectOption("reviewed");
   await dialog.getByPlaceholder(/待进一步确认候选失败原因/).fill("E2E 核查：保留当前索引，等待源清理");
   await expect(dialog.getByPlaceholder(/待进一步确认候选失败原因/)).toHaveValue("E2E 核查：保留当前索引，等待源清理");
@@ -423,4 +464,74 @@ test("real backend: archive exceptions groups files, compares versions, persists
   await page.setViewportSize({ width: 320, height: 760 });
   expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
   await page.screenshot({ path: testInfo.outputPath("real-exceptions-320.png"), fullPage: true });
+});
+
+test("real backend: exact-version remote metadata probes stay isolated and persist", async ({ page }, testInfo) => {
+  await page.goto("/library");
+  await page.getByRole("textbox", { name: "密码" }).fill("e2e-password");
+  await page.getByRole("button", { name: /^登录$/ }).click();
+  await expect(page.locator("#main").getByRole("heading", { name: "媒体库" })).toBeVisible({ timeout: 15_000 });
+
+  await page.getByRole("tab", { name: /内容/ }).click();
+  await page.getByRole("textbox", { name: "搜索文件" }).fill("versioned");
+  await expect(page.getByText("匹配 1 条")).toBeVisible();
+  const row = page.locator("tbody tr", { hasText: "Shows/TASK-42/versioned.mkv" });
+  await row.getByTitle("文件详情").click();
+
+  let dialog = page.getByRole("dialog");
+  const metadata = dialog.locator('section[aria-label="远端元数据"]');
+  await expect(metadata).toContainText("当前版本");
+  await metadata.scrollIntoViewIfNeeded();
+  if ((await metadata.getByText("远端元数据一致（1/1 分片已查）").count()) === 0) {
+    await metadata.getByRole("button", { name: /检查远端元数据|重新检查元数据/ }).click();
+  }
+  await expect(metadata).toContainText("远端元数据一致（1/1 分片已查）", { timeout: 20_000 });
+  await expect(metadata).toContainText("不代表内容完整、可播放或可恢复");
+  await page.screenshot({ path: testInfo.outputPath("real-remote-probe-detail-1440.png"), fullPage: true });
+  await page.keyboard.press("Escape");
+  await expect(dialog).not.toBeVisible();
+
+  await page.getByRole("tab", { name: /归档异常/ }).click();
+  await expect(page.getByRole("heading", { name: "归档异常" })).toBeVisible();
+  await page.getByLabel("搜索归档异常").fill("versioned");
+  await expect(page.getByText(/当前筛选 1 个文件/)).toBeVisible();
+  await page.getByRole("button", { name: "核查方案", exact: true }).click();
+  dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("版本对比与核查结论");
+
+  const probeCards = dialog.locator('div[aria-label^="远端元数据检查"]');
+  await expect(probeCards).toHaveCount(2);
+  const currentCard = probeCards.filter({ hasText: "当前版本" });
+  const candidateCard = probeCards.filter({ hasText: "候选版本" });
+  await expect(currentCard).toContainText("远端元数据一致（1/1 分片已查）", { timeout: 20_000 });
+  await expect(candidateCard).toContainText("该精确版本尚无远端元数据检查记录");
+  await candidateCard.scrollIntoViewIfNeeded();
+  await candidateCard.getByRole("button", { name: /检查远端元数据|重新检查元数据/ }).click();
+  await expect(candidateCard).toContainText("远端身份或大小不一致（已查 0/1）", { timeout: 20_000 });
+  await expect(candidateCard).toContainText("fixture: 远端文档大小与候选记录不一致");
+  await expect(currentCard).toContainText("远端元数据一致（1/1 分片已查）");
+  await expect(dialog).toContainText("仅表示已查分片的远端元数据结果，不代表内容完整、可播放或可恢复。");
+  await page.screenshot({ path: testInfo.outputPath("real-remote-probe-exceptions-1440.png"), fullPage: true });
+
+  await page.reload();
+  dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("版本对比与核查结论");
+  await expect(dialog.locator('div[aria-label^="远端元数据检查"]').filter({ hasText: "当前版本" }))
+    .toContainText("远端元数据一致（1/1 分片已查）", { timeout: 20_000 });
+  await expect(dialog.locator('div[aria-label^="远端元数据检查"]').filter({ hasText: "候选版本" }))
+    .toContainText("远端身份或大小不一致（已查 0/1）");
+  await page.keyboard.press("Escape");
+  await expect(dialog).not.toBeVisible();
+
+  await page.setViewportSize({ width: 390, height: 900 });
+  await expect(page.getByText("Shows/TASK-42/versioned.mkv").last()).toBeVisible();
+  await page.getByRole("button", { name: "核查方案", exact: true }).click();
+  dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("版本对比与核查结论");
+  await expect(dialog.locator('div[aria-label^="远端元数据检查"]')).toHaveCount(2);
+  await page.screenshot({ path: testInfo.outputPath("real-remote-probe-390.png"), fullPage: true });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
+  await page.setViewportSize({ width: 320, height: 760 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
+  await page.screenshot({ path: testInfo.outputPath("real-remote-probe-320.png"), fullPage: true });
 });

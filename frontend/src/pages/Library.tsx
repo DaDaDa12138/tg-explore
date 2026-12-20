@@ -37,6 +37,7 @@ import { PageHeader } from "../components/ui/page-header";
 import { ProgressBar } from "../components/ui/progress";
 import { ArchiveExceptionsWorkbench } from "../components/archive-exceptions-workbench";
 import { ArchiveReceiptsCard } from "../components/archive-receipts-card";
+import { RemoteMetadataProbe } from "../components/remote-metadata-probe";
 import { ReviewMediaCard } from "../components/review-media-card";
 import { JobLifecycleTimeline } from "../components/job-lifecycle";
 import { Switch } from "../components/ui/switch";
@@ -1776,6 +1777,22 @@ function ContentTab({
                 )}
               </dd>
             </dl>
+          </section>
+          <section aria-label="远端元数据" className="mt-4 border-t border-line pt-3">
+            <h4 className="mb-2 text-xs font-semibold text-fg">远端元数据</h4>
+            {selected.storage?.current_version_uuid ? (
+              <RemoteMetadataProbe
+                libraryId={library?.id ?? selected.library_id}
+                fileId={selected.id}
+                versionUuid={selected.storage.current_version_uuid}
+                targetRole="current"
+                embedded
+              />
+            ) : (
+              <p className="text-xs text-fg-muted">
+                尚无不可变 current 版本 UUID，无法执行精确版本远端元数据检查；旧版检查入口不会被当作该精确版本探针。
+              </p>
+            )}
           </section>
           <section aria-label="远端检查" className="mt-4 border-t border-line pt-3">
             <h4 className="mb-2 text-xs font-semibold text-fg">检查</h4>
