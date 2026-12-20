@@ -410,7 +410,7 @@ export default function LibraryPage() {
   const clearContentParams = useClearUrlState(["cq", "cstatus", "ckind", "csort"]);
   const clearExceptionParams = useClearUrlState([
     "xgroup", "xkind", "xscope", "xreview", "xq", "xjob", "xsort",
-    "xcand", "xmanifest", "xfile", "xver",
+    "xcand", "xmanifest", "xfile", "xver", "xqueue",
   ]);
   const deepJobId = parseJobId(jobParam);
   const invalidJobLink = Boolean(jobParam) && !deepJobId;
@@ -440,7 +440,7 @@ export default function LibraryPage() {
     const params = new URLSearchParams(location.search);
     if (jobParam) return;
     if (
-      ["xgroup", "xkind", "xscope", "xreview", "xq", "xjob", "xsort", "xcand", "xmanifest", "xfile", "xver"].some((key) =>
+      ["xgroup", "xkind", "xscope", "xreview", "xq", "xjob", "xsort", "xcand", "xmanifest", "xfile", "xver", "xqueue"].some((key) =>
         params.get(key),
       )
     ) {

@@ -1724,6 +1724,126 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/library/libraries/{library_id}/remote-probes/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Preview Remote Probes
+         * @description Validate exact targets and preview the batch without writing or calling Telegram.
+         */
+        post: operations["preview_remote_probes_api_library_libraries__library_id__remote_probes_preview_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/library/libraries/{library_id}/remote-probes/batches": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create Remote Probe Batch
+         * @description Confirm one small batch atomically; replays with the same key are idempotent.
+         */
+        post: operations["create_remote_probe_batch_api_library_libraries__library_id__remote_probes_batches_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/library/libraries/{library_id}/remote-probes/batches/{batch_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Cancel Remote Probe Batch
+         * @description Cancel only still-queued probes created by this exact batch.
+         */
+        post: operations["cancel_remote_probe_batch_api_library_libraries__library_id__remote_probes_batches__batch_id__cancel_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/library/libraries/{library_id}/remote-probes/{probe_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Cancel Remote Probe
+         * @description Cancel one still-queued probe; running/completed probes stay immutable.
+         */
+        post: operations["cancel_remote_probe_api_library_libraries__library_id__remote_probes__probe_id__cancel_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/library/libraries/{library_id}/remote-probes/lookup": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Lookup Remote Probes
+         * @description Read latest saved probes for exact targets; never writes or calls Telegram.
+         */
+        post: operations["lookup_remote_probes_api_library_libraries__library_id__remote_probes_lookup_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/library/libraries/{library_id}/remote-probes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Remote Probes
+         * @description Unified remote-probe queue/history view, read-only and DB-backed.
+         */
+        get: operations["list_remote_probes_api_library_libraries__library_id__remote_probes_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/library/libraries/{library_id}/exceptions": {
         parameters: {
             query?: never;
@@ -1759,7 +1879,7 @@ export interface paths {
         put?: never;
         /**
          * Create Remote Probe
-         * @description Queue one exact-version metadata-only Telegram probe (never a download).
+         * @description Queue one exact-version metadata-only Telegram probe (legacy single entry).
          */
         post: operations["create_remote_probe_api_library_libraries__library_id__entries__file_id__remote_probes_post"];
         delete?: never;
@@ -4115,6 +4235,70 @@ export interface components {
             /** Paths */
             paths?: string[];
         };
+        /** RemoteProbeBatchCancelOut */
+        RemoteProbeBatchCancelOut: {
+            /** Batch Id */
+            batch_id: string;
+            /** Cancelled */
+            cancelled: number;
+            /** Expired */
+            expired: number;
+            /** Running */
+            running: number;
+            /** Already */
+            already: number;
+            /** Probes */
+            probes: components["schemas"]["RemoteProbeOut"][];
+        };
+        /** RemoteProbeBatchIn */
+        RemoteProbeBatchIn: {
+            /** Request Key */
+            request_key: string;
+            /** Targets */
+            targets: components["schemas"]["RemoteProbeBatchTargetIn"][];
+        };
+        /** RemoteProbeBatchOut */
+        RemoteProbeBatchOut: {
+            /** Batch Id */
+            batch_id: string;
+            /** Request Key */
+            request_key: string;
+            /** Created */
+            created: boolean;
+            /** Requested */
+            requested: number;
+            /** Created Count */
+            created_count: number;
+            /** Reused Count */
+            reused_count: number;
+            /** Total Parts */
+            total_parts: number;
+            /** Probes */
+            probes: components["schemas"]["RemoteProbeOut"][];
+        };
+        /** RemoteProbeBatchTargetIn */
+        RemoteProbeBatchTargetIn: {
+            /** File Id */
+            file_id: number;
+            /** Version Uuid */
+            version_uuid: string;
+            /**
+             * Target Role
+             * @default current
+             * @enum {string}
+             */
+            target_role: "current" | "candidate";
+            /** Binding */
+            binding: string;
+        };
+        /** RemoteProbeCancelIn */
+        RemoteProbeCancelIn: {
+            /**
+             * Reason
+             * @default
+             */
+            reason: string;
+        };
         /** RemoteProbeIn */
         RemoteProbeIn: {
             /** Version Uuid */
@@ -4126,6 +4310,44 @@ export interface components {
              */
             target_role: "current" | "candidate";
         };
+        /** RemoteProbeListOut */
+        RemoteProbeListOut: {
+            /** Generated At */
+            generated_at: string;
+            /** Library Id */
+            library_id: number;
+            summary: components["schemas"]["RemoteProbeSummaryOut"];
+            /** Filters */
+            filters: {
+                [key: string]: string;
+            };
+            /** Pagination */
+            pagination: {
+                [key: string]: number | boolean;
+            };
+            /** Items */
+            items: components["schemas"]["RemoteProbeOut"][];
+        };
+        /** RemoteProbeLookupIn */
+        RemoteProbeLookupIn: {
+            /** Targets */
+            targets: components["schemas"]["RemoteTargetIn"][];
+        };
+        /** RemoteProbeLookupItem */
+        RemoteProbeLookupItem: {
+            /** File Id */
+            file_id: number;
+            /** Version Uuid */
+            version_uuid: string;
+            /** Target Role */
+            target_role: string;
+            probe: components["schemas"]["RemoteProbeOut"] | null;
+        };
+        /** RemoteProbeLookupOut */
+        RemoteProbeLookupOut: {
+            /** Items */
+            items: components["schemas"]["RemoteProbeLookupItem"][];
+        };
         /** RemoteProbeOut */
         RemoteProbeOut: {
             /** Id */
@@ -4134,10 +4356,25 @@ export interface components {
             library_id: number;
             /** File Id */
             file_id: number;
+            /**
+             * File Name
+             * @default
+             */
+            file_name: string;
+            /**
+             * Rel Path
+             * @default
+             */
+            rel_path: string;
             /** Version Uuid */
             version_uuid: string;
             /** Target Role */
             target_role: string;
+            /**
+             * Batch Id
+             * @default
+             */
+            batch_id: string;
             /** Account Id */
             account_id: number;
             /** State */
@@ -4160,13 +4397,135 @@ export interface components {
             started_at: string | null;
             /** Finished At */
             finished_at: string | null;
+            /** Expires At */
+            expires_at?: string | null;
             /** Requested By */
             requested_by: string;
+            /**
+             * Cancelled By
+             * @default
+             */
+            cancelled_by: string;
+            /**
+             * Cancel Reason
+             * @default
+             */
+            cancel_reason: string;
             /**
              * Reused
              * @default false
              */
             reused: boolean;
+            /** Applicability */
+            applicability?: string | null;
+            /**
+             * Bucket
+             * @default
+             */
+            bucket: string;
+            /**
+             * Wait Reason
+             * @default
+             */
+            wait_reason: string;
+            /** Queue Position */
+            queue_position?: number | null;
+            /**
+             * Can Cancel
+             * @default false
+             */
+            can_cancel: boolean;
+            /**
+             * Expired
+             * @default false
+             */
+            expired: boolean;
+        };
+        /** RemoteProbePreviewIn */
+        RemoteProbePreviewIn: {
+            /** Targets */
+            targets: components["schemas"]["RemoteTargetIn"][];
+        };
+        /** RemoteProbePreviewItem */
+        RemoteProbePreviewItem: {
+            /** File Id */
+            file_id: number;
+            /** File Name */
+            file_name: string;
+            /** Rel Path */
+            rel_path: string;
+            /** Version Uuid */
+            version_uuid: string;
+            /** Target Role */
+            target_role: string;
+            /** Total Parts */
+            total_parts: number;
+            /** Eligible */
+            eligible: boolean;
+            /** Action */
+            action: string;
+            /** Reason */
+            reason: string;
+            /** Binding */
+            binding: string;
+            /** Existing Active Id */
+            existing_active_id: number | null;
+            latest_probe: components["schemas"]["RemoteProbeOut"] | null;
+        };
+        /** RemoteProbePreviewOut */
+        RemoteProbePreviewOut: {
+            /** Generated At */
+            generated_at: string;
+            /** Library Id */
+            library_id: number;
+            /** Targets */
+            targets: number;
+            /** Total Parts */
+            total_parts: number;
+            /** New Targets */
+            new_targets: number;
+            /** Reused Targets */
+            reused_targets: number;
+            /** Blocked Targets */
+            blocked_targets: number;
+            /** Items */
+            items: components["schemas"]["RemoteProbePreviewItem"][];
+        };
+        /** RemoteProbeSummaryOut */
+        RemoteProbeSummaryOut: {
+            /** Total */
+            total: number;
+            /** Waiting */
+            waiting: number;
+            /** Running */
+            running: number;
+            /** Active */
+            active: number;
+            /** Match */
+            match: number;
+            /** Mismatch */
+            mismatch: number;
+            /** Unconfirmed */
+            unconfirmed: number;
+            /** Stale */
+            stale: number;
+            /** Cancelled */
+            cancelled: number;
+            /** Expired */
+            expired: number;
+        };
+        /** RemoteTargetIn */
+        RemoteTargetIn: {
+            /** File Id */
+            file_id: number;
+            /** Version Uuid */
+            version_uuid: string;
+            /**
+             * Target Role
+             * @default current
+             * @enum {string}
+             */
+            target_role: "current" | "candidate";
         };
         /**
          * RetryOut
@@ -8615,6 +8974,219 @@ export interface operations {
             };
         };
     };
+    preview_remote_probes_api_library_libraries__library_id__remote_probes_preview_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                library_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RemoteProbePreviewIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RemoteProbePreviewOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_remote_probe_batch_api_library_libraries__library_id__remote_probes_batches_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                library_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RemoteProbeBatchIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RemoteProbeBatchOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    cancel_remote_probe_batch_api_library_libraries__library_id__remote_probes_batches__batch_id__cancel_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                library_id: number;
+                batch_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RemoteProbeCancelIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RemoteProbeBatchCancelOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    cancel_remote_probe_api_library_libraries__library_id__remote_probes__probe_id__cancel_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                library_id: number;
+                probe_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RemoteProbeCancelIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RemoteProbeOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    lookup_remote_probes_api_library_libraries__library_id__remote_probes_lookup_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                library_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RemoteProbeLookupIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RemoteProbeLookupOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_remote_probes_api_library_libraries__library_id__remote_probes_get: {
+        parameters: {
+            query?: {
+                status?: "all" | "waiting" | "running" | "active" | "match" | "mismatch" | "unconfirmed" | "stale" | "cancelled" | "expired";
+                q?: string;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path: {
+                library_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RemoteProbeListOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_library_exceptions_api_library_libraries__library_id__exceptions_get: {
         parameters: {
             query?: {
@@ -8698,6 +9270,7 @@ export interface operations {
         parameters: {
             query: {
                 version_uuid: string;
+                target_role?: ("current" | "candidate") | null;
             };
             header?: never;
             path: {

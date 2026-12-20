@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "TG Copy",
-    "version": "0.1.43"
+    "version": "0.1.44"
   },
   "paths": {
     "/healthz": {
@@ -4574,6 +4574,389 @@
         }
       }
     },
+    "/api/library/libraries/{library_id}/remote-probes/preview": {
+      "post": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Preview Remote Probes",
+        "description": "Validate exact targets and preview the batch without writing or calling Telegram.",
+        "operationId": "preview_remote_probes_api_library_libraries__library_id__remote_probes_preview_post",
+        "parameters": [
+          {
+            "name": "library_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Library Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RemoteProbePreviewIn"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RemoteProbePreviewOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/library/libraries/{library_id}/remote-probes/batches": {
+      "post": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Create Remote Probe Batch",
+        "description": "Confirm one small batch atomically; replays with the same key are idempotent.",
+        "operationId": "create_remote_probe_batch_api_library_libraries__library_id__remote_probes_batches_post",
+        "parameters": [
+          {
+            "name": "library_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Library Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RemoteProbeBatchIn"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RemoteProbeBatchOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/library/libraries/{library_id}/remote-probes/batches/{batch_id}/cancel": {
+      "post": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Cancel Remote Probe Batch",
+        "description": "Cancel only still-queued probes created by this exact batch.",
+        "operationId": "cancel_remote_probe_batch_api_library_libraries__library_id__remote_probes_batches__batch_id__cancel_post",
+        "parameters": [
+          {
+            "name": "library_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Library Id"
+            }
+          },
+          {
+            "name": "batch_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Batch Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RemoteProbeCancelIn"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RemoteProbeBatchCancelOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/library/libraries/{library_id}/remote-probes/{probe_id}/cancel": {
+      "post": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Cancel Remote Probe",
+        "description": "Cancel one still-queued probe; running/completed probes stay immutable.",
+        "operationId": "cancel_remote_probe_api_library_libraries__library_id__remote_probes__probe_id__cancel_post",
+        "parameters": [
+          {
+            "name": "library_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Library Id"
+            }
+          },
+          {
+            "name": "probe_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Probe Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RemoteProbeCancelIn"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RemoteProbeOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/library/libraries/{library_id}/remote-probes/lookup": {
+      "post": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Lookup Remote Probes",
+        "description": "Read latest saved probes for exact targets; never writes or calls Telegram.",
+        "operationId": "lookup_remote_probes_api_library_libraries__library_id__remote_probes_lookup_post",
+        "parameters": [
+          {
+            "name": "library_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Library Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RemoteProbeLookupIn"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RemoteProbeLookupOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/library/libraries/{library_id}/remote-probes": {
+      "get": {
+        "tags": [
+          "library"
+        ],
+        "summary": "List Remote Probes",
+        "description": "Unified remote-probe queue/history view, read-only and DB-backed.",
+        "operationId": "list_remote_probes_api_library_libraries__library_id__remote_probes_get",
+        "parameters": [
+          {
+            "name": "library_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Library Id"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "all",
+                "waiting",
+                "running",
+                "active",
+                "match",
+                "mismatch",
+                "unconfirmed",
+                "stale",
+                "cancelled",
+                "expired"
+              ],
+              "type": "string",
+              "default": "all",
+              "title": "Status"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 200,
+              "default": "",
+              "title": "Q"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100,
+              "minimum": 1,
+              "default": 25,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 1000000,
+              "minimum": 0,
+              "default": 0,
+              "title": "Offset"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RemoteProbeListOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/library/libraries/{library_id}/exceptions": {
       "get": {
         "tags": [
@@ -4789,7 +5172,7 @@
           "library"
         ],
         "summary": "Create Remote Probe",
-        "description": "Queue one exact-version metadata-only Telegram probe (never a download).",
+        "description": "Queue one exact-version metadata-only Telegram probe (legacy single entry).",
         "operationId": "create_remote_probe_api_library_libraries__library_id__entries__file_id__remote_probes_post",
         "parameters": [
           {
@@ -4881,6 +5264,26 @@
               "minLength": 1,
               "maxLength": 64,
               "title": "Version Uuid"
+            }
+          },
+          {
+            "name": "target_role",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "current",
+                    "candidate"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Target Role"
             }
           }
         ],
@@ -11517,6 +11920,173 @@
         ],
         "title": "ReindexRequest"
       },
+      "RemoteProbeBatchCancelOut": {
+        "properties": {
+          "batch_id": {
+            "type": "string",
+            "title": "Batch Id"
+          },
+          "cancelled": {
+            "type": "integer",
+            "title": "Cancelled"
+          },
+          "expired": {
+            "type": "integer",
+            "title": "Expired"
+          },
+          "running": {
+            "type": "integer",
+            "title": "Running"
+          },
+          "already": {
+            "type": "integer",
+            "title": "Already"
+          },
+          "probes": {
+            "items": {
+              "$ref": "#/components/schemas/RemoteProbeOut"
+            },
+            "type": "array",
+            "title": "Probes"
+          }
+        },
+        "type": "object",
+        "required": [
+          "batch_id",
+          "cancelled",
+          "expired",
+          "running",
+          "already",
+          "probes"
+        ],
+        "title": "RemoteProbeBatchCancelOut"
+      },
+      "RemoteProbeBatchIn": {
+        "properties": {
+          "request_key": {
+            "type": "string",
+            "maxLength": 80,
+            "minLength": 8,
+            "pattern": "^[A-Za-z0-9_.:-]+$",
+            "title": "Request Key"
+          },
+          "targets": {
+            "items": {
+              "$ref": "#/components/schemas/RemoteProbeBatchTargetIn"
+            },
+            "type": "array",
+            "maxItems": 5,
+            "minItems": 1,
+            "title": "Targets"
+          }
+        },
+        "type": "object",
+        "required": [
+          "request_key",
+          "targets"
+        ],
+        "title": "RemoteProbeBatchIn"
+      },
+      "RemoteProbeBatchOut": {
+        "properties": {
+          "batch_id": {
+            "type": "string",
+            "title": "Batch Id"
+          },
+          "request_key": {
+            "type": "string",
+            "title": "Request Key"
+          },
+          "created": {
+            "type": "boolean",
+            "title": "Created"
+          },
+          "requested": {
+            "type": "integer",
+            "title": "Requested"
+          },
+          "created_count": {
+            "type": "integer",
+            "title": "Created Count"
+          },
+          "reused_count": {
+            "type": "integer",
+            "title": "Reused Count"
+          },
+          "total_parts": {
+            "type": "integer",
+            "title": "Total Parts"
+          },
+          "probes": {
+            "items": {
+              "$ref": "#/components/schemas/RemoteProbeOut"
+            },
+            "type": "array",
+            "title": "Probes"
+          }
+        },
+        "type": "object",
+        "required": [
+          "batch_id",
+          "request_key",
+          "created",
+          "requested",
+          "created_count",
+          "reused_count",
+          "total_parts",
+          "probes"
+        ],
+        "title": "RemoteProbeBatchOut"
+      },
+      "RemoteProbeBatchTargetIn": {
+        "properties": {
+          "file_id": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "File Id"
+          },
+          "version_uuid": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Version Uuid"
+          },
+          "target_role": {
+            "type": "string",
+            "enum": [
+              "current",
+              "candidate"
+            ],
+            "title": "Target Role",
+            "default": "current"
+          },
+          "binding": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 16,
+            "title": "Binding"
+          }
+        },
+        "type": "object",
+        "required": [
+          "file_id",
+          "version_uuid",
+          "binding"
+        ],
+        "title": "RemoteProbeBatchTargetIn"
+      },
+      "RemoteProbeCancelIn": {
+        "properties": {
+          "reason": {
+            "type": "string",
+            "maxLength": 200,
+            "title": "Reason",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "RemoteProbeCancelIn"
+      },
       "RemoteProbeIn": {
         "properties": {
           "version_uuid": {
@@ -11541,6 +12111,127 @@
         ],
         "title": "RemoteProbeIn"
       },
+      "RemoteProbeListOut": {
+        "properties": {
+          "generated_at": {
+            "type": "string",
+            "title": "Generated At"
+          },
+          "library_id": {
+            "type": "integer",
+            "title": "Library Id"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/RemoteProbeSummaryOut"
+          },
+          "filters": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Filters"
+          },
+          "pagination": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "boolean"
+                }
+              ]
+            },
+            "type": "object",
+            "title": "Pagination"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/RemoteProbeOut"
+            },
+            "type": "array",
+            "title": "Items"
+          }
+        },
+        "type": "object",
+        "required": [
+          "generated_at",
+          "library_id",
+          "summary",
+          "filters",
+          "pagination",
+          "items"
+        ],
+        "title": "RemoteProbeListOut"
+      },
+      "RemoteProbeLookupIn": {
+        "properties": {
+          "targets": {
+            "items": {
+              "$ref": "#/components/schemas/RemoteTargetIn"
+            },
+            "type": "array",
+            "maxItems": 100,
+            "minItems": 1,
+            "title": "Targets"
+          }
+        },
+        "type": "object",
+        "required": [
+          "targets"
+        ],
+        "title": "RemoteProbeLookupIn"
+      },
+      "RemoteProbeLookupItem": {
+        "properties": {
+          "file_id": {
+            "type": "integer",
+            "title": "File Id"
+          },
+          "version_uuid": {
+            "type": "string",
+            "title": "Version Uuid"
+          },
+          "target_role": {
+            "type": "string",
+            "title": "Target Role"
+          },
+          "probe": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RemoteProbeOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "file_id",
+          "version_uuid",
+          "target_role",
+          "probe"
+        ],
+        "title": "RemoteProbeLookupItem"
+      },
+      "RemoteProbeLookupOut": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/RemoteProbeLookupItem"
+            },
+            "type": "array",
+            "title": "Items"
+          }
+        },
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "title": "RemoteProbeLookupOut"
+      },
       "RemoteProbeOut": {
         "properties": {
           "id": {
@@ -11555,6 +12246,16 @@
             "type": "integer",
             "title": "File Id"
           },
+          "file_name": {
+            "type": "string",
+            "title": "File Name",
+            "default": ""
+          },
+          "rel_path": {
+            "type": "string",
+            "title": "Rel Path",
+            "default": ""
+          },
           "version_uuid": {
             "type": "string",
             "title": "Version Uuid"
@@ -11562,6 +12263,11 @@
           "target_role": {
             "type": "string",
             "title": "Target Role"
+          },
+          "batch_id": {
+            "type": "string",
+            "title": "Batch Id",
+            "default": ""
           },
           "account_id": {
             "type": "integer",
@@ -11635,13 +12341,76 @@
             ],
             "title": "Finished At"
           },
+          "expires_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires At"
+          },
           "requested_by": {
             "type": "string",
             "title": "Requested By"
           },
+          "cancelled_by": {
+            "type": "string",
+            "title": "Cancelled By",
+            "default": ""
+          },
+          "cancel_reason": {
+            "type": "string",
+            "title": "Cancel Reason",
+            "default": ""
+          },
           "reused": {
             "type": "boolean",
             "title": "Reused",
+            "default": false
+          },
+          "applicability": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Applicability"
+          },
+          "bucket": {
+            "type": "string",
+            "title": "Bucket",
+            "default": ""
+          },
+          "wait_reason": {
+            "type": "string",
+            "title": "Wait Reason",
+            "default": ""
+          },
+          "queue_position": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Queue Position"
+          },
+          "can_cancel": {
+            "type": "boolean",
+            "title": "Can Cancel",
+            "default": false
+          },
+          "expired": {
+            "type": "boolean",
+            "title": "Expired",
             "default": false
           }
         },
@@ -11666,6 +12435,244 @@
           "requested_by"
         ],
         "title": "RemoteProbeOut"
+      },
+      "RemoteProbePreviewIn": {
+        "properties": {
+          "targets": {
+            "items": {
+              "$ref": "#/components/schemas/RemoteTargetIn"
+            },
+            "type": "array",
+            "maxItems": 5,
+            "minItems": 1,
+            "title": "Targets"
+          }
+        },
+        "type": "object",
+        "required": [
+          "targets"
+        ],
+        "title": "RemoteProbePreviewIn"
+      },
+      "RemoteProbePreviewItem": {
+        "properties": {
+          "file_id": {
+            "type": "integer",
+            "title": "File Id"
+          },
+          "file_name": {
+            "type": "string",
+            "title": "File Name"
+          },
+          "rel_path": {
+            "type": "string",
+            "title": "Rel Path"
+          },
+          "version_uuid": {
+            "type": "string",
+            "title": "Version Uuid"
+          },
+          "target_role": {
+            "type": "string",
+            "title": "Target Role"
+          },
+          "total_parts": {
+            "type": "integer",
+            "title": "Total Parts"
+          },
+          "eligible": {
+            "type": "boolean",
+            "title": "Eligible"
+          },
+          "action": {
+            "type": "string",
+            "title": "Action"
+          },
+          "reason": {
+            "type": "string",
+            "title": "Reason"
+          },
+          "binding": {
+            "type": "string",
+            "title": "Binding"
+          },
+          "existing_active_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Existing Active Id"
+          },
+          "latest_probe": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RemoteProbeOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "file_id",
+          "file_name",
+          "rel_path",
+          "version_uuid",
+          "target_role",
+          "total_parts",
+          "eligible",
+          "action",
+          "reason",
+          "binding",
+          "existing_active_id",
+          "latest_probe"
+        ],
+        "title": "RemoteProbePreviewItem"
+      },
+      "RemoteProbePreviewOut": {
+        "properties": {
+          "generated_at": {
+            "type": "string",
+            "title": "Generated At"
+          },
+          "library_id": {
+            "type": "integer",
+            "title": "Library Id"
+          },
+          "targets": {
+            "type": "integer",
+            "title": "Targets"
+          },
+          "total_parts": {
+            "type": "integer",
+            "title": "Total Parts"
+          },
+          "new_targets": {
+            "type": "integer",
+            "title": "New Targets"
+          },
+          "reused_targets": {
+            "type": "integer",
+            "title": "Reused Targets"
+          },
+          "blocked_targets": {
+            "type": "integer",
+            "title": "Blocked Targets"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/RemoteProbePreviewItem"
+            },
+            "type": "array",
+            "title": "Items"
+          }
+        },
+        "type": "object",
+        "required": [
+          "generated_at",
+          "library_id",
+          "targets",
+          "total_parts",
+          "new_targets",
+          "reused_targets",
+          "blocked_targets",
+          "items"
+        ],
+        "title": "RemoteProbePreviewOut"
+      },
+      "RemoteProbeSummaryOut": {
+        "properties": {
+          "total": {
+            "type": "integer",
+            "title": "Total"
+          },
+          "waiting": {
+            "type": "integer",
+            "title": "Waiting"
+          },
+          "running": {
+            "type": "integer",
+            "title": "Running"
+          },
+          "active": {
+            "type": "integer",
+            "title": "Active"
+          },
+          "match": {
+            "type": "integer",
+            "title": "Match"
+          },
+          "mismatch": {
+            "type": "integer",
+            "title": "Mismatch"
+          },
+          "unconfirmed": {
+            "type": "integer",
+            "title": "Unconfirmed"
+          },
+          "stale": {
+            "type": "integer",
+            "title": "Stale"
+          },
+          "cancelled": {
+            "type": "integer",
+            "title": "Cancelled"
+          },
+          "expired": {
+            "type": "integer",
+            "title": "Expired"
+          }
+        },
+        "type": "object",
+        "required": [
+          "total",
+          "waiting",
+          "running",
+          "active",
+          "match",
+          "mismatch",
+          "unconfirmed",
+          "stale",
+          "cancelled",
+          "expired"
+        ],
+        "title": "RemoteProbeSummaryOut"
+      },
+      "RemoteTargetIn": {
+        "properties": {
+          "file_id": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "File Id"
+          },
+          "version_uuid": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Version Uuid"
+          },
+          "target_role": {
+            "type": "string",
+            "enum": [
+              "current",
+              "candidate"
+            ],
+            "title": "Target Role",
+            "default": "current"
+          }
+        },
+        "type": "object",
+        "required": [
+          "file_id",
+          "version_uuid"
+        ],
+        "title": "RemoteTargetIn"
       },
       "RetryOut": {
         "properties": {

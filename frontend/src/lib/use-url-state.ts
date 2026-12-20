@@ -1,4 +1,4 @@
-import { useCallback } from "react";
+import { useCallback, useRef } from "react";
 import { useSearchParams } from "react-router";
 
 /**
@@ -8,11 +8,13 @@ import { useSearchParams } from "react-router";
  */
 export function useUrlState(key: string, fallback = "") {
   const [params, setParams] = useSearchParams();
+  const setParamsRef = useRef(setParams);
+  setParamsRef.current = setParams;
   const value = params.get(key) ?? fallback;
 
   const setValue = useCallback(
     (next: string | ((prev: string) => string), options?: { replace?: boolean }) => {
-      setParams(
+      setParamsRef.current(
         (prev) => {
           const current = prev.get(key) ?? fallback;
           const resolved = typeof next === "function" ? next(current) : next;
@@ -24,7 +26,7 @@ export function useUrlState(key: string, fallback = "") {
         { replace: options?.replace ?? true }
       );
     },
-    [key, fallback, setParams]
+    [key, fallback]
   );
 
   return [value, setValue] as const;
@@ -33,9 +35,11 @@ export function useUrlState(key: string, fallback = "") {
 /** Delete several keys in one navigation (a "clear filters" button). */
 export function useClearUrlState(keys: string[]) {
   const [, setParams] = useSearchParams();
+  const setParamsRef = useRef(setParams);
+  setParamsRef.current = setParams;
   const signature = keys.join("\u0000");
   return useCallback(() => {
-    setParams(
+    setParamsRef.current(
       (prev) => {
         const out = new URLSearchParams(prev);
         for (const key of signature.split("\u0000")) out.delete(key);
@@ -43,5 +47,5 @@ export function useClearUrlState(keys: string[]) {
       },
       { replace: true }
     );
-  }, [signature, setParams]);
+  }, [signature]);
 }

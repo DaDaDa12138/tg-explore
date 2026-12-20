@@ -31,7 +31,7 @@ test("real backend: login, jobs pagination, deep link receipt and 404", async ({
 
   await page.goto("/library?job=42");
   await expect(page.getByText("已定位任务 #42")).toBeVisible();
-  await expect(page.getByText(/清理记录 24\/25/)).toBeVisible();
+  await expect(page.getByText(/清理记录 22\/25/)).toBeVisible();
   await expect(page.getByText("生命周期时间线")).toBeVisible();
   await expect(page.getByText("快照新鲜")).toBeVisible();
   await expect(page.getByText(/^Amane 整理/).first()).toBeVisible();
@@ -254,7 +254,7 @@ test("real backend: archive receipts show real cleanup and filter by source", as
   await expect(card).toContainText("本地待归档 1 个");
   await card.getByText("查看失败媒体归档回执").click();
   await expect(card).toContainText("job #42");
-  await expect(card).toContainText("已删除 24/25");
+  await expect(card).toContainText("已删除 22/25");
   await page.screenshot({ path: testInfo.outputPath("real-archive-receipts-1440.png"), fullPage: true });
 
   await page.setViewportSize({ width: 390, height: 900 });
@@ -472,6 +472,19 @@ test("real backend: exact-version remote metadata probes stay isolated and persi
   await page.getByRole("textbox", { name: "密码" }).fill("e2e-password");
   await page.getByRole("button", { name: /^登录$/ }).click();
   await expect(page.locator("#main").getByRole("heading", { name: "媒体库" })).toBeVisible({ timeout: 15_000 });
+  // The fixture seeds the account paused; queued remote probes must wait until
+  // a human resumes it. This test needs an active account to finish its probe.
+  expect(await page.evaluate(async () => {
+    const csrfCookie = document.cookie.match(/(?:^|;\s*)tgc_csrf=([^;]+)/);
+    const csrf = csrfCookie ? decodeURIComponent(csrfCookie[1]) : "";
+    const response = await fetch("/api/accounts/1/resume", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "content-type": "application/json", "x-csrf-token": csrf },
+      body: "{}",
+    });
+    return response.status;
+  })).toBe(200);
 
   await page.getByRole("tab", { name: /内容/ }).click();
   await page.getByRole("textbox", { name: "搜索文件" }).fill("versioned");
@@ -555,4 +568,144 @@ test("real backend: exact-version remote metadata probes stay isolated and persi
   await page.setViewportSize({ width: 320, height: 760 });
   expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
   await page.screenshot({ path: testInfo.outputPath("real-remote-probe-320.png"), fullPage: true });
+});
+
+test("real backend: remote probe selection, preview, queue, cancellation and result filters", async ({ page }, testInfo) => {
+  const errors: string[] = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error") errors.push(msg.text());
+  });
+  page.on("pageerror", (err) => errors.push(String(err)));
+
+  async function setAccountPaused(paused: boolean) {
+    return page.evaluate(async (nextPaused) => {
+      const csrfCookie = document.cookie.match(/(?:^|;\s*)tgc_csrf=([^;]+)/);
+      const csrf = csrfCookie ? decodeURIComponent(csrfCookie[1]) : "";
+      const response = await fetch(`/api/accounts/1/${nextPaused ? "pause" : "resume"}`, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "content-type": "application/json", "x-csrf-token": csrf },
+        body: "{}",
+      });
+      return response.status;
+    }, paused);
+  }
+
+  await page.goto("/library");
+  await page.getByRole("textbox", { name: "密码" }).fill("e2e-password");
+  await page.getByRole("button", { name: /^登录$/ }).click();
+  await expect(page.locator("#main").getByRole("heading", { name: "媒体库" })).toBeVisible({ timeout: 15_000 });
+
+  let pausedByTest = false;
+  try {
+    await page.goto("/library?xscope=all&xq=batch-target");
+    await expect(page.getByText("Shows/TASK-42/batch-target.mkv").first()).toBeVisible();
+    expect(await setAccountPaused(true)).toBe(200);
+    pausedByTest = true;
+
+    const desktopTable = page.locator("table");
+    const currentBox = (prefix: string) => desktopTable.getByLabel(new RegExp(`当前版本 ${prefix}.*远端检查`));
+    const candidateBox = (prefix: string) => desktopTable.getByLabel(new RegExp(`候选版本 ${prefix}.*远端检查`));
+
+    await currentBox("44444444").check();
+    await candidateBox("55555555").check();
+    await currentBox("66666666").check();
+    const tray = page.getByRole("region", { name: "已选远端检查目标" });
+    await expect(tray).toContainText("已选 3/5 个精确版本");
+
+    await page.getByLabel("搜索归档异常").fill("batch-target-two");
+    await expect(page.getByText("Shows/TASK-42/batch-target-two.mkv").first()).toBeVisible();
+    await expect(tray).toContainText("已选 3/5 个精确版本");
+
+    // The 058 probe E2E may have touched versioned targets just before this
+    // test. Wait out the short finished-probe cooldown before previewing.
+    await page.waitForTimeout(5_500);
+    await page.getByRole("button", { name: "预览并确认检查" }).click();
+    const preview = page.getByRole("dialog").filter({ hasText: "预览并确认远端元数据检查" });
+    await expect(preview).toBeVisible();
+    await expect(preview).toContainText("共 3 个目标 · 3 个分片");
+    await page.screenshot({ path: testInfo.outputPath("real-probe-preview-1440.png"), fullPage: true });
+    await preview.getByRole("button", { name: "确认加入检查队列" }).click();
+    await expect(preview).not.toBeVisible({ timeout: 10_000 });
+    await expect(page.getByText(/已加入检查队列/).first()).toBeVisible();
+
+    await page.getByRole("button", { name: /^检查队列/ }).click();
+    let queueDialog = page.getByRole("dialog").filter({ hasText: "远端元数据检查队列与记录" });
+    await expect(queueDialog).toBeVisible();
+    await queueDialog.getByLabel("搜索检查记录").fill("batch-target");
+    await expect(queueDialog.getByText("排队等待", { exact: true })).toHaveCount(3, { timeout: 10_000 });
+    await expect(queueDialog.getByText("账号已暂停", { exact: false })).toHaveCount(3);
+
+    await queueDialog.getByRole("button", { name: "取消排队" }).first().click();
+    await expect(queueDialog.locator("ul > li").filter({ hasText: "已取消" })).toHaveCount(1, { timeout: 10_000 });
+    await queueDialog.getByRole("button", { name: "取消本批未开始" }).first().click();
+    await expect(queueDialog.locator("ul > li").filter({ hasText: "已取消" })).toHaveCount(3, { timeout: 10_000 });
+    await page.screenshot({ path: testInfo.outputPath("real-probe-queue-cancelled-1440.png"), fullPage: true });
+    await queueDialog.getByRole("button", { name: "关闭", exact: true }).last().click();
+    await expect(queueDialog).not.toBeVisible();
+
+    expect(await setAccountPaused(false)).toBe(200);
+    pausedByTest = false;
+
+    await page.getByLabel("搜索归档异常").fill("batch-target");
+    await expect(page.getByText("Shows/TASK-42/batch-target-two.mkv").first()).toBeVisible();
+    await currentBox("44444444").check();
+    await candidateBox("55555555").check();
+    await currentBox("66666666").check();
+    await expect(tray).toContainText("已选 3/5 个精确版本");
+    await page.getByRole("button", { name: "预览并确认检查" }).click();
+    await expect(preview).toBeVisible();
+    await preview.getByRole("button", { name: "确认加入检查队列" }).click();
+    await expect(preview).not.toBeVisible({ timeout: 10_000 });
+
+    await page.getByRole("button", { name: /^检查队列/ }).click();
+    queueDialog = page.getByRole("dialog").filter({ hasText: "远端元数据检查队列与记录" });
+    await expect(queueDialog).toBeVisible();
+    await queueDialog.getByLabel("搜索检查记录").fill("batch-target");
+    await expect(queueDialog.locator("ul > li").filter({ hasText: "当时一致" })).toHaveCount(2, { timeout: 30_000 });
+    await expect(queueDialog.locator("ul > li").filter({ hasText: "异常" })).toHaveCount(1, { timeout: 30_000 });
+    await expect(queueDialog.getByText("远端元数据一致（1/1 分片已查）")).toHaveCount(2);
+    await expect(queueDialog.getByText("远端消息未找到或已删除（已查 0/1）")).toHaveCount(1);
+    await expect(queueDialog.getByText("fixture: 远端消息不存在")).toHaveCount(1);
+    await page.screenshot({ path: testInfo.outputPath("real-probe-queue-results-1440.png"), fullPage: true });
+
+    await queueDialog.getByLabel("筛选检查状态").selectOption("match");
+    await expect(queueDialog.locator("ul > li")).toHaveCount(2);
+    await queueDialog.getByLabel("筛选检查状态").selectOption("mismatch");
+    await expect(queueDialog.locator("ul > li")).toHaveCount(1);
+    await queueDialog.getByLabel("筛选检查状态").selectOption("all");
+    await expect(queueDialog.locator("ul > li")).toHaveCount(6);
+    await queueDialog.getByRole("button", { name: "关闭", exact: true }).last().click();
+
+    await page.reload();
+    await expect(page.getByRole("heading", { name: "媒体库" })).toBeVisible({ timeout: 15_000 });
+    await page.getByRole("button", { name: /^检查队列/ }).click();
+    queueDialog = page.getByRole("dialog").filter({ hasText: "远端元数据检查队列与记录" });
+    await queueDialog.getByLabel("搜索检查记录").fill("batch-target");
+    await expect(queueDialog.locator("ul > li").filter({ hasText: "当时一致" })).toHaveCount(2, { timeout: 10_000 });
+    await expect(queueDialog.locator("ul > li").filter({ hasText: "异常" })).toHaveCount(1);
+    await queueDialog.getByRole("button", { name: "关闭", exact: true }).last().click();
+
+    await page.goto("/library?lib=1&xqueue=1");
+    queueDialog = page.getByRole("dialog").filter({ hasText: "远端元数据检查队列与记录" });
+    await expect(queueDialog).toBeVisible();
+    await queueDialog.getByLabel("搜索检查记录").fill("batch-target");
+    await expect(queueDialog.locator("ul > li").filter({ hasText: "当时一致" })).toHaveCount(2, { timeout: 10_000 });
+
+    await page.setViewportSize({ width: 390, height: 900 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
+    await page.screenshot({ path: testInfo.outputPath("real-probe-queue-390.png"), fullPage: true });
+    await page.setViewportSize({ width: 320, height: 760 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
+    await page.screenshot({ path: testInfo.outputPath("real-probe-queue-320.png"), fullPage: true });
+  } finally {
+    if (pausedByTest) {
+      await setAccountPaused(false).catch(() => undefined);
+    }
+  }
+
+  const unexpected = errors.filter(
+    (text) => !text.includes("WebSocket connection") && !text.includes("404 (Not Found)"),
+  );
+  expect(unexpected).toEqual([]);
 });

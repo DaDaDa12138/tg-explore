@@ -1095,6 +1095,7 @@ class LibraryRemoteProbe(Base, TimestampMixin):
     )
     version_uuid: Mapped[str] = mapped_column(String(64), nullable=False)
     target_role: Mapped[str] = mapped_column(String(16), default="current", nullable=False, server_default=text("'current'"))
+    batch_id: Mapped[str] = mapped_column(String(80), default="", nullable=False, server_default=text("''"))
     account_id: Mapped[int] = mapped_column(Integer, index=True, nullable=False)
     state: Mapped[str] = mapped_column(String(16), default="queued", nullable=False, server_default=text("'queued'"))
     result_code: Mapped[str] = mapped_column(String(32), default="", nullable=False, server_default=text("''"))
@@ -1110,15 +1111,59 @@ class LibraryRemoteProbe(Base, TimestampMixin):
     created_by_name: Mapped[str] = mapped_column(String(128), default="", nullable=False, server_default=text("''"))
     started_at: Mapped[datetime | None] = mapped_column(DateTime)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime)
+    cancelled_by_name: Mapped[str] = mapped_column(String(128), default="", nullable=False, server_default=text("''"))
+    cancel_reason: Mapped[str] = mapped_column(String(256), default="", nullable=False, server_default=text("''"))
 
     __table_args__ = (
+        Index("ix_library_remote_probes_exact_target", "library_id", "file_id", "version_uuid", "id"),
+        Index("ix_library_remote_probes_account_state", "account_id", "state"),
         Index(
-            "uq_library_remote_probe_active_account",
+            "uq_library_remote_probe_running_account",
             "account_id",
+            unique=True,
+            sqlite_where=text("state = 'running'"),
+        ),
+        Index("ix_library_remote_probes_library_state", "library_id", "state", "id"),
+        Index("ix_library_remote_probes_batch", "batch_id", "id"),
+        Index(
+            "uq_library_remote_probe_active_target",
+            "library_id",
+            "file_id",
+            "version_uuid",
+            "target_role",
             unique=True,
             sqlite_where=text("state IN ('queued','running')"),
         ),
-        Index("ix_library_remote_probes_exact_target", "library_id", "file_id", "version_uuid", "id"),
+    )
+
+
+class LibraryRemoteProbeBatch(Base, TimestampMixin):
+    """Idempotency record for one explicit batch confirmation.
+
+    Rows describe what the operator confirmed (exact target keys and resulting
+    probe ids); they are not a second source of truth for probe state.
+    """
+
+    __tablename__ = "library_remote_probe_batches"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    library_id: Mapped[int] = mapped_column(
+        ForeignKey("libraries.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    request_key: Mapped[str] = mapped_column(String(80), nullable=False)
+    target_keys_json: Mapped[str] = mapped_column(Text, default="", nullable=False, server_default=text("''"))
+    probe_ids_json: Mapped[str] = mapped_column(Text, default="", nullable=False, server_default=text("''"))
+    created_by: Mapped[int | None] = mapped_column(Integer)
+    created_by_name: Mapped[str] = mapped_column(String(128), default="", nullable=False, server_default=text("''"))
+
+    __table_args__ = (
+        Index(
+            "uq_library_remote_probe_batch_key",
+            "library_id",
+            "request_key",
+            unique=True,
+        ),
     )
 
 
