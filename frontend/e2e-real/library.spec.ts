@@ -358,6 +358,7 @@ test("real backend: archive exceptions groups files, compares versions, persists
   await page.getByRole("button", { name: "核查方案", exact: true }).click();
   let dialog = page.getByRole("dialog");
   await expect(dialog).toContainText("版本对比与核查结论");
+  await dialog.getByRole("button", { name: /22222222.*failed/ }).click();
   await expect(dialog).toContainText("只读预演");
   await expect(dialog).toContainText("failed_candidate_old_current");
   await expect(dialog).toContainText("旧 current 仍保留索引");
@@ -498,6 +499,7 @@ test("real backend: exact-version remote metadata probes stay isolated and persi
   await page.getByRole("button", { name: "核查方案", exact: true }).click();
   dialog = page.getByRole("dialog");
   await expect(dialog).toContainText("版本对比与核查结论");
+  await dialog.getByRole("button", { name: /22222222.*failed/ }).click();
 
   const probeCards = dialog.locator('div[aria-label^="远端元数据检查"]');
   await expect(probeCards).toHaveCount(2);
