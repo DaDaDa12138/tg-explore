@@ -73,8 +73,7 @@ function probeResultText(probe: RemoteProbe): string {
     return `远端元数据一致（${probe.checked_parts}/${probe.total_parts} 分片已查）`;
   }
   const label = RESULT_LABEL[probe.result_code] ?? "检查未完成，元数据无法确认";
-  if (probe.checked_parts > 0) return `${label}（已查 ${probe.checked_parts}/${probe.total_parts}）`;
-  return label;
+  return `${label}（已查 ${probe.checked_parts}/${probe.total_parts}）`;
 }
 
 function activeProbe(probe: RemoteProbe | null | undefined): boolean {
