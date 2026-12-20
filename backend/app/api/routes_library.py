@@ -3290,6 +3290,76 @@ async def list_remote_probes(
         )
 
 
+@router.get("/libraries/{library_id}/exceptions")
+async def list_library_exceptions(
+    library_id: int,
+    group: Literal["files", "versions"] = Query(default="files"),
+    kind: Literal[
+        "all",
+        "verified_unpublished",
+        "failed_candidate",
+        "cleanup_issue",
+        "historical_unknown",
+    ] = Query(default="all"),
+    scope: Literal["open", "active", "history", "reviewed", "all"] = Query(default="open"),
+    review: Literal["", "all", "pending", "reviewed", "stale", "seen", "conflict", "reopened"] = Query(default=""),
+    q: str = Query(default="", max_length=200),
+    job_id: int | None = Query(default=None, ge=1),
+    sort: Literal["recent", "name", "job", "size"] = Query(default="recent"),
+    candidate_state: Literal["", "verified", "failed"] = Query(default=""),
+    manifest_evidence: Literal["", "member", "conflict", "pointer", "none"] = Query(default=""),
+    limit: int = Query(default=30, ge=1, le=100),
+    offset: int = Query(default=0, ge=0, le=1_000_000),
+    db: Database = Depends(get_db),
+    _user=Depends(current_user),
+):
+    """Library-scoped archive exception workbench.
+
+    The default ``group=files`` returns one row per logical file, with candidate
+    versions nested and never merged or deleted.  ``group=versions`` preserves
+    the flat 056 API for older clients.
+    """
+    await _get_library(db, library_id)
+    async with db.read() as session:
+        if group == "files":
+            groups, filtered, summary = await library_exceptions.collect_groups(
+                session, library_id, kind=kind, scope=scope, q=q, job_id=job_id,
+                sort=sort, review=review, candidate_state=candidate_state,
+                manifest_evidence=manifest_evidence,
+            )
+            page = groups[offset : offset + limit]
+            total = len(groups)
+            payload_items = page
+            matched_items = len(filtered)
+        else:
+            filtered, summary = await library_exceptions.collect_version_view(
+                session, library_id, kind=kind, scope=scope, q=q, job_id=job_id,
+                sort=sort, review=review, candidate_state=candidate_state,
+                manifest_evidence=manifest_evidence,
+            )
+            total = len(filtered)
+            payload_items = filtered[offset : offset + limit]
+            groups = None
+            matched_items = len(filtered)
+    return {
+        "generated_at": summary["generated_at"],
+        "library_id": library_id,
+        "view": group,
+        "summary": summary,
+        "filters": {
+            "group": group, "kind": kind, "scope": scope, "review": review, "q": q,
+            "job_id": job_id, "sort": sort, "candidate_state": candidate_state,
+            "manifest_evidence": manifest_evidence,
+        },
+        "pagination": {
+            "limit": limit, "offset": offset, "total": total,
+            "matched_candidates": matched_items,
+            "has_more": offset + limit < total,
+        },
+        "items": payload_items,
+    }
+
+
 @router.post(
     "/libraries/{library_id}/entries/{file_id}/remote-probes",
     status_code=status.HTTP_202_ACCEPTED,

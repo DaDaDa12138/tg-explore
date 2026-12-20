@@ -232,6 +232,9 @@ def _submit_batch(client, admin, library_id, targets, key):
 def test_remote_probe_batch_preview_queue_list_lookup_and_cancel(client, admin):
     ids = _seed(client)
     library_id = ids["library_id"]
+    _worker, runtime = _install_worker(
+        client, ids["account_id"], FakeClient({101: 1001, 201: 2011, 202: 2021, 301: 3011, 401: 4011, 501: 5011})
+    )
     targets = [
         _target(ids["f1"], "cand1"),
         _target(ids["f1"], "cand2"),
@@ -340,7 +343,7 @@ def test_remote_probe_batch_preview_queue_list_lookup_and_cancel(client, admin):
     lookup_items = lookup.json()["items"]
     assert len(lookup_items) == 3
     assert all(item["probe"]["state"] == "queued" for item in lookup_items)
-    assert client.app.state.library_worker._fake_runtime.client.calls == []
+    assert runtime.client.calls == []
 
     # Cancelling the batch only touches still-queued rows and is idempotent.
     cancel = client.post(
@@ -400,7 +403,7 @@ def test_remote_probe_waits_for_jobs_and_expires_queued_rows(client, admin):
                 kind="upload",
                 status="running",
                 total=1,
-                completed=0,
+                done=0,
                 failed=0,
             )
             session.add(job)
@@ -606,6 +609,17 @@ def test_remote_probe_applicability_stale_and_validation(client, admin):
                 )
             ).one()
             part.document_id = 999999
+            version = (
+                await session.scalars(
+                    select(LibraryFileVersion).where(
+                        LibraryFileVersion.file_id == ids["f1"],
+                        LibraryFileVersion.version_uuid == "cur1",
+                    )
+                )
+            ).one()
+            parts_json = [dict(entry) for entry in version.parts_json]
+            parts_json[0]["document_id"] = 999999
+            version.parts_json = parts_json
 
     client.portal.call(change_part_identity)
     stale = client.get(
@@ -697,6 +711,12 @@ def test_remote_probe_applicability_stale_and_validation(client, admin):
     assert item["binding"] != "b" * 64
 
     # Re-previewing after the part changed must report a different binding.
+    async def age_probe():
+        async with client.app.state.db.write() as session:
+            row = await session.get(LibraryRemoteProbe, probe_id)
+            row.finished_at = now() - timedelta(seconds=30)
+
+    client.portal.call(age_probe)
     changed_preview = _preview(
         client, admin, library_id, [_target(ids["f1"], "cur1", "current")]
     )
