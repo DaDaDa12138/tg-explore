@@ -369,12 +369,12 @@ export function ArchiveExceptionsWorkbench({
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [expanded, setExpanded] = useState<Record<number, boolean>>({});
   const [reviewStatus, setReviewStatus] = useState("seen");
-  const [reviewNote, setReviewNote] = useState("");
   const [reviewBaseline, setReviewBaseline] = useState<ReviewBaseline | null>(null);
   const [reviewNotice, setReviewNotice] = useState("");
   const [reviewError, setReviewError] = useState("");
   const [saving, setSaving] = useState(false);
   const reviewTargetRef = useRef("");
+  const reviewNoteRef = useRef<HTMLTextAreaElement>(null);
 
   const effectiveGroup = group === "versions" ? "versions" : "files";
   const effectiveKind = (kind || "all") as ExceptionKind;
@@ -473,7 +473,6 @@ export function ArchiveExceptionsWorkbench({
     if (!detail.data || !reviewTarget) return;
     setReviewNotice("");
     setReviewError("");
-    setReviewNote(detail.data.review?.note ?? "");
     setReviewStatus("seen");
     setReviewBaseline({
       key: reviewTarget,
@@ -593,7 +592,7 @@ export function ArchiveExceptionsWorkbench({
         : "cleanup_issue";
     const version = data.candidate?.version_uuid ?? "";
     const targetAtSubmit = reviewTarget;
-    const submittedNote = action === "review" ? reviewNote : "";
+    const submittedNote = action === "review" ? (reviewNoteRef.current?.value ?? "") : "";
     setSaving(true);
     setReviewError("");
     setReviewNotice("");
@@ -614,7 +613,7 @@ export function ArchiveExceptionsWorkbench({
         },
       );
       if (reviewTargetRef.current === targetAtSubmit) {
-        setReviewNote(result.review?.note ?? submittedNote);
+        if (reviewNoteRef.current) reviewNoteRef.current.value = result.review?.note ?? submittedNote;
         setReviewNotice(
           result.changed
             ? action === "reopen"
@@ -1155,10 +1154,11 @@ export function ArchiveExceptionsWorkbench({
                 <label className="space-y-1 text-xs text-fg-muted">
                   备注（限 2000 字，可选）
                   <Textarea
+                    key={reviewTarget}
+                    ref={reviewNoteRef}
                     rows={2}
                     maxLength={2000}
-                    value={reviewNote}
-                    onChange={(event) => setReviewNote(event.target.value)}
+                    defaultValue={d.review?.note ?? ""}
                     placeholder="例如：待进一步确认候选失败原因；当前索引暂保留"
                   />
                 </label>
