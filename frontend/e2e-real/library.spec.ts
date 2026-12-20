@@ -346,7 +346,7 @@ test("real backend: archive exceptions groups files, compares versions, persists
   await expect(page.getByRole("heading", { name: "归档异常" })).toBeVisible();
   await expect(page.getByText("按文件聚合查看异常")).toBeVisible();
   await expect(page.getByText("Shows/TASK-42/versioned.mkv").first()).toBeVisible();
-  await expect(page.getByText("候选 1/1").first()).toBeVisible();
+  await expect(page.locator("tbody tr", { hasText: "Shows/TASK-42/versioned.mkv" }).getByText("候选 2/2")).toBeVisible();
   await expect(page.getByText(/库范围 #\d+ · 统计时间/)).toBeVisible();
   await expect(page.getByText("需人工核查文件")).toBeVisible();
   await expect(page.getByText("历史证据未知").first()).toBeVisible();
@@ -358,6 +358,7 @@ test("real backend: archive exceptions groups files, compares versions, persists
   await page.getByRole("button", { name: "核查方案", exact: true }).click();
   let dialog = page.getByRole("dialog");
   await expect(dialog).toContainText("版本对比与核查结论");
+  await dialog.getByRole("button", { name: /22222222.*failed/ }).click();
   await expect(dialog).toContainText("只读预演");
   await expect(dialog).toContainText("failed_candidate_old_current");
   await expect(dialog).toContainText("旧 current 仍保留索引");
@@ -498,6 +499,7 @@ test("real backend: exact-version remote metadata probes stay isolated and persi
   await page.getByRole("button", { name: "核查方案", exact: true }).click();
   dialog = page.getByRole("dialog");
   await expect(dialog).toContainText("版本对比与核查结论");
+  await dialog.getByRole("button", { name: /22222222.*failed/ }).click();
 
   const probeCards = dialog.locator('div[aria-label^="远端元数据检查"]');
   await expect(probeCards).toHaveCount(2);
@@ -512,7 +514,25 @@ test("real backend: exact-version remote metadata probes stay isolated and persi
   await expect(candidateCard).toContainText("fixture: 远端文档大小与候选记录不一致");
   await expect(currentCard).toContainText("远端元数据一致（1/1 分片已查）");
   await expect(dialog).toContainText("仅表示已查分片的远端元数据结果，不代表内容完整、可播放或可恢复。");
-  await page.screenshot({ path: testInfo.outputPath("real-remote-probe-exceptions-1440.png"), fullPage: true });
+
+  // A second candidate must start unchecked, and returning to the first must
+  // show its independent result without crossing target state.
+  const verifiedButton = dialog.getByRole("button", { name: /33333333.*verified/ });
+  await expect(verifiedButton).toBeVisible();
+  await verifiedButton.click();
+  const verifiedCard = dialog.getByLabel(/^远端元数据检查 候选版本 33333333/);
+  await expect(verifiedCard).toContainText("该精确版本尚无远端元数据检查记录");
+  await verifiedCard.getByRole("button", { name: /检查远端元数据|重新检查元数据/ }).click();
+  await expect(verifiedCard).toContainText("远端元数据一致（1/1 分片已查）", { timeout: 20_000 });
+  await verifiedCard.getByText("远端元数据一致（1/1 分片已查）").scrollIntoViewIfNeeded();
+  await page.screenshot({ path: testInfo.outputPath("real-remote-probe-candidate-b-1440.png"), fullPage: true });
+
+  const failedButton = dialog.getByRole("button", { name: /22222222.*failed/ });
+  await expect(failedButton).toBeVisible();
+  await failedButton.click();
+  const failedCardAgain = dialog.getByLabel(/^远端元数据检查 候选版本 22222222/);
+  await expect(failedCardAgain).toContainText("远端身份或大小不一致（已查 0/1）");
+  await page.screenshot({ path: testInfo.outputPath("real-remote-probe-switch-back-1440.png"), fullPage: true });
 
   await page.reload();
   dialog = page.getByRole("dialog");

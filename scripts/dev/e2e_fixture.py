@@ -279,6 +279,7 @@ def main() -> None:
                         for state, version, length, msg_id, doc_id in (
                             ("current", version_uuid, 1048576, message_id, 900001),
                             ("failed", "22222222-3333-4444-8555-666666666666", 2097152, message_id + 1, 900002),
+                            ("verified", "33333333-4444-4555-8666-777777777777", 1048576, message_id + 2, 900003),
                         ):
                             session.add(
                                 LibraryFileVersion(
@@ -286,7 +287,7 @@ def main() -> None:
                                     version_uuid=version,
                                     job_id=job_id,
                                     size=length,
-                                    sha256=("a" if state == "current" else "b") * 64,
+                                    sha256=("a" if state == "current" else "b" if state == "failed" else "c") * 64,
                                     hash_provenance="original_local_bound",
                                     parts_json=[
                                         {
@@ -566,7 +567,7 @@ def main() -> None:
         return _real_library_runtime(runtimes, account_id)
 
     async def _fixture_fetch_metadata(runtime, snapshot, part):
-        if snapshot.target_role == "candidate":
+        if snapshot.target_role == "candidate" and snapshot.version_uuid.startswith("22222222"):
             raise _remote_probe.ProbeFailure("mismatch", "fixture: 远端文档大小与候选记录不一致")
         return None
 
