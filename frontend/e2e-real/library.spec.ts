@@ -505,8 +505,9 @@ test("real backend: exact-version remote metadata probes stay isolated and persi
   const candidateCard = dialog.getByLabel(/^远端元数据检查 候选版本 /);
   await expect(currentCard).toContainText("远端元数据一致（1/1 分片已查）", { timeout: 20_000 });
   await expect(candidateCard).toContainText("该精确版本尚无远端元数据检查记录");
-  await candidateCard.scrollIntoViewIfNeeded();
-  await candidateCard.getByRole("button", { name: /检查远端元数据|重新检查元数据/ }).click();
+  const candidateStart = candidateCard.getByRole("button", { name: /检查远端元数据|重新检查元数据/ });
+  await expect(candidateStart).toBeVisible({ timeout: 10_000 });
+  await candidateStart.click();
   await expect(candidateCard).toContainText("远端身份或大小不一致（已查 0/1）", { timeout: 20_000 });
   await expect(candidateCard).toContainText("fixture: 远端文档大小与候选记录不一致");
   await expect(currentCard).toContainText("远端元数据一致（1/1 分片已查）");
