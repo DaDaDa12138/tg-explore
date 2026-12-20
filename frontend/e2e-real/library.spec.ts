@@ -472,6 +472,19 @@ test("real backend: exact-version remote metadata probes stay isolated and persi
   await page.getByRole("textbox", { name: "密码" }).fill("e2e-password");
   await page.getByRole("button", { name: /^登录$/ }).click();
   await expect(page.locator("#main").getByRole("heading", { name: "媒体库" })).toBeVisible({ timeout: 15_000 });
+  // The fixture seeds the account paused; queued remote probes must wait until
+  // a human resumes it. This test needs an active account to finish its probe.
+  expect(await page.evaluate(async () => {
+    const csrfCookie = document.cookie.match(/(?:^|;\s*)tgc_csrf=([^;]+)/);
+    const csrf = csrfCookie ? decodeURIComponent(csrfCookie[1]) : "";
+    const response = await fetch("/api/accounts/1/resume", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "content-type": "application/json", "x-csrf-token": csrf },
+      body: "{}",
+    });
+    return response.status;
+  })).toBe(200);
 
   await page.getByRole("tab", { name: /内容/ }).click();
   await page.getByRole("textbox", { name: "搜索文件" }).fill("versioned");
