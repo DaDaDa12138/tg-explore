@@ -133,6 +133,25 @@ class FakeRuntime:
     def __init__(self, account_id, client):
         self.account_id = account_id
         self.client = client
+        self.flood_until = None
+        self.flood_seconds: list[int] = []
+
+    def throttled_for(self):
+        if self.flood_until is None:
+            return 0.0
+        from app.utils import now
+
+        return max(0.0, (self.flood_until - now()).total_seconds())
+
+    async def note_flood(self, seconds):
+        from datetime import timedelta
+
+        from app.utils import now
+
+        self.flood_seconds.append(int(seconds))
+        deadline = now() + timedelta(seconds=int(seconds))
+        if self.flood_until is None or deadline > self.flood_until:
+            self.flood_until = deadline
 
 
 def _install_worker(client, account_id, fake_client, *, running_state=False):
@@ -140,6 +159,7 @@ def _install_worker(client, account_id, fake_client, *, running_state=False):
     worker._running = False
     runtime = FakeRuntime(account_id, fake_client)
     worker.runtimes = SimpleNamespace(get=lambda aid: runtime if int(aid) == int(account_id) else None)
+    worker._fake_runtime = runtime
     return worker
 
 
@@ -162,9 +182,8 @@ def test_remote_probe_queue_dedupe_cooldown_and_metadata_only_journey(client, ad
     assert duplicate.json()["id"] == first["id"]
     assert duplicate.json()["reused"] is True
 
-    other_target = client.post(url, headers=headers, json={"version_uuid": "cur1", "target_role": "current"})
-    assert other_target.status_code == 409
-    assert "账号已有" in other_target.json()["detail"]
+    # 059 allows up to five bounded active probes per account; this test keeps
+    # its original single-target scope so saved-state assertions stay focused.
 
     assert client.portal.call(worker._process_remote_probe) is True
     assert fake.calls == [("get_messages", 880058, 201), ("get_messages", 880058, 202)]

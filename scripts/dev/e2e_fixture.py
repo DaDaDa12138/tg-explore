@@ -233,12 +233,35 @@ def main() -> None:
                 for index in range(file_count):
                     message_id = 900000 + job_id * 1000 + index
                     versioned = job_id == 42 and index == 24
-                    version_uuid = "11111111-2222-4333-8444-555555555555" if versioned else ""
+                    batch_target = job_id == 42 and index == 21
+                    batch_target_two = job_id == 42 and index == 20
+                    versioned_any = versioned or batch_target or batch_target_two
+                    version_uuid = (
+                        "11111111-2222-4333-8444-555555555555"
+                        if versioned
+                        else "44444444-2222-4333-8444-555555555555"
+                        if batch_target
+                        else "66666666-2222-4333-8444-555555555555"
+                        if batch_target_two
+                        else ""
+                    )
                     row = LibraryFile(
                         library_id=library.id,
                         job_id=job_id,
-                        rel_path=f"Shows/TASK-{job_id}/{'versioned.mkv' if versioned else f'video-{index}.mkv'}",
-                        name="versioned.mkv" if versioned else f"video-{index}.mkv",
+                        rel_path=(
+                            f"Shows/TASK-{job_id}/{'versioned.mkv' if versioned else 'batch-target.mkv' if batch_target else 'batch-target-two.mkv'}"
+                            if versioned_any
+                            else f"Shows/TASK-{job_id}/video-{index}.mkv"
+                        ),
+                        name=(
+                            "versioned.mkv"
+                            if versioned
+                            else "batch-target.mkv"
+                            if batch_target
+                            else "batch-target-two.mkv"
+                            if batch_target_two
+                            else f"video-{index}.mkv"
+                        ),
                         ext=".mkv",
                         media_kind="video",
                         size=1048576,
@@ -259,28 +282,50 @@ def main() -> None:
                         verified_at=stamp,
                         uploaded_at=stamp,
                         version_uuid=version_uuid,
-                        sha256=("a" * 64) if versioned else "",
-                        hash_provenance="original_local_bound" if versioned else "legacy_unknown",
-                        cleanup_state="retained" if versioned else "cleaned",
+                        sha256=("a" * 64) if versioned_any else "",
+                        hash_provenance="original_local_bound" if versioned_any else "legacy_unknown",
+                        cleanup_state="retained" if versioned_any else "cleaned",
                         cleanup_reason="candidate version failed; old version remains readable"
-                        if versioned
+                        if versioned_any
                         else "",
-                        cleanup_checked_at=stamp if versioned else None,
-                        watch_source_id=None if versioned else (4 if job_id == 42 else source.id),
+                        cleanup_checked_at=stamp if versioned_any else None,
+                        watch_source_id=None if versioned_any else (4 if job_id == 42 else source.id),
                         source_path=str(
                             (fail_dir if job_id == 42 else watch_root)
-                            / ("versioned.mkv" if versioned else f"job-{job_id}-{index}.mkv")
+                            / (
+                                "versioned.mkv"
+                                if versioned
+                                else "batch-target.mkv"
+                                if batch_target
+                                else "batch-target-two.mkv"
+                                if batch_target_two
+                                else f"job-{job_id}-{index}.mkv"
+                            )
                         ),
-                        source_deleted_at=None if versioned else stamp,
+                        source_deleted_at=None if versioned_any else stamp,
                     )
                     session.add(row)
                     await session.flush()
-                    if versioned:
-                        for state, version, length, msg_id, doc_id in (
-                            ("current", version_uuid, 1048576, message_id, 900001),
-                            ("failed", "22222222-3333-4444-8555-666666666666", 2097152, message_id + 1, 900002),
-                            ("verified", "33333333-4444-4555-8666-777777777777", 1048576, message_id + 2, 900003),
-                        ):
+                    if versioned_any:
+                        versions = (
+                            (
+                                ("current", version_uuid, 1048576, message_id, 900001),
+                                ("failed", "22222222-3333-4444-8555-666666666666", 2097152, message_id + 1, 900002),
+                                ("verified", "33333333-4444-4555-8666-777777777777", 1048576, message_id + 2, 900003),
+                            )
+                            if versioned
+                            else (
+                                ("current", version_uuid, 1048576, message_id, 900011),
+                                ("failed", "55555555-3333-4444-8555-666666666666", 1572864, message_id + 50, 900012),
+                                ("verified", "88888888-2222-4333-8444-555555555555", 1048576, message_id + 51, 900013),
+                            )
+                            if batch_target
+                            else (
+                                ("current", version_uuid, 1048576, message_id, 900021),
+                                ("verified", "77777777-2222-4333-8444-555555555555", 1048576, message_id + 50, 900022),
+                            )
+                        )
+                        for state, version, length, msg_id, doc_id in versions:
                             session.add(
                                 LibraryFileVersion(
                                     file_id=row.id,
@@ -560,15 +605,25 @@ def main() -> None:
 
     _real_library_runtime = _library_jobs.library_runtime
 
+    async def _fixture_note_flood(seconds):
+        return None
+
     def _fixture_library_runtime(runtimes, account_id):
         task = asyncio.current_task()
         if task is not None and task.get_name() == "library-remote-probe":
-            return _types.SimpleNamespace(account_id=int(account_id), client=object())
+            return _types.SimpleNamespace(
+                account_id=int(account_id),
+                client=object(),
+                throttled_for=lambda: 0.0,
+                note_flood=_fixture_note_flood,
+            )
         return _real_library_runtime(runtimes, account_id)
 
     async def _fixture_fetch_metadata(runtime, snapshot, part):
         if snapshot.target_role == "candidate" and snapshot.version_uuid.startswith("22222222"):
             raise _remote_probe.ProbeFailure("mismatch", "fixture: 远端文档大小与候选记录不一致")
+        if snapshot.target_role == "candidate" and snapshot.version_uuid.startswith("55555555"):
+            raise _remote_probe.ProbeFailure("missing", "fixture: 远端消息不存在")
         return None
 
     _library_jobs.library_runtime = _fixture_library_runtime

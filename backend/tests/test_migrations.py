@@ -78,7 +78,7 @@ async def test_a_fresh_database_is_created_by_the_initial_revision(tmp_path):
     database = Database(f"sqlite+aiosqlite:///{tmp_path}/fresh.db")
     try:
         await database.migrate()
-        assert await _revision(database) == "0018"
+        assert await _revision(database) == "0019"
         assert set(Base.metadata.tables) <= await _tables(database)
     finally:
         await database.close()
@@ -98,7 +98,7 @@ async def test_a_pre_alembic_database_keeps_its_rows_and_is_stamped(tmp_path):
 
         await database.migrate()
 
-        assert await _revision(database) == "0018"
+        assert await _revision(database) == "0019"
         async with database.read() as session:
             user = (await session.scalars(select(AdminUser))).one()
         assert user.username == "admin"
@@ -117,7 +117,7 @@ async def test_restarting_does_not_replay_the_initial_revision(tmp_path):
         await database.migrate()
         async with database.read() as session:
             assert len((await session.scalars(select(Account))).all()) == 1
-        assert await _revision(database) == "0018"
+        assert await _revision(database) == "0019"
     finally:
         await database.close()
 
@@ -130,7 +130,7 @@ async def test_the_initial_revision_can_be_rolled_back(tmp_path):
         assert set(Base.metadata.tables).isdisjoint(await _tables(database))
         await database.migrate()
         assert set(Base.metadata.tables) <= await _tables(database)
-        assert await _revision(database) == "0018"
+        assert await _revision(database) == "0019"
     finally:
         await database.close()
 
@@ -175,7 +175,7 @@ async def test_0014_preserves_0013_rows_and_rolls_back(tmp_path):
             )
 
         await database.migrate()
-        assert await _revision(database) == "0018"
+        assert await _revision(database) == "0019"
         async with database.engine.connect() as conn:
             row = (
                 await conn.exec_driver_sql(
@@ -194,7 +194,7 @@ async def test_0014_preserves_0013_rows_and_rolls_back(tmp_path):
         assert count == 1
 
         await database.migrate()
-        assert await _revision(database) == "0018"
+        assert await _revision(database) == "0019"
     finally:
         await database.close()
 
@@ -229,7 +229,7 @@ async def test_0015_backfills_version_parts_and_rolls_back(tmp_path):
             )
 
         await database.migrate()
-        assert await _revision(database) == "0018"
+        assert await _revision(database) == "0019"
         async with database.engine.connect() as conn:
             part = (
                 await conn.exec_driver_sql(
@@ -271,7 +271,7 @@ async def test_0015_backfills_version_parts_and_rolls_back(tmp_path):
         assert count == 1
 
         await database.migrate()
-        assert await _revision(database) == "0018"
+        assert await _revision(database) == "0019"
     finally:
         await database.close()
 
@@ -280,7 +280,7 @@ async def test_0016_creates_quarantine_intents_and_rolls_back(tmp_path):
     database = Database(f"sqlite+aiosqlite:///{tmp_path}/upgrade0016.db")
     try:
         await database.migrate()
-        assert await _revision(database) == "0018"
+        assert await _revision(database) == "0019"
         assert "library_quarantine_intents" in await _tables(database)
         async with database.engine.begin() as conn:
             await conn.exec_driver_sql(
@@ -295,7 +295,7 @@ async def test_0016_creates_quarantine_intents_and_rolls_back(tmp_path):
         assert await _revision(database) == "0015"
         assert "library_quarantine_intents" not in await _tables(database)
         await database.migrate()
-        assert await _revision(database) == "0018"
+        assert await _revision(database) == "0019"
     finally:
         await database.close()
 
@@ -316,7 +316,7 @@ async def test_0017_creates_archive_reviews_and_rolls_back(tmp_path):
     database = Database(f"sqlite+aiosqlite:///{tmp_path}/upgrade0017.db")
     try:
         await database.migrate()
-        assert await _revision(database) == "0018"
+        assert await _revision(database) == "0019"
         tables = await _tables(database)
         assert "library_archive_reviews" in tables
         assert "library_archive_review_events" in tables
@@ -329,7 +329,7 @@ async def test_0017_creates_archive_reviews_and_rolls_back(tmp_path):
         assert "library_archive_review_events" not in tables
         assert "retry_count" not in await _columns(database, "library_quarantine_intents")
         await database.migrate()
-        assert await _revision(database) == "0018"
+        assert await _revision(database) == "0019"
     finally:
         await database.close()
 
@@ -338,8 +338,10 @@ async def test_0018_creates_remote_probes_and_rolls_back(tmp_path):
     database = Database(f"sqlite+aiosqlite:///{tmp_path}/upgrade0018.db")
     try:
         await database.migrate()
-        assert await _revision(database) == "0018"
+        assert await _revision(database) == "0019"
         assert "library_remote_probes" in await _tables(database)
+        await asyncio.to_thread(command.downgrade, database._alembic_config(), "0018")
+        assert await _revision(database) == "0018"
         indexes = await _index_names(database, "library_remote_probes")
         assert "uq_library_remote_probe_active_account" in indexes
         await asyncio.to_thread(command.downgrade, database._alembic_config(), "0017")
@@ -347,6 +349,99 @@ async def test_0018_creates_remote_probes_and_rolls_back(tmp_path):
         assert "library_remote_probes" not in await _tables(database)
         assert "library_archive_reviews" in await _tables(database)
         await database.migrate()
+        assert await _revision(database) == "0019"
+    finally:
+        await database.close()
+
+
+async def test_0019_queue_fields_backfill_and_rollback_guard(tmp_path):
+    database = Database(f"sqlite+aiosqlite:///{tmp_path}/upgrade0019.db")
+    try:
+        await database.migrate()
+        assert await _revision(database) == "0019"
+        assert {"batch_id", "expires_at", "cancelled_by_name", "cancel_reason"} <= await _columns(
+            database, "library_remote_probes"
+        )
+        assert "library_remote_probe_batches" in await _tables(database)
+        indexes = await _index_names(database, "library_remote_probes")
+        assert "uq_library_remote_probe_active_target" in indexes
+        assert "uq_library_remote_probe_running_account" in indexes
+        assert "uq_library_remote_probe_active_account" not in indexes
+
+        await asyncio.to_thread(command.downgrade, database._alembic_config(), "0018")
         assert await _revision(database) == "0018"
+        assert "uq_library_remote_probe_active_account" in await _index_names(
+            database, "library_remote_probes"
+        )
+        assert "library_remote_probe_batches" not in await _tables(database)
+        assert "expires_at" not in await _columns(database, "library_remote_probes")
+
+        async with database.engine.begin() as conn:
+            await conn.exec_driver_sql(
+                "INSERT INTO accounts (phone, status, created_at, updated_at)"
+                " VALUES ('+100019', 'offline', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+            )
+            await conn.exec_driver_sql(
+                "INSERT INTO libraries (name, account_id, channel_id, created_at, updated_at)"
+                " VALUES ('Legacy queue', 1, 777019, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+            )
+            await conn.exec_driver_sql(
+                "INSERT INTO library_files (library_id, rel_path, name, created_at, updated_at)"
+                " VALUES (1, 'legacy-queue.mkv', 'legacy-queue.mkv', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+            )
+            await conn.exec_driver_sql(
+                "INSERT INTO library_remote_probes"
+                " (library_id, file_id, version_uuid, target_role, account_id, state, result_code,"
+                "  detail, total_parts, checked_parts, layout_hash, target_fingerprint, attempt_count,"
+                "  created_by_name, created_at, updated_at)"
+                " VALUES (1, 1, 'v1', 'candidate', 1, 'queued', '', '', 1, 0, '', '', 0, '',"
+                "  CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+            )
+
+        await database.migrate()
+        assert await _revision(database) == "0019"
+        async with database.engine.connect() as conn:
+            row = (
+                await conn.exec_driver_sql(
+                    "SELECT batch_id, expires_at, state FROM library_remote_probes WHERE version_uuid = 'v1'"
+                )
+            ).one()
+        assert row[0] == ""
+        assert row[1] is not None
+        assert row[2] == "queued"
+
+        async with database.engine.begin() as conn:
+            await conn.exec_driver_sql(
+                "INSERT INTO library_remote_probes"
+                " (library_id, file_id, version_uuid, target_role, account_id, state, result_code,"
+                "  detail, total_parts, checked_parts, layout_hash, target_fingerprint, attempt_count,"
+                "  created_by_name, created_at, updated_at)"
+                " VALUES (1, 1, 'v2', 'candidate', 1, 'queued', '', '', 1, 0, '', '', 0, '',"
+                "  CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+            )
+
+        failed = False
+        try:
+            await asyncio.to_thread(command.downgrade, database._alembic_config(), "0018")
+        except Exception as exc:
+            failed = True
+            assert "multiple active remote probes exist for one account" in str(exc)
+        assert failed
+        assert await _revision(database) == "0019"
+
+        async with database.engine.begin() as conn:
+            await conn.exec_driver_sql(
+                "UPDATE library_remote_probes SET state = 'cancelled', result_code = 'cancelled'"
+                " WHERE version_uuid = 'v2'"
+            )
+        await asyncio.to_thread(command.downgrade, database._alembic_config(), "0018")
+        assert await _revision(database) == "0018"
+        async with database.engine.connect() as conn:
+            count = (await conn.exec_driver_sql("SELECT count(*) FROM library_remote_probes")).scalar()
+        assert count == 2
+        assert "expires_at" not in await _columns(database, "library_remote_probes")
+        await database.migrate()
+        assert await _revision(database) == "0019"
+        assert "library_remote_probe_batches" in await _tables(database)
     finally:
         await database.close()

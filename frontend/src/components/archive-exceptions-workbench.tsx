@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useSearchParams } from "react-router";
-import { AlertTriangle, Download, RefreshCw, X } from "lucide-react";
+import { AlertTriangle, Download, ListChecks, RefreshCw, X } from "lucide-react";
 import { api, errorMessage } from "../api";
 import { useUrlState, useClearUrlState } from "../lib/use-url-state";
 import { fmtBytes, fmtDate, fmtNumber } from "../lib/format";
@@ -11,7 +11,18 @@ import { Card, CardBody, CardHeader } from "./ui/card";
 import { Dialog } from "./ui/dialog";
 import { EmptyState, ErrorState, SkeletonList } from "./ui/feedback";
 import { Input, Select, Textarea } from "./ui/input";
-import { RemoteMetadataProbe } from "./remote-metadata-probe";
+import {
+  probeApplicabilityLabel,
+  probeStateLabel,
+  probeSummaryText,
+  probeTargetKey,
+  probeTone,
+  RemoteMetadataProbe,
+  type ProbeTarget,
+  type ProbeTargetRole,
+  type RemoteProbe,
+} from "./remote-metadata-probe";
+import { RemoteProbePreviewDialog, RemoteProbeQueueDialog } from "./remote-probe-queue";
 
 type ExceptionKind = "all" | "verified_unpublished" | "failed_candidate" | "cleanup_issue" | "historical_unknown";
 type ExceptionScope = "open" | "active" | "history" | "reviewed" | "all";
@@ -134,6 +145,15 @@ type FilesResponse = {
   view: "files" | "versions";
   pagination: { limit: number; offset: number; total: number; matched_candidates: number; has_more: boolean };
   items: FileGroup[];
+};
+
+type ProbeLookupResponse = {
+  items: Array<{
+    file_id: number;
+    version_uuid: string;
+    target_role: string;
+    probe: RemoteProbe | null;
+  }>;
 };
 
 type VersionCandidateSummary = {
@@ -267,6 +287,106 @@ function safeTime(value: string | null | undefined): string {
   return value ? fmtDate(value) : "—";
 }
 
+function currentTargetForGroup(groupItem: FileGroup): ProbeTarget | null {
+  if (!groupItem.current.exists || !groupItem.current.version_uuid) return null;
+  return {
+    key: probeTargetKey(groupItem.file_id, groupItem.current.version_uuid, "current"),
+    file_id: groupItem.file_id,
+    version_uuid: groupItem.current.version_uuid,
+    target_role: "current",
+    file_name: groupItem.name,
+    rel_path: groupItem.rel_path,
+  };
+}
+
+function candidateTargetForItem(item: VersionItem): ProbeTarget | null {
+  if (
+    (item.kind !== "verified_unpublished" && item.kind !== "failed_candidate") ||
+    !item.candidate_version_uuid
+  ) {
+    return null;
+  }
+  return {
+    key: probeTargetKey(item.file_id, item.candidate_version_uuid, "candidate"),
+    file_id: item.file_id,
+    version_uuid: item.candidate_version_uuid,
+    target_role: "candidate",
+    file_name: item.name,
+    rel_path: item.rel_path,
+    part_count: item.candidate_part_count,
+  };
+}
+
+function currentTargetForDetail(d: ExceptionDetail): ProbeTarget | null {
+  if (!d.current?.exists || !d.current.version_uuid) return null;
+  return {
+    key: probeTargetKey(d.file_id, d.current.version_uuid, "current"),
+    file_id: d.file_id,
+    version_uuid: d.current.version_uuid,
+    target_role: "current",
+    file_name: d.file.name,
+    rel_path: d.rel_path,
+    part_count: d.current.part_count,
+  };
+}
+
+function candidateTargetForDetail(d: ExceptionDetail, versionUuid: string, state: string, partCount?: number): ProbeTarget | null {
+  if (state !== "verified" && state !== "failed") return null;
+  return {
+    key: probeTargetKey(d.file_id, versionUuid, "candidate"),
+    file_id: d.file_id,
+    version_uuid: versionUuid,
+    target_role: "candidate",
+    file_name: d.file.name,
+    rel_path: d.rel_path,
+    part_count: partCount,
+  };
+}
+
+function ProbeCheckbox({
+  checked,
+  onChange,
+  label,
+  ariaLabel,
+}: {
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+  label: string;
+  ariaLabel?: string;
+}) {
+  return (
+    <label className="inline-flex items-center gap-1.5 text-[11px] text-fg-muted">
+      <input
+        type="checkbox"
+        className="h-4 w-4 shrink-0 accent-[hsl(var(--primary))]"
+        checked={checked}
+        aria-label={ariaLabel ?? label}
+        onChange={(event) => onChange(event.target.checked)}
+      />
+      <span>{label}</span>
+    </label>
+  );
+}
+
+function ProbeSummary({
+  probe,
+  emptyLabel = "远端检查：未检查",
+}: {
+  probe?: RemoteProbe | null;
+  emptyLabel?: string;
+}) {
+  if (!probe) return <span className="text-[11px] text-fg-muted">{emptyLabel}</span>;
+  return (
+    <span className="flex flex-wrap items-center gap-1 text-[11px] text-fg-muted">
+      <Badge tone={probeTone(probe)}>远端检查：{probeStateLabel(probe)}</Badge>
+      <span>{probeSummaryText(probe)}</span>
+      {probe.applicability && probe.applicability !== "as_of" ? (
+        <span className="text-warn">（{probeApplicabilityLabel(probe)}）</span>
+      ) : null}
+    </span>
+  );
+}
+
 function useMobile(): boolean {
   const [mobile, setMobile] = useState(() => typeof window !== "undefined" && window.matchMedia("(max-width: 767px)").matches);
   useEffect(() => {
@@ -359,6 +479,7 @@ export function ArchiveExceptionsWorkbench({
   const [manifestFilter, setManifestFilter] = useUrlState("xmanifest");
   const [fileParam] = useUrlState("xfile");
   const [versionParam] = useUrlState("xver");
+  const [queueParam, setQueueParam] = useUrlState("xqueue");
   const [, setSearchParams] = useSearchParams();
   const clearFilters = useClearUrlState([
     "xkind", "xscope", "xreview", "xq", "xjob", "xsort", "xcand", "xmanifest", "xfile", "xver",
@@ -373,6 +494,9 @@ export function ArchiveExceptionsWorkbench({
   const [reviewNotice, setReviewNotice] = useState("");
   const [reviewError, setReviewError] = useState("");
   const [saving, setSaving] = useState(false);
+  const [selectedTargets, setSelectedTargets] = useState<ProbeTarget[]>([]);
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [selectionError, setSelectionError] = useState("");
   const reviewTargetRef = useRef("");
   const reviewNoteRef = useRef<HTMLTextAreaElement>(null);
 
@@ -412,6 +536,11 @@ export function ArchiveExceptionsWorkbench({
       setReviewError("");
     }
   }, [fileId]);
+  useEffect(() => {
+    setSelectedTargets([]);
+    setPreviewOpen(false);
+    setSelectionError("");
+  }, [libraryId]);
 
   const list = useQuery({
     queryKey: ["library-exceptions", libraryId, effectiveGroup, effectiveKind, effectiveScope, effectiveReview, q, jobParam, effectiveSort, candidateState, manifestFilter, limit, offset],
@@ -455,6 +584,95 @@ export function ArchiveExceptionsWorkbench({
     refetchInterval: false,
   });
 
+  const lookupTargets = useMemo(() => {
+    const map = new Map<string, ProbeTarget>();
+    for (const group of list.data?.items ?? []) {
+      const current = currentTargetForGroup(group);
+      if (current) map.set(current.key, current);
+      for (const item of group.items) {
+        const candidate = candidateTargetForItem(item);
+        if (candidate) map.set(candidate.key, candidate);
+      }
+    }
+    if (detail.data) {
+      const current = currentTargetForDetail(detail.data);
+      if (current) map.set(current.key, current);
+      for (const candidate of detail.data.candidates) {
+        const target = candidateTargetForDetail(
+          detail.data,
+          candidate.version_uuid,
+          candidate.state,
+          candidate.part_count,
+        );
+        if (target) map.set(target.key, target);
+      }
+      if (detail.data.candidate) {
+        const target = candidateTargetForDetail(
+          detail.data,
+          detail.data.candidate.version_uuid,
+          detail.data.candidate.state,
+          detail.data.candidate.part_count,
+        );
+        if (target) map.set(target.key, target);
+      }
+    }
+    return [...map.values()];
+  }, [list.data?.items, detail.data]);
+
+  const lookupChunks = useMemo(() => {
+    const chunks: ProbeTarget[][] = [];
+    for (let index = 0; index < lookupTargets.length; index += 100) {
+      chunks.push(lookupTargets.slice(index, index + 100));
+    }
+    return chunks;
+  }, [lookupTargets]);
+
+  const lookupQueries = useQueries({
+    queries: lookupChunks.map((chunk) => ({
+      queryKey: ["library-remote-probe-lookup", libraryId, chunk.map((target) => target.key).join("|")],
+      queryFn: ({ signal }: { signal: AbortSignal }) =>
+        api<ProbeLookupResponse>(`/api/library/libraries/${libraryId}/remote-probes/lookup`, {
+          method: "POST",
+          json: {
+            targets: chunk.map((target) => ({
+              file_id: target.file_id,
+              version_uuid: target.version_uuid,
+              target_role: target.target_role,
+            })),
+          },
+          signal,
+        }),
+      enabled: Boolean(libraryId),
+      retry: false,
+      refetchInterval: (query: { state: { data?: ProbeLookupResponse } }) =>
+        query.state.data?.items.some(
+          (item) => item.probe && (item.probe.state === "queued" || item.probe.state === "running"),
+        )
+          ? 3000
+          : false,
+    })),
+  });
+
+  const probeByKey = useMemo(() => {
+    const map = new Map<string, RemoteProbe | null>();
+    for (const query of lookupQueries) {
+      for (const item of query.data?.items ?? []) {
+        map.set(
+          probeTargetKey(item.file_id, item.version_uuid, item.target_role as ProbeTargetRole),
+          item.probe,
+        );
+      }
+    }
+    return map;
+  }, [lookupQueries]);
+  const lookupError = lookupQueries.find((query) => query.error)?.error;
+  const selectedKeys = useMemo(
+    () => new Set(selectedTargets.map((target) => target.key)),
+    [selectedTargets],
+  );
+  const selectedParts = selectedTargets.reduce((sum, target) => sum + (target.part_count ?? 0), 0);
+  const queueOpen = queueParam === "1";
+
   const reviewTarget = detail.data
     ? `${libraryId}:${detail.data.file_id}:${detail.data.candidate?.version_uuid ?? "cleanup"}`
     : "";
@@ -495,6 +713,43 @@ export function ArchiveExceptionsWorkbench({
     setReviewNotice("");
     void client.invalidateQueries({ queryKey: ["library-exceptions", libraryId] });
     void client.invalidateQueries({ queryKey: ["library-exception-detail", libraryId] });
+    void client.invalidateQueries({ queryKey: ["library-remote-probe-lookup"] });
+  }
+
+  function toggleTarget(target: ProbeTarget, checked: boolean) {
+    const exists = selectedTargets.some((item) => item.key === target.key);
+    if (checked && !exists) {
+      if (selectedTargets.length >= 5) {
+        setSelectionError("每批最多选择 5 个精确版本目标；请先移除已选目标后再选择。");
+        return;
+      }
+      setSelectedTargets([...selectedTargets, target]);
+      setSelectionError("");
+      return;
+    }
+    if (!checked && exists) {
+      setSelectedTargets(selectedTargets.filter((item) => item.key !== target.key));
+      setSelectionError("");
+    }
+  }
+
+  function removeTarget(key: string) {
+    setSelectedTargets(selectedTargets.filter((item) => item.key !== key));
+    setSelectionError("");
+  }
+
+  function openVersionFromQueue(targetFileId: number, targetVersionUuid: string, targetRole: ProbeTargetRole) {
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.delete("xqueue");
+        next.set("xfile", String(targetFileId));
+        if (targetRole === "candidate") next.set("xver", targetVersionUuid);
+        else next.delete("xver");
+        return next;
+      },
+      { replace: true },
+    );
   }
 
   function clearAll() {
@@ -526,12 +781,21 @@ export function ArchiveExceptionsWorkbench({
     anchor.remove();
   }
 
-  function openDetail(item: Pick<VersionItem, "file_id" | "kind" | "candidate_version_uuid">) {
+  function openDetail(
+    item: Pick<VersionItem, "file_id" | "kind" | "candidate_version_uuid">,
+    versionOverride?: string,
+  ) {
     setSearchParams(
       (prev) => {
         const next = new URLSearchParams(prev);
         next.set("xfile", String(item.file_id));
-        if ((item.kind === "verified_unpublished" || item.kind === "failed_candidate") && item.candidate_version_uuid) {
+        if (versionOverride !== undefined) {
+          if (versionOverride) next.set("xver", versionOverride);
+          else next.delete("xver");
+        } else if (
+          (item.kind === "verified_unpublished" || item.kind === "failed_candidate") &&
+          item.candidate_version_uuid
+        ) {
           next.set("xver", item.candidate_version_uuid);
         } else {
           next.delete("xver");
@@ -645,6 +909,10 @@ export function ArchiveExceptionsWorkbench({
 
   const activeFilterCount = [kind, scope, reviewFilter, q, jobParam, sort, candidateState, manifestFilter, effectiveGroup !== "files" ? effectiveGroup : ""].filter(Boolean).length;
   const d = detail.data;
+  const detailCurrentTarget = d ? currentTargetForDetail(d) : null;
+  const detailCandidateTarget = d?.candidate
+    ? candidateTargetForDetail(d, d.candidate.version_uuid, d.candidate.state, d.candidate.part_count)
+    : null;
   const trendTone: Tone = d?.compare.result === "identical_digest" ? "success" : d?.compare.result === "different" ? "danger" : "neutral";
 
   return (
@@ -656,6 +924,13 @@ export function ArchiveExceptionsWorkbench({
           icon={AlertTriangle}
           actions={
             <div className="flex flex-wrap items-center gap-2">
+              <Button size="sm" variant="secondary" onClick={() => setQueueParam("1")}>
+                <ListChecks className="h-4 w-4" />
+                检查队列
+                {selectedTargets.length ? (
+                  <span className="ml-1 rounded-full bg-primary/15 px-1.5 text-[10px]">{selectedTargets.length}</span>
+                ) : null}
+              </Button>
               <Button size="sm" variant="ghost" onClick={refresh} disabled={list.isFetching}>
                 <RefreshCw className={`h-4 w-4 ${list.isFetching ? "animate-spin" : ""}`} />
                 刷新
@@ -671,6 +946,71 @@ export function ArchiveExceptionsWorkbench({
           }
         />
         <CardBody className="space-y-4">
+          {selectedTargets.length ? (
+            <div
+              role="region"
+              aria-label="已选远端检查目标"
+              className="rounded-control border border-primary/30 bg-primary/5 p-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs font-medium text-fg">
+                  已选 {selectedTargets.length}/5 个精确版本
+                  {selectedParts ? ` · 已知 ${selectedParts} 分片` : ""}
+                  <span className="ml-1 font-normal text-fg-muted">（确认前不会发起远端请求）</span>
+                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    onClick={() => setPreviewOpen(true)}
+                    disabled={selectedParts > 64}
+                  >
+                    预览并确认检查
+                  </Button>
+                  <Button size="sm" variant="ghost" onClick={() => setSelectedTargets([])}>
+                    清空选择
+                  </Button>
+                </div>
+              </div>
+              <ul className="mt-2 flex flex-wrap gap-1.5">
+                {selectedTargets.map((target) => (
+                  <li
+                    key={target.key}
+                    className="flex max-w-full items-center gap-1 rounded-control border border-line bg-surface px-2 py-1 text-[11px]"
+                  >
+                    <span className="max-w-[200px] truncate">{target.file_name ?? target.rel_path ?? `文件 #${target.file_id}`}</span>
+                    <span className="text-fg-muted">
+                      · {target.target_role === "current" ? "当前版本" : "候选版本"} ·{" "}
+                      <span className="font-mono">{shortId(target.version_uuid)}</span>
+                    </span>
+                    <button
+                      type="button"
+                      className="ml-0.5 rounded p-0.5 text-fg-muted hover:text-fg"
+                      aria-label={`移除 ${target.file_name ?? target.file_id} ${shortId(target.version_uuid)}`}
+                      onClick={() => removeTarget(target.key)}
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+              {selectedParts > 64 ? (
+                <p className="mt-1 text-xs text-danger" role="alert">
+                  已选目标合计超过 64 分片；请先移除部分目标，预览确认时也会复核。
+                </p>
+              ) : null}
+            </div>
+          ) : null}
+          {selectionError ? (
+            <p role="alert" className="rounded-control border border-danger/40 bg-danger/5 p-2 text-xs text-danger">
+              {selectionError}
+            </p>
+          ) : null}
+          {lookupError ? (
+            <p role="alert" className="rounded-control border border-warn/40 bg-warn/5 p-2 text-xs text-warn">
+              远端检查摘要读取失败：{errorMessage(lookupError)}
+            </p>
+          ) : null}
           {summary ? (
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5">
               <SummaryTile
@@ -869,6 +1209,9 @@ export function ArchiveExceptionsWorkbench({
                         onOpenDetail={openDetail}
                         onOpenFile={onOpenFile}
                         onOpenJob={onOpenJob}
+                        probeByKey={probeByKey}
+                        selectedKeys={selectedKeys}
+                        onToggleTarget={toggleTarget}
                         mobile={false}
                       />
                     ))}
@@ -886,6 +1229,9 @@ export function ArchiveExceptionsWorkbench({
                     onOpenDetail={openDetail}
                     onOpenFile={onOpenFile}
                     onOpenJob={onOpenJob}
+                    probeByKey={probeByKey}
+                    selectedKeys={selectedKeys}
+                    onToggleTarget={toggleTarget}
                     mobile
                   />
                 ))}
@@ -992,6 +1338,17 @@ export function ArchiveExceptionsWorkbench({
                 ) : (
                   <p className="mt-2 text-xs text-fg-muted">数据库中没有 current 版本记录。</p>
                 )}
+                {detailCurrentTarget ? (
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
+                    <ProbeCheckbox
+                      checked={selectedKeys.has(detailCurrentTarget.key)}
+                      onChange={(checked) => toggleTarget(detailCurrentTarget, checked)}
+                      label="选入本批"
+                      ariaLabel={`${shortId(detailCurrentTarget.version_uuid)} 当前版本 远端检查`}
+                    />
+                    <ProbeSummary probe={probeByKey.get(detailCurrentTarget.key)} />
+                  </div>
+                ) : null}
                 {d.current ? (
                   <RemoteMetadataProbe
                     libraryId={libraryId}
@@ -1021,6 +1378,17 @@ export function ArchiveExceptionsWorkbench({
                 ) : (
                   <p className="mt-2 text-xs text-fg-muted">当前查看的是文件级清理/隔离异常；可在下方候选版本列表切换到精确版本对比。</p>
                 )}
+                {detailCandidateTarget ? (
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
+                    <ProbeCheckbox
+                      checked={selectedKeys.has(detailCandidateTarget.key)}
+                      onChange={(checked) => toggleTarget(detailCandidateTarget, checked)}
+                      label="选入本批"
+                      ariaLabel={`${shortId(detailCandidateTarget.version_uuid)} 候选版本 远端检查`}
+                    />
+                    <ProbeSummary probe={probeByKey.get(detailCandidateTarget.key)} />
+                  </div>
+                ) : null}
                 {d.candidate ? (
                   <RemoteMetadataProbe
                     libraryId={libraryId}
@@ -1038,17 +1406,42 @@ export function ArchiveExceptionsWorkbench({
               <div className="rounded-control border border-line p-3">
                 <h3 className="text-xs font-medium text-fg-muted">本文件全部候选版本（{d.candidates.length}）</h3>
                 <div className="mt-2 flex flex-wrap gap-2">
-                  {d.candidates.map((candidate) => (
-                    <Button
-                      key={candidate.version_uuid}
-                      size="sm"
-                      variant={d.candidate?.version_uuid === candidate.version_uuid ? "primary" : "secondary"}
-                      onClick={() => selectCandidate(candidate.version_uuid)}
-                    >
-                      {shortId(candidate.version_uuid)} · {candidate.state}
-                      {candidate.manifest_member ? " · manifest 收录" : ""}
-                    </Button>
-                  ))}
+                  {d.candidates.map((candidate) => {
+                    const target = candidateTargetForDetail(
+                      d,
+                      candidate.version_uuid,
+                      candidate.state,
+                      candidate.part_count,
+                    );
+                    return (
+                      <div
+                        key={candidate.version_uuid}
+                        className="flex min-w-0 max-w-full flex-col gap-1 rounded-control border border-line p-1.5"
+                      >
+                        <Button
+                          size="sm"
+                          variant={d.candidate?.version_uuid === candidate.version_uuid ? "primary" : "secondary"}
+                          onClick={() => selectCandidate(candidate.version_uuid)}
+                        >
+                          {shortId(candidate.version_uuid)} · {candidate.state}
+                          {candidate.manifest_member ? " · manifest 收录" : ""}
+                        </Button>
+                        {target ? (
+                          <div className="flex flex-wrap items-center gap-1.5 px-1">
+                            <ProbeCheckbox
+                              checked={selectedKeys.has(target.key)}
+                              onChange={(checked) => toggleTarget(target, checked)}
+                              label="选入本批"
+                              ariaLabel={`${shortId(target.version_uuid)} 候选版本 远端检查`}
+                            />
+                            <ProbeSummary probe={probeByKey.get(target.key)} />
+                          </div>
+                        ) : (
+                          <span className="px-1 text-[11px] text-fg-muted">该候选状态不可执行远端检查</span>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
                 <p className="mt-2 text-xs text-fg-muted">同文件多个候选各自按版本与任务独立对比，不合并内容，不会删除或替换任何版本。</p>
               </div>
@@ -1197,7 +1590,101 @@ export function ArchiveExceptionsWorkbench({
           </div>
         ) : null}
       </Dialog>
+
+      {libraryId ? (
+        <>
+          <RemoteProbePreviewDialog
+            open={previewOpen}
+            onClose={() => setPreviewOpen(false)}
+            libraryId={libraryId}
+            targets={selectedTargets}
+            onSubmitted={() => {
+              setPreviewOpen(false);
+              setSelectedTargets([]);
+              setSelectionError("");
+              void client.invalidateQueries({ queryKey: ["library-remote-probe-lookup"] });
+              void client.invalidateQueries({ queryKey: ["library-remote-probe-queue", libraryId] });
+              void client.invalidateQueries({ queryKey: ["library-remote-probe"] });
+            }}
+          />
+          <RemoteProbeQueueDialog
+            open={queueOpen}
+            onClose={() => setQueueParam("")}
+            libraryId={libraryId}
+            onOpenVersion={openVersionFromQueue}
+          />
+        </>
+      ) : null}
     </>
+  );
+}
+
+function groupProbeTargets(groupItem: FileGroup): ProbeTarget[] {
+  const targets = new Map<string, ProbeTarget>();
+  const current = currentTargetForGroup(groupItem);
+  if (current) targets.set(current.key, current);
+  for (const item of groupItem.items) {
+    const candidate = candidateTargetForItem(item);
+    if (candidate) targets.set(candidate.key, candidate);
+  }
+  return [...targets.values()];
+}
+
+function GroupProbeTargets({
+  groupItem,
+  targets,
+  probeByKey,
+  selectedKeys,
+  onToggleTarget,
+  onOpenDetail,
+}: {
+  groupItem: FileGroup;
+  targets: ProbeTarget[];
+  probeByKey: Map<string, RemoteProbe | null>;
+  selectedKeys: Set<string>;
+  onToggleTarget: (target: ProbeTarget, checked: boolean) => void;
+  onOpenDetail: (
+    item: Pick<VersionItem, "file_id" | "kind" | "candidate_version_uuid">,
+    versionOverride?: string,
+  ) => void;
+}) {
+  if (!targets.length) return null;
+  return (
+    <div className="mt-2 space-y-1.5 border-t border-line pt-2">
+      {targets.map((target) => {
+        const roleLabel = target.target_role === "current" ? "当前版本" : "候选版本";
+        return (
+          <div key={target.key} className="flex min-w-0 flex-wrap items-center justify-between gap-1 text-[11px]">
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+              <ProbeCheckbox
+                checked={selectedKeys.has(target.key)}
+                onChange={(checked) => onToggleTarget(target, checked)}
+                label={roleLabel}
+                ariaLabel={`${roleLabel} ${shortId(target.version_uuid)} 远端检查`}
+              />
+              <span className="font-mono text-fg-muted">{shortId(target.version_uuid)}</span>
+              <ProbeSummary probe={probeByKey.get(target.key)} />
+            </div>
+            <button
+              type="button"
+              className="shrink-0 text-primary underline-offset-2 hover:underline"
+              onClick={() =>
+                onOpenDetail(
+                  {
+                    file_id: groupItem.file_id,
+                    kind: groupItem.primary_kind,
+                    candidate_version_uuid: target.target_role === "candidate" ? target.version_uuid : null,
+                  },
+                  target.target_role === "candidate" ? target.version_uuid : "",
+                )
+              }
+            >
+              查看
+            </button>
+          </div>
+        );
+      })}
+    </div>
   );
 }
 
@@ -1208,18 +1695,28 @@ function GroupRows({
   onOpenDetail,
   onOpenFile,
   onOpenJob,
+  probeByKey,
+  selectedKeys,
+  onToggleTarget,
   mobile,
 }: {
   groupItem: FileGroup;
   expanded: boolean;
   onToggle: () => void;
-  onOpenDetail: (item: Pick<VersionItem, "file_id" | "kind" | "candidate_version_uuid">) => void;
+  onOpenDetail: (
+    item: Pick<VersionItem, "file_id" | "kind" | "candidate_version_uuid">,
+    versionOverride?: string,
+  ) => void;
   onOpenFile: (fileId: number) => void;
   onOpenJob: (jobId: number) => void;
+  probeByKey: Map<string, RemoteProbe | null>;
+  selectedKeys: Set<string>;
+  onToggleTarget: (target: ProbeTarget, checked: boolean) => void;
   mobile: boolean;
 }) {
   const primaryCandidate = groupItem.items.find((item) => item.candidate_version_uuid && item.kind !== "cleanup_issue");
   const primaryJob = primaryCandidate?.candidate_job_id ?? primaryCandidate?.job_id ?? groupItem.job_ids[0] ?? null;
+  const targets = groupProbeTargets(groupItem);
   const badge = groupItem.items.some((item) => item.review?.stale) ? (
     <Badge tone="warn">证据变化 · 待重查</Badge>
   ) : groupItem.reviewed ? (
@@ -1251,6 +1748,14 @@ function GroupRows({
           {groupItem.current.exists ? "当前索引有 current" : "没有 current"} · 核查进度 {groupItem.review_progress} · {safeTime(groupItem.latest_at)}
         </p>
         <p className="mt-1 text-xs text-fg-muted">{groupItem.next_step}</p>
+        <GroupProbeTargets
+          groupItem={groupItem}
+          targets={targets}
+          probeByKey={probeByKey}
+          selectedKeys={selectedKeys}
+          onToggleTarget={onToggleTarget}
+          onOpenDetail={onOpenDetail}
+        />
         <div className="mt-3 flex flex-wrap gap-2">
           <Button size="sm" variant="primary" className="flex-1" onClick={() => onOpenDetail(groupItem.items[0]?.kind === "historical_unknown" ? groupItem.items[0] : (groupItem.items.find((item) => item.kind === groupItem.primary_kind) ?? groupItem.items[0]))}>
             核查方案
@@ -1260,9 +1765,9 @@ function GroupRows({
           </Button>
           {primaryJob ? <Button size="sm" variant="ghost" onClick={() => onOpenJob(primaryJob)}>任务 #{primaryJob}</Button> : null}
         </div>
-        {groupItem.items.length > 1 ? (
+        {groupItem.items.length > 1 || targets.length > 0 ? (
           <button type="button" className="mt-2 text-xs text-primary underline-offset-2 hover:underline" onClick={onToggle} aria-expanded={expanded}>
-            {expanded ? "收起候选版本" : `展开 ${groupItem.items.length} 个记录`}
+            {expanded ? "收起异常记录" : `展开 ${groupItem.items.length} 条异常记录`}
           </button>
         ) : null}
         {expanded ? (
@@ -1302,9 +1807,17 @@ function GroupRows({
         </td>
         <td className="w-[11%] px-2 py-3 text-xs text-fg-muted">
           <p>候选 {groupItem.candidate_count}/{groupItem.candidate_total}{groupItem.candidate_count !== groupItem.candidate_total ? "（匹配/全部）" : ""}</p>
-          {groupItem.items.length !== 1 ? (
+          <GroupProbeTargets
+            groupItem={groupItem}
+            targets={targets}
+            probeByKey={probeByKey}
+            selectedKeys={selectedKeys}
+            onToggleTarget={onToggleTarget}
+            onOpenDetail={onOpenDetail}
+          />
+          {groupItem.items.length !== 1 || targets.length > 0 ? (
             <button type="button" className="mt-1 text-primary hover:underline" onClick={onToggle} aria-expanded={expanded}>
-              {expanded ? "收起" : `展开 ${groupItem.items.length}`}
+              {expanded ? "收起" : `展开 ${groupItem.items.length} 条记录`}
             </button>
           ) : null}
         </td>

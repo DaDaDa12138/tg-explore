@@ -30,6 +30,10 @@ MAX_PARTS = 32
 TOTAL_BUDGET_SECONDS = 60.0
 COOLDOWN_SECONDS = 5.0
 MAX_GLOBAL_ACTIVE = 16
+BATCH_MAX_TARGETS = 5
+BATCH_MAX_PARTS = 64
+PER_ACCOUNT_ACTIVE_LIMIT = 5
+QUEUE_TTL_SECONDS = 30 * 60
 ACTIVE_STATES = ("queued", "running")
 CANDIDATE_STATES = frozenset({"verified", "failed"})
 
@@ -378,3 +382,80 @@ async def fetch_remote_metadata(runtime, snapshot: TargetSnapshot, part: PartBin
         raise
     except Exception as exc:
         raise _classify_remote_error(exc) from exc
+
+
+
+def preview_binding(
+    library_id: int,
+    snapshot: TargetSnapshot,
+    action: str,
+    active_id: int | None,
+) -> str:
+    """Bind a batch submission to the exact preview the operator saw."""
+    material = {
+        "library_id": int(library_id),
+        "file_id": int(snapshot.file_id),
+        "version_uuid": snapshot.version_uuid,
+        "target_role": snapshot.target_role,
+        "fingerprint": snapshot.fingerprint,
+        "action": str(action),
+        "active_id": int(active_id or 0),
+    }
+    raw = json.dumps(material, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+async def classify_applicability(
+    session,
+    *,
+    library_id: int,
+    file_id: int,
+    version_uuid: str,
+    target_role: str,
+    target_fingerprint: str,
+) -> str:
+    """Return as_of/stale/unknown/invalid_target/invalid_role for a saved probe.
+
+    This is read-only and never contacts Telegram.  A saved result is only
+    current evidence when every target binding still matches.
+    """
+    if target_role not in {"current", "candidate"}:
+        return "invalid_role"
+    library = await session.get(Library, int(library_id))
+    file_row = (
+        await session.execute(
+            select(LibraryFile).where(
+                LibraryFile.id == int(file_id),
+                LibraryFile.library_id == int(library_id),
+            )
+        )
+    ).scalar_one_or_none()
+    if library is None or file_row is None or getattr(file_row, "deleted_at", None) is not None:
+        return "invalid_target"
+    version = (
+        await session.execute(
+            select(LibraryFileVersion).where(
+                LibraryFileVersion.file_id == int(file_id),
+                LibraryFileVersion.version_uuid == str(version_uuid or ""),
+            )
+        )
+    ).scalar_one_or_none()
+    if version is None:
+        return "invalid_target"
+    if not str(target_fingerprint or ""):
+        return "stale"
+    try:
+        snapshot = await load_target(
+            session,
+            library_id=int(library_id),
+            file_id=int(file_id),
+            version_uuid=str(version_uuid or ""),
+            target_role=target_role,
+        )
+    except ProbeTargetError as exc:
+        if exc.status_code == 404:
+            return "invalid_target"
+        if "账号或频道" in exc.message:
+            return "unknown"
+        return "stale"
+    return "as_of" if snapshot.fingerprint == target_fingerprint else "stale"

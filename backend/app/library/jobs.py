@@ -782,33 +782,91 @@ class LibraryWorker:
 
     async def _process_remote_probe(self) -> bool:
         async with self.db.write() as session:
-            active_job = await session.scalar(
+            current = now()
+            # Expired queue entries are terminal and never touch Telegram.
+            expired = await session.execute(
+                update(LibraryRemoteProbe)
+                .where(
+                    LibraryRemoteProbe.state == "queued",
+                    LibraryRemoteProbe.expires_at.is_not(None),
+                    LibraryRemoteProbe.expires_at <= current,
+                )
+                .values(
+                    state="expired",
+                    result_code="expired",
+                    detail="排队已超过 30 分钟，尚未开始远端检查",
+                    finished_at=current,
+                    updated_at=current,
+                )
+            )
+            if expired.rowcount:
+                log.info("library: expired %s queued remote probe(s)", expired.rowcount)
+
+            # Yield to upload/scan work that is running now or immediately due.
+            # Paused or future-retry jobs are not "currently uploading" and must
+            # not starve a safe metadata probe window.
+            blocking_job = await session.scalar(
                 select(LibraryJob.id)
-                .where(LibraryJob.status.in_(ACTIVE_JOB_STATUSES))
+                .where(
+                    or_(
+                        LibraryJob.status.in_([LIB_JOB_SCANNING, LIB_JOB_RUNNING]),
+                        and_(
+                            LibraryJob.status == LIB_JOB_QUEUED,
+                            or_(LibraryJob.next_run_at.is_(None), LibraryJob.next_run_at <= current),
+                        ),
+                    )
+                )
+                .order_by(LibraryJob.id)
                 .limit(1)
             )
-            if active_job is not None:
-                return False
+            if blocking_job is not None:
+                return bool(expired.rowcount)
             running = await session.scalar(
                 select(LibraryRemoteProbe.id)
                 .where(LibraryRemoteProbe.state == "running")
                 .limit(1)
             )
             if running is not None:
-                return False
-            probe = (
+                return bool(expired.rowcount)
+
+            queued = (
                 await session.execute(
                     select(LibraryRemoteProbe)
                     .where(LibraryRemoteProbe.state == "queued")
                     .order_by(LibraryRemoteProbe.id)
-                    .limit(1)
+                    .limit(200)
                 )
-            ).scalars().first()
+            ).scalars().all()
+            probe = None
+            for candidate in queued:
+                if candidate.expires_at is not None and candidate.expires_at <= current:
+                    continue
+                account_id = int(candidate.account_id or 0)
+                account = await session.get(Account, account_id)
+                if account is None or account.paused:
+                    continue
+                if account.flood_until is not None and account.flood_until > current:
+                    continue
+                try:
+                    runtime = library_runtime(self.runtimes, account_id)
+                except Exception:
+                    runtime = None
+                if runtime is None or getattr(runtime, "client", None) is None:
+                    continue
+                try:
+                    if float(runtime.throttled_for()) > 0:
+                        continue
+                except Exception:
+                    continue
+                probe = candidate
+                break
             if probe is None:
-                return False
+                return bool(expired.rowcount)
+
             probe.state = "running"
             probe.result_code = ""
             probe.detail = ""
+            probe.checked_parts = 0
             probe.failed_part = None
             probe.retry_after_seconds = None
             probe.started_at = now()
@@ -840,6 +898,18 @@ class LibraryWorker:
             )
         return True
 
+    async def _probe_account_paused(self, account_id: int) -> bool:
+        async with self.db.read() as session:
+            account = await session.get(Account, account_id)
+            return account is None or bool(account.paused)
+
+    async def _save_probe_progress(self, probe_id: int, checked: int) -> None:
+        async with self.db.write() as session:
+            row = await session.get(LibraryRemoteProbe, probe_id)
+            if row is None or str(row.state or "") != "running":
+                return
+            row.checked_parts = max(0, int(checked))
+
     async def _execute_remote_probe(
         self, probe_id: int, library_id: int, file_id: int, version_uuid: str,
         target_role: str, account_id: int, expected: str, total_parts: int,
@@ -850,6 +920,7 @@ class LibraryWorker:
         result_code = "unknown"
         detail = "检查未完成，远端元数据无法确认"
         retry_after: int | None = None
+        runtime = None
         try:
             async with self.db.read() as session:
                 snapshot = await remote_probe.load_target(
@@ -865,7 +936,6 @@ class LibraryWorker:
                     result_code = "offline"
                     detail = "媒体库账号已变化或未连接"
                 else:
-                    runtime = None
                     try:
                         runtime = library_runtime(self.runtimes, account_id)
                     except Exception:
@@ -873,15 +943,34 @@ class LibraryWorker:
                     if runtime is None or getattr(runtime, "client", None) is None:
                         result_code = "offline"
                         detail = "账号未连接"
+                    elif await self._probe_account_paused(account_id):
+                        result_code = "offline"
+                        detail = "账号已暂停"
                     else:
-                        async with asyncio.timeout(remote_probe.TOTAL_BUDGET_SECONDS):
-                            for part in snapshot.parts:
-                                current_part = part
-                                await remote_probe.fetch_remote_metadata(runtime, snapshot, part)
-                                checked += 1
-                                current_part = None
-                        result_code = "metadata_match"
-                        detail = f"已核对 {checked}/{total_parts} 个分片的远端消息与文档元数据"
+                        flood_left = float(runtime.throttled_for())
+                        if flood_left > 0:
+                            result_code = "rate_limited"
+                            detail = "该账号正处于限流等待期，未继续发送元数据请求"
+                            retry_after = int(flood_left) + 1
+                        else:
+                            async with asyncio.timeout(remote_probe.TOTAL_BUDGET_SECONDS):
+                                for part in snapshot.parts:
+                                    current_part = part
+                                    if await self._probe_account_paused(account_id):
+                                        raise remote_probe.ProbeFailure("offline", "账号已暂停")
+                                    flood_left = float(runtime.throttled_for())
+                                    if flood_left > 0:
+                                        raise remote_probe.ProbeFailure(
+                                            "rate_limited",
+                                            "该账号正处于限流等待期，未继续发送元数据请求",
+                                            retry_after_seconds=int(flood_left) + 1,
+                                        )
+                                    await remote_probe.fetch_remote_metadata(runtime, snapshot, part)
+                                    checked += 1
+                                    await self._save_probe_progress(probe_id, checked)
+                                    current_part = None
+                            result_code = "metadata_match"
+                            detail = f"已核对 {checked}/{total_parts} 个分片的远端消息与文档元数据"
         except remote_probe.ProbeTargetError:
             result_code = "target_changed"
             detail = "目标版本或当前索引已变化，请重新发起检查"
@@ -891,6 +980,15 @@ class LibraryWorker:
             detail = exc.detail
             retry_after = exc.retry_after_seconds
             failed_part = int(current_part.idx) if current_part is not None else None
+            if exc.code == "rate_limited":
+                seconds = int(exc.retry_after_seconds or 60)
+                seconds = max(1, seconds)
+                retry_after = seconds
+                if runtime is not None:
+                    try:
+                        await runtime.note_flood(seconds)
+                    except Exception:
+                        log.exception("library: could not publish probe flood wait for account %s", account_id)
         except TimeoutError:
             result_code = "timeout"
             detail = "远端元数据检查超过 60 秒预算，未完成"

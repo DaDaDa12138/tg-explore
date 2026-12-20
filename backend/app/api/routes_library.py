@@ -16,6 +16,7 @@ import os
 import secrets
 import stat as stat_module
 import time
+import uuid
 from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -56,13 +57,15 @@ from app.db.models import (
     LibraryFileVersion,
     LibraryJob,
     LibraryPart,
+    LibraryRemoteProbe,
+    LibraryRemoteProbeBatch,
     LibraryTraffic,
     LibraryWatchSource,
     Route,
 )
 from app.db.session import Database
 from app.library import exceptions as library_exceptions
-from app.library import importer, scanner, uploader, verification
+from app.library import importer, remote_probe, scanner, uploader, verification
 from app.library.origin import normalize_amane_origin, normalize_origin_payload
 from app.library.runtime import AccountMismatch, library_runtime
 from app.library.source_roles import safe_source_label, source_category
@@ -2162,12 +2165,44 @@ class RemoteProbeIn(BaseModel):
     target_role: Literal["current", "candidate"] = "current"
 
 
+class RemoteTargetIn(BaseModel):
+    file_id: int = Field(ge=1)
+    version_uuid: str = Field(min_length=1, max_length=64)
+    target_role: Literal["current", "candidate"] = "current"
+
+
+class RemoteProbePreviewIn(BaseModel):
+    targets: list[RemoteTargetIn] = Field(min_length=1, max_length=5)
+
+
+class RemoteProbeBatchTargetIn(RemoteTargetIn):
+    binding: str = Field(min_length=16, max_length=64)
+
+
+class RemoteProbeBatchIn(BaseModel):
+    request_key: str = Field(
+        min_length=8, max_length=80, pattern=r"^[A-Za-z0-9_.:-]+$"
+    )
+    targets: list[RemoteProbeBatchTargetIn] = Field(min_length=1, max_length=5)
+
+
+class RemoteProbeLookupIn(BaseModel):
+    targets: list[RemoteTargetIn] = Field(min_length=1, max_length=100)
+
+
+class RemoteProbeCancelIn(BaseModel):
+    reason: str = Field(default="", max_length=200)
+
+
 class RemoteProbeOut(BaseModel):
     id: int
     library_id: int
     file_id: int
+    file_name: str = ""
+    rel_path: str = ""
     version_uuid: str
     target_role: str
+    batch_id: str = ""
     account_id: int
     state: str
     result_code: str
@@ -2179,8 +2214,17 @@ class RemoteProbeOut(BaseModel):
     created_at: str
     started_at: str | None
     finished_at: str | None
+    expires_at: str | None = None
     requested_by: str
+    cancelled_by: str = ""
+    cancel_reason: str = ""
     reused: bool = False
+    applicability: str | None = None
+    bucket: str = ""
+    wait_reason: str = ""
+    queue_position: int | None = None
+    can_cancel: bool = False
+    expired: bool = False
 
 
 class LatestRemoteProbeOut(BaseModel):
@@ -2188,15 +2232,291 @@ class LatestRemoteProbeOut(BaseModel):
     probe: RemoteProbeOut | None
 
 
-def _remote_probe_out(row, *, reused: bool = False) -> RemoteProbeOut:
+class RemoteProbePreviewItem(BaseModel):
+    file_id: int
+    file_name: str
+    rel_path: str
+    version_uuid: str
+    target_role: str
+    total_parts: int
+    eligible: bool
+    action: str
+    reason: str
+    binding: str
+    existing_active_id: int | None
+    latest_probe: RemoteProbeOut | None
+
+
+class RemoteProbePreviewOut(BaseModel):
+    generated_at: str
+    library_id: int
+    targets: int
+    total_parts: int
+    new_targets: int
+    reused_targets: int
+    blocked_targets: int
+    items: list[RemoteProbePreviewItem]
+
+
+class RemoteProbeBatchOut(BaseModel):
+    batch_id: str
+    request_key: str
+    created: bool
+    requested: int
+    created_count: int
+    reused_count: int
+    total_parts: int
+    probes: list[RemoteProbeOut]
+
+
+class RemoteProbeBatchCancelOut(BaseModel):
+    batch_id: str
+    cancelled: int
+    expired: int
+    running: int
+    already: int
+    probes: list[RemoteProbeOut]
+
+
+class RemoteProbeLookupItem(BaseModel):
+    file_id: int
+    version_uuid: str
+    target_role: str
+    probe: RemoteProbeOut | None
+
+
+class RemoteProbeLookupOut(BaseModel):
+    items: list[RemoteProbeLookupItem]
+
+
+class RemoteProbeSummaryOut(BaseModel):
+    total: int
+    waiting: int
+    running: int
+    active: int
+    match: int
+    mismatch: int
+    unconfirmed: int
+    stale: int
+    cancelled: int
+    expired: int
+
+
+class RemoteProbeListOut(BaseModel):
+    generated_at: str
+    library_id: int
+    summary: RemoteProbeSummaryOut
+    filters: dict[str, str]
+    pagination: dict[str, int | bool]
+    items: list[RemoteProbeOut]
+
+
+def _probe_target_key(file_id: int, version_uuid: str, target_role: str) -> tuple[int, str, str]:
+    return (int(file_id), str(version_uuid or "").strip(), str(target_role or ""))
+
+
+def _probe_keys_json(targets) -> list[list[object]]:
+    return sorted(
+        [
+            [int(target.file_id), str(target.version_uuid or "").strip(), str(target.target_role)]
+            for target in targets
+        ],
+        key=lambda row: (row[0], row[1], row[2]),
+    )
+
+
+def _probe_is_expired(row, current: datetime) -> bool:
+    return (
+        str(row.state or "") == "queued"
+        and row.expires_at is not None
+        and row.expires_at <= current
+    )
+
+
+def _probe_bucket(row, applicability: str | None, expired: bool) -> str:
+    state = str(row.state or "")
+    if state == "queued":
+        return "expired" if expired else "waiting"
+    if state in {"running", "cancelled", "expired"}:
+        return state
+    if state != "completed":
+        return "unconfirmed"
+    result = str(row.result_code or "")
+    if applicability == "as_of":
+        if result == "metadata_match":
+            return "match"
+        if result in {"missing", "mismatch"}:
+            return "mismatch"
+        if result == "target_changed":
+            return "stale"
+        return "unconfirmed"
+    if applicability in {"stale", "invalid_target", "invalid_role"}:
+        return "stale"
+    return "unconfirmed"
+
+
+async def _probe_file_labels(session, file_ids: list[int]) -> dict[int, tuple[str, str]]:
+    ids = sorted({int(file_id) for file_id in file_ids if int(file_id or 0) > 0})
+    if not ids:
+        return {}
+    rows = (
+        await session.execute(
+            select(LibraryFile.id, LibraryFile.name, LibraryFile.rel_path).where(
+                LibraryFile.id.in_(ids)
+            )
+        )
+    ).all()
+    return {int(row.id): (str(row.name or ""), str(row.rel_path or "")) for row in rows}
+
+
+async def _annotate_probe_rows(
+    session,
+    rows,
+    *,
+    library_id: int,
+    runtimes=None,
+) -> dict[int, dict]:
+    """Attach read-only queue context and live applicability to probe rows."""
+    by_id: dict[int, object] = {}
+    for row in rows:
+        if row is not None:
+            by_id[int(row.id)] = row
+    if not by_id:
+        return {}
+    current = now()
+
+    blocking_job_id = await session.scalar(
+        select(LibraryJob.id)
+        .where(
+            or_(
+                LibraryJob.status.in_([LIB_JOB_SCANNING, LIB_JOB_RUNNING]),
+                and_(
+                    LibraryJob.status == LIB_JOB_QUEUED,
+                    or_(LibraryJob.next_run_at.is_(None), LibraryJob.next_run_at <= current),
+                ),
+            )
+        )
+        .order_by(LibraryJob.id)
+        .limit(1)
+    )
+    running_probe_id = await session.scalar(
+        select(LibraryRemoteProbe.id)
+        .where(LibraryRemoteProbe.state == "running")
+        .order_by(LibraryRemoteProbe.id)
+        .limit(1)
+    )
+    queued_rows = (
+        await session.execute(
+            select(LibraryRemoteProbe.id, LibraryRemoteProbe.expires_at)
+            .where(LibraryRemoteProbe.state == "queued")
+            .order_by(LibraryRemoteProbe.id)
+        )
+    ).all()
+    live_queue_ids: list[int] = []
+    for queued in queued_rows:
+        if queued.expires_at is not None and queued.expires_at <= current:
+            continue
+        live_queue_ids.append(int(queued.id))
+    queue_positions = {probe_id: idx + 1 for idx, probe_id in enumerate(live_queue_ids)}
+
+    account_ids = sorted({int(row.account_id or 0) for row in by_id.values()})
+    account_map: dict[int, object] = {}
+    if account_ids:
+        accounts = (
+            await session.execute(
+                select(Account.id, Account.paused, Account.flood_until).where(
+                    Account.id.in_(account_ids)
+                )
+            )
+        ).all()
+        account_map = {int(row.id): row for row in accounts}
+
+    labels = await _probe_file_labels(session, [int(row.file_id) for row in by_id.values()])
+    meta: dict[int, dict] = {}
+    for probe_id, row in by_id.items():
+        expired = _probe_is_expired(row, current)
+        applicability: str | None = None
+        if str(row.state or "") == "completed":
+            try:
+                applicability = await remote_probe.classify_applicability(
+                    session,
+                    library_id=int(row.library_id),
+                    file_id=int(row.file_id),
+                    version_uuid=str(row.version_uuid or ""),
+                    target_role=str(row.target_role or ""),
+                    target_fingerprint=str(row.target_fingerprint or ""),
+                )
+            except Exception:
+                applicability = "unknown"
+        bucket = _probe_bucket(row, applicability, expired)
+        wait_reason = ""
+        position = queue_positions.get(probe_id)
+        if str(row.state or "") == "queued":
+            account = account_map.get(int(row.account_id or 0))
+            if expired:
+                wait_reason = "排队超过 30 分钟，尚未执行"
+            elif account is None or bool(getattr(account, "paused", False)):
+                wait_reason = "账号已暂停"
+            elif getattr(account, "flood_until", None) is not None and account.flood_until > current:
+                wait_reason = f"该账号限流至 {utc_iso(account.flood_until)}"
+            elif runtimes is not None and not _probe_account_online(runtimes, int(row.account_id or 0)):
+                wait_reason = "账号未连接"
+            elif blocking_job_id is not None:
+                wait_reason = f"等待上传/校验任务 #{int(blocking_job_id)}"
+            elif running_probe_id is not None:
+                ahead = max(0, int(position or 1) - 1)
+                wait_reason = (
+                    f"前面还有 {ahead} 项，正在执行另一项检查"
+                    if ahead
+                    else "正在执行另一项检查"
+                )
+            elif position is not None and position > 1:
+                wait_reason = f"前面还有 {position - 1} 项"
+            else:
+                wait_reason = "等待执行"
+        file_name, rel_path = labels.get(int(row.file_id), ("", ""))
+        meta[probe_id] = {
+            "expired": expired,
+            "applicability": applicability,
+            "bucket": bucket,
+            "wait_reason": wait_reason,
+            "queue_position": position if str(row.state or "") == "queued" and not expired else None,
+            "can_cancel": str(row.state or "") == "queued" and not expired,
+            "file_name": file_name,
+            "rel_path": rel_path,
+        }
+    return meta
+
+
+def _probe_account_online(runtimes, account_id: int) -> bool:
+    try:
+        runtime = library_runtime(runtimes, int(account_id))
+    except Exception:
+        return False
+    return runtime is not None and getattr(runtime, "client", None) is not None
+
+
+def _remote_probe_out(
+    row,
+    *,
+    reused: bool = False,
+    meta: dict | None = None,
+    file_name: str = "",
+    rel_path: str = "",
+) -> RemoteProbeOut:
+    meta = meta or {}
+    state = str(row.state or "")
     return RemoteProbeOut(
         id=int(row.id),
         library_id=int(row.library_id),
         file_id=int(row.file_id),
+        file_name=str(meta.get("file_name", file_name) or ""),
+        rel_path=str(meta.get("rel_path", rel_path) or ""),
         version_uuid=str(row.version_uuid or ""),
         target_role=str(row.target_role or "current"),
+        batch_id=str(getattr(row, "batch_id", "") or ""),
         account_id=int(row.account_id or 0),
-        state=str(row.state or ""),
+        state=state,
         result_code=str(row.result_code or ""),
         detail=str(row.detail or ""),
         total_parts=int(row.total_parts or 0),
@@ -2206,108 +2526,768 @@ def _remote_probe_out(row, *, reused: bool = False) -> RemoteProbeOut:
         created_at=utc_iso(row.created_at) or "",
         started_at=utc_iso(row.started_at),
         finished_at=utc_iso(row.finished_at),
+        expires_at=utc_iso(getattr(row, "expires_at", None)),
         requested_by=str(row.created_by_name or ""),
+        cancelled_by=str(getattr(row, "cancelled_by_name", "") or ""),
+        cancel_reason=str(getattr(row, "cancel_reason", "") or ""),
+        reused=bool(reused),
+        applicability=meta.get("applicability"),
+        bucket=str(meta.get("bucket", "") or ""),
+        wait_reason=str(meta.get("wait_reason", "") or ""),
+        queue_position=meta.get("queue_position"),
+        can_cancel=bool(meta.get("can_cancel", False)),
+        expired=bool(meta.get("expired", False)) or state == "expired",
+    )
+
+
+async def _probe_out_map(
+    session,
+    rows,
+    *,
+    library_id: int,
+    runtimes=None,
+    reused_ids: set[int] | None = None,
+    reused: bool = False,
+) -> dict[int, RemoteProbeOut]:
+    unique = {int(row.id): row for row in rows if row is not None}
+    if not unique:
+        return {}
+    annotations = await _annotate_probe_rows(
+        session, list(unique.values()), library_id=library_id, runtimes=runtimes
+    )
+    output: dict[int, RemoteProbeOut] = {}
+    for probe_id, row in unique.items():
+        should_reuse = bool(reused) or bool(reused_ids and probe_id in reused_ids)
+        output[probe_id] = _remote_probe_out(
+            row, reused=should_reuse, meta=annotations.get(probe_id)
+        )
+    return output
+
+
+async def _probe_outputs(
+    session,
+    rows,
+    *,
+    library_id: int,
+    runtimes=None,
+    reused_ids: set[int] | None = None,
+    reused: bool = False,
+) -> list[RemoteProbeOut]:
+    mapping = await _probe_out_map(
+        session,
+        rows,
+        library_id=library_id,
+        runtimes=runtimes,
+        reused_ids=reused_ids,
         reused=reused,
     )
+    return [mapping[int(row.id)] for row in rows if row is not None and int(row.id) in mapping]
 
 
-def _exception_query(
-    *,
-    group: str,
-    kind: str,
-    scope: str,
-    review: str,
-    q: str,
-    job_id: int | None,
-    sort: str,
-    candidate_state: str,
-    manifest_evidence: str,
-    limit: int,
-    offset: int,
-):
-    return dict(
-        group=group,
-        kind=kind,
-        scope=scope,
-        review=review,
-        q=q,
-        job_id=job_id,
-        sort=sort,
-        candidate_state=candidate_state,
-        manifest_evidence=manifest_evidence,
-        limit=limit,
-        offset=offset,
+def _probe_active_clause(current: datetime):
+    """Queued rows past their TTL no longer occupy queue capacity or dedupe slots."""
+    return or_(
+        LibraryRemoteProbe.state == "running",
+        and_(
+            LibraryRemoteProbe.state == "queued",
+            or_(
+                LibraryRemoteProbe.expires_at.is_(None),
+                LibraryRemoteProbe.expires_at > current,
+            ),
+        ),
     )
 
 
-@router.get("/libraries/{library_id}/exceptions")
-async def list_library_exceptions(
+async def _active_probe_for_target(session, library_id: int, file_id: int, version_uuid: str, target_role: str, current: datetime | None = None):
+    current = current or now()
+    return (
+        await session.execute(
+            select(LibraryRemoteProbe)
+            .where(
+                LibraryRemoteProbe.library_id == library_id,
+                LibraryRemoteProbe.file_id == file_id,
+                LibraryRemoteProbe.version_uuid == version_uuid,
+                LibraryRemoteProbe.target_role == target_role,
+                _probe_active_clause(current),
+            )
+            .order_by(LibraryRemoteProbe.id.desc())
+            .limit(1)
+        )
+    ).scalars().first()
+
+
+async def _latest_probe_for_target(session, library_id: int, file_id: int, version_uuid: str, target_role: str):
+    return (
+        await session.execute(
+            select(LibraryRemoteProbe)
+            .where(
+                LibraryRemoteProbe.library_id == library_id,
+                LibraryRemoteProbe.file_id == file_id,
+                LibraryRemoteProbe.version_uuid == version_uuid,
+                LibraryRemoteProbe.target_role == target_role,
+            )
+            .order_by(LibraryRemoteProbe.id.desc())
+            .limit(1)
+        )
+    ).scalars().first()
+
+
+async def _probe_preview_core(session, library_id: int, targets) -> tuple[list[dict], int]:
+    if len(targets) > remote_probe.BATCH_MAX_TARGETS:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"每批最多 {remote_probe.BATCH_MAX_TARGETS} 个精确目标",
+        )
+    seen: set[tuple[int, str, str]] = set()
+    for target in targets:
+        key = _probe_target_key(target.file_id, target.version_uuid, target.target_role)
+        if key in seen:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="同一批次中目标不能重复",
+            )
+        seen.add(key)
+
+    labels = await _probe_file_labels(session, [int(t.file_id) for t in targets])
+    items: list[dict] = []
+    total_parts = 0
+    for target in targets:
+        file_id = int(target.file_id)
+        version_uuid = str(target.version_uuid or "").strip()
+        role = str(target.target_role)
+        file_name, rel_path = labels.get(file_id, ("", ""))
+        try:
+            snapshot = await remote_probe.load_target(
+                session,
+                library_id=int(library_id),
+                file_id=file_id,
+                version_uuid=version_uuid,
+                target_role=role,
+            )
+        except remote_probe.ProbeTargetError as exc:
+            if exc.status_code == 409:
+                latest = await _latest_probe_for_target(
+                    session, library_id, file_id, version_uuid, role
+                )
+                items.append({
+                    "file_id": file_id,
+                    "file_name": file_name,
+                    "rel_path": rel_path,
+                    "version_uuid": version_uuid,
+                    "target_role": role,
+                    "snapshot": None,
+                    "total_parts": 0,
+                    "eligible": False,
+                    "action": "blocked",
+                    "reason": exc.message,
+                    "binding": "",
+                    "existing_active": None,
+                    "existing_active_id": None,
+                    "latest": latest,
+                })
+                continue
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+        total_parts += len(snapshot.parts)
+        items.append({
+            "file_id": file_id,
+            "file_name": file_name,
+            "rel_path": rel_path or snapshot.rel_path,
+            "version_uuid": version_uuid,
+            "target_role": role,
+            "snapshot": snapshot,
+            "total_parts": len(snapshot.parts),
+            "eligible": False,
+            "action": "blocked",
+            "reason": "",
+            "binding": "",
+            "existing_active": None,
+            "existing_active_id": None,
+            "latest": None,
+        })
+    if total_parts > remote_probe.BATCH_MAX_PARTS:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"本批目标共 {total_parts} 个分片，最多 {remote_probe.BATCH_MAX_PARTS} 个",
+        )
+
+    count_rows = (
+        await session.execute(
+            select(LibraryRemoteProbe.account_id, func.count())
+            .where(_probe_active_clause(now()))
+            .group_by(LibraryRemoteProbe.account_id)
+        )
+    ).all()
+    account_counts = {int(row.account_id): int(row[1]) for row in count_rows}
+    global_active = sum(account_counts.values())
+    pending_account: dict[int, int] = {}
+    pending_global = 0
+    current = now()
+
+    for item in items:
+        snapshot = item["snapshot"]
+        if snapshot is None:
+            continue
+        file_id = int(item["file_id"])
+        version_uuid = str(item["version_uuid"])
+        role = str(item["target_role"])
+        account_id = int(snapshot.account_id)
+        latest = await _latest_probe_for_target(
+            session, library_id, file_id, version_uuid, role
+        )
+        active = await _active_probe_for_target(
+            session, library_id, file_id, version_uuid, role, current
+        )
+        item["latest"] = latest
+        if active is not None:
+            item["existing_active"] = active
+            item["existing_active_id"] = int(active.id)
+            if str(active.target_fingerprint or "") == snapshot.fingerprint:
+                item["eligible"] = True
+                item["action"] = "reuse"
+                item["reason"] = "已有相同目标绑定的等待或运行中检查，将复用该检查"
+                item["binding"] = remote_probe.preview_binding(
+                    library_id, snapshot, "reuse", int(active.id)
+                )
+            else:
+                item["eligible"] = False
+                item["action"] = "blocked"
+                item["reason"] = "该目标已有不同绑定的活动检查，请等待完成或取消后重新确认"
+            continue
+
+        if (
+            latest is not None
+            and str(latest.state or "") == "completed"
+            and latest.finished_at is not None
+        ):
+            age = (current - latest.finished_at).total_seconds()
+            if 0 <= age < remote_probe.COOLDOWN_SECONDS:
+                item["reason"] = "刚完成一次检查，请稍候再重新发起"
+                continue
+        pending_for_account = int(pending_account.get(account_id, 0))
+        if int(account_counts.get(account_id, 0)) + pending_for_account >= remote_probe.PER_ACCOUNT_ACTIVE_LIMIT:
+            item["reason"] = (
+                f"该账号已有 {int(account_counts.get(account_id, 0)) + pending_for_account} 项等待或检查中，"
+                f"最多同时保留 {remote_probe.PER_ACCOUNT_ACTIVE_LIMIT} 项"
+            )
+            continue
+        if global_active + pending_global >= remote_probe.MAX_GLOBAL_ACTIVE:
+            item["reason"] = f"检查队列已满（最多 {remote_probe.MAX_GLOBAL_ACTIVE} 项等待或运行中）"
+            continue
+        item["eligible"] = True
+        item["action"] = "create"
+        item["binding"] = remote_probe.preview_binding(
+            library_id, snapshot, "create", None
+        )
+        pending_account[account_id] = pending_for_account + 1
+        pending_global += 1
+    return items, total_parts
+
+
+async def _probe_batch_record(session, library_id: int, request_key: str):
+    return (
+        await session.execute(
+            select(LibraryRemoteProbeBatch).where(
+                LibraryRemoteProbeBatch.library_id == library_id,
+                LibraryRemoteProbeBatch.request_key == request_key,
+            )
+        )
+    ).scalars().first()
+
+
+async def _probe_batch_existing(
+    session,
     library_id: int,
-    group: Literal["files", "versions"] = Query(default="files"),
-    kind: Literal[
-        "all",
-        "verified_unpublished",
-        "failed_candidate",
-        "cleanup_issue",
-        "historical_unknown",
-    ] = Query(default="all"),
-    scope: Literal["open", "active", "history", "reviewed", "all"] = Query(default="open"),
-    review: Literal["", "all", "pending", "reviewed", "stale", "seen", "conflict", "reopened"] = Query(default=""),
+    request_key: str,
+    expected_keys: list[list[object]],
+    requested: int,
+    runtimes=None,
+) -> RemoteProbeBatchOut | None:
+    record = await _probe_batch_record(session, library_id, request_key)
+    if record is None:
+        return None
+    try:
+        stored_keys = json.loads(record.target_keys_json or "[]")
+    except (TypeError, ValueError):
+        stored_keys = []
+    if stored_keys != expected_keys:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="request_key 已被其他目标集合使用，请重新预览后使用新的 request_key",
+        )
+    try:
+        probe_ids = [int(item) for item in json.loads(record.probe_ids_json or "[]")]
+    except (TypeError, ValueError):
+        probe_ids = []
+    rows = []
+    if probe_ids:
+        found = (
+            await session.execute(
+                select(LibraryRemoteProbe).where(
+                    LibraryRemoteProbe.id.in_(probe_ids),
+                    LibraryRemoteProbe.library_id == library_id,
+                )
+            )
+        ).scalars().all()
+        by_id = {int(row.id): row for row in found}
+        rows = [by_id[probe_id] for probe_id in probe_ids if probe_id in by_id]
+    outputs = await _probe_outputs(
+        session,
+        rows,
+        library_id=library_id,
+        runtimes=runtimes,
+        reused_ids=set(probe_ids),
+    )
+    return RemoteProbeBatchOut(
+        batch_id=request_key,
+        request_key=request_key,
+        created=False,
+        requested=requested,
+        created_count=0,
+        reused_count=len(rows),
+        total_parts=sum(int(row.total_parts or 0) for row in rows),
+        probes=outputs,
+    )
+
+
+@router.post(
+    "/libraries/{library_id}/remote-probes/preview",
+    response_model=RemoteProbePreviewOut,
+)
+async def preview_remote_probes(
+    library_id: int,
+    payload: RemoteProbePreviewIn,
+    request: Request,
+    db: Database = Depends(get_db),
+    _user=Depends(current_user),
+):
+    """Validate exact targets and preview the batch without writing or calling Telegram."""
+    await _get_library(db, library_id)
+    runtimes = getattr(request.app.state, "runtimes", None)
+    async with db.read() as session:
+        items, total_parts = await _probe_preview_core(session, library_id, payload.targets)
+        rows = []
+        for item in items:
+            if item.get("latest") is not None:
+                rows.append(item["latest"])
+            if item.get("existing_active") is not None:
+                rows.append(item["existing_active"])
+        outputs = await _probe_out_map(session, rows, library_id=library_id, runtimes=runtimes)
+        out_items: list[RemoteProbePreviewItem] = []
+        for item in items:
+            latest = item.get("latest")
+            latest_out = outputs.get(int(latest.id)) if latest is not None else None
+            out_items.append(
+                RemoteProbePreviewItem(
+                    file_id=int(item["file_id"]),
+                    file_name=str(item.get("file_name") or ""),
+                    rel_path=str(item.get("rel_path") or ""),
+                    version_uuid=str(item["version_uuid"]),
+                    target_role=str(item["target_role"]),
+                    total_parts=int(item["total_parts"]),
+                    eligible=bool(item["eligible"]),
+                    action=str(item["action"]),
+                    reason=str(item["reason"] or ""),
+                    binding=str(item["binding"] or ""),
+                    existing_active_id=item.get("existing_active_id"),
+                    latest_probe=latest_out,
+                )
+            )
+        return RemoteProbePreviewOut(
+            generated_at=utc_iso(now()) or "",
+            library_id=int(library_id),
+            targets=len(out_items),
+            total_parts=int(total_parts),
+            new_targets=sum(1 for item in out_items if item.action == "create"),
+            reused_targets=sum(1 for item in out_items if item.action == "reuse"),
+            blocked_targets=sum(1 for item in out_items if item.action == "blocked"),
+            items=out_items,
+        )
+
+
+@router.post(
+    "/libraries/{library_id}/remote-probes/batches",
+    response_model=RemoteProbeBatchOut,
+)
+async def create_remote_probe_batch(
+    library_id: int,
+    payload: RemoteProbeBatchIn,
+    request: Request,
+    db: Database = Depends(get_db),
+    user=Depends(current_user),
+):
+    """Confirm one small batch atomically; replays with the same key are idempotent."""
+    await _get_library(db, library_id)
+    request_key = str(payload.request_key)
+    expected_keys = _probe_keys_json(payload.targets)
+    runtimes = getattr(request.app.state, "runtimes", None)
+    notify = False
+    result: RemoteProbeBatchOut | None = None
+    async with db.write() as session:
+        existing = await _probe_batch_existing(
+            session, library_id, request_key, expected_keys, len(payload.targets), runtimes
+        )
+        if existing is not None:
+            return existing
+
+        items, _total_parts = await _probe_preview_core(session, library_id, payload.targets)
+        by_key = {
+            _probe_target_key(item["file_id"], item["version_uuid"], item["target_role"]): item
+            for item in items
+        }
+        for target in payload.targets:
+            key = _probe_target_key(target.file_id, target.version_uuid, target.target_role)
+            item = by_key.get(key)
+            if item is None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="目标校验结果缺失，请重新预览确认",
+                )
+            if not item["eligible"]:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=item["reason"] or "目标当前不可检查，请重新预览确认",
+                )
+            if str(item["binding"]) != str(target.binding):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="预览已过期或目标绑定/队列容量已变化，请重新预览确认",
+                )
+
+        created_at = now()
+        expires_at = created_at + timedelta(seconds=remote_probe.QUEUE_TTL_SECONDS)
+        created_rows: list[LibraryRemoteProbe] = []
+        ordered_rows: list[LibraryRemoteProbe] = []
+        reused_ids: set[int] = set()
+        record = LibraryRemoteProbeBatch(
+            library_id=int(library_id),
+            request_key=request_key,
+            target_keys_json=json.dumps(expected_keys, separators=(",", ":"), ensure_ascii=True),
+            probe_ids_json="[]",
+            created_by=int(user.id),
+            created_by_name=str(user.username or ""),
+        )
+        try:
+            async with session.begin_nested():
+                session.add(record)
+                pending_ids: list[int | None] = []
+                for target in payload.targets:
+                    key = _probe_target_key(target.file_id, target.version_uuid, target.target_role)
+                    item = by_key[key]
+                    if item["action"] == "reuse":
+                        active = item["existing_active"]
+                        ordered_rows.append(active)
+                        reused_ids.add(int(active.id))
+                        pending_ids.append(int(active.id))
+                        continue
+                    snapshot = item["snapshot"]
+                    probe = LibraryRemoteProbe(
+                        library_id=int(library_id),
+                        file_id=int(target.file_id),
+                        version_uuid=str(target.version_uuid or "").strip(),
+                        target_role=str(target.target_role),
+                        batch_id=request_key,
+                        account_id=int(snapshot.account_id),
+                        state="queued",
+                        result_code="",
+                        detail="等待执行；若已有上传或校验任务会先等其结束",
+                        total_parts=len(snapshot.parts),
+                        checked_parts=0,
+                        layout_hash=snapshot.layout_hash,
+                        target_fingerprint=snapshot.fingerprint,
+                        attempt_count=0,
+                        created_by=int(user.id),
+                        created_by_name=str(user.username or ""),
+                        expires_at=expires_at,
+                    )
+                    session.add(probe)
+                    created_rows.append(probe)
+                    ordered_rows.append(probe)
+                    pending_ids.append(None)
+                await session.flush()
+                resolved_ids: list[int] = []
+                created_iter = iter(created_rows)
+                for value in pending_ids:
+                    resolved_ids.append(
+                        int(value) if value is not None else int(next(created_iter).id)
+                    )
+                record.probe_ids_json = json.dumps(resolved_ids, separators=(",", ":"))
+                await session.flush()
+        except IntegrityError:
+            existing = await _probe_batch_existing(
+                session, library_id, request_key, expected_keys, len(payload.targets), runtimes
+            )
+            if existing is not None:
+                return existing
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="目标或请求键已被其他批次占用，请重新预览确认",
+            ) from None
+
+        outputs = await _probe_outputs(
+            session,
+            ordered_rows,
+            library_id=library_id,
+            runtimes=runtimes,
+            reused_ids=reused_ids,
+        )
+        result = RemoteProbeBatchOut(
+            batch_id=request_key,
+            request_key=request_key,
+            created=True,
+            requested=len(payload.targets),
+            created_count=len(created_rows),
+            reused_count=len(reused_ids),
+            total_parts=sum(int(row.total_parts or 0) for row in ordered_rows),
+            probes=outputs,
+        )
+        notify = bool(created_rows)
+    if notify:
+        worker = getattr(request.app.state, "library_worker", None)
+        if worker is not None and hasattr(worker, "notify_probe"):
+            worker.notify_probe()
+    return result
+
+
+@router.post(
+    "/libraries/{library_id}/remote-probes/batches/{batch_id}/cancel",
+    response_model=RemoteProbeBatchCancelOut,
+)
+async def cancel_remote_probe_batch(
+    library_id: int,
+    batch_id: str,
+    payload: RemoteProbeCancelIn,
+    request: Request,
+    db: Database = Depends(get_db),
+    user=Depends(current_user),
+):
+    """Cancel only still-queued probes created by this exact batch."""
+    await _get_library(db, library_id)
+    runtimes = getattr(request.app.state, "runtimes", None)
+    reason = str(payload.reason or "").strip()
+    async with db.write() as session:
+        record = await _probe_batch_record(session, library_id, batch_id)
+        rows = (
+            await session.execute(
+                select(LibraryRemoteProbe)
+                .where(
+                    LibraryRemoteProbe.library_id == library_id,
+                    LibraryRemoteProbe.batch_id == batch_id,
+                )
+                .order_by(LibraryRemoteProbe.id)
+            )
+        ).scalars().all()
+        if record is None and not rows:
+            raise HTTPException(status_code=404, detail="remote probe batch not found")
+        current = now()
+        cancelled = expired = running = already = 0
+        who = str(user.username or "")
+        for row in rows:
+            state = str(row.state or "")
+            if state == "queued":
+                if row.expires_at is not None and row.expires_at <= current:
+                    row.state = "expired"
+                    row.result_code = "expired"
+                    row.detail = "排队已超过 30 分钟，尚未开始远端检查"
+                    row.finished_at = current
+                    expired += 1
+                else:
+                    row.state = "cancelled"
+                    row.result_code = "cancelled"
+                    row.detail = "已由操作者取消排队" + (f"：{reason}" if reason else "")
+                    row.cancelled_by_name = who
+                    row.cancel_reason = reason
+                    row.finished_at = current
+                    cancelled += 1
+            elif state == "running":
+                running += 1
+            elif state in {"cancelled", "expired"}:
+                already += 1
+        await session.flush()
+        outputs = await _probe_outputs(session, rows, library_id=library_id, runtimes=runtimes)
+        return RemoteProbeBatchCancelOut(
+            batch_id=batch_id,
+            cancelled=cancelled,
+            expired=expired,
+            running=running,
+            already=already,
+            probes=outputs,
+        )
+
+
+@router.post(
+    "/libraries/{library_id}/remote-probes/{probe_id}/cancel",
+    response_model=RemoteProbeOut,
+)
+async def cancel_remote_probe(
+    library_id: int,
+    probe_id: int,
+    payload: RemoteProbeCancelIn,
+    request: Request,
+    db: Database = Depends(get_db),
+    user=Depends(current_user),
+):
+    """Cancel one still-queued probe; running/completed probes stay immutable."""
+    await _get_library(db, library_id)
+    runtimes = getattr(request.app.state, "runtimes", None)
+    reason = str(payload.reason or "").strip()
+    async with db.write() as session:
+        probe = (
+            await session.execute(
+                select(LibraryRemoteProbe).where(
+                    LibraryRemoteProbe.id == probe_id,
+                    LibraryRemoteProbe.library_id == library_id,
+                )
+            )
+        ).scalars().first()
+        if probe is None:
+            raise HTTPException(status_code=404, detail="remote probe not found")
+        current = now()
+        state = str(probe.state or "")
+        if state == "queued":
+            if probe.expires_at is not None and probe.expires_at <= current:
+                probe.state = "expired"
+                probe.result_code = "expired"
+                probe.detail = "排队已超过 30 分钟，尚未开始远端检查"
+                probe.finished_at = current
+            else:
+                probe.state = "cancelled"
+                probe.result_code = "cancelled"
+                probe.detail = "已由操作者取消排队" + (f"：{reason}" if reason else "")
+                probe.cancelled_by_name = str(user.username or "")
+                probe.cancel_reason = reason
+                probe.finished_at = current
+            await session.flush()
+        elif state not in {"cancelled", "expired"}:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="检查已开始或已结束，不能取消",
+            )
+        outputs = await _probe_outputs(session, [probe], library_id=library_id, runtimes=runtimes)
+        return outputs[0]
+
+
+@router.post(
+    "/libraries/{library_id}/remote-probes/lookup",
+    response_model=RemoteProbeLookupOut,
+)
+async def lookup_remote_probes(
+    library_id: int,
+    payload: RemoteProbeLookupIn,
+    request: Request,
+    db: Database = Depends(get_db),
+    _user=Depends(current_user),
+):
+    """Read latest saved probes for exact targets; never writes or calls Telegram."""
+    await _get_library(db, library_id)
+    runtimes = getattr(request.app.state, "runtimes", None)
+    async with db.read() as session:
+        rows: list[tuple[RemoteTargetIn, object | None]] = []
+        for target in payload.targets:
+            probe = await _latest_probe_for_target(
+                session,
+                int(library_id),
+                int(target.file_id),
+                str(target.version_uuid or "").strip(),
+                str(target.target_role),
+            )
+            rows.append((target, probe))
+        outputs = await _probe_out_map(
+            session,
+            [probe for _target, probe in rows if probe is not None],
+            library_id=library_id,
+            runtimes=runtimes,
+        )
+        return RemoteProbeLookupOut(
+            items=[
+                RemoteProbeLookupItem(
+                    file_id=int(target.file_id),
+                    version_uuid=str(target.version_uuid or "").strip(),
+                    target_role=str(target.target_role),
+                    probe=outputs.get(int(probe.id)) if probe is not None else None,
+                )
+                for target, probe in rows
+            ]
+        )
+
+
+@router.get(
+    "/libraries/{library_id}/remote-probes",
+    response_model=RemoteProbeListOut,
+)
+async def list_remote_probes(
+    library_id: int,
+    request: Request,
+    status_filter: Literal[
+        "all", "waiting", "running", "active", "match", "mismatch",
+        "unconfirmed", "stale", "cancelled", "expired",
+    ] = Query(default="all", alias="status"),
     q: str = Query(default="", max_length=200),
-    job_id: int | None = Query(default=None, ge=1),
-    sort: Literal["recent", "name", "job", "size"] = Query(default="recent"),
-    candidate_state: Literal["", "verified", "failed"] = Query(default=""),
-    manifest_evidence: Literal["", "member", "conflict", "pointer", "none"] = Query(default=""),
-    limit: int = Query(default=30, ge=1, le=100),
+    limit: int = Query(default=25, ge=1, le=100),
     offset: int = Query(default=0, ge=0, le=1_000_000),
     db: Database = Depends(get_db),
     _user=Depends(current_user),
 ):
-    """Library-scoped archive exception workbench.
-
-    The default ``group=files`` returns one row per logical file, with candidate
-    versions nested and never merged or deleted.  ``group=versions`` preserves
-    the flat 056 API for older clients.
-    """
+    """Unified remote-probe queue/history view, read-only and DB-backed."""
     await _get_library(db, library_id)
+    runtimes = getattr(request.app.state, "runtimes", None)
     async with db.read() as session:
-        if group == "files":
-            groups, filtered, summary = await library_exceptions.collect_groups(
-                session, library_id, kind=kind, scope=scope, q=q, job_id=job_id,
-                sort=sort, review=review, candidate_state=candidate_state,
-                manifest_evidence=manifest_evidence,
+        rows = (
+            await session.execute(
+                select(LibraryRemoteProbe)
+                .where(LibraryRemoteProbe.library_id == library_id)
+                .order_by(LibraryRemoteProbe.id.desc())
             )
-            page = groups[offset : offset + limit]
-            total = len(groups)
-            payload_items = page
-            matched_items = len(filtered)
-        else:
-            filtered, summary = await library_exceptions.collect_version_view(
-                session, library_id, kind=kind, scope=scope, q=q, job_id=job_id,
-                sort=sort, review=review, candidate_state=candidate_state,
-                manifest_evidence=manifest_evidence,
-            )
-            total = len(filtered)
-            payload_items = filtered[offset : offset + limit]
-            groups = None
-            matched_items = len(filtered)
-    return {
-        "generated_at": summary["generated_at"],
-        "library_id": library_id,
-        "view": group,
-        "summary": summary,
-        "filters": {
-            "group": group, "kind": kind, "scope": scope, "review": review, "q": q,
-            "job_id": job_id, "sort": sort, "candidate_state": candidate_state,
-            "manifest_evidence": manifest_evidence,
-        },
-        "pagination": {
-            "limit": limit, "offset": offset, "total": total,
-            "matched_candidates": matched_items,
-            "has_more": offset + limit < total,
-        },
-        "items": payload_items,
-    }
+        ).scalars().all()
+        outputs = await _probe_out_map(session, rows, library_id=library_id, runtimes=runtimes)
+        summary = {
+            "total": len(rows),
+            "waiting": 0, "running": 0, "active": 0, "match": 0, "mismatch": 0,
+            "unconfirmed": 0, "stale": 0, "cancelled": 0, "expired": 0,
+        }
+        for output in outputs.values():
+            bucket = output.bucket
+            if bucket in summary:
+                summary[bucket] += 1
+            if bucket in {"waiting", "running"}:
+                summary["active"] += 1
+        needle = str(q or "").strip().lower()
+        filtered: list[RemoteProbeOut] = []
+        for row in rows:
+            output = outputs.get(int(row.id))
+            if output is None:
+                continue
+            bucket = output.bucket
+            if status_filter == "active":
+                matches_status = bucket in {"waiting", "running"}
+            elif status_filter == "all":
+                matches_status = True
+            else:
+                matches_status = bucket == status_filter
+            if not matches_status:
+                continue
+            if needle:
+                fields = (
+                    output.file_name, output.rel_path, output.version_uuid,
+                    output.batch_id, output.requested_by, output.detail,
+                )
+                if not any(needle in str(field or "").lower() for field in fields):
+                    continue
+            filtered.append(output)
+        page = filtered[offset:offset + limit]
+        return RemoteProbeListOut(
+            generated_at=utc_iso(now()) or "",
+            library_id=int(library_id),
+            summary=RemoteProbeSummaryOut(**summary),
+            filters={"status": status_filter, "q": str(q or "")},
+            pagination={
+                "limit": limit,
+                "offset": offset,
+                "total": len(filtered),
+                "has_more": offset + limit < len(filtered),
+            },
+            items=page,
+        )
 
 
 @router.post(
@@ -2323,15 +3303,11 @@ async def create_remote_probe(
     db: Database = Depends(get_db),
     user=Depends(current_user),
 ):
-    """Queue one exact-version metadata-only Telegram probe (never a download)."""
-    from app.db.models import LibraryRemoteProbe
-    from app.library import remote_probe
-
+    """Queue one exact-version metadata-only Telegram probe (legacy single entry)."""
+    await _get_library(db, library_id)
     version_uuid = str(payload.version_uuid or "").strip()
+    runtimes = getattr(request.app.state, "runtimes", None)
     async with db.write() as session:
-        library = await session.get(Library, library_id)
-        if library is None:
-            raise HTTPException(status_code=404, detail="library not found")
         try:
             snapshot = await remote_probe.load_target(
                 session, library_id=library_id, file_id=file_id,
@@ -2340,75 +3316,58 @@ async def create_remote_probe(
         except remote_probe.ProbeTargetError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
-        active = (
-            await session.execute(
-                select(LibraryRemoteProbe)
-                .where(
-                    LibraryRemoteProbe.library_id == library_id,
-                    LibraryRemoteProbe.file_id == file_id,
-                    LibraryRemoteProbe.version_uuid == version_uuid,
-                    LibraryRemoteProbe.state.in_(remote_probe.ACTIVE_STATES),
-                )
-                .order_by(LibraryRemoteProbe.id.desc())
-                .limit(1)
-            )
-        ).scalars().first()
+        active = await _active_probe_for_target(
+            session, library_id, file_id, version_uuid, payload.target_role
+        )
         if active is not None:
-            return _remote_probe_out(active, reused=True)
-
-        account_active = (
-            await session.execute(
-                select(LibraryRemoteProbe)
-                .where(
-                    LibraryRemoteProbe.account_id == snapshot.account_id,
-                    LibraryRemoteProbe.state.in_(remote_probe.ACTIVE_STATES),
-                )
-                .limit(1)
-            )
-        ).scalars().first()
-        if account_active is not None:
+            if str(active.target_fingerprint or "") == snapshot.fingerprint:
+                return (await _probe_outputs(session, [active], library_id=library_id, runtimes=runtimes, reused=True))[0]
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail="该账号已有远端检查任务进行中，请等它结束后再发起",
+                detail="该目标已有不同绑定的活动检查，请等待完成或取消后重新确认",
+            )
+        account_active = int(
+            await session.scalar(
+                select(func.count()).select_from(LibraryRemoteProbe).where(
+                    LibraryRemoteProbe.account_id == snapshot.account_id,
+                    _probe_active_clause(now()),
+                )
+            ) or 0
+        )
+        if account_active >= remote_probe.PER_ACCOUNT_ACTIVE_LIMIT:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"该账号最多同时保留 {remote_probe.PER_ACCOUNT_ACTIVE_LIMIT} 项等待或检查中任务",
             )
         active_count = int(
             await session.scalar(
                 select(func.count()).select_from(LibraryRemoteProbe).where(
-                    LibraryRemoteProbe.state.in_(remote_probe.ACTIVE_STATES)
+                    _probe_active_clause(now())
                 )
-            )
-            or 0
+            ) or 0
         )
         if active_count >= remote_probe.MAX_GLOBAL_ACTIVE:
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 detail="远端检查队列已满，请稍后再试",
             )
-        latest = (
-            await session.execute(
-                select(LibraryRemoteProbe)
-                .where(
-                    LibraryRemoteProbe.library_id == library_id,
-                    LibraryRemoteProbe.file_id == file_id,
-                    LibraryRemoteProbe.version_uuid == version_uuid,
-                    LibraryRemoteProbe.target_role == payload.target_role,
-                )
-                .order_by(LibraryRemoteProbe.id.desc())
-                .limit(1)
-            )
-        ).scalars().first()
-        if latest is not None and latest.finished_at is not None:
+        latest = await _latest_probe_for_target(
+            session, library_id, file_id, version_uuid, payload.target_role
+        )
+        if latest is not None and latest.state == "completed" and latest.finished_at is not None:
             age = (now() - latest.finished_at).total_seconds()
             if 0 <= age < remote_probe.COOLDOWN_SECONDS:
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
                     detail="刚完成一次检查，请稍候再重新发起",
                 )
+        current = now()
         probe = LibraryRemoteProbe(
             library_id=library_id,
             file_id=file_id,
             version_uuid=version_uuid,
             target_role=payload.target_role,
+            batch_id=uuid.uuid4().hex,
             account_id=snapshot.account_id,
             state="queued",
             result_code="",
@@ -2420,30 +3379,23 @@ async def create_remote_probe(
             attempt_count=0,
             created_by=int(user.id),
             created_by_name=str(user.username or ""),
+            expires_at=current + timedelta(seconds=remote_probe.QUEUE_TTL_SECONDS),
         )
         try:
             async with session.begin_nested():
                 session.add(probe)
                 await session.flush()
         except IntegrityError:
-            active = (
-                await session.execute(
-                    select(LibraryRemoteProbe)
-                    .where(
-                        LibraryRemoteProbe.account_id == snapshot.account_id,
-                        LibraryRemoteProbe.state.in_(remote_probe.ACTIVE_STATES),
-                    )
-                    .order_by(LibraryRemoteProbe.id.desc())
-                    .limit(1)
-                )
-            ).scalars().first()
-            if active is not None and active.file_id == file_id and active.version_uuid == version_uuid:
-                return _remote_probe_out(active, reused=True)
+            active = await _active_probe_for_target(
+                session, library_id, file_id, version_uuid, payload.target_role
+            )
+            if active is not None and str(active.target_fingerprint or "") == snapshot.fingerprint:
+                return (await _probe_outputs(session, [active], library_id=library_id, runtimes=runtimes, reused=True))[0]
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail="该账号已有远端检查任务进行中，请等它结束后再发起",
+                detail="该目标已有不同绑定的活动检查，请等待完成或取消后重新确认",
             ) from None
-        out = _remote_probe_out(probe)
+        out = (await _probe_outputs(session, [probe], library_id=library_id, runtimes=runtimes))[0]
     worker = getattr(request.app.state, "library_worker", None)
     if worker is not None and hasattr(worker, "notify_probe"):
         worker.notify_probe()
@@ -2457,13 +3409,14 @@ async def create_remote_probe(
 async def get_latest_remote_probe(
     library_id: int,
     file_id: int,
+    request: Request,
     version_uuid: str = Query(..., min_length=1, max_length=64),
+    target_role: Literal["current", "candidate"] | None = Query(default=None),
     db: Database = Depends(get_db),
     _user=Depends(current_user),
 ):
     """Return the persisted latest probe for one exact version; never calls Telegram."""
-    from app.db.models import LibraryRemoteProbe
-
+    runtimes = getattr(request.app.state, "runtimes", None)
     async with db.read() as session:
         file_row = (
             await session.execute(
@@ -2486,22 +3439,23 @@ async def get_latest_remote_probe(
         ).scalar_one_or_none()
         if version is None:
             raise HTTPException(status_code=404, detail="exact version not found")
-        probe = (
-            await session.execute(
-                select(LibraryRemoteProbe)
-                .where(
-                    LibraryRemoteProbe.library_id == library_id,
-                    LibraryRemoteProbe.file_id == file_id,
-                    LibraryRemoteProbe.version_uuid == version_uuid,
-                )
-                .order_by(LibraryRemoteProbe.id.desc())
-                .limit(1)
-            )
-        ).scalars().first()
-        return LatestRemoteProbeOut(
-            version_uuid=version_uuid,
-            probe=_remote_probe_out(probe) if probe is not None else None,
+        query = select(LibraryRemoteProbe).where(
+            LibraryRemoteProbe.library_id == library_id,
+            LibraryRemoteProbe.file_id == file_id,
+            LibraryRemoteProbe.version_uuid == version_uuid,
         )
+        if target_role is not None:
+            query = query.where(LibraryRemoteProbe.target_role == target_role)
+        probe = (
+            await session.execute(query.order_by(LibraryRemoteProbe.id.desc()).limit(1))
+        ).scalars().first()
+        out = None
+        if probe is not None:
+            outputs = await _probe_outputs(
+                session, [probe], library_id=library_id, runtimes=runtimes
+            )
+            out = outputs[0]
+        return LatestRemoteProbeOut(version_uuid=version_uuid, probe=out)
 
 
 @router.get(
@@ -2512,12 +3466,12 @@ async def get_remote_probe(
     library_id: int,
     file_id: int,
     probe_id: int,
+    request: Request,
     db: Database = Depends(get_db),
     _user=Depends(current_user),
 ):
     """Return one persisted exact-version probe; never calls Telegram."""
-    from app.db.models import LibraryRemoteProbe
-
+    runtimes = getattr(request.app.state, "runtimes", None)
     async with db.read() as session:
         file_row = (
             await session.execute(
@@ -2541,7 +3495,10 @@ async def get_remote_probe(
         ).scalar_one_or_none()
         if probe is None:
             raise HTTPException(status_code=404, detail="remote probe not found for this file")
-        return _remote_probe_out(probe)
+        outputs = await _probe_outputs(
+            session, [probe], library_id=library_id, runtimes=runtimes
+        )
+        return outputs[0]
 
 
 @router.get("/libraries/{library_id}/exceptions/export")
