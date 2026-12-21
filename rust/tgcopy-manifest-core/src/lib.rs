@@ -492,7 +492,12 @@ pub struct ContractError {
 }
 
 impl ContractError {
-    fn new(status_code: u16, code: &'static str, message: impl Into<String>, verification: Verification) -> Self {
+    fn new(
+        status_code: u16,
+        code: &'static str,
+        message: impl Into<String>,
+        verification: Verification,
+    ) -> Self {
         Self {
             status_code,
             code,
@@ -516,7 +521,14 @@ pub fn base_verification(raw: Option<&[u8]>, expected: &EnvelopeExpected) -> Ver
             let size = bytes.len();
             let size_ok = size as i64 == expected.size;
             let sha256_ok = digest == expected.sha256.to_lowercase();
-            (Some(size), Some(digest), size_ok, sha256_ok, "failed", "failed")
+            (
+                Some(size),
+                Some(digest),
+                size_ok,
+                sha256_ok,
+                "failed",
+                "failed",
+            )
         }
     };
     Verification {
@@ -714,7 +726,13 @@ fn validate_file_shape(
     let rel_path = object.get("rel_path").and_then(StrictValue::as_str);
     match rel_path {
         Some(text) if !text.is_empty() && text.chars().count() <= 1024 => {}
-        _ => return Err(invalid_entry(index, "rel_path 必须是 1..1024 字符的字符串", verification)),
+        _ => {
+            return Err(invalid_entry(
+                index,
+                "rel_path 必须是 1..1024 字符的字符串",
+                verification,
+            ))
+        }
     }
     let tombstone = match object.get("tombstone") {
         None => false,
@@ -747,7 +765,10 @@ pub fn validate_envelope(
         return Err(ContractError::new(
             413,
             "manifest_too_large",
-            format!("原始 Manifest 超过 {} MiB 上限。", limits.max_bytes / (1024 * 1024)),
+            format!(
+                "原始 Manifest 超过 {} MiB 上限。",
+                limits.max_bytes / (1024 * 1024)
+            ),
             base_verification(None, expected),
         ));
     }
@@ -872,7 +893,10 @@ pub fn validate_envelope(
             verification,
         ));
     }
-    verification.format = object.get("format").and_then(StrictValue::as_str).map(str::to_owned);
+    verification.format = object
+        .get("format")
+        .and_then(StrictValue::as_str)
+        .map(str::to_owned);
     verification.manifest_uuid = manifest_uuid_text.map(str::to_owned);
     verification.manifest_generation = Some(manifest_generation);
     verification.manifest_library_id = Some(manifest_library_id);
