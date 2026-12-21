@@ -20,7 +20,9 @@ fn required<T: for<'a, 'py> FromPyObject<'a, 'py>>(
 fn json_to_py(py: Python<'_>, value: &serde_json::Value) -> PyResult<Py<PyAny>> {
     match value {
         serde_json::Value::Null => Ok(py.None()),
-        serde_json::Value::Bool(flag) => Ok((*flag).into_pyobject(py)?.into_any().unbind()),
+        serde_json::Value::Bool(flag) => {
+            Ok((*flag).into_pyobject(py)?.to_owned().into_any().unbind())
+        }
         serde_json::Value::Number(number) => {
             if let Some(integer) = number.as_i64() {
                 Ok(integer.into_pyobject(py)?.into_any().unbind())
