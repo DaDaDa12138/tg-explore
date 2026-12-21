@@ -4608,6 +4608,336 @@ export interface components {
             target_role: "current" | "candidate";
         };
         /**
+         * RestoreErrorDetail
+         * @description Structured error returned by restore preview endpoints.
+         */
+        RestoreErrorDetail: {
+            /** Code */
+            code: string;
+            /** Message */
+            message: string;
+            /** Verification */
+            verification?: {
+                [key: string]: unknown;
+            } | null;
+        };
+        /** RestoreErrorResponse */
+        RestoreErrorResponse: {
+            detail: components["schemas"]["RestoreErrorDetail"];
+        };
+        /** RestoreExisting */
+        RestoreExisting: {
+            /** Count */
+            count: number;
+            /** Live Count */
+            live_count: number;
+            /** File Id */
+            file_id?: number | null;
+            /** Live */
+            live: boolean;
+            /** Locatable */
+            locatable: boolean;
+            /**
+             * Status
+             * @default
+             */
+            status: string;
+            /** Deleted */
+            deleted: boolean;
+            /**
+             * Version Uuid
+             * @default
+             */
+            version_uuid: string;
+            /**
+             * Size
+             * @default 0
+             */
+            size: number;
+            /**
+             * Sha256
+             * @default
+             */
+            sha256: string;
+            /**
+             * Hash Provenance
+             * @default
+             */
+            hash_provenance: string;
+            /**
+             * Versions
+             * @default []
+             */
+            versions: string[];
+            /**
+             * Part Count
+             * @default 0
+             */
+            part_count: number;
+        } & {
+            [key: string]: unknown;
+        };
+        /** RestoreInvalidItem */
+        RestoreInvalidItem: {
+            /** Rel Path */
+            rel_path?: string | null;
+            /** Message */
+            message: string;
+        } & {
+            [key: string]: unknown;
+        };
+        /** RestoreItem */
+        RestoreItem: {
+            /** Rel Path */
+            rel_path: string;
+            /** Category */
+            category: string;
+            /**
+             * Reasons
+             * @default []
+             */
+            reasons: components["schemas"]["RestoreReason"][];
+            /**
+             * Size
+             * @default 0
+             */
+            size: number;
+            /**
+             * Sha256
+             * @default
+             */
+            sha256: string;
+            /**
+             * Version Uuid
+             * @default
+             */
+            version_uuid: string;
+            /**
+             * Part Count
+             * @default 0
+             */
+            part_count: number;
+            /**
+             * Hash Provenance
+             * @default
+             */
+            hash_provenance: string;
+            /**
+             * Hash Verified
+             * @default false
+             */
+            hash_verified: boolean;
+            existing?: components["schemas"]["RestoreExisting"] | null;
+        } & {
+            [key: string]: unknown;
+        };
+        /** RestoreLibraryRef */
+        RestoreLibraryRef: {
+            /** Id */
+            id: number;
+            /** Name */
+            name: string;
+            /** Account Id */
+            account_id: number;
+            /** Channel Id */
+            channel_id: number;
+        } & {
+            [key: string]: unknown;
+        };
+        /** RestoreManifestFilters */
+        RestoreManifestFilters: {
+            /** State */
+            state: string;
+            /** Source */
+            source: string;
+            /** Job Id */
+            job_id?: number | null;
+        } & {
+            [key: string]: unknown;
+        };
+        /** RestoreManifestItem */
+        RestoreManifestItem: {
+            /** Source */
+            source: string;
+            /** Source Label */
+            source_label: string;
+            /** Generation Id */
+            generation_id?: number | null;
+            /** Job Id */
+            job_id: number;
+            /** Generation */
+            generation: number;
+            /** Uuid */
+            uuid: string;
+            /** Sha256 */
+            sha256: string;
+            /** Size */
+            size: number;
+            /** State */
+            state: string;
+            /**
+             * Source Hash
+             * @default
+             */
+            source_hash: string;
+            /** Manifest Created At */
+            manifest_created_at?: string | null;
+            /** Created At */
+            created_at?: string | null;
+            /** Job Created At */
+            job_created_at?: string | null;
+            /**
+             * Job Status
+             * @default
+             */
+            job_status: string;
+            /**
+             * Job Kind
+             * @default
+             */
+            job_kind: string;
+            /** Has Payload */
+            has_payload: boolean;
+            /** Receipt Complete */
+            receipt_complete: boolean;
+            /** Is Current Pointer */
+            is_current_pointer: boolean;
+            /** Preview Ready */
+            preview_ready: boolean;
+            /** Checksum State */
+            checksum_state: string;
+            /** Label */
+            label: string;
+            /** Note */
+            note: string;
+            /** Filename */
+            filename: string;
+            receipt: components["schemas"]["RestoreReceipt"];
+            /**
+             * Payload Chars
+             * @default 0
+             */
+            payload_chars: number;
+            /**
+             * Verification Note
+             * @default
+             */
+            verification_note: string;
+            /** Library Id */
+            library_id: number;
+        } & {
+            [key: string]: unknown;
+        };
+        /** RestoreManifestList */
+        RestoreManifestList: {
+            /** Generated At */
+            generated_at: string;
+            /** Library Id */
+            library_id: number;
+            summary: components["schemas"]["RestoreManifestSummary"];
+            filters: components["schemas"]["RestoreManifestFilters"];
+            pagination: components["schemas"]["RestorePagination"];
+            /** Items */
+            items: components["schemas"]["RestoreManifestItem"][];
+        } & {
+            [key: string]: unknown;
+        };
+        /** RestoreManifestSummary */
+        RestoreManifestSummary: {
+            /** Total */
+            total: number;
+            /** Ledger */
+            ledger: number;
+            /** Sent */
+            sent: number;
+            /** Pointer Only */
+            pointer_only: number;
+            /** Preview Ready */
+            preview_ready: number;
+            /** With Payload */
+            with_payload: number;
+            /** By State */
+            by_state: {
+                [key: string]: number;
+            };
+        } & {
+            [key: string]: unknown;
+        };
+        /** RestoreMaterial */
+        RestoreMaterial: {
+            /** Source */
+            source: string;
+            /** Source Label */
+            source_label: string;
+            /** Generation Id */
+            generation_id?: number | null;
+            /** Job Id */
+            job_id: number;
+            /** Generation */
+            generation: number;
+            /** Uuid */
+            uuid: string;
+            /** Sha256 */
+            sha256: string;
+            /** Size */
+            size: number;
+            /** State */
+            state: string;
+            /**
+             * Source Hash
+             * @default
+             */
+            source_hash: string;
+            /** Manifest Created At */
+            manifest_created_at?: string | null;
+            /** Created At */
+            created_at?: string | null;
+            /** Job Created At */
+            job_created_at?: string | null;
+            /**
+             * Job Status
+             * @default
+             */
+            job_status: string;
+            /**
+             * Job Kind
+             * @default
+             */
+            job_kind: string;
+            /** Has Payload */
+            has_payload: boolean;
+            /** Receipt Complete */
+            receipt_complete: boolean;
+            /** Is Current Pointer */
+            is_current_pointer: boolean;
+            /** Preview Ready */
+            preview_ready: boolean;
+            /** Checksum State */
+            checksum_state: string;
+            /** Label */
+            label: string;
+            /** Note */
+            note: string;
+            /** Filename */
+            filename: string;
+            receipt: components["schemas"]["RestoreReceipt"];
+        } & {
+            [key: string]: unknown;
+        };
+        /** RestorePagination */
+        RestorePagination: {
+            /** Limit */
+            limit: number;
+            /** Total */
+            total: number;
+            /** Next Cursor */
+            next_cursor?: string | null;
+            /** Has More */
+            has_more: boolean;
+        } & {
+            [key: string]: unknown;
+        };
+        /**
          * RestorePreviewIn
          * @description Select exactly one manifest generation for a read-only restore preview.
          */
@@ -4634,6 +4964,197 @@ export interface components {
              * @default
              */
             expected_sha256: string;
+        };
+        /** RestorePreviewReport */
+        RestorePreviewReport: {
+            /** Report Version */
+            report_version: number;
+            /** Generated At */
+            generated_at: string;
+            /** Result */
+            result: string;
+            library: components["schemas"]["RestoreLibraryRef"];
+            material: components["schemas"]["RestoreMaterial"];
+            verification: components["schemas"]["RestoreVerification"];
+            summary: components["schemas"]["RestoreSummary"];
+            /** Items */
+            items: components["schemas"]["RestoreItem"][];
+            /** Invalid Items */
+            invalid_items: components["schemas"]["RestoreInvalidItem"][];
+            /** Parser Errors */
+            parser_errors: string[];
+            /** Parser Errors Truncated */
+            parser_errors_truncated: number;
+            /** Duplicate Paths */
+            duplicate_paths: string[];
+            /** Limitations */
+            limitations: string[];
+        } & {
+            [key: string]: unknown;
+        };
+        /** RestoreReason */
+        RestoreReason: {
+            /** Code */
+            code: string;
+            /** Message */
+            message: string;
+            /**
+             * Severity
+             * @default warning
+             */
+            severity: string;
+        } & {
+            [key: string]: unknown;
+        };
+        /** RestoreReceipt */
+        RestoreReceipt: {
+            /** State */
+            state: string;
+            /** Complete */
+            complete: boolean;
+            /** Message Id */
+            message_id?: number | null;
+            /** Document Id */
+            document_id?: number | null;
+            /** Peer Id */
+            peer_id?: number | null;
+            /** Document Dc Id */
+            document_dc_id?: number | null;
+            /** Document Size */
+            document_size?: number | null;
+        } & {
+            [key: string]: unknown;
+        };
+        /** RestoreSummary */
+        RestoreSummary: {
+            /**
+             * Entries
+             * @default 0
+             */
+            entries: number;
+            /**
+             * Classified
+             * @default 0
+             */
+            classified: number;
+            /**
+             * Added
+             * @default 0
+             */
+            added: number;
+            /**
+             * Conflicts
+             * @default 0
+             */
+            conflicts: number;
+            /**
+             * Deleted Markers
+             * @default 0
+             */
+            deleted_markers: number;
+            /**
+             * Unknown
+             * @default 0
+             */
+            unknown: number;
+            /**
+             * Missing
+             * @default 0
+             */
+            missing: number;
+            /**
+             * Unchanged
+             * @default 0
+             */
+            unchanged: number;
+            /**
+             * Invalid
+             * @default 0
+             */
+            invalid: number;
+            /**
+             * Duplicate Entries
+             * @default 0
+             */
+            duplicate_entries: number;
+            /**
+             * Parser Errors
+             * @default 0
+             */
+            parser_errors: number;
+            /**
+             * Parser Errors Returned
+             * @default 0
+             */
+            parser_errors_returned: number;
+            /**
+             * Counts Consistent
+             * @default false
+             */
+            counts_consistent: boolean;
+        } & {
+            [key: string]: unknown;
+        };
+        /** RestoreVerification */
+        RestoreVerification: {
+            /** Checksum */
+            checksum: string;
+            /** Bytes Verified */
+            bytes_verified: boolean;
+            /** Size Ok */
+            size_ok: boolean;
+            /** Sha256 Ok */
+            sha256_ok: boolean;
+            /** Computed Size */
+            computed_size: number;
+            /** Recorded Size */
+            recorded_size: number;
+            /** Computed Sha256 */
+            computed_sha256: string;
+            /** Recorded Sha256 */
+            recorded_sha256: string;
+            /** Encoding */
+            encoding: string;
+            /** Format */
+            format?: string | null;
+            /** Manifest Uuid */
+            manifest_uuid?: string | null;
+            /** Manifest Generation */
+            manifest_generation?: number | null;
+            /** Manifest Library Id */
+            manifest_library_id?: number | null;
+            /** Manifest Job Id */
+            manifest_job_id?: number | null;
+            /** Scope */
+            scope: {
+                [key: string]: unknown;
+            };
+            /** Scope Ok */
+            scope_ok: boolean;
+            /** Raw Entries */
+            raw_entries: number;
+            /** Raw Parts */
+            raw_parts: number;
+            /** Parsed Files */
+            parsed_files: number;
+            /** Tombstones */
+            tombstones: number;
+            /** Duplicate Entries */
+            duplicate_entries: number;
+            /** Invalid Entries */
+            invalid_entries: number;
+            /** Parser Errors Total */
+            parser_errors_total: number;
+            /** Counts Consistent */
+            counts_consistent: boolean;
+            /** Engine */
+            engine?: string | null;
+            /** Shadow */
+            shadow?: {
+                [key: string]: unknown;
+            } | null;
+        } & {
+            [key: string]: unknown;
         };
         /**
          * RetryOut
@@ -9977,16 +10498,61 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["RestoreManifestList"];
                 };
             };
-            /** @description Validation Error */
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RestoreErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RestoreErrorResponse"];
+                };
+            };
+            /** @description Content Too Large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RestoreErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Content */
             422: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["RestoreErrorResponse"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RestoreErrorResponse"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RestoreErrorResponse"];
                 };
             };
         };
@@ -10012,16 +10578,61 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["RestorePreviewReport"];
                 };
             };
-            /** @description Validation Error */
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RestoreErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RestoreErrorResponse"];
+                };
+            };
+            /** @description Content Too Large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RestoreErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Content */
             422: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["RestoreErrorResponse"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RestoreErrorResponse"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RestoreErrorResponse"];
                 };
             };
         };
@@ -10049,17 +10660,60 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
+                content?: never;
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["RestoreErrorResponse"];
                 };
             };
-            /** @description Validation Error */
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RestoreErrorResponse"];
+                };
+            };
+            /** @description Content Too Large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RestoreErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Content */
             422: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["RestoreErrorResponse"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RestoreErrorResponse"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RestoreErrorResponse"];
                 };
             };
         };
@@ -10087,17 +10741,60 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
+                content?: never;
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["RestoreErrorResponse"];
                 };
             };
-            /** @description Validation Error */
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RestoreErrorResponse"];
+                };
+            };
+            /** @description Content Too Large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RestoreErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Content */
             422: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["RestoreErrorResponse"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RestoreErrorResponse"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RestoreErrorResponse"];
                 };
             };
         };

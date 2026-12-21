@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "TG Copy",
-    "version": "0.1.45"
+    "version": "0.1.46"
   },
   "paths": {
     "/healthz": {
@@ -6594,19 +6594,71 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/RestoreManifestList"
                 }
               }
             }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestoreErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestoreErrorResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestoreErrorResponse"
+                }
+              }
+            },
+            "description": "Content Too Large"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestoreErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestoreErrorResponse"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestoreErrorResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
           }
         }
       }
@@ -6645,19 +6697,71 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/RestorePreviewReport"
                 }
               }
             }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestoreErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestoreErrorResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestoreErrorResponse"
+                }
+              }
+            },
+            "description": "Content Too Large"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestoreErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestoreErrorResponse"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestoreErrorResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
           }
         }
       }
@@ -6764,22 +6868,67 @@
         ],
         "responses": {
           "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
+            "description": "Successful Response"
           },
-          "422": {
-            "description": "Validation Error",
+          "404": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/RestoreErrorResponse"
                 }
               }
-            }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestoreErrorResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestoreErrorResponse"
+                }
+              }
+            },
+            "description": "Content Too Large"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestoreErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestoreErrorResponse"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestoreErrorResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
           }
         }
       }
@@ -6886,22 +7035,67 @@
         ],
         "responses": {
           "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
+            "description": "Successful Response"
           },
-          "422": {
-            "description": "Validation Error",
+          "404": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/RestoreErrorResponse"
                 }
               }
-            }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestoreErrorResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestoreErrorResponse"
+                }
+              }
+            },
+            "description": "Content Too Large"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestoreErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestoreErrorResponse"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestoreErrorResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
           }
         }
       }
@@ -13069,6 +13263,723 @@
         ],
         "title": "RemoteTargetIn"
       },
+      "RestoreErrorDetail": {
+        "properties": {
+          "code": {
+            "type": "string",
+            "title": "Code"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "verification": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Verification"
+          }
+        },
+        "type": "object",
+        "required": [
+          "code",
+          "message"
+        ],
+        "title": "RestoreErrorDetail",
+        "description": "Structured error returned by restore preview endpoints."
+      },
+      "RestoreErrorResponse": {
+        "properties": {
+          "detail": {
+            "$ref": "#/components/schemas/RestoreErrorDetail"
+          }
+        },
+        "type": "object",
+        "required": [
+          "detail"
+        ],
+        "title": "RestoreErrorResponse"
+      },
+      "RestoreExisting": {
+        "properties": {
+          "count": {
+            "type": "integer",
+            "title": "Count"
+          },
+          "live_count": {
+            "type": "integer",
+            "title": "Live Count"
+          },
+          "file_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "File Id"
+          },
+          "live": {
+            "type": "boolean",
+            "title": "Live"
+          },
+          "locatable": {
+            "type": "boolean",
+            "title": "Locatable"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status",
+            "default": ""
+          },
+          "deleted": {
+            "type": "boolean",
+            "title": "Deleted"
+          },
+          "version_uuid": {
+            "type": "string",
+            "title": "Version Uuid",
+            "default": ""
+          },
+          "size": {
+            "type": "integer",
+            "title": "Size",
+            "default": 0
+          },
+          "sha256": {
+            "type": "string",
+            "title": "Sha256",
+            "default": ""
+          },
+          "hash_provenance": {
+            "type": "string",
+            "title": "Hash Provenance",
+            "default": ""
+          },
+          "versions": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Versions",
+            "default": []
+          },
+          "part_count": {
+            "type": "integer",
+            "title": "Part Count",
+            "default": 0
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "count",
+          "live_count",
+          "live",
+          "locatable",
+          "deleted"
+        ],
+        "title": "RestoreExisting"
+      },
+      "RestoreInvalidItem": {
+        "properties": {
+          "rel_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rel Path"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "message"
+        ],
+        "title": "RestoreInvalidItem"
+      },
+      "RestoreItem": {
+        "properties": {
+          "rel_path": {
+            "type": "string",
+            "title": "Rel Path"
+          },
+          "category": {
+            "type": "string",
+            "title": "Category"
+          },
+          "reasons": {
+            "items": {
+              "$ref": "#/components/schemas/RestoreReason"
+            },
+            "type": "array",
+            "title": "Reasons",
+            "default": []
+          },
+          "size": {
+            "type": "integer",
+            "title": "Size",
+            "default": 0
+          },
+          "sha256": {
+            "type": "string",
+            "title": "Sha256",
+            "default": ""
+          },
+          "version_uuid": {
+            "type": "string",
+            "title": "Version Uuid",
+            "default": ""
+          },
+          "part_count": {
+            "type": "integer",
+            "title": "Part Count",
+            "default": 0
+          },
+          "hash_provenance": {
+            "type": "string",
+            "title": "Hash Provenance",
+            "default": ""
+          },
+          "hash_verified": {
+            "type": "boolean",
+            "title": "Hash Verified",
+            "default": false
+          },
+          "existing": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RestoreExisting"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "rel_path",
+          "category"
+        ],
+        "title": "RestoreItem"
+      },
+      "RestoreLibraryRef": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "account_id": {
+            "type": "integer",
+            "title": "Account Id"
+          },
+          "channel_id": {
+            "type": "integer",
+            "title": "Channel Id"
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "account_id",
+          "channel_id"
+        ],
+        "title": "RestoreLibraryRef"
+      },
+      "RestoreManifestFilters": {
+        "properties": {
+          "state": {
+            "type": "string",
+            "title": "State"
+          },
+          "source": {
+            "type": "string",
+            "title": "Source"
+          },
+          "job_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Job Id"
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "state",
+          "source"
+        ],
+        "title": "RestoreManifestFilters"
+      },
+      "RestoreManifestItem": {
+        "properties": {
+          "source": {
+            "type": "string",
+            "title": "Source"
+          },
+          "source_label": {
+            "type": "string",
+            "title": "Source Label"
+          },
+          "generation_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Generation Id"
+          },
+          "job_id": {
+            "type": "integer",
+            "title": "Job Id"
+          },
+          "generation": {
+            "type": "integer",
+            "title": "Generation"
+          },
+          "uuid": {
+            "type": "string",
+            "title": "Uuid"
+          },
+          "sha256": {
+            "type": "string",
+            "title": "Sha256"
+          },
+          "size": {
+            "type": "integer",
+            "title": "Size"
+          },
+          "state": {
+            "type": "string",
+            "title": "State"
+          },
+          "source_hash": {
+            "type": "string",
+            "title": "Source Hash",
+            "default": ""
+          },
+          "manifest_created_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Manifest Created At"
+          },
+          "created_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created At"
+          },
+          "job_created_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Job Created At"
+          },
+          "job_status": {
+            "type": "string",
+            "title": "Job Status",
+            "default": ""
+          },
+          "job_kind": {
+            "type": "string",
+            "title": "Job Kind",
+            "default": ""
+          },
+          "has_payload": {
+            "type": "boolean",
+            "title": "Has Payload"
+          },
+          "receipt_complete": {
+            "type": "boolean",
+            "title": "Receipt Complete"
+          },
+          "is_current_pointer": {
+            "type": "boolean",
+            "title": "Is Current Pointer"
+          },
+          "preview_ready": {
+            "type": "boolean",
+            "title": "Preview Ready"
+          },
+          "checksum_state": {
+            "type": "string",
+            "title": "Checksum State"
+          },
+          "label": {
+            "type": "string",
+            "title": "Label"
+          },
+          "note": {
+            "type": "string",
+            "title": "Note"
+          },
+          "filename": {
+            "type": "string",
+            "title": "Filename"
+          },
+          "receipt": {
+            "$ref": "#/components/schemas/RestoreReceipt"
+          },
+          "payload_chars": {
+            "type": "integer",
+            "title": "Payload Chars",
+            "default": 0
+          },
+          "verification_note": {
+            "type": "string",
+            "title": "Verification Note",
+            "default": ""
+          },
+          "library_id": {
+            "type": "integer",
+            "title": "Library Id"
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "source",
+          "source_label",
+          "job_id",
+          "generation",
+          "uuid",
+          "sha256",
+          "size",
+          "state",
+          "has_payload",
+          "receipt_complete",
+          "is_current_pointer",
+          "preview_ready",
+          "checksum_state",
+          "label",
+          "note",
+          "filename",
+          "receipt",
+          "library_id"
+        ],
+        "title": "RestoreManifestItem"
+      },
+      "RestoreManifestList": {
+        "properties": {
+          "generated_at": {
+            "type": "string",
+            "title": "Generated At"
+          },
+          "library_id": {
+            "type": "integer",
+            "title": "Library Id"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/RestoreManifestSummary"
+          },
+          "filters": {
+            "$ref": "#/components/schemas/RestoreManifestFilters"
+          },
+          "pagination": {
+            "$ref": "#/components/schemas/RestorePagination"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/RestoreManifestItem"
+            },
+            "type": "array",
+            "title": "Items"
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "generated_at",
+          "library_id",
+          "summary",
+          "filters",
+          "pagination",
+          "items"
+        ],
+        "title": "RestoreManifestList"
+      },
+      "RestoreManifestSummary": {
+        "properties": {
+          "total": {
+            "type": "integer",
+            "title": "Total"
+          },
+          "ledger": {
+            "type": "integer",
+            "title": "Ledger"
+          },
+          "sent": {
+            "type": "integer",
+            "title": "Sent"
+          },
+          "pointer_only": {
+            "type": "integer",
+            "title": "Pointer Only"
+          },
+          "preview_ready": {
+            "type": "integer",
+            "title": "Preview Ready"
+          },
+          "with_payload": {
+            "type": "integer",
+            "title": "With Payload"
+          },
+          "by_state": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object",
+            "title": "By State"
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "total",
+          "ledger",
+          "sent",
+          "pointer_only",
+          "preview_ready",
+          "with_payload",
+          "by_state"
+        ],
+        "title": "RestoreManifestSummary"
+      },
+      "RestoreMaterial": {
+        "properties": {
+          "source": {
+            "type": "string",
+            "title": "Source"
+          },
+          "source_label": {
+            "type": "string",
+            "title": "Source Label"
+          },
+          "generation_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Generation Id"
+          },
+          "job_id": {
+            "type": "integer",
+            "title": "Job Id"
+          },
+          "generation": {
+            "type": "integer",
+            "title": "Generation"
+          },
+          "uuid": {
+            "type": "string",
+            "title": "Uuid"
+          },
+          "sha256": {
+            "type": "string",
+            "title": "Sha256"
+          },
+          "size": {
+            "type": "integer",
+            "title": "Size"
+          },
+          "state": {
+            "type": "string",
+            "title": "State"
+          },
+          "source_hash": {
+            "type": "string",
+            "title": "Source Hash",
+            "default": ""
+          },
+          "manifest_created_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Manifest Created At"
+          },
+          "created_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created At"
+          },
+          "job_created_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Job Created At"
+          },
+          "job_status": {
+            "type": "string",
+            "title": "Job Status",
+            "default": ""
+          },
+          "job_kind": {
+            "type": "string",
+            "title": "Job Kind",
+            "default": ""
+          },
+          "has_payload": {
+            "type": "boolean",
+            "title": "Has Payload"
+          },
+          "receipt_complete": {
+            "type": "boolean",
+            "title": "Receipt Complete"
+          },
+          "is_current_pointer": {
+            "type": "boolean",
+            "title": "Is Current Pointer"
+          },
+          "preview_ready": {
+            "type": "boolean",
+            "title": "Preview Ready"
+          },
+          "checksum_state": {
+            "type": "string",
+            "title": "Checksum State"
+          },
+          "label": {
+            "type": "string",
+            "title": "Label"
+          },
+          "note": {
+            "type": "string",
+            "title": "Note"
+          },
+          "filename": {
+            "type": "string",
+            "title": "Filename"
+          },
+          "receipt": {
+            "$ref": "#/components/schemas/RestoreReceipt"
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "source",
+          "source_label",
+          "job_id",
+          "generation",
+          "uuid",
+          "sha256",
+          "size",
+          "state",
+          "has_payload",
+          "receipt_complete",
+          "is_current_pointer",
+          "preview_ready",
+          "checksum_state",
+          "label",
+          "note",
+          "filename",
+          "receipt"
+        ],
+        "title": "RestoreMaterial"
+      },
+      "RestorePagination": {
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "title": "Limit"
+          },
+          "total": {
+            "type": "integer",
+            "title": "Total"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          },
+          "has_more": {
+            "type": "boolean",
+            "title": "Has More"
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "limit",
+          "total",
+          "has_more"
+        ],
+        "title": "RestorePagination"
+      },
       "RestorePreviewIn": {
         "properties": {
           "source": {
@@ -13132,6 +14043,444 @@
         "type": "object",
         "title": "RestorePreviewIn",
         "description": "Select exactly one manifest generation for a read-only restore preview."
+      },
+      "RestorePreviewReport": {
+        "properties": {
+          "report_version": {
+            "type": "integer",
+            "title": "Report Version"
+          },
+          "generated_at": {
+            "type": "string",
+            "title": "Generated At"
+          },
+          "result": {
+            "type": "string",
+            "title": "Result"
+          },
+          "library": {
+            "$ref": "#/components/schemas/RestoreLibraryRef"
+          },
+          "material": {
+            "$ref": "#/components/schemas/RestoreMaterial"
+          },
+          "verification": {
+            "$ref": "#/components/schemas/RestoreVerification"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/RestoreSummary"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/RestoreItem"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "invalid_items": {
+            "items": {
+              "$ref": "#/components/schemas/RestoreInvalidItem"
+            },
+            "type": "array",
+            "title": "Invalid Items"
+          },
+          "parser_errors": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Parser Errors"
+          },
+          "parser_errors_truncated": {
+            "type": "integer",
+            "title": "Parser Errors Truncated"
+          },
+          "duplicate_paths": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Duplicate Paths"
+          },
+          "limitations": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Limitations"
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "report_version",
+          "generated_at",
+          "result",
+          "library",
+          "material",
+          "verification",
+          "summary",
+          "items",
+          "invalid_items",
+          "parser_errors",
+          "parser_errors_truncated",
+          "duplicate_paths",
+          "limitations"
+        ],
+        "title": "RestorePreviewReport"
+      },
+      "RestoreReason": {
+        "properties": {
+          "code": {
+            "type": "string",
+            "title": "Code"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "severity": {
+            "type": "string",
+            "title": "Severity",
+            "default": "warning"
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "code",
+          "message"
+        ],
+        "title": "RestoreReason"
+      },
+      "RestoreReceipt": {
+        "properties": {
+          "state": {
+            "type": "string",
+            "title": "State"
+          },
+          "complete": {
+            "type": "boolean",
+            "title": "Complete"
+          },
+          "message_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Message Id"
+          },
+          "document_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Document Id"
+          },
+          "peer_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Peer Id"
+          },
+          "document_dc_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Document Dc Id"
+          },
+          "document_size": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Document Size"
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "state",
+          "complete"
+        ],
+        "title": "RestoreReceipt"
+      },
+      "RestoreSummary": {
+        "properties": {
+          "entries": {
+            "type": "integer",
+            "title": "Entries",
+            "default": 0
+          },
+          "classified": {
+            "type": "integer",
+            "title": "Classified",
+            "default": 0
+          },
+          "added": {
+            "type": "integer",
+            "title": "Added",
+            "default": 0
+          },
+          "conflicts": {
+            "type": "integer",
+            "title": "Conflicts",
+            "default": 0
+          },
+          "deleted_markers": {
+            "type": "integer",
+            "title": "Deleted Markers",
+            "default": 0
+          },
+          "unknown": {
+            "type": "integer",
+            "title": "Unknown",
+            "default": 0
+          },
+          "missing": {
+            "type": "integer",
+            "title": "Missing",
+            "default": 0
+          },
+          "unchanged": {
+            "type": "integer",
+            "title": "Unchanged",
+            "default": 0
+          },
+          "invalid": {
+            "type": "integer",
+            "title": "Invalid",
+            "default": 0
+          },
+          "duplicate_entries": {
+            "type": "integer",
+            "title": "Duplicate Entries",
+            "default": 0
+          },
+          "parser_errors": {
+            "type": "integer",
+            "title": "Parser Errors",
+            "default": 0
+          },
+          "parser_errors_returned": {
+            "type": "integer",
+            "title": "Parser Errors Returned",
+            "default": 0
+          },
+          "counts_consistent": {
+            "type": "boolean",
+            "title": "Counts Consistent",
+            "default": false
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "title": "RestoreSummary"
+      },
+      "RestoreVerification": {
+        "properties": {
+          "checksum": {
+            "type": "string",
+            "title": "Checksum"
+          },
+          "bytes_verified": {
+            "type": "boolean",
+            "title": "Bytes Verified"
+          },
+          "size_ok": {
+            "type": "boolean",
+            "title": "Size Ok"
+          },
+          "sha256_ok": {
+            "type": "boolean",
+            "title": "Sha256 Ok"
+          },
+          "computed_size": {
+            "type": "integer",
+            "title": "Computed Size"
+          },
+          "recorded_size": {
+            "type": "integer",
+            "title": "Recorded Size"
+          },
+          "computed_sha256": {
+            "type": "string",
+            "title": "Computed Sha256"
+          },
+          "recorded_sha256": {
+            "type": "string",
+            "title": "Recorded Sha256"
+          },
+          "encoding": {
+            "type": "string",
+            "title": "Encoding"
+          },
+          "format": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Format"
+          },
+          "manifest_uuid": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Manifest Uuid"
+          },
+          "manifest_generation": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Manifest Generation"
+          },
+          "manifest_library_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Manifest Library Id"
+          },
+          "manifest_job_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Manifest Job Id"
+          },
+          "scope": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Scope"
+          },
+          "scope_ok": {
+            "type": "boolean",
+            "title": "Scope Ok"
+          },
+          "raw_entries": {
+            "type": "integer",
+            "title": "Raw Entries"
+          },
+          "raw_parts": {
+            "type": "integer",
+            "title": "Raw Parts"
+          },
+          "parsed_files": {
+            "type": "integer",
+            "title": "Parsed Files"
+          },
+          "tombstones": {
+            "type": "integer",
+            "title": "Tombstones"
+          },
+          "duplicate_entries": {
+            "type": "integer",
+            "title": "Duplicate Entries"
+          },
+          "invalid_entries": {
+            "type": "integer",
+            "title": "Invalid Entries"
+          },
+          "parser_errors_total": {
+            "type": "integer",
+            "title": "Parser Errors Total"
+          },
+          "counts_consistent": {
+            "type": "boolean",
+            "title": "Counts Consistent"
+          },
+          "engine": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Engine"
+          },
+          "shadow": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Shadow"
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "checksum",
+          "bytes_verified",
+          "size_ok",
+          "sha256_ok",
+          "computed_size",
+          "recorded_size",
+          "computed_sha256",
+          "recorded_sha256",
+          "encoding",
+          "scope",
+          "scope_ok",
+          "raw_entries",
+          "raw_parts",
+          "parsed_files",
+          "tombstones",
+          "duplicate_entries",
+          "invalid_entries",
+          "parser_errors_total",
+          "counts_consistent"
+        ],
+        "title": "RestoreVerification"
       },
       "RetryOut": {
         "properties": {

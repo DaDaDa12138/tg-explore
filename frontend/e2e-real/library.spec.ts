@@ -745,6 +745,8 @@ test("real backend: restore preview is exact, read-only and downloadable", async
   await expect(result.getByRole("button", { name: /本地一致\s*1/ })).toBeVisible();
   await expect(result.getByRole("button", { name: /可能新增\s*1/ })).toBeVisible();
 
+  await result.getByRole("button", { name: /返回材料列表/ }).click();
+  await expect(materials).toHaveCount(2);
   const gen1 = materials.filter({ hasText: "generation 1" });
   await gen1.getByRole("button", { name: /预演这个 generation/ }).click();
   await expect(result).toContainText("需要人工核查", { timeout: 10_000 });
@@ -823,6 +825,93 @@ test("real backend: restore preview is exact, read-only and downloadable", async
   expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
   expect(await narrowRestore.evaluate((element) => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1);
   await page.screenshot({ path: testInfo.outputPath("real-restore-preview-320.png"), fullPage: true });
+
+  const unexpected = errors.filter(
+    (text) => !text.includes("WebSocket connection") && !text.includes("404 (Not Found)"),
+  );
+  expect(unexpected).toEqual([]);
+});
+
+test("real backend: restore deep links and preview results are bound to the requested identity", async ({ page }, testInfo) => {
+  const errors: string[] = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error") errors.push(msg.text());
+  });
+  page.on("pageerror", (err) => errors.push(String(err)));
+
+  await page.goto("/library");
+  await page.getByRole("textbox", { name: "密码" }).fill("e2e-password");
+  await page.getByRole("button", { name: /^登录$/ }).click();
+  await expect(page.locator("#main").getByRole("heading", { name: "媒体库" })).toBeVisible({ timeout: 15_000 });
+
+  await page.goto("/library?lib=2&xrestore=1");
+  await expect(page.locator('[role="tab"][aria-selected="true"]')).toContainText("接入");
+  await expect(page.locator("#main").getByText("深链测试库").first()).toBeVisible({ timeout: 10_000 });
+  const emptyRestore = page.getByRole("dialog").filter({ hasText: "索引恢复预演" });
+  await expect(emptyRestore).toBeVisible();
+  await expect(emptyRestore.getByText(/共 0 份材料.*账本 0.*可预演 0/)).toBeVisible({ timeout: 10_000 });
+  await expect(emptyRestore.getByText("这个媒体库还没有可用的 Manifest 材料")).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
+  await page.screenshot({ path: testInfo.outputPath("real-restore-deeplink-empty-1440.png"), fullPage: true });
+  await emptyRestore.getByRole("button", { name: "关闭", exact: true }).last().click();
+  await expect(emptyRestore).toBeHidden();
+
+  await page.goto("/library?lib=9999&xrestore=1");
+  await expect(page.getByRole("heading", { name: "无法打开指定媒体库" })).toBeVisible({ timeout: 10_000 });
+  await expect(page.getByText("找不到当前账号可访问的媒体库 #9999")).toBeVisible();
+  await expect(page.getByRole("dialog").filter({ hasText: "索引恢复预演" })).toHaveCount(0);
+  await page.screenshot({ path: testInfo.outputPath("real-restore-invalid-lib-1440.png"), fullPage: true });
+  await page.getByRole("button", { name: "清除媒体库链接" }).click();
+  await expect(page.locator("#main").getByText("测试媒体库").first()).toBeVisible({ timeout: 10_000 });
+
+  const reportRequests: string[] = [];
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (request.method() === "GET" && url.pathname.endsWith("/restore-preview/report")) {
+      reportRequests.push(url.href);
+    }
+  });
+  let delayedGen2 = 0;
+  await page.route("**/api/library/libraries/1/restore-preview", async (route) => {
+    const body = route.request().postDataJSON() as { generation?: number } | null;
+    if (route.request().method() === "POST" && body?.generation === 2) {
+      delayedGen2 += 1;
+      await new Promise((resolve) => setTimeout(resolve, 700));
+    }
+    await route.continue().catch(() => undefined);
+  });
+
+  await page.goto("/library?lib=1&xrestore=1");
+  const restore = page.getByRole("dialog").filter({ hasText: "索引恢复预演" });
+  await expect(restore).toBeVisible();
+  const materials = restore.locator('section[aria-label="Manifest 材料列表"] > ul > li');
+  await expect(materials).toHaveCount(2, { timeout: 10_000 });
+  const result = restore.getByRole("region", { name: "所选 generation 的预演结果" });
+  const gen2 = materials.filter({ hasText: "generation 2" });
+  await gen2.getByRole("button", { name: /预演这个 generation/ }).click();
+  await expect(result).toBeVisible();
+  await expect(result.getByText("正在读取本地记录并比较索引…")).toBeVisible();
+  await result.getByRole("button", { name: /返回材料列表/ }).click();
+  const gen1 = materials.filter({ hasText: "generation 1" });
+  await gen1.getByRole("button", { name: /预演这个 generation/ }).click();
+  await expect(result.locator("dl > div").filter({ hasText: "原始条目" })).toContainText("8", { timeout: 10_000 });
+  await expect(result.getByText("generation 1", { exact: false }).first()).toBeVisible();
+  await page.waitForTimeout(1_000);
+  expect(delayedGen2).toBe(1);
+  await expect(result.locator("dl > div").filter({ hasText: "原始条目" })).toContainText("8");
+  await expect(result.getByText("generation 2", { exact: false })).toHaveCount(0);
+  await page.screenshot({ path: testInfo.outputPath("real-restore-race-result-1440.png"), fullPage: true });
+
+  const reportDownloadPromise = page.waitForEvent("download");
+  await result.getByRole("button", { name: "下载预演报告" }).click();
+  const reportDownload = await reportDownloadPromise;
+  const reportStream = await reportDownload.createReadStream();
+  const reportChunks: Buffer[] = [];
+  for await (const chunk of reportStream) reportChunks.push(chunk);
+  const report = JSON.parse(Buffer.concat(reportChunks).toString("utf8")) as { generated_at: string; material: { generation: number } };
+  expect(report.material.generation).toBe(1);
+  expect(Date.parse(report.generated_at)).not.toBeNaN();
+  expect(reportRequests).toEqual([]);
 
   const unexpected = errors.filter(
     (text) => !text.includes("WebSocket connection") && !text.includes("404 (Not Found)"),

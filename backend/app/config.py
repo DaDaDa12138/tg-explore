@@ -246,6 +246,10 @@ class Settings(BaseSettings):
     library_import_coverage_messages: int = 5_000
     library_import_max_manifests: int = 5_000
     library_import_manifest_max_bytes: int = 8 * 1024 * 1024
+    # Restore preview manifest validation engine. ``python`` is the reference
+    # implementation; ``shadow`` additionally calls the native core and compares
+    # results; ``rust`` requires the native core and never falls back silently.
+    restore_manifest_engine: str = "python"
     # 0 hashes every file before upload. A positive value skips the pre-hash for
     # files above it and relies on the post-upload size/sample verification.
     library_hash_max_bytes: int = 0
@@ -355,6 +359,14 @@ class Settings(BaseSettings):
     # How often accumulated counters are written to the database. A crash loses at
     # most this window; the host counters stay the authority for the bill.
     traffic_flush_seconds: float = 30.0
+
+    @field_validator("restore_manifest_engine", mode="before")
+    @classmethod
+    def _parse_restore_manifest_engine(cls, value: object) -> object:
+        engine = str(value or "python").strip().lower()
+        if engine not in {"python", "shadow", "rust"}:
+            raise ValueError("RESTORE_MANIFEST_ENGINE must be python, shadow or rust")
+        return engine
 
     @field_validator("per_account_rate", "per_dest_rate", mode="before")
     @classmethod

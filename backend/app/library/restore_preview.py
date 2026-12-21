@@ -10,7 +10,6 @@ an instruction to apply anything.
 from __future__ import annotations
 
 import base64
-import hashlib
 import json
 import re
 from dataclasses import dataclass
@@ -20,6 +19,7 @@ from typing import Any
 from sqlalchemy import and_, case, exists, func, literal, null, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import get_settings
 from app.db.models import (
     Library,
     LibraryFile,
@@ -29,6 +29,13 @@ from app.db.models import (
     LibraryPart,
 )
 from app.library import importer
+from app.library.manifest_contract import (
+    EnvelopeExpected,
+    ManifestContractError,
+    base_verification,
+    normalize_uuid,
+    validate_envelope,
+)
 from app.utils import now, utc_iso
 
 MAX_MANIFEST_BYTES = 8 * 1024 * 1024
@@ -118,7 +125,9 @@ def _parse_datetime(value: Any) -> datetime | None:
     if value is None:
         return None
     if isinstance(value, datetime):
-        return value.replace(tzinfo=None)
+        if value.tzinfo is not None:
+            return value.astimezone(timezone.utc).replace(tzinfo=None)
+        return value
     text = str(value).strip()
     if not text:
         return None
@@ -595,8 +604,6 @@ async def _load_existing(
         chunk_ids = [int(row.id) for row in chunk]
         chunk_versions = sorted({str(row.version_uuid or "") for row in chunk})
         version_conditions = [LibraryPart.version_uuid.in_(chunk_versions)]
-        if "" not in chunk_versions:
-            version_conditions.append(LibraryPart.version_uuid == "")
         for part in (
             await session.execute(
                 select(
@@ -633,9 +640,10 @@ async def _load_existing(
     existing: list[importer.ExistingFile] = []
     for row in rows:
         version_uuid = str(row.version_uuid or "")
+        # A file with a concrete current version must not borrow legacy
+        # empty-UUID parts as evidence for that version.  Empty-UUID rows are
+        # only selected for files whose current version is itself legacy/empty.
         selected = parts_by_file.get((int(row.id), version_uuid))
-        if selected is None and version_uuid:
-            selected = parts_by_file.get((int(row.id), ""))
         existing.append(
             importer.ExistingFile(
                 rel_path=str(row.rel_path or ""),
@@ -899,7 +907,7 @@ async def _resolve_ledger(session: AsyncSession, library_id: int, identity: Mate
         raise RestorePreviewError(409, "material_scope_mismatch", "任务 ID 与该 generation 不匹配。")
     if identity.generation is not None and identity.generation != gen.generation:
         raise RestorePreviewError(409, "material_scope_mismatch", "generation 编号与该账本记录不匹配。")
-    if identity.expected_uuid and identity.expected_uuid != str(gen.uuid or ""):
+    if identity.expected_uuid and normalize_uuid(identity.expected_uuid) != normalize_uuid(gen.uuid):
         raise RestorePreviewError(409, "material_changed", "Manifest UUID 已变化，请重新选择 generation。")
     if identity.expected_sha256 and identity.expected_sha256.lower() != str(gen.sha256 or "").lower():
         raise RestorePreviewError(409, "material_changed", "Manifest SHA-256 已变化，请重新选择 generation。")
@@ -915,8 +923,9 @@ async def _resolve_pointer(session: AsyncSession, library_id: int, identity: Mat
     job = await session.get(LibraryJob, identity.job_id)
     if job is None or int(job.library_id) != library_id:
         raise RestorePreviewError(404, "material_not_found", "该媒体库中找不到指定的任务。")
-    if int(job.manifest_generation or 0) != identity.generation:
-        raise RestorePreviewError(409, "material_changed", "任务当前 Manifest 指针已移动，请重新选择 generation。")
+    # A durable ledger row always wins over a mutable task pointer, even if
+    # that pointer has since moved.  Callers must use the ledger source for
+    # this generation rather than treating the stale pointer as authoritative.
     ledger_exists = await session.scalar(
         select(func.count()).select_from(LibraryManifestGeneration).where(
             LibraryManifestGeneration.job_id == job.id,
@@ -925,7 +934,9 @@ async def _resolve_pointer(session: AsyncSession, library_id: int, identity: Mat
     )
     if ledger_exists:
         raise RestorePreviewError(409, "ledger_available", "该 generation 已有账本记录，请改用账本来源。")
-    if identity.expected_uuid and identity.expected_uuid != str(job.manifest_uuid or ""):
+    if int(job.manifest_generation or 0) != identity.generation:
+        raise RestorePreviewError(409, "material_changed", "任务当前 Manifest 指针已移动，请重新选择 generation。")
+    if identity.expected_uuid and normalize_uuid(identity.expected_uuid) != normalize_uuid(job.manifest_uuid):
         raise RestorePreviewError(409, "material_changed", "Manifest UUID 已变化，请重新选择 generation。")
     if identity.expected_sha256 and identity.expected_sha256.lower() != str(job.manifest_sha256 or "").lower():
         raise RestorePreviewError(409, "material_changed", "Manifest SHA-256 已变化，请重新选择 generation。")
@@ -963,128 +974,206 @@ def _verify_manifest_bytes(
     job: LibraryJob,
 ) -> tuple[bytes, dict[str, Any], dict[str, Any], importer.ParsedImport | None]:
     payload = str(material.payload or "")
-    raw = payload.encode("utf-8")
-    computed_size = len(raw)
-    computed_sha = hashlib.sha256(raw).hexdigest()
-    verification: dict[str, Any] = {
-        "checksum": "failed",
-        "bytes_verified": False,
-        "size_ok": computed_size == material.size,
-        "sha256_ok": computed_sha == material.sha256.lower(),
-        "computed_size": computed_size,
-        "recorded_size": material.size,
-        "computed_sha256": computed_sha,
-        "recorded_sha256": material.sha256,
-        "encoding": "utf-8",
-        "format": None,
-        "manifest_uuid": None,
-        "manifest_generation": None,
-        "manifest_library_id": None,
-        "manifest_job_id": None,
-        "scope": {
-            "library_id": int(library.id),
-            "account_id": int(library.account_id),
-            "channel_id": int(library.channel_id),
-            "job_library_id": int(job.library_id),
-        },
-        "scope_ok": False,
-        "raw_entries": 0,
-        "parsed_files": 0,
-        "tombstones": 0,
-        "duplicate_entries": 0,
-        "invalid_entries": 0,
-        "parser_errors_total": 0,
-        "counts_consistent": False,
-    }
-    if computed_size > MAX_MANIFEST_BYTES:
+    expected = EnvelopeExpected(
+        library_id=int(library.id),
+        job_id=int(job.id),
+        generation=int(material.generation),
+        manifest_uuid=str(material.uuid or ""),
+        created_at=_parse_datetime(material.manifest_created_at),
+        account_id=int(library.account_id or 0),
+        channel_id=int(library.channel_id or 0),
+        size=int(material.size or 0),
+        sha256=str(material.sha256 or ""),
+    )
+    # Reject obviously oversized material before encoding or hashing it.  The
+    # length in characters is always <= the UTF-8 byte length, so this is a
+    # sound early guard as well as a cheap one.
+    if material.size > MAX_MANIFEST_BYTES or len(payload) > MAX_MANIFEST_BYTES:
         raise RestorePreviewError(
             413,
             "manifest_too_large",
             f"原始 Manifest 超过 {MAX_MANIFEST_BYTES // (1024 * 1024)} MiB 上限。",
-            verification=verification,
+            verification=base_verification(b"", expected),
         )
-    if not verification["size_ok"] or not verification["sha256_ok"]:
-        parts: list[str] = []
-        if not verification["size_ok"]:
-            parts.append(f"大小记录 {material.size} B，实际 {computed_size} B")
-        if not verification["sha256_ok"]:
-            parts.append("SHA-256 不一致")
-        raise RestorePreviewError(
-            422,
-            "material_corrupt",
-            "原始 Manifest 字节与记录不一致：" + "；".join(parts) + "。",
-            verification=verification,
+    raw = payload.encode("utf-8")
+    engine = get_settings().restore_manifest_engine
+
+    def map_contract_error(exc: ManifestContractError) -> RestorePreviewError:
+        return RestorePreviewError(
+            exc.status_code,
+            exc.code,
+            exc.message,
+            verification=exc.verification,
         )
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise RestorePreviewError(422, "invalid_utf8", "Manifest 原文不是有效的 UTF-8。", verification=verification) from exc
-    try:
-        data = json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise RestorePreviewError(422, "invalid_json", "Manifest 原文不是有效 JSON。", verification=verification) from exc
-    if not isinstance(data, dict):
-        raise RestorePreviewError(422, "invalid_manifest", "Manifest 顶层必须是 JSON 对象。", verification=verification)
-    if data.get("format") != importer.MANIFEST_FORMAT:
-        raise RestorePreviewError(422, "invalid_format", "Manifest format 不受支持。", verification=verification)
-    try:
-        manifest_library_id = int(data.get("library_id") or 0)
-        manifest_job_id = int(data.get("job_id") or 0)
-        manifest_generation = int(data.get("generation") or 0)
-    except (TypeError, ValueError) as exc:
-        raise RestorePreviewError(422, "invalid_identity", "Manifest 的 library_id/job_id/generation 不是整数。", verification=verification) from exc
-    manifest_uuid = str(data.get("manifest_uuid") or "")
-    verification.update(
-        {
-            "format": data.get("format"),
-            "manifest_uuid": manifest_uuid,
-            "manifest_generation": manifest_generation,
-            "manifest_library_id": manifest_library_id,
-            "manifest_job_id": manifest_job_id,
-        }
-    )
-    scope_errors: list[str] = []
-    if manifest_library_id != int(library.id):
-        scope_errors.append("Manifest 的 library_id 与所选媒体库不一致。")
-    if manifest_job_id != int(job.id):
-        scope_errors.append("Manifest 的 job_id 与所选任务不一致。")
-    if manifest_uuid != material.uuid:
-        scope_errors.append("Manifest 的 manifest_uuid 与记录不一致。")
-    if manifest_generation != material.generation:
-        scope_errors.append("Manifest 的 generation 与记录不一致。")
-    manifest_created = _parse_datetime(data.get("created_at"))
-    recorded_created = material.manifest_created_at
-    if manifest_created is not None and recorded_created is not None and manifest_created != recorded_created:
-        scope_errors.append("Manifest 的 created_at 与记录不一致。")
-    raw_account = int(data.get("account_id") or 0)
-    raw_channel = int(data.get("channel_id") or 0)
-    if raw_account and raw_account != int(library.account_id):
-        scope_errors.append("Manifest 的 account_id 与所选媒体库的账号不一致。")
-    if raw_channel and raw_channel != int(library.channel_id):
-        scope_errors.append("Manifest 的 channel_id 与所选媒体库的频道不一致。")
-    if scope_errors:
-        verification["scope_errors"] = scope_errors
-        raise RestorePreviewError(
-            422,
-            "scope_mismatch",
-            "Manifest 身份或范围校验失败：" + " ".join(scope_errors),
-            verification=verification,
+
+    def map_native_error(exc: Exception, fallback: dict[str, Any]) -> RestorePreviewError:
+        # A native binding may raise the same structured contract error shape.
+        # Keep the business protocol independent from exception text.
+        code = getattr(exc, "code", None)
+        status = getattr(exc, "status_code", None)
+        message = getattr(exc, "message", None)
+        evidence = getattr(exc, "verification", None)
+        if isinstance(code, str) and isinstance(status, int) and isinstance(message, str):
+            return RestorePreviewError(
+                status,
+                code,
+                message,
+                verification=evidence if isinstance(evidence, dict) else fallback,
+            )
+        detail = getattr(exc, "detail", None)
+        if isinstance(detail, dict) and isinstance(detail.get("code"), str) and isinstance(detail.get("message"), str):
+            return RestorePreviewError(
+                int(status or 503),
+                detail["code"],
+                detail["message"],
+                verification=fallback,
+            )
+        return RestorePreviewError(
+            503,
+            "manifest_engine_failed",
+            "native manifest 核心校验失败，已拒绝回退。",
+            verification=fallback,
         )
-    files = data.get("files")
-    if not isinstance(files, list):
-        raise RestorePreviewError(422, "invalid_manifest", "Manifest 缺少 files 列表。", verification=verification)
-    if len(files) > MAX_MANIFEST_FILES:
-        raise RestorePreviewError(
-            422,
-            "manifest_too_many_files",
-            f"Manifest 包含 {len(files)} 条记录，超过 {MAX_MANIFEST_FILES} 条预演上限。",
-            verification=verification,
-        )
+
+    if engine in {"shadow", "rust"}:
+        # The native manifest core is an optional wheel.  When it is not
+        # installed we refuse the request instead of silently falling back:
+        # operators who selected shadow/rust asked for the native guarantees.
+        try:
+            from app.library import manifest_native  # type: ignore[attr-defined]
+        except Exception as exc:  # pragma: no cover - depends on optional wheel
+            raise RestorePreviewError(
+                503,
+                "manifest_engine_unavailable",
+                f"RESTORE_MANIFEST_ENGINE={engine} 需要 native manifest 核心；当前不可用，已拒绝回退。",
+                verification=base_verification(raw, expected),
+            ) from exc
+        validate_native = getattr(manifest_native, "validate_envelope", None)
+        if validate_native is None:  # pragma: no cover - depends on optional wheel
+            raise RestorePreviewError(
+                503,
+                "manifest_engine_unavailable",
+                f"RESTORE_MANIFEST_ENGINE={engine} 的 native manifest 核心缺少 validate_envelope。",
+                verification=base_verification(raw, expected),
+            )
+        if engine == "shadow":
+            # Python remains the authority in shadow mode.  Reject malformed
+            # input through the reference contract before asking native code
+            # to validate it, so a malformed row returns its real 4xx error.
+            try:
+                verification, data = validate_envelope(
+                    raw,
+                    expected,
+                    max_bytes=MAX_MANIFEST_BYTES,
+                    max_files=MAX_MANIFEST_FILES,
+                    max_parts=MAX_MANIFEST_PARTS,
+                )
+            except ManifestContractError as exc:
+                raise map_contract_error(exc) from exc
+            try:
+                native_result = validate_native(
+                    raw,
+                    expected,
+                    max_bytes=MAX_MANIFEST_BYTES,
+                    max_files=MAX_MANIFEST_FILES,
+                    max_parts=MAX_MANIFEST_PARTS,
+                )
+            except Exception as exc:  # pragma: no cover - depends on optional wheel
+                verification["engine"] = "python"
+                verification["shadow"] = {
+                    "engine": "shadow",
+                    "native_available": True,
+                    "agreement": False,
+                }
+                raise RestorePreviewError(
+                    500,
+                    "manifest_engine_mismatch",
+                    "native manifest 核心拒绝了 Python 参考合同接受的输入，已拒绝生成预演报告。",
+                    verification=verification,
+                ) from exc
+            try:
+                native_verification, _native_data = native_result
+                agreement = {
+                    "engine": "shadow",
+                    "native_available": True,
+                    "agreement": bool(
+                        isinstance(native_verification, dict)
+                        and native_verification.get("checksum") == verification.get("checksum")
+                        and native_verification.get("computed_sha256") == verification.get("computed_sha256")
+                        and native_verification.get("raw_entries") == verification.get("raw_entries")
+                        and native_verification.get("raw_parts") == verification.get("raw_parts")
+                    ),
+                }
+            except (AttributeError, TypeError, ValueError):
+                agreement = {
+                    "engine": "shadow",
+                    "native_available": True,
+                    "agreement": False,
+                }
+            verification["engine"] = "python"
+            verification["shadow"] = agreement
+            if not agreement["agreement"]:
+                raise RestorePreviewError(
+                    500,
+                    "manifest_engine_mismatch",
+                    "Python 与 native manifest 核心结果不一致，已拒绝生成预演报告。",
+                    verification=verification,
+                )
+        else:
+            try:
+                native_result = validate_native(
+                    raw,
+                    expected,
+                    max_bytes=MAX_MANIFEST_BYTES,
+                    max_files=MAX_MANIFEST_FILES,
+                    max_parts=MAX_MANIFEST_PARTS,
+                )
+            except Exception as exc:  # pragma: no cover - depends on optional wheel
+                raise map_native_error(exc, base_verification(raw, expected)) from exc
+            try:
+                verification, data = native_result
+            except (TypeError, ValueError) as exc:
+                raise RestorePreviewError(
+                    503,
+                    "manifest_engine_failed",
+                    "native manifest 核心返回了无效结果。",
+                    verification=base_verification(raw, expected),
+                ) from exc
+            if not isinstance(verification, dict) or not isinstance(data, dict):
+                raise RestorePreviewError(
+                    503,
+                    "manifest_engine_failed",
+                    "native manifest 核心返回了无效结果。",
+                    verification=base_verification(raw, expected),
+                )
+            verification["engine"] = "rust"
+    else:
+        try:
+            verification, data = validate_envelope(
+                raw,
+                expected,
+                max_bytes=MAX_MANIFEST_BYTES,
+                max_files=MAX_MANIFEST_FILES,
+                max_parts=MAX_MANIFEST_PARTS,
+            )
+            verification["engine"] = "python"
+        except ManifestContractError as exc:
+            raise map_contract_error(exc) from exc
+    files = data["files"]
     try:
         parsed = importer.parse_manifest(raw, max_files=MAX_MANIFEST_FILES)
     except importer.ImportError as exc:
-        raise RestorePreviewError(422, "invalid_manifest", f"Manifest 解析失败：{exc}", verification=verification) from exc
-    if parsed.manifest_uuid != material.uuid or parsed.generation != material.generation or parsed.library_id != int(library.id):
+        raise RestorePreviewError(
+            422,
+            "invalid_manifest",
+            f"Manifest 解析失败：{exc}",
+            verification=verification,
+        ) from exc
+    if (
+        normalize_uuid(parsed.manifest_uuid) != normalize_uuid(material.uuid)
+        or parsed.generation != material.generation
+        or parsed.library_id != int(library.id)
+    ):
         raise RestorePreviewError(
             422,
             "scope_mismatch",
@@ -1099,15 +1188,18 @@ def _verify_manifest_bytes(
             f"Manifest 分片总数 {total_parts} 超过 {MAX_MANIFEST_PARTS} 个预演上限。",
             verification=verification,
         )
-    duplicate_errors = sum(1 for error in parsed.errors if error.endswith(": duplicate path in manifest"))
-    invalid_errors = [error for error in parsed.errors if not error.endswith(": duplicate path in manifest")]
+    duplicate_errors = sum(
+        1 for error in parsed.errors if error.endswith(": duplicate path in manifest")
+    )
+    invalid_errors = [
+        error for error in parsed.errors if not error.endswith(": duplicate path in manifest")
+    ]
     raw_entries = len(files)
     counts_total = len(parsed.files) + len(parsed.tombstones) + duplicate_errors + len(invalid_errors)
     verification.update(
         {
             "checksum": "verified",
             "bytes_verified": True,
-            "scope_ok": True,
             "raw_entries": raw_entries,
             "parsed_files": len(parsed.files),
             "tombstones": len(parsed.tombstones),
@@ -1121,7 +1213,10 @@ def _verify_manifest_bytes(
     parsed.raw_errors = list(parsed.errors)  # type: ignore[attr-defined]
     parsed.invalid_errors = invalid_errors  # type: ignore[attr-defined]
     parsed.duplicate_errors = duplicate_errors  # type: ignore[attr-defined]
-    return raw, verification, {"data": data, "scope_errors": scope_errors}, parsed
+    return raw, verification, {
+        "data": data,
+        "scope_errors": list(verification.get("scope_errors", []) or []),
+    }, parsed
 
 
 async def preview_manifest(
@@ -1196,8 +1291,24 @@ async def preview_manifest(
         limitations.append("清单中存在解析错误或无效条目，详见 parser_errors。")
     if not verification["counts_consistent"]:
         limitations.append("原始条目数与解析/无效/重复计数不一致，请人工核对清单。")
+    empty_manifest = int(verification["raw_entries"]) == 0
+    if not verification["scope_ok"]:
+        limitations.append("清单范围证据不完整或未全部由原文直接确认，不能视为 clean。")
+    if empty_manifest:
+        limitations.append("清单为空；不能表述为全库恢复无差异。")
     has_differences = any(summary.get(key, 0) for key in ("added", "conflicts", "deleted_markers", "unknown", "missing"))
-    result = "clean" if not has_differences and summary["invalid"] == 0 and not errors else "review"
+    result = (
+        "clean"
+        if (
+            not has_differences
+            and summary["invalid"] == 0
+            and not errors
+            and bool(verification["scope_ok"])
+            and bool(verification["counts_consistent"])
+            and not empty_manifest
+        )
+        else "review"
+    )
     report = {
         "report_version": 1,
         "generated_at": utc_iso(now()),
