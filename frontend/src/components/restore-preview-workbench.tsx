@@ -224,7 +224,8 @@ async function downloadAttachment(url: string, fallbackName: string) {
   document.body.appendChild(link);
   link.click();
   link.remove();
-  URL.revokeObjectURL(href);
+  // Give the browser a tick to start the download before releasing the blob URL.
+  window.setTimeout(() => URL.revokeObjectURL(href), 1000);
 }
 
 export function RestorePreviewWorkbench({
