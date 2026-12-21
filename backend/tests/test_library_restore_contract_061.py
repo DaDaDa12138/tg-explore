@@ -269,7 +269,9 @@ def test_engine_rust_and_shadow_fail_closed_without_native(monkeypatch):
             "get_settings",
             lambda engine=engine: SimpleNamespace(restore_manifest_engine=engine),
         )
-        monkeypatch.delitem(sys.modules, "app.library.manifest_native", raising=False)
+        # A missing wheel must fail closed even when the wheel happens to be
+        # installed for other tests in the same process.
+        monkeypatch.setitem(sys.modules, "app.library.manifest_native", None)
         import app.library as library_pkg
 
         monkeypatch.delattr(library_pkg, "manifest_native", raising=False)
