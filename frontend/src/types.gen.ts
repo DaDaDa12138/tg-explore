@@ -2169,6 +2169,86 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/library/libraries/{library_id}/restore-manifests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Restore Manifests
+         * @description List manifest metadata without selecting payloads or contacting Telegram.
+         */
+        get: operations["list_restore_manifests_api_library_libraries__library_id__restore_manifests_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/library/libraries/{library_id}/restore-preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Preview Restore Manifest
+         * @description Build a DB-only restore report for one exact generation. Never applies it.
+         */
+        post: operations["preview_restore_manifest_api_library_libraries__library_id__restore_preview_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/library/libraries/{library_id}/restore-manifests/download": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Download Restore Manifest
+         * @description Download the original UTF-8 bytes after identity, size and SHA checks.
+         */
+        get: operations["download_restore_manifest_api_library_libraries__library_id__restore_manifests_download_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/library/libraries/{library_id}/restore-preview/report": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Download Restore Preview Report
+         * @description Download the read-only preview report as a private attachment.
+         */
+        get: operations["download_restore_preview_report_api_library_libraries__library_id__restore_preview_report_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/library/libraries/{library_id}/import": {
         parameters: {
             query?: never;
@@ -4526,6 +4606,34 @@ export interface components {
              * @enum {string}
              */
             target_role: "current" | "candidate";
+        };
+        /**
+         * RestorePreviewIn
+         * @description Select exactly one manifest generation for a read-only restore preview.
+         */
+        RestorePreviewIn: {
+            /**
+             * Source
+             * @default ledger
+             * @enum {string}
+             */
+            source: "ledger" | "job_pointer";
+            /** Generation Id */
+            generation_id?: number | null;
+            /** Job Id */
+            job_id?: number | null;
+            /** Generation */
+            generation?: number | null;
+            /**
+             * Expected Uuid
+             * @default
+             */
+            expected_uuid: string;
+            /**
+             * Expected Sha256
+             * @default
+             */
+            expected_sha256: string;
         };
         /**
          * RetryOut
@@ -9821,6 +9929,154 @@ export interface operations {
             header?: never;
             path: {
                 file_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_restore_manifests_api_library_libraries__library_id__restore_manifests_get: {
+        parameters: {
+            query?: {
+                state?: string;
+                source?: string;
+                job_id?: number | null;
+                cursor?: string;
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                library_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    preview_restore_manifest_api_library_libraries__library_id__restore_preview_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                library_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RestorePreviewIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    download_restore_manifest_api_library_libraries__library_id__restore_manifests_download_get: {
+        parameters: {
+            query?: {
+                source?: string;
+                generation_id?: number | null;
+                job_id?: number | null;
+                generation?: number | null;
+                expected_uuid?: string;
+                expected_sha256?: string;
+            };
+            header?: never;
+            path: {
+                library_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    download_restore_preview_report_api_library_libraries__library_id__restore_preview_report_get: {
+        parameters: {
+            query?: {
+                source?: string;
+                generation_id?: number | null;
+                job_id?: number | null;
+                generation?: number | null;
+                expected_uuid?: string;
+                expected_sha256?: string;
+            };
+            header?: never;
+            path: {
+                library_id: number;
             };
             cookie?: never;
         };

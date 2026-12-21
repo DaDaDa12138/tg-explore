@@ -65,7 +65,7 @@ from app.db.models import (
 )
 from app.db.session import Database
 from app.library import exceptions as library_exceptions
-from app.library import importer, remote_probe, scanner, uploader, verification
+from app.library import importer, remote_probe, restore_preview, scanner, uploader, verification
 from app.library.origin import normalize_amane_origin, normalize_origin_payload
 from app.library.runtime import AccountMismatch, library_runtime
 from app.library.source_roles import safe_source_label, source_category
@@ -5122,6 +5122,156 @@ async def delete_entry(
         await session.execute(delete(LibraryPart).where(LibraryPart.file_id == file_id))
         await session.delete(row)
     return {"ok": True}
+
+
+class RestorePreviewIn(BaseModel):
+    """Select exactly one manifest generation for a read-only restore preview."""
+
+    source: Literal["ledger", "job_pointer"] = "ledger"
+    generation_id: int | None = Field(default=None, ge=1)
+    job_id: int | None = Field(default=None, ge=1)
+    generation: int | None = Field(default=None, ge=1)
+    expected_uuid: str = Field(default="", max_length=64)
+    expected_sha256: str = Field(default="", max_length=64)
+
+
+def _restore_identity(
+    *,
+    source: str,
+    generation_id: int | None,
+    job_id: int | None,
+    generation: int | None,
+    expected_uuid: str,
+    expected_sha256: str,
+) -> restore_preview.MaterialIdentity:
+    return restore_preview.MaterialIdentity(
+        source=source,
+        generation_id=generation_id,
+        job_id=job_id,
+        generation=generation,
+        expected_uuid=expected_uuid.strip(),
+        expected_sha256=expected_sha256.strip().lower(),
+    )
+
+
+def _restore_download_response(raw: bytes, filename: str) -> Response:
+    return Response(
+        content=raw,
+        media_type="application/json; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@router.get("/libraries/{library_id}/restore-manifests")
+async def list_restore_manifests(
+    library_id: int,
+    state: str = Query(default=""),
+    source: str = Query(default=""),
+    job_id: int | None = Query(default=None, ge=1),
+    cursor: str = Query(default=""),
+    limit: int = Query(default=25, ge=1, le=100),
+    db: Database = Depends(get_db),
+    _user=Depends(current_user),
+):
+    """List manifest metadata without selecting payloads or contacting Telegram."""
+    async with db.read() as session:
+        try:
+            return await restore_preview.list_manifests(
+                session,
+                library_id,
+                state=state,
+                source=source,
+                job_id=job_id,
+                cursor=cursor,
+                limit=limit,
+            )
+        except restore_preview.RestorePreviewError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@router.post("/libraries/{library_id}/restore-preview")
+async def preview_restore_manifest(
+    library_id: int,
+    payload: RestorePreviewIn,
+    db: Database = Depends(get_db),
+    _user=Depends(current_user),
+):
+    """Build a DB-only restore report for one exact generation. Never applies it."""
+    identity = _restore_identity(
+        source=payload.source,
+        generation_id=payload.generation_id,
+        job_id=payload.job_id,
+        generation=payload.generation,
+        expected_uuid=payload.expected_uuid,
+        expected_sha256=payload.expected_sha256,
+    )
+    async with db.read() as session:
+        try:
+            return await restore_preview.preview_manifest(session, library_id, identity)
+        except restore_preview.RestorePreviewError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@router.get("/libraries/{library_id}/restore-manifests/download")
+async def download_restore_manifest(
+    library_id: int,
+    source: str = Query(default="ledger"),
+    generation_id: int | None = Query(default=None, ge=1),
+    job_id: int | None = Query(default=None, ge=1),
+    generation: int | None = Query(default=None, ge=1),
+    expected_uuid: str = Query(default=""),
+    expected_sha256: str = Query(default=""),
+    db: Database = Depends(get_db),
+    _user=Depends(current_user),
+):
+    """Download the original UTF-8 bytes after identity, size and SHA checks."""
+    identity = _restore_identity(
+        source=source,
+        generation_id=generation_id,
+        job_id=job_id,
+        generation=generation,
+        expected_uuid=expected_uuid,
+        expected_sha256=expected_sha256,
+    )
+    async with db.read() as session:
+        try:
+            raw, filename = await restore_preview.download_manifest(session, library_id, identity)
+        except restore_preview.RestorePreviewError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    return _restore_download_response(raw, filename)
+
+
+@router.get("/libraries/{library_id}/restore-preview/report")
+async def download_restore_preview_report(
+    library_id: int,
+    source: str = Query(default="ledger"),
+    generation_id: int | None = Query(default=None, ge=1),
+    job_id: int | None = Query(default=None, ge=1),
+    generation: int | None = Query(default=None, ge=1),
+    expected_uuid: str = Query(default=""),
+    expected_sha256: str = Query(default=""),
+    db: Database = Depends(get_db),
+    _user=Depends(current_user),
+):
+    """Download the read-only preview report as a private attachment."""
+    identity = _restore_identity(
+        source=source,
+        generation_id=generation_id,
+        job_id=job_id,
+        generation=generation,
+        expected_uuid=expected_uuid,
+        expected_sha256=expected_sha256,
+    )
+    async with db.read() as session:
+        try:
+            raw, filename = await restore_preview.preview_report(session, library_id, identity)
+        except restore_preview.RestorePreviewError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    return _restore_download_response(raw, filename)
 
 
 @router.post("/libraries/{library_id}/import", status_code=status.HTTP_201_CREATED)

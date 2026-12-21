@@ -709,3 +709,123 @@ test("real backend: remote probe selection, preview, queue, cancellation and res
   );
   expect(unexpected).toEqual([]);
 });
+
+test("real backend: restore preview is exact, read-only and downloadable", async ({ page }, testInfo) => {
+  const errors: string[] = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error") errors.push(msg.text());
+  });
+  page.on("pageerror", (err) => errors.push(String(err)));
+  const importRequests: string[] = [];
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (request.method() === "POST" && url.pathname === "/api/library/libraries/1/import") {
+      importRequests.push(request.url());
+    }
+  });
+
+  await page.goto("/library");
+  await page.getByRole("textbox", { name: "密码" }).fill("e2e-password");
+  await page.getByRole("button", { name: /^登录$/ }).click();
+  await expect(page.locator("#main").getByRole("heading", { name: "媒体库" })).toBeVisible({ timeout: 15_000 });
+
+  await page.goto("/library?xrestore=1");
+  await expect(page.locator('[role="tab"][aria-selected="true"]')).toContainText("接入");
+  const restore = page.getByRole("dialog").filter({ hasText: "索引恢复预演" });
+  await expect(restore).toBeVisible();
+  await expect(restore.getByText(/共 2 份材料.*账本 2.*可预演 2/)).toBeVisible({ timeout: 10_000 });
+  const materials = restore.locator('section[aria-label="Manifest 材料列表"] > ul > li');
+  await expect(materials).toHaveCount(2);
+  const result = restore.getByRole("region", { name: "所选 generation 的预演结果" });
+
+  const gen2 = materials.filter({ hasText: "generation 2" });
+  await gen2.getByRole("button", { name: /预演这个 generation/ }).click();
+  await expect(result).toContainText("需要人工核查", { timeout: 10_000 });
+  await expect(result.locator("dl > div").filter({ hasText: "原始条目" })).toContainText("2");
+  await expect(result.getByRole("button", { name: /本地一致\s*1/ })).toBeVisible();
+  await expect(result.getByRole("button", { name: /可能新增\s*1/ })).toBeVisible();
+
+  const gen1 = materials.filter({ hasText: "generation 1" });
+  await gen1.getByRole("button", { name: /预演这个 generation/ }).click();
+  await expect(result).toContainText("需要人工核查", { timeout: 10_000 });
+  await expect(result.locator("dl > div").filter({ hasText: "原始条目" })).toContainText("8");
+  await expect(result.getByRole("button", { name: /本地一致\s*1/ })).toBeVisible();
+  await expect(result.getByRole("button", { name: /冲突\s*2/ })).toBeVisible();
+  await expect(result.getByRole("button", { name: /可能新增\s*1/ })).toBeVisible();
+  await expect(result.getByRole("button", { name: /证据不足\s*1/ })).toBeVisible();
+  await expect(result.getByRole("button", { name: /删除标记\s*1/ })).toBeVisible();
+  await expect(result.getByRole("button", { name: /无效条目\s*1/ })).toBeVisible();
+  await expect(result.getByText("无效条目（单列，不计入六类主分类）")).toBeVisible();
+  await expect(result.getByText(/解析错误（\d+ 条）/)).toBeVisible();
+  await expect(result.getByText(/重复路径：.*restore-dup\.mkv/)).toBeVisible();
+
+  await result.getByRole("button", { name: /冲突\s*2/ }).click();
+  const filteredItems = result.locator('ul[aria-label="恢复预演条目"] > li');
+  await expect(filteredItems).toHaveCount(2);
+  await expect(filteredItems.filter({ hasText: "batch-target.mkv" })).toHaveCount(1);
+  await expect(filteredItems.filter({ hasText: "restore-dup.mkv" })).toHaveCount(1);
+  await expect(result.getByText("versioned.mkv")).toHaveCount(0);
+  await page.screenshot({ path: testInfo.outputPath("real-restore-preview-1440.png"), fullPage: true });
+
+  const manifestDownloadPromise = page.waitForEvent("download");
+  await result.getByRole("button", { name: "下载原始 Manifest" }).click();
+  const manifestDownload = await manifestDownloadPromise;
+  expect(manifestDownload.suggestedFilename()).toMatch(/^library-ledger-job-42-gen-1-.*-manifest\.json$/);
+  const manifestStream = await manifestDownload.createReadStream();
+  const manifestChunks: Buffer[] = [];
+  for await (const chunk of manifestStream) manifestChunks.push(chunk);
+  const manifest = JSON.parse(Buffer.concat(manifestChunks).toString("utf8")) as { generation: number; job_id: number };
+  expect(manifest.generation).toBe(1);
+  expect(manifest.job_id).toBe(42);
+
+  const reportDownloadPromise = page.waitForEvent("download");
+  await result.getByRole("button", { name: "下载预演报告" }).click();
+  const reportDownload = await reportDownloadPromise;
+  expect(reportDownload.suggestedFilename()).toMatch(/^library-ledger-job-42-gen-1-.*-restore-report\.json$/);
+  const reportStream = await reportDownload.createReadStream();
+  const reportChunks: Buffer[] = [];
+  for await (const chunk of reportStream) reportChunks.push(chunk);
+  const report = JSON.parse(Buffer.concat(reportChunks).toString("utf8")) as {
+    result: string;
+    material: { generation: number };
+    summary: { conflicts: number; invalid: number };
+  };
+  expect(report.result).toBe("review");
+  expect(report.material.generation).toBe(1);
+  expect(report.summary.conflicts).toBe(2);
+  expect(report.summary.invalid).toBe(1);
+
+  await restore.getByRole("button", { name: "关闭", exact: true }).last().click();
+  await expect(restore).toBeHidden();
+
+  await page.getByRole("button", { name: "实际从频道重建索引" }).click();
+  const importDialog = page.getByRole("dialog").filter({ hasText: "实际从频道重建索引？" });
+  await expect(importDialog).toBeVisible();
+  await expect(importDialog).toContainText("访问当前 Telegram 频道并写入媒体库索引");
+  await importDialog.getByRole("button", { name: "取消", exact: true }).click();
+  await expect(importDialog).toBeHidden();
+  expect(importRequests).toEqual([]);
+
+  await page.setViewportSize({ width: 390, height: 900 });
+  await page.goto("/library?xrestore=1");
+  const mobileRestore = page.getByRole("dialog").filter({ hasText: "索引恢复预演" });
+  await expect(mobileRestore).toBeVisible();
+  await expect(mobileRestore.locator('section[aria-label="Manifest 材料列表"] > ul > li')).toHaveCount(2, { timeout: 10_000 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
+  expect(await mobileRestore.evaluate((element) => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1);
+  await page.screenshot({ path: testInfo.outputPath("real-restore-preview-390.png"), fullPage: true });
+
+  await page.setViewportSize({ width: 320, height: 760 });
+  await page.goto("/library?xrestore=1");
+  const narrowRestore = page.getByRole("dialog").filter({ hasText: "索引恢复预演" });
+  await expect(narrowRestore).toBeVisible();
+  await expect(narrowRestore.locator('section[aria-label="Manifest 材料列表"] > ul > li')).toHaveCount(2, { timeout: 10_000 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
+  expect(await narrowRestore.evaluate((element) => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1);
+  await page.screenshot({ path: testInfo.outputPath("real-restore-preview-320.png"), fullPage: true });
+
+  const unexpected = errors.filter(
+    (text) => !text.includes("WebSocket connection") && !text.includes("404 (Not Found)"),
+  );
+  expect(unexpected).toEqual([]);
+});

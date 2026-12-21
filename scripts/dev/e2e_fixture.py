@@ -8,6 +8,7 @@ production database, Telegram sessions, or host media.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -62,6 +63,7 @@ def main() -> None:
         LibraryFile,
         LibraryFileVersion,
         LibraryJob,
+        LibraryManifestGeneration,
         LibraryPart,
         LibraryWatchSource,
         Route,
@@ -70,7 +72,7 @@ def main() -> None:
     from app.db.session import Database
     from app.main import create_app
     from app.security.auth import AuthService
-    from app.utils import now
+    from app.utils import now, utc_iso
 
     settings = Settings(
         _env_file=None,
@@ -377,6 +379,231 @@ def main() -> None:
                                 status=LIB_PART_VERIFIED,
                             )
                         )
+            # Two immutable manifest generations for job 42.  The older
+            # generation exercises every restore-preview category; the newer
+            # one is smaller and must remain selectable as an exact generation.
+            def manifest_part(
+                *,
+                idx: int,
+                offset: int,
+                length: int,
+                message_id: int,
+                channel_id: int,
+                document_id: int,
+                document_size: int,
+                remote_account_id: int,
+            ) -> dict:
+                return {
+                    "idx": idx,
+                    "offset": offset,
+                    "length": length,
+                    "message_id": message_id,
+                    "channel_id": channel_id,
+                    "document_id": document_id,
+                    "document_size": document_size,
+                    "remote_account_id": remote_account_id,
+                }
+
+            versioned_part = manifest_part(
+                idx=0,
+                offset=0,
+                length=1048576,
+                message_id=942024,
+                channel_id=9001,
+                document_id=900001,
+                document_size=1048576,
+                remote_account_id=account.id,
+            )
+            batch_part = manifest_part(
+                idx=0,
+                offset=0,
+                length=1048576,
+                message_id=942021,
+                channel_id=9001,
+                document_id=900011,
+                document_size=1048576,
+                remote_account_id=account.id,
+            )
+            added_part = manifest_part(
+                idx=0,
+                offset=0,
+                length=2048,
+                message_id=942900,
+                channel_id=9001,
+                document_id=900030,
+                document_size=2048,
+                remote_account_id=account.id,
+            )
+            unknown_part = manifest_part(
+                idx=0,
+                offset=0,
+                length=2048,
+                message_id=942901,
+                channel_id=9001,
+                document_id=900031,
+                document_size=2048,
+                remote_account_id=account.id,
+            )
+            dup_part = manifest_part(
+                idx=0,
+                offset=0,
+                length=1024,
+                message_id=942902,
+                channel_id=9001,
+                document_id=900032,
+                document_size=1024,
+                remote_account_id=account.id,
+            )
+            invalid_part = manifest_part(
+                idx=0,
+                offset=0,
+                length=1024,
+                message_id=942903,
+                channel_id=9001,
+                document_id=900033,
+                document_size=1024,
+                remote_account_id=account.id,
+            )
+            gen2_part = manifest_part(
+                idx=0,
+                offset=0,
+                length=512,
+                message_id=942904,
+                channel_id=9001,
+                document_id=900034,
+                document_size=512,
+                remote_account_id=account.id,
+            )
+            manifests = {
+                1: {
+                    "format": "tgcopy-library-manifest/1",
+                    "library_id": library.id,
+                    "library_name": library.name,
+                    "job_id": 42,
+                    "manifest_uuid": "60000000-0000-4000-8000-000000000001",
+                    "generation": 1,
+                    "created_at": utc_iso(stamp),
+                    "files": [
+                        {
+                            "rel_path": "Shows/TASK-42/versioned.mkv",
+                            "size": 1048576,
+                            "sha256": "a" * 64,
+                            "version_uuid": "11111111-2222-4333-8444-555555555555",
+                            "hash_provenance": "original_local_bound",
+                            "mime": "video/x-matroska",
+                            "parts": [versioned_part],
+                        },
+                        {
+                            "rel_path": "Shows/TASK-42/batch-target.mkv",
+                            "size": 1048576,
+                            "sha256": "b" * 64,
+                            "version_uuid": "44444444-2222-4333-8444-555555555555",
+                            "hash_provenance": "original_local_bound",
+                            "mime": "video/x-matroska",
+                            "parts": [batch_part],
+                        },
+                        {
+                            "rel_path": "Shows/TASK-42/restore-added.mkv",
+                            "size": 2048,
+                            "sha256": "c" * 64,
+                            "version_uuid": "aaaaaaaa-2222-4333-8444-555555555555",
+                            "hash_provenance": "original_local_bound",
+                            "mime": "video/x-matroska",
+                            "parts": [added_part],
+                        },
+                        {
+                            "rel_path": "Shows/TASK-42/restore-unknown.mkv",
+                            "size": 2048,
+                            "sha256": "",
+                            "version_uuid": "bbbbbbbb-2222-4333-8444-555555555555",
+                            "hash_provenance": "absent",
+                            "mime": "video/x-matroska",
+                            "parts": [unknown_part],
+                        },
+                        {"rel_path": "Shows/TASK-42/video-0.mkv", "tombstone": True},
+                        {
+                            "rel_path": "Shows/TASK-42/restore-dup.mkv",
+                            "size": 1024,
+                            "sha256": "d" * 64,
+                            "version_uuid": "cccccccc-2222-4333-8444-555555555555",
+                            "hash_provenance": "original_local_bound",
+                            "mime": "video/x-matroska",
+                            "parts": [dup_part],
+                        },
+                        {
+                            "rel_path": "Shows/TASK-42/restore-dup.mkv",
+                            "size": 1024,
+                            "sha256": "d" * 64,
+                            "version_uuid": "cccccccc-2222-4333-8444-555555555555",
+                            "hash_provenance": "original_local_bound",
+                            "mime": "video/x-matroska",
+                            "parts": [dup_part],
+                        },
+                        {
+                            "rel_path": "Shows/TASK-42/restore-invalid.mkv",
+                            "size": 1024,
+                            "sha256": "not-a-sha",
+                            "version_uuid": "dddddddd-2222-4333-8444-555555555555",
+                            "hash_provenance": "original_local_bound",
+                            "mime": "video/x-matroska",
+                            "parts": [invalid_part],
+                        },
+                    ],
+                },
+                2: {
+                    "format": "tgcopy-library-manifest/1",
+                    "library_id": library.id,
+                    "library_name": library.name,
+                    "job_id": 42,
+                    "manifest_uuid": "60000000-0000-4000-8000-000000000002",
+                    "generation": 2,
+                    "created_at": utc_iso(stamp),
+                    "files": [
+                        {
+                            "rel_path": "Shows/TASK-42/versioned.mkv",
+                            "size": 1048576,
+                            "sha256": "a" * 64,
+                            "version_uuid": "11111111-2222-4333-8444-555555555555",
+                            "hash_provenance": "original_local_bound",
+                            "mime": "video/x-matroska",
+                            "parts": [versioned_part],
+                        },
+                        {
+                            "rel_path": "Shows/TASK-42/gen2-added.mkv",
+                            "size": 512,
+                            "sha256": "e" * 64,
+                            "version_uuid": "eeeeeeee-2222-4333-8444-555555555555",
+                            "hash_provenance": "original_local_bound",
+                            "mime": "video/x-matroska",
+                            "parts": [gen2_part],
+                        },
+                    ],
+                },
+            }
+            for generation, payload in manifests.items():
+                text = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True)
+                raw = text.encode("utf-8")
+                session.add(
+                    LibraryManifestGeneration(
+                        job_id=42,
+                        generation=generation,
+                        uuid=payload["manifest_uuid"],
+                        payload=text,
+                        sha256=hashlib.sha256(raw).hexdigest(),
+                        size=len(raw),
+                        source_hash="f" * 64,
+                        manifest_created_at=stamp,
+                        state="sent",
+                        random_id=0,
+                        message_id=900042,
+                        document_id=900100,
+                        peer_id=9001,
+                        document_dc_id=2,
+                        document_size=len(raw),
+                        created_at=stamp,
+                        updated_at=stamp,
+                    )
+                )
         await db.close()
 
     asyncio.run(seed())

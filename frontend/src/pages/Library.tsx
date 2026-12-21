@@ -20,6 +20,7 @@ import {
   Plus,
   RefreshCw,
   Server,
+  ShieldCheck,
   SlidersHorizontal,
   Trash2,
   Upload,
@@ -38,6 +39,7 @@ import { ProgressBar } from "../components/ui/progress";
 import { ArchiveExceptionsWorkbench } from "../components/archive-exceptions-workbench";
 import { ArchiveReceiptsCard } from "../components/archive-receipts-card";
 import { RemoteMetadataProbe } from "../components/remote-metadata-probe";
+import { RestorePreviewWorkbench } from "../components/restore-preview-workbench";
 import { ReviewMediaCard } from "../components/review-media-card";
 import { JobLifecycleTimeline } from "../components/job-lifecycle";
 import { Switch } from "../components/ui/switch";
@@ -406,11 +408,12 @@ export default function LibraryPage() {
   const [libParam, setLibParam] = useUrlState("lib");
   const [jobStatus, setJobStatus] = useUrlState("status");
   const [jobKind, setJobKind] = useUrlState("kind");
+  const [restoreParam, setRestoreParam] = useUrlState("xrestore");
   const clearJobFilters = useClearUrlState(["status", "kind"]);
   const clearContentParams = useClearUrlState(["cq", "cstatus", "ckind", "csort"]);
   const clearExceptionParams = useClearUrlState([
     "xgroup", "xkind", "xscope", "xreview", "xq", "xjob", "xsort",
-    "xcand", "xmanifest", "xfile", "xver", "xqueue",
+    "xcand", "xmanifest", "xfile", "xver", "xqueue", "xrestore",
   ]);
   const deepJobId = parseJobId(jobParam);
   const invalidJobLink = Boolean(jobParam) && !deepJobId;
@@ -439,6 +442,10 @@ export default function LibraryPage() {
   useEffect(() => {
     const params = new URLSearchParams(location.search);
     if (jobParam) return;
+    if (params.get("xrestore")) {
+      setTab("access");
+      return;
+    }
     if (
       ["xgroup", "xkind", "xscope", "xreview", "xq", "xjob", "xsort", "xcand", "xmanifest", "xfile", "xver", "xqueue"].some((key) =>
         params.get(key),
@@ -777,6 +784,8 @@ export default function LibraryPage() {
                 setDeleteChannel(true);
                 setDeleteOpen(true);
               }}
+              restoreOpen={restoreParam === "1"}
+              onRestoreOpenChange={(open) => setRestoreParam(open ? "1" : "")}
             />
           ) : tab === "exceptions" ? (
             <ArchiveExceptionsWorkbench
@@ -2373,6 +2382,8 @@ function AccessTab({
   onDismiss,
   onChanged,
   onDelete,
+  restoreOpen,
+  onRestoreOpenChange,
 }: {
   library: LibraryRow | null;
   token: { token: string; url: string; username: string } | null;
@@ -2381,6 +2392,8 @@ function AccessTab({
   onDismiss: () => void;
   onChanged: () => Promise<void>;
   onDelete: () => void;
+  restoreOpen: boolean;
+  onRestoreOpenChange: (open: boolean) => void;
 }) {
   const global = useQuery({
     queryKey: ["library-dav"],
@@ -2389,6 +2402,7 @@ function AccessTab({
   const [globalToken, setGlobalToken] = useState<{ token: string; url: string; username: string } | null>(null);
   const [globalBusy, setGlobalBusy] = useState(false);
   const [importBusy, setImportBusy] = useState(false);
+  const [importConfirmOpen, setImportConfirmOpen] = useState(false);
   if (!library) return null;
   const currentLibraryId = library.id;
   const davUrl = `${window.location.origin}/dav/${library.id}/`;
@@ -2441,8 +2455,9 @@ function AccessTab({
   }
 
   return (
+    <>
     <div className="grid gap-4 lg:grid-cols-2">
-      <div className="space-y-4">
+      <div className="min-w-0 space-y-4">
         <Card>
           <CardHeader
             title="全部媒体库（总挂载）"
@@ -2539,7 +2554,7 @@ function AccessTab({
         </Card>
       </div>
 
-      <div className="space-y-4">
+      <div className="min-w-0 space-y-4">
         <Card>
           <CardHeader title="消费端接入（总挂载）" icon={Server} />
           <CardBody className="space-y-4 text-xs text-fg-muted">
@@ -2609,14 +2624,24 @@ function AccessTab({
         <Card>
           <CardHeader
             title="索引恢复"
-            description="换主机或空数据库时，从当前频道已有的 manifest / #tgcopy 分片消息重建索引，不重新上传媒体。"
+            description="先预演会恢复什么，再决定是否从当前频道实际重建索引。"
             icon={RefreshCw}
           />
           <CardBody className="space-y-3 text-xs text-fg-muted">
-            <p>优先读取上传任务写下的 manifest；没有 manifest 时回退扫描分片 caption。缺失分片会标记失败，不会生成不可播放的完整文件。</p>
-            <Button variant="secondary" icon={RefreshCw} loading={importBusy} onClick={() => void rebuildIndex()}>
-              从频道重建索引
-            </Button>
+            <p>
+              恢复预演只读取本地 Manifest 与索引记录，不访问 Telegram、不读取媒体字节、不写入任何表；它不会执行恢复，也不代表远端消息仍然存在。
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <Button variant="primary" icon={ShieldCheck} onClick={() => onRestoreOpenChange(true)}>
+                恢复预演
+              </Button>
+              <Button variant="secondary" icon={RefreshCw} onClick={() => setImportConfirmOpen(true)}>
+                实际从频道重建索引
+              </Button>
+            </div>
+            <p className="text-[11px] text-fg-subtle">
+              实际重建会访问 Telegram 频道并写入索引，需要单独确认；它与恢复预演完全隔离。
+            </p>
           </CardBody>
         </Card>
 
@@ -2629,6 +2654,41 @@ function AccessTab({
         </Card>
       </div>
     </div>
+    <RestorePreviewWorkbench
+      libraryId={currentLibraryId}
+      open={restoreOpen}
+      onClose={() => onRestoreOpenChange(false)}
+    />
+    <Dialog
+      open={importConfirmOpen}
+      onClose={() => setImportConfirmOpen(false)}
+      title="实际从频道重建索引？"
+      size="md"
+      footer={
+        <>
+          <Button variant="secondary" onClick={() => setImportConfirmOpen(false)}>
+            取消
+          </Button>
+          <Button
+            variant="danger"
+            loading={importBusy}
+            onClick={() => {
+              setImportConfirmOpen(false);
+              void rebuildIndex();
+            }}
+          >
+            确认从频道重建索引
+          </Button>
+        </>
+      }
+    >
+      <div className="space-y-2 text-sm text-fg-muted">
+        <p className="text-fg">这会立即排队一个 import 任务，访问当前 Telegram 频道并写入媒体库索引。</p>
+        <p>它不是恢复预演，也不是只恢复某个 generation；缺失分片会标记失败，不会生成不可播放的完整文件。</p>
+        <p>取消不会发送任何请求。</p>
+      </div>
+    </Dialog>
+    </>
   );
 }
 

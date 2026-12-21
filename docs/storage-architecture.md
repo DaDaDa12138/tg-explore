@@ -1,7 +1,7 @@
 # Storage architecture review (tg-copy)
 
-- Date: 2026-12-20
-- App version: 0.1.44 (iteration 059 remote probe queue and result workbench)
+- Date: 2026-12-21
+- App version: 0.1.45 (iteration 060 restore preview workbench)
 - Scope: compare Telegram-backed file storage designs and record the evolution decision for tg-copy. No production migration, new account, purchase, or upload destination was introduced.
 
 - v0.1.37 (iteration 055) turns the version table into the read/write boundary: `library_parts` is keyed by `(file_id, version_uuid, idx)`, a candidate gets its own UUID and parts, and `_publish_file_version` switches the `LibraryFile` current pointer in one transaction while the previous current stays readable. Cleanup now verifies the manifest generation ledger (sent state, receipt message/document, UUID, payload digest, size, source hash), captured upload policy/ephemeral source, and all checks for the exact version/layout/account/peer; a newer failed/interrupted/rate_limit/queued/running check blocks an older success. Automatic deletion uses a durable `deleting` receipt, a same-directory quarantine rename, post-rename identity/writer/integrity verification, and only then unlink; a missing path is recorded as `external_missing`, never as an application-confirmed `deleted`. Migration 0015 adds per-version parts, source ctime, version job id, and append-only manifest events.
@@ -254,3 +254,18 @@ All tiers had hot-cache 0 RPC, one upstream load for 8 concurrent readers, zero 
 - Production remote probes remain unauthorized in this iteration: production verification is read-only (health, schema, empty persisted state, entry points and deep link) and does not send Telegram requests or create review/probe rows. The full queue/result flow is exercised against the real backend fixture with only the Telegram metadata boundary substituted.
 - Queue listing currently computes applicability and wait reasons per row in Python; it is bounded by page/filter needs but not yet optimized for very large histories.
 - Local memory stayed below the project resource gate, so full CI remains the authoritative test run.
+
+## Iteration 060: restore preview workbench (v0.1.45)
+
+- Adds a read-only restore preview workbench under “媒体库 → 访问 → 索引恢复”. It lists exact manifest generations from `library_manifest_generations` plus pointer-only historical jobs that have no ledger row for the same job/generation. The list never selects manifest payloads or hashes them; it shows receipt metadata and marks checksum state as unverified until an exact generation is previewed or downloaded.
+- `POST /api/library/libraries/{id}/restore-preview` verifies the stored raw UTF-8 manifest bytes against recorded size/SHA-256, format, library/job/uuid/generation, created time, and library account/channel scope, then parses them with the existing `importer.parse_manifest`. A pointer source is rejected with `ledger_available` when an immutable ledger row exists for the same job/generation; changed bindings return 409. Limits are 8 MiB, 10,000 manifest files, and 50,000 parts per manifest.
+- Classification reuses `importer.plan_restore` and keeps one primary category per path: unchanged, added, conflicts, deleted_markers, unknown, missing. Duplicate paths are always conflicts; entries the importer rejects are listed separately as invalid. Conservative interpretation downgrades entries without SHA/version evidence to unknown, and conflicts that differ only in optional part identity fields to unknown. The comparison loads only current local rows for paths present in the selected manifest; it never scans the whole library, reads media bytes, contacts Telegram, or writes jobs/probes/reviews/manifests/cleanup records.
+- `GET .../restore-manifests` provides cursor pagination, source/state/job filters, and a summary without payload access. `GET .../restore-manifests/download` returns the exact stored bytes; `GET .../restore-preview/report` returns the preview JSON. Both use attachment disposition, `Cache-Control: private, no-store`, and `nosniff`. The workbench can filter/search categories and reasons, inspect invalid entries and parser errors, and open via the `?xrestore=1` deep link.
+- The existing “从频道重建索引” import path is unchanged but is now a secondary action behind an explicit confirmation dialog. It states that the action visits Telegram and writes the index, is not a restore preview, and sends no request when cancelled. The preview workbench never calls the import endpoint.
+- No database migration is included; schema remains at revision 0019.
+
+### Known limits
+
+- Restore preview is an index/manifest comparison, not an apply command: it does not restore files, modify current versions, delete markers, or prove that media bytes are playable. `hash_provenance` remains recorded evidence unless bytes are separately verified.
+- The receipt state `sent` means a local send receipt was recorded; it is not proof that a remote message still exists. Manifest hashes are compared as recorded values and are not a live Telegram verification.
+- Production preview is read-only: real non-empty generation preview and raw-byte download are verified against the production database without creating jobs, probes, reviews, manifests, or cleanup intents. No real Telegram probe/import is executed.
