@@ -846,7 +846,7 @@ test("real backend: restore deep links and preview results are bound to the requ
 
   await page.goto("/library?lib=2&xrestore=1");
   await expect(page.locator('[role="tab"][aria-selected="true"]')).toContainText("接入");
-  await expect(page.locator("#main").getByText("深链测试库").first()).toBeVisible({ timeout: 10_000 });
+  await expect(page.locator("#main").getByText("深链测试库", { exact: true }).first()).toBeVisible({ timeout: 10_000 });
   const emptyRestore = page.getByRole("dialog").filter({ hasText: "索引恢复预演" });
   await expect(emptyRestore).toBeVisible();
   await expect(emptyRestore.getByText(/共 0 份材料.*账本 0.*可预演 0/)).toBeVisible({ timeout: 10_000 });
@@ -862,7 +862,7 @@ test("real backend: restore deep links and preview results are bound to the requ
   await expect(page.getByRole("dialog").filter({ hasText: "索引恢复预演" })).toHaveCount(0);
   await page.screenshot({ path: testInfo.outputPath("real-restore-invalid-lib-1440.png"), fullPage: true });
   await page.getByRole("button", { name: "清除媒体库链接" }).click();
-  await expect(page.locator("#main").getByText("测试媒体库").first()).toBeVisible({ timeout: 10_000 });
+  await expect(page.locator("#main").getByText("测试媒体库", { exact: true }).first()).toBeVisible({ timeout: 10_000 });
 
   const reportRequests: string[] = [];
   page.on("request", (request) => {
