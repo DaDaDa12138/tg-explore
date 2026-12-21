@@ -517,3 +517,70 @@ def test_restore_preview_never_calls_telegram_or_mutates(client, admin, source):
     response = client.post(f"{base}/restore-preview", json=identity, headers=headers)
     assert response.status_code == 200, response.text
     assert _counts(client) == before
+
+
+def test_load_existing_does_not_borrow_legacy_or_non_current_parts(client):
+    """A concrete current version must use exact parts, not legacy or old-version rows."""
+    current_uuid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    old_uuid = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+
+    async def seed():
+        async with client.app.state.db.write() as session:
+            account = Account(phone="+10006100", status="online")
+            session.add(account)
+            await session.flush()
+            library = Library(
+                name="legacy-parts", account_id=account.id, channel_id=8001,
+                root="/srv/legacy-parts", verify_mode="sample",
+            )
+            session.add(library)
+            await session.flush()
+            current = LibraryFile(
+                library_id=library.id, rel_path="current.mkv", name="current.mkv",
+                size=10, sha256="a" * 64, version_uuid=current_uuid, status=LIB_FILE_DONE,
+            )
+            legacy = LibraryFile(
+                library_id=library.id, rel_path="legacy.mkv", name="legacy.mkv",
+                size=10, sha256="b" * 64, version_uuid="", status=LIB_FILE_DONE,
+            )
+            stale = LibraryFile(
+                library_id=library.id, rel_path="stale.mkv", name="stale.mkv",
+                size=10, sha256="c" * 64, version_uuid=current_uuid, status=LIB_FILE_DONE,
+            )
+            session.add_all([current, legacy, stale])
+            await session.flush()
+            session.add_all([
+                LibraryFileVersion(file_id=current.id, version_uuid=current_uuid, state="current"),
+                LibraryFileVersion(file_id=legacy.id, version_uuid="", state="current"),
+                LibraryFileVersion(file_id=stale.id, version_uuid=current_uuid, state="current"),
+                LibraryFileVersion(file_id=stale.id, version_uuid=old_uuid, state="superseded"),
+                LibraryPart(
+                    file_id=current.id, idx=0, version_uuid="", offset=0, length=10,
+                    message_id=101, channel_id=8001,
+                ),
+                LibraryPart(
+                    file_id=legacy.id, idx=0, version_uuid="", offset=0, length=10,
+                    message_id=102, channel_id=8001,
+                ),
+                LibraryPart(
+                    file_id=stale.id, idx=0, version_uuid=old_uuid, offset=0, length=10,
+                    message_id=103, channel_id=8001,
+                ),
+            ])
+            return library.id
+
+    library_id = client.portal.call(seed)
+
+    async def read():
+        async with client.app.state.db.read() as session:
+            rows = await restore_preview._load_existing(
+                session, library_id, ["current.mkv", "legacy.mkv", "stale.mkv"],
+            )
+            return {row.rel_path: row for row in rows}
+
+    rows = client.portal.call(read)
+    assert rows["current.mkv"].part_map == ()
+    assert rows["current.mkv"].versions == (current_uuid,)
+    assert rows["legacy.mkv"].part_map == ((0, 0, 10, 102, 8001, 0, 0, 0, 0),)
+    assert rows["stale.mkv"].part_map == ()
+    assert set(rows["stale.mkv"].versions) == {current_uuid, old_uuid}

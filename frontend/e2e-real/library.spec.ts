@@ -857,7 +857,7 @@ test("real backend: restore deep links and preview results are bound to the requ
   await expect(emptyRestore).toBeHidden();
 
   await page.goto("/library?lib=9999&xrestore=1");
-  await expect(page.getByRole("heading", { name: "无法打开指定媒体库" })).toBeVisible({ timeout: 10_000 });
+  await expect(page.getByText("无法打开指定媒体库", { exact: true })).toBeVisible({ timeout: 10_000 });
   await expect(page.getByText("找不到当前账号可访问的媒体库 #9999")).toBeVisible();
   await expect(page.getByRole("dialog").filter({ hasText: "索引恢复预演" })).toHaveCount(0);
   await page.screenshot({ path: testInfo.outputPath("real-restore-invalid-lib-1440.png"), fullPage: true });
