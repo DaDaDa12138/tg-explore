@@ -46,7 +46,17 @@ export type Options = Omit<RequestInit, "body" | "signal"> & {
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 
-export async function api<T = unknown>(path: string, options: Options = {}): Promise<T> {
+export interface RawApiResult<T = unknown> {
+  data: T;
+  text: string;
+  bytes: Uint8Array;
+  response: Response;
+}
+
+async function performRequest(
+  path: string,
+  options: Options = {},
+): Promise<{ response: Response; text: string; bytes: Uint8Array }> {
   const { json, query, headers, signal, timeoutMs = DEFAULT_TIMEOUT_MS, ...rest } = options;
   let url = path;
   if (query) {
@@ -91,14 +101,15 @@ export async function api<T = unknown>(path: string, options: Options = {}): Pro
 
   try {
     const response = await fetch(url, init);
-    const text = await response.text();
-    const data = text ? safeParse(text) : null;
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    const text = new TextDecoder("utf-8").decode(bytes);
     if (!response.ok) {
+      const data = text ? safeParse(text) : null;
       if (response.status === 401 && !AUTH_PATHS.has(path.split("?")[0])) onUnauthorized?.();
       const detail = (data as Json | null)?.detail ?? data ?? response.statusText;
       throw new ApiError(response.status, detail);
     }
-    return data as T;
+    return { response, text, bytes };
   } catch (error) {
     if (controller.signal.reason instanceof DOMException && controller.signal.reason.name === "TimeoutError") {
       throw new ApiError(0, "请求超时，请检查网络后重试");
@@ -108,6 +119,22 @@ export async function api<T = unknown>(path: string, options: Options = {}): Pro
     if (timer !== undefined) clearTimeout(timer);
     signal?.removeEventListener("abort", forwardAbort);
   }
+}
+
+/**
+ * Fetch a JSON endpoint while also returning the exact UTF-8 bytes received.
+ * Used for snapshot exports: never stringify a parsed object when the response
+ * itself must be preserved (64-bit integers can lose precision when parsed).
+ */
+export async function apiRaw<T = unknown>(path: string, options: Options = {}): Promise<RawApiResult<T>> {
+  const { response, text, bytes } = await performRequest(path, options);
+  const data = text ? safeParse(text) : null;
+  return { data: data as T, text, bytes, response };
+}
+
+export async function api<T = unknown>(path: string, options: Options = {}): Promise<T> {
+  const { data } = await apiRaw<T>(path, options);
+  return data;
 }
 
 function safeParse(text: string): unknown {

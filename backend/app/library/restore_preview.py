@@ -7,9 +7,11 @@ scope, and compares only the paths named by that manifest with the current
 library index.  The result is a report for an operator to review; it is never
 an instruction to apply anything.
 """
+
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import re
 from dataclasses import dataclass
@@ -30,6 +32,7 @@ from app.db.models import (
 )
 from app.library import importer
 from app.library.manifest_contract import (
+    ACCEPTED_SCOPE_EVIDENCE,
     EnvelopeExpected,
     ManifestContractError,
     base_verification,
@@ -133,10 +136,13 @@ def _parse_datetime(value: Any) -> datetime | None:
         return None
     try:
         parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except ValueError:
+    except (ValueError, OverflowError, OSError):
         return None
     if parsed.tzinfo is not None:
-        parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+        try:
+            parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+        except (ValueError, OverflowError, OSError):
+            return None
     return parsed
 
 
@@ -298,39 +304,43 @@ def _material_dict(material: Material, *, checksum_state: str = "unverified") ->
 def _materials_subquery(library_id: int):
     gen = LibraryManifestGeneration
     job = LibraryJob
-    ledger = select(
-        literal("ledger").label("source"),
-        gen.id.label("id"),
-        gen.id.label("generation_id"),
-        gen.job_id.label("job_id"),
-        gen.generation.label("generation"),
-        gen.uuid.label("uuid"),
-        gen.sha256.label("sha256"),
-        gen.size.label("size"),
-        gen.state.label("state"),
-        gen.source_hash.label("source_hash"),
-        gen.manifest_created_at.label("manifest_created_at"),
-        gen.created_at.label("created_at"),
-        job.created_at.label("job_created_at"),
-        job.status.label("job_status"),
-        job.kind.label("job_kind"),
-        func.coalesce(func.length(gen.payload), 0).label("payload_len"),
-        gen.message_id.label("message_id"),
-        gen.document_id.label("document_id"),
-        gen.peer_id.label("peer_id"),
-        gen.document_dc_id.label("document_dc_id"),
-        gen.document_size.label("document_size"),
-        case(
-            (
-                and_(
-                    job.manifest_generation == gen.generation,
-                    job.manifest_uuid == gen.uuid,
+    ledger = (
+        select(
+            literal("ledger").label("source"),
+            gen.id.label("id"),
+            gen.id.label("generation_id"),
+            gen.job_id.label("job_id"),
+            gen.generation.label("generation"),
+            gen.uuid.label("uuid"),
+            gen.sha256.label("sha256"),
+            gen.size.label("size"),
+            gen.state.label("state"),
+            gen.source_hash.label("source_hash"),
+            gen.manifest_created_at.label("manifest_created_at"),
+            gen.created_at.label("created_at"),
+            job.created_at.label("job_created_at"),
+            job.status.label("job_status"),
+            job.kind.label("job_kind"),
+            func.coalesce(func.length(gen.payload), 0).label("payload_len"),
+            gen.message_id.label("message_id"),
+            gen.document_id.label("document_id"),
+            gen.peer_id.label("peer_id"),
+            gen.document_dc_id.label("document_dc_id"),
+            gen.document_size.label("document_size"),
+            case(
+                (
+                    and_(
+                        job.manifest_generation == gen.generation,
+                        job.manifest_uuid == gen.uuid,
+                    ),
+                    1,
                 ),
-                1,
-            ),
-            else_=0,
-        ).label("is_current_pointer"),
-    ).join(job, job.id == gen.job_id).where(job.library_id == library_id)
+                else_=0,
+            ).label("is_current_pointer"),
+        )
+        .join(job, job.id == gen.job_id)
+        .where(job.library_id == library_id)
+    )
 
     pointer = select(
         literal("job_pointer").label("source"),
@@ -515,7 +525,7 @@ def _reason(code: str, message: str, severity: str = "warning") -> dict[str, str
 
 
 def _chunks(values: list[Any], size: int) -> list[list[Any]]:
-    return [values[index:index + size] for index in range(0, len(values), size)]
+    return [values[index : index + size] for index in range(0, len(values), size)]
 
 
 def _part_map(parts: tuple[importer.ImportPart, ...] | list[importer.ImportPart]) -> tuple[tuple[int, ...], ...]:
@@ -809,7 +819,9 @@ def _classify_items(
             elif category == "added":
                 reasons.append(_reason("no_local_row", "本地没有同逻辑路径记录；仅为可能新增索引。"))
             elif category == "unchanged":
-                reasons.append(_reason("comparable_fields_match", "清单与本地记录的可比较字段一致；不等于媒体字节已验证。"))
+                reasons.append(
+                    _reason("comparable_fields_match", "清单与本地记录的可比较字段一致；不等于媒体字节已验证。")
+                )
             elif category == "deleted_markers":
                 if path in tombstones:
                     reasons.append(_reason("manifest_tombstone", "清单将这条路径标记为删除；不会执行删除。"))
@@ -846,9 +858,13 @@ def _classify_items(
                 "reasons": reasons,
                 "size": int(file.size) if file is not None else int(first_row.size if first_row else 0),
                 "sha256": str(file.sha256) if file is not None else str(first_row.sha256 if first_row else ""),
-                "version_uuid": str(file.version_uuid) if file is not None else str(first_row.version_uuid if first_row else ""),
+                "version_uuid": str(file.version_uuid)
+                if file is not None
+                else str(first_row.version_uuid if first_row else ""),
                 "part_count": len(file.parts) if file is not None else 0,
-                "hash_provenance": str(file.hash_provenance) if file is not None else str(first_row.hash_provenance if first_row else ""),
+                "hash_provenance": str(file.hash_provenance)
+                if file is not None
+                else str(first_row.hash_provenance if first_row else ""),
                 "hash_verified": False,
                 "existing": existing_summary,
             }
@@ -887,7 +903,9 @@ def _parser_error_text(message: str) -> str:
     return message[:MAX_ERROR_CHARS]
 
 
-async def _resolve_ledger(session: AsyncSession, library_id: int, identity: MaterialIdentity) -> tuple[Material, Library, LibraryJob]:
+async def _resolve_ledger(
+    session: AsyncSession, library_id: int, identity: MaterialIdentity
+) -> tuple[Material, Library, LibraryJob]:
     if identity.generation_id is None or identity.generation_id <= 0:
         raise RestorePreviewError(422, "generation_required", "账本来源必须指定 generation_id。")
     row = (
@@ -917,7 +935,9 @@ async def _resolve_ledger(session: AsyncSession, library_id: int, identity: Mate
     return _ledger_material(gen, job), library, job
 
 
-async def _resolve_pointer(session: AsyncSession, library_id: int, identity: MaterialIdentity) -> tuple[Material, Library, LibraryJob]:
+async def _resolve_pointer(
+    session: AsyncSession, library_id: int, identity: MaterialIdentity
+) -> tuple[Material, Library, LibraryJob]:
     if identity.job_id is None or identity.job_id <= 0 or identity.generation is None or identity.generation <= 0:
         raise RestorePreviewError(422, "job_required", "历史任务指针来源必须指定 job_id 与 generation。")
     job = await session.get(LibraryJob, identity.job_id)
@@ -927,7 +947,9 @@ async def _resolve_pointer(session: AsyncSession, library_id: int, identity: Mat
     # that pointer has since moved.  Callers must use the ledger source for
     # this generation rather than treating the stale pointer as authoritative.
     ledger_exists = await session.scalar(
-        select(func.count()).select_from(LibraryManifestGeneration).where(
+        select(func.count())
+        .select_from(LibraryManifestGeneration)
+        .where(
             LibraryManifestGeneration.job_id == job.id,
             LibraryManifestGeneration.generation == identity.generation,
         )
@@ -968,6 +990,166 @@ async def load_material(
     return material, library, job
 
 
+def _native_metadata(module: Any) -> dict[str, Any]:
+    metadata: dict[str, Any] = {}
+    info = getattr(module, "native_info", None)
+    if callable(info):
+        try:
+            value = info()
+        except Exception:  # pragma: no cover - defensive against a broken wheel
+            value = None
+        if isinstance(value, dict):
+            metadata.update({str(key): item for key, item in value.items()})
+    metadata.setdefault("module", getattr(module, "NATIVE_MODULE", "tgcopy_manifest_native"))
+    metadata.setdefault("abi", getattr(module, "NATIVE_ABI", "abi3-py312"))
+    metadata.setdefault("implementation", "rust")
+    if "contract_version" not in metadata:
+        metadata["contract_version"] = getattr(module, "CONTRACT_VERSION", None)
+    if "core_version" not in metadata:
+        metadata["core_version"] = "unknown"
+    return metadata
+
+
+def _audit_native_result(
+    raw: bytes,
+    expected: EnvelopeExpected,
+    verification: Any,
+    data: Any,
+    *,
+    max_files: int,
+    max_parts: int,
+    reference: tuple[dict[str, Any], dict[str, Any]] | None = None,
+) -> list[str]:
+    """Independently check native evidence against the raw bytes and scope.
+
+    Native code is allowed to do the parsing, but its return value is never
+    trusted blindly: every security-relevant field is recomputed or checked
+    here, and the returned data must equal the strict Python JSON parse.
+    """
+    if not isinstance(verification, dict):
+        return ["verification_type"]
+    if not isinstance(data, dict):
+        return ["data_type"]
+    problems: list[str] = []
+    digest = hashlib.sha256(raw).hexdigest()
+    expected_fields = {
+        "checksum": "verified",
+        "bytes_verified": True,
+        "hash_state": "verified",
+        "size_ok": True,
+        "sha256_ok": True,
+        "computed_size": len(raw),
+        "computed_sha256": digest,
+        "recorded_size": expected.size,
+        "recorded_sha256": expected.sha256,
+        "encoding": "utf-8",
+    }
+    for field, wanted in expected_fields.items():
+        if verification.get(field) != wanted:
+            problems.append(field)
+    if verification.get("format") != data.get("format"):
+        problems.append("format")
+    for verification_key, data_key in (
+        ("manifest_uuid", "manifest_uuid"),
+        ("manifest_generation", "generation"),
+        ("manifest_library_id", "library_id"),
+        ("manifest_job_id", "job_id"),
+    ):
+        if verification.get(verification_key) != data.get(data_key):
+            problems.append(verification_key)
+    if verification.get("scope_ok") is not True:
+        problems.append("scope_ok")
+    scope = verification.get("scope")
+    if not isinstance(scope, dict):
+        problems.append("scope")
+    else:
+        for key, wanted in (
+            ("library_id", expected.library_id),
+            ("account_id", expected.account_id),
+            ("channel_id", expected.channel_id),
+            ("job_library_id", expected.library_id),
+        ):
+            if scope.get(key) != wanted:
+                problems.append(f"scope.{key}")
+        evidence = scope.get("evidence")
+        if not isinstance(evidence, dict):
+            problems.append("scope.evidence")
+        else:
+            for key in (
+                "library_id",
+                "job_id",
+                "manifest_uuid",
+                "generation",
+                "created_at",
+                "account_id",
+                "channel_id",
+            ):
+                if evidence.get(key) not in ACCEPTED_SCOPE_EVIDENCE:
+                    problems.append(f"scope.evidence.{key}")
+    files = data.get("files")
+    if not isinstance(files, list):
+        problems.append("files")
+    else:
+        if len(files) > max_files:
+            problems.append("files.limit")
+        raw_parts = 0
+        for entry in files:
+            if isinstance(entry, dict) and isinstance(entry.get("parts"), list):
+                raw_parts += len(entry["parts"])
+        if raw_parts > max_parts:
+            problems.append("parts.limit")
+        if verification.get("raw_entries") != len(files):
+            problems.append("raw_entries")
+        if verification.get("raw_parts") != raw_parts:
+            problems.append("raw_parts")
+    for field in (
+        "parsed_files",
+        "tombstones",
+        "duplicate_entries",
+        "invalid_entries",
+        "parser_errors_total",
+    ):
+        if verification.get(field) != 0:
+            problems.append(field)
+    if verification.get("counts_consistent") is not False:
+        problems.append("counts_consistent")
+    if reference is None:
+        try:
+            reference_verification, reference_data = validate_envelope(
+                raw,
+                expected,
+                max_bytes=MAX_MANIFEST_BYTES,
+                max_files=max_files,
+                max_parts=max_parts,
+            )
+        except ManifestContractError:
+            problems.append("reference_contract")
+            return problems
+    else:
+        reference_verification, reference_data = reference
+    ignored = {"engine", "shadow", "native", "scope_errors"}
+    for field in sorted((set(reference_verification) | set(verification)) - ignored):
+        if verification.get(field) != reference_verification.get(field):
+            problems.append(field)
+    if data != reference_data:
+        problems.append("data")
+    return problems
+
+
+def _shadow_mismatches(
+    python_verification: dict[str, Any],
+    python_data: dict[str, Any],
+    native_verification: dict[str, Any],
+    native_data: dict[str, Any],
+) -> tuple[list[str], list[str]]:
+    ignored = {"engine", "shadow", "native", "scope_errors"}
+    fields = sorted((set(python_verification) | set(native_verification)) - ignored)
+    mismatches = [field for field in fields if python_verification.get(field) != native_verification.get(field)]
+    if python_data != native_data:
+        mismatches.append("data")
+    return fields, mismatches
+
+
 def _verify_manifest_bytes(
     material: Material,
     library: Library,
@@ -993,9 +1175,17 @@ def _verify_manifest_bytes(
             413,
             "manifest_too_large",
             f"原始 Manifest 超过 {MAX_MANIFEST_BYTES // (1024 * 1024)} MiB 上限。",
-            verification=base_verification(b"", expected),
+            verification=base_verification(None, expected),
         )
-    raw = payload.encode("utf-8")
+    try:
+        raw = payload.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise RestorePreviewError(
+            422,
+            "invalid_utf8",
+            "Manifest 原文不是有效的 UTF-8。",
+            verification=base_verification(None, expected),
+        ) from exc
     engine = get_settings().restore_manifest_engine
 
     def map_contract_error(exc: ManifestContractError) -> RestorePreviewError:
@@ -1018,7 +1208,7 @@ def _verify_manifest_bytes(
                 status,
                 code,
                 message,
-                verification=evidence if isinstance(evidence, dict) else fallback,
+                verification=evidence if isinstance(evidence, dict) and evidence else fallback,
             )
         detail = getattr(exc, "detail", None)
         if isinstance(detail, dict) and isinstance(detail.get("code"), str) and isinstance(detail.get("message"), str):
@@ -1056,6 +1246,7 @@ def _verify_manifest_bytes(
                 f"RESTORE_MANIFEST_ENGINE={engine} 的 native manifest 核心缺少 validate_envelope。",
                 verification=base_verification(raw, expected),
             )
+        metadata = _native_metadata(manifest_native)
         if engine == "shadow":
             # Python remains the authority in shadow mode.  Reject malformed
             # input through the reference contract before asking native code
@@ -1070,6 +1261,14 @@ def _verify_manifest_bytes(
                 )
             except ManifestContractError as exc:
                 raise map_contract_error(exc) from exc
+            shadow: dict[str, Any] = {
+                "engine": "shadow",
+                "native_available": True,
+                "agreement": False,
+                "compared_fields": [],
+                "mismatch_fields": [],
+                **metadata,
+            }
             try:
                 native_result = validate_native(
                     raw,
@@ -1079,12 +1278,10 @@ def _verify_manifest_bytes(
                     max_parts=MAX_MANIFEST_PARTS,
                 )
             except Exception as exc:  # pragma: no cover - depends on optional wheel
+                shadow["mismatch_fields"] = ["native_error"]
+                shadow["native_error"] = type(exc).__name__
                 verification["engine"] = "python"
-                verification["shadow"] = {
-                    "engine": "shadow",
-                    "native_available": True,
-                    "agreement": False,
-                }
+                verification["shadow"] = shadow
                 raise RestorePreviewError(
                     500,
                     "manifest_engine_mismatch",
@@ -1092,27 +1289,37 @@ def _verify_manifest_bytes(
                     verification=verification,
                 ) from exc
             try:
-                native_verification, _native_data = native_result
-                agreement = {
-                    "engine": "shadow",
-                    "native_available": True,
-                    "agreement": bool(
-                        isinstance(native_verification, dict)
-                        and native_verification.get("checksum") == verification.get("checksum")
-                        and native_verification.get("computed_sha256") == verification.get("computed_sha256")
-                        and native_verification.get("raw_entries") == verification.get("raw_entries")
-                        and native_verification.get("raw_parts") == verification.get("raw_parts")
-                    ),
-                }
-            except (AttributeError, TypeError, ValueError):
-                agreement = {
-                    "engine": "shadow",
-                    "native_available": True,
-                    "agreement": False,
-                }
+                native_verification, native_data = native_result
+            except (TypeError, ValueError) as exc:
+                shadow["mismatch_fields"] = ["native_result"]
+                verification["engine"] = "python"
+                verification["shadow"] = shadow
+                raise RestorePreviewError(
+                    500,
+                    "manifest_engine_mismatch",
+                    "native manifest 核心返回了无效结果，已拒绝生成预演报告。",
+                    verification=verification,
+                ) from exc
+            if not isinstance(native_verification, dict) or not isinstance(native_data, dict):
+                shadow["mismatch_fields"] = ["native_result"]
+            else:
+                audit_problems = _audit_native_result(
+                    raw,
+                    expected,
+                    native_verification,
+                    native_data,
+                    max_files=MAX_MANIFEST_FILES,
+                    max_parts=MAX_MANIFEST_PARTS,
+                    reference=(verification, data),
+                )
+                compared_fields, mismatches = _shadow_mismatches(verification, data, native_verification, native_data)
+                mismatches.extend(f"audit.{problem}" for problem in audit_problems)
+                shadow["compared_fields"] = compared_fields
+                shadow["mismatch_fields"] = mismatches
+                shadow["agreement"] = not mismatches
             verification["engine"] = "python"
-            verification["shadow"] = agreement
-            if not agreement["agreement"]:
+            verification["shadow"] = shadow
+            if not shadow["agreement"]:
                 raise RestorePreviewError(
                     500,
                     "manifest_engine_mismatch",
@@ -1146,7 +1353,26 @@ def _verify_manifest_bytes(
                     "native manifest 核心返回了无效结果。",
                     verification=base_verification(raw, expected),
                 )
+            audit_problems = _audit_native_result(
+                raw,
+                expected,
+                verification,
+                data,
+                max_files=MAX_MANIFEST_FILES,
+                max_parts=MAX_MANIFEST_PARTS,
+            )
+            if audit_problems:
+                verification["engine"] = "rust"
+                verification["native"] = metadata
+                raise RestorePreviewError(
+                    500,
+                    "manifest_engine_mismatch",
+                    "native manifest 核心返回的验证证据与原始字节或范围不一致，已拒绝生成预演报告。",
+                    verification=verification,
+                    mismatches=audit_problems,
+                )
             verification["engine"] = "rust"
+            verification["native"] = metadata
     else:
         try:
             verification, data = validate_envelope(
@@ -1188,12 +1414,8 @@ def _verify_manifest_bytes(
             f"Manifest 分片总数 {total_parts} 超过 {MAX_MANIFEST_PARTS} 个预演上限。",
             verification=verification,
         )
-    duplicate_errors = sum(
-        1 for error in parsed.errors if error.endswith(": duplicate path in manifest")
-    )
-    invalid_errors = [
-        error for error in parsed.errors if not error.endswith(": duplicate path in manifest")
-    ]
+    duplicate_errors = sum(1 for error in parsed.errors if error.endswith(": duplicate path in manifest"))
+    invalid_errors = [error for error in parsed.errors if not error.endswith(": duplicate path in manifest")]
     raw_entries = len(files)
     counts_total = len(parsed.files) + len(parsed.tombstones) + duplicate_errors + len(invalid_errors)
     verification.update(
@@ -1213,10 +1435,15 @@ def _verify_manifest_bytes(
     parsed.raw_errors = list(parsed.errors)  # type: ignore[attr-defined]
     parsed.invalid_errors = invalid_errors  # type: ignore[attr-defined]
     parsed.duplicate_errors = duplicate_errors  # type: ignore[attr-defined]
-    return raw, verification, {
-        "data": data,
-        "scope_errors": list(verification.get("scope_errors", []) or []),
-    }, parsed
+    return (
+        raw,
+        verification,
+        {
+            "data": data,
+            "scope_errors": list(verification.get("scope_errors", []) or []),
+        },
+        parsed,
+    )
 
 
 async def preview_manifest(
@@ -1296,7 +1523,9 @@ async def preview_manifest(
         limitations.append("清单范围证据不完整或未全部由原文直接确认，不能视为 clean。")
     if empty_manifest:
         limitations.append("清单为空；不能表述为全库恢复无差异。")
-    has_differences = any(summary.get(key, 0) for key in ("added", "conflicts", "deleted_markers", "unknown", "missing"))
+    has_differences = any(
+        summary.get(key, 0) for key in ("added", "conflicts", "deleted_markers", "unknown", "missing")
+    )
     result = (
         "clean"
         if (
@@ -1393,10 +1622,7 @@ async def list_manifests(
     if job_id is not None:
         filters.append(materials.c.job_id == job_id)
     filtered_total = int(
-        (
-            await session.execute(select(func.count()).select_from(materials).where(*filters))
-        ).scalar_one()
-        or 0
+        (await session.execute(select(func.count()).select_from(materials).where(*filters))).scalar_one() or 0
     )
     if cursor:
         cursor_dt, cursor_source, cursor_id = _decode_cursor(cursor)

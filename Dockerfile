@@ -10,7 +10,25 @@ RUN pnpm install --frozen-lockfile
 COPY frontend/ ./
 RUN pnpm build
 
-# ---------- stage 2: python runtime ----------
+# ---------- stage 2: build the native manifest wheel ----------
+# The wheel is built in a separate stage; the runtime image receives only the
+# installed extension, never cargo, rustc, maturin or a target directory.
+FROM python:3.13-slim AS manifest-wheel
+ENV CARGO_HOME=/usr/local/cargo \
+    RUSTUP_HOME=/usr/local/rustup \
+    PATH=/usr/local/cargo/bin:$PATH
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl gcc libc6-dev \
+ && rm -rf /var/lib/apt/lists/*
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh \
+ && sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain 1.89.0 \
+ && rm /tmp/rustup-init.sh
+RUN pip install --no-cache-dir maturin==1.16.0
+WORKDIR /src
+COPY rust ./rust
+RUN maturin build --manifest-path rust/tgcopy-manifest-py/Cargo.toml --release --locked --out /wheels
+
+# ---------- stage 3: python runtime ----------
 FROM python:3.13-slim AS runtime
 # Traceability for a candidate built from an uncommitted tree: the base commit
 # alone is not enough, so the caller also passes a digest of the working diff.
@@ -43,9 +61,12 @@ ENV TZ=Asia/Shanghai
 # months from now installs the same FastAPI/SQLAlchemy/Telethon that was tested.
 COPY pyproject.toml README.md requirements.lock ./
 COPY backend ./backend
+COPY --from=manifest-wheel /wheels /tmp/wheels
 RUN pip install --no-cache-dir --upgrade pip \
  && pip install --no-cache-dir --index-url "$PIP_INDEX_URL" -r requirements.lock \
- && pip install --no-cache-dir --no-deps .
+ && pip install --no-cache-dir --no-deps /tmp/wheels/*.whl \
+ && pip install --no-cache-dir --no-deps . \
+ && rm -rf /tmp/wheels
 
 COPY --from=web /web/dist ./frontend/dist
 

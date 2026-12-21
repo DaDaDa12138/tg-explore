@@ -593,6 +593,38 @@ def main() -> None:
                         },
                     ],
                 },
+                3: {
+                    "format": "tgcopy-library-manifest/1",
+                    "library_id": library.id,
+                    "library_name": library.name,
+                    "job_id": 42,
+                    "manifest_uuid": "60000000-0000-4000-8000-000000000003",
+                    "generation": 3,
+                    "created_at": utc_iso(stamp),
+                    "files": [
+                        {
+                            "rel_path": f"Shows/TASK-42/page-{index:02d}.mkv",
+                            "size": 1024,
+                            "sha256": f"{index:064x}",
+                            "version_uuid": f"{0x10000000 + index:08x}-2222-4333-8444-555555555555",
+                            "hash_provenance": "original_local_bound",
+                            "mime": "video/x-matroska",
+                            "parts": [
+                                manifest_part(
+                                    idx=0,
+                                    offset=0,
+                                    length=1024,
+                                    message_id=9007199254740993 if index == 30 else 943000 + index,
+                                    channel_id=9001,
+                                    document_id=9223372036854775807 if index == 30 else 901000 + index,
+                                    document_size=1024,
+                                    remote_account_id=account.id,
+                                )
+                            ],
+                        }
+                        for index in range(1, 31)
+                    ],
+                },
             }
             for generation, payload in manifests.items():
                 text = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True)

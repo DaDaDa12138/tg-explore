@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "TG Copy",
-    "version": "0.1.46"
+    "version": "0.1.47"
   },
   "paths": {
     "/healthz": {
@@ -14309,6 +14309,10 @@
             "type": "boolean",
             "title": "Bytes Verified"
           },
+          "hash_state": {
+            "type": "string",
+            "title": "Hash State"
+          },
           "size_ok": {
             "type": "boolean",
             "title": "Size Ok"
@@ -14318,7 +14322,14 @@
             "title": "Sha256 Ok"
           },
           "computed_size": {
-            "type": "integer",
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Computed Size"
           },
           "recorded_size": {
@@ -14326,7 +14337,14 @@
             "title": "Recorded Size"
           },
           "computed_sha256": {
-            "type": "string",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Computed Sha256"
           },
           "recorded_sha256": {
@@ -14455,6 +14473,18 @@
               }
             ],
             "title": "Shadow"
+          },
+          "native": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Native"
           }
         },
         "additionalProperties": true,
@@ -14462,11 +14492,10 @@
         "required": [
           "checksum",
           "bytes_verified",
+          "hash_state",
           "size_ok",
           "sha256_ok",
-          "computed_size",
           "recorded_size",
-          "computed_sha256",
           "recorded_sha256",
           "encoding",
           "scope",

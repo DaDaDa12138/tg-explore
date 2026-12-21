@@ -14,8 +14,63 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  rust:
+    name: rust manifest core
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.89.0"
+          components: rustfmt, clippy
+
+      - name: Rust format
+        run: cargo fmt --manifest-path rust/Cargo.toml --all -- --check
+
+      - name: Rust check
+        run: cargo check --manifest-path rust/Cargo.toml --locked
+
+      - name: Rust clippy
+        run: cargo clippy --manifest-path rust/Cargo.toml --all-targets --locked -- -D warnings
+
+      - name: Rust tests
+        run: cargo test --manifest-path rust/Cargo.toml -p tgcopy-manifest-core --locked
+
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+
+      - name: Rust audit
+        run: cargo audit --file rust/Cargo.lock
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Build native wheel
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install maturin==1.16.0
+          python -m maturin build --manifest-path rust/tgcopy-manifest-py/Cargo.toml --release --locked --out rust/dist
+
+      - name: Verify wheel imports
+        run: |
+          python -m pip install rust/dist/*.whl
+          python -c "import tgcopy_manifest_native; print(tgcopy_manifest_native.engine_name(), tgcopy_manifest_native.contract_version(), tgcopy_manifest_native.core_version())"
+
+      - name: Upload native wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: manifest-native-wheel
+          path: rust/dist/*.whl
+          if-no-files-found: error
+
   check:
     name: make ci
+    needs: rust
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -34,6 +89,17 @@ jobs:
 
       - name: Install backend dependencies
         run: uv sync --locked --extra dev
+
+      - name: Download native manifest wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: manifest-native-wheel
+          path: rust/dist
+
+      - name: Install native manifest wheel
+        run: |
+          uv pip install --python .venv/bin/python rust/dist/*.whl
+          .venv/bin/python -c "import tgcopy_manifest_native; print(tgcopy_manifest_native.engine_name(), tgcopy_manifest_native.contract_version(), tgcopy_manifest_native.core_version())"
 
       - name: Set up pnpm
         uses: pnpm/action-setup@v6.1.1

@@ -147,11 +147,12 @@ class RestoreVerification(BaseModel):
 
     checksum: str
     bytes_verified: bool
+    hash_state: str
     size_ok: bool
     sha256_ok: bool
-    computed_size: int
+    computed_size: int | None = None
     recorded_size: int
-    computed_sha256: str
+    computed_sha256: str | None = None
     recorded_sha256: str
     encoding: str
     format: str | None = None
@@ -171,6 +172,7 @@ class RestoreVerification(BaseModel):
     counts_consistent: bool
     engine: str | None = None
     shadow: dict[str, Any] | None = None
+    native: dict[str, Any] | None = None
 
 
 class RestorePreviewReport(BaseModel):

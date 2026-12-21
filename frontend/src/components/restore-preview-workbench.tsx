@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Download, FileJson, RefreshCw, Search, ShieldCheck } from "lucide-react";
-import { api, errorMessage } from "../api";
+import { api, apiRaw, errorMessage } from "../api";
 import { Badge, type Tone } from "./ui/badge";
 import { Button } from "./ui/button";
 import { Dialog } from "./ui/dialog";
@@ -9,6 +9,7 @@ import { EmptyState, ErrorState, SkeletonList } from "./ui/feedback";
 import { Field, Input, Select } from "./ui/input";
 import { toast } from "./ui/toast";
 import { fmtBytes, fmtDate, fmtNumber } from "../lib/format";
+import { sha256Hex } from "../lib/sha256";
 
 type RestoreSource = "ledger" | "job_pointer";
 
@@ -100,10 +101,12 @@ interface RestorePreview {
   library: { id: number; name: string; account_id: number; channel_id: number };
   material: RestoreMaterial;
   verification: {
+    checksum: string;
+    hash_state: string;
     recorded_sha256: string;
-    computed_sha256: string;
+    computed_sha256: string | null;
     recorded_size: number;
-    computed_size: number;
+    computed_size: number | null;
     bytes_verified: boolean;
     scope_ok: boolean;
     raw_entries: number;
@@ -112,6 +115,18 @@ interface RestorePreview {
     duplicate_entries: number;
     invalid_entries: number;
     counts_consistent: boolean;
+    engine?: string | null;
+    scope?: {
+      evidence?: Record<string, string>;
+      [key: string]: unknown;
+    };
+    shadow?: {
+      agreement?: boolean;
+      native_available?: boolean;
+      mismatch_fields?: string[];
+      [key: string]: unknown;
+    } | null;
+    native?: Record<string, unknown> | null;
   };
   summary: {
     entries: number;
@@ -134,6 +149,17 @@ interface RestorePreview {
   parser_errors_truncated: number;
   duplicate_paths: string[];
   limitations: string[];
+}
+
+interface PreviewSnapshot {
+  preview: RestorePreview;
+  bytes: Uint8Array;
+  text: string;
+  sha256: string;
+  requestToken: number;
+  libraryId: number;
+  accountId: number;
+  material: RestoreMaterial;
 }
 
 const CATEGORY_LABEL: Record<string, string> = {
@@ -166,10 +192,30 @@ const STATE_LABEL: Record<string, string> = {
 };
 
 const CATEGORY_FILTERS = ["all", "unchanged", "added", "conflicts", "deleted_markers", "unknown", "missing", "invalid"];
+const CATEGORY_PRIORITY: Record<string, number> = {
+  conflicts: 0,
+  added: 1,
+  deleted_markers: 2,
+  unknown: 3,
+  missing: 4,
+  unchanged: 5,
+  invalid: 6,
+};
+const PAGE_SIZES = [25, 50] as const;
 
 function short(value: string | null | undefined, length = 12): string {
   if (!value) return "—";
   return value.length > length ? `${value.slice(0, length)}…` : value;
+}
+
+function displayValue(value: unknown): string {
+  if (value === null || value === undefined || value === "") return "—";
+  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") return String(value);
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return "—";
+  }
 }
 
 function materialKey(item: RestoreMaterial, libraryId: number): string {
@@ -271,11 +317,14 @@ export function RestorePreviewWorkbench({
   const [cursorStack, setCursorStack] = useState<string[]>([]);
   const [selected, setSelected] = useState<RestoreMaterial | null>(null);
   const [preview, setPreview] = useState<RestorePreview | null>(null);
+  const [snapshot, setSnapshot] = useState<PreviewSnapshot | null>(null);
   const [previewing, setPreviewing] = useState(false);
   const [previewError, setPreviewError] = useState("");
   const [downloading, setDownloading] = useState<"manifest" | "report" | "">("");
   const [categoryFilter, setCategoryFilter] = useState("all");
   const [itemQuery, setItemQuery] = useState("");
+  const [pageSize, setPageSize] = useState<number>(PAGE_SIZES[0]);
+  const [pageIndex, setPageIndex] = useState(0);
   const [view, setView] = useState<"materials" | "result">("materials");
   const requestSeqRef = useRef(0);
   const previewAbortRef = useRef<AbortController | null>(null);
@@ -304,11 +353,14 @@ export function RestorePreviewWorkbench({
     setCursorStack([]);
     setSelected(null);
     setPreview(null);
+    setSnapshot(null);
     setPreviewError("");
     setPreviewing(false);
     setDownloading("");
     setCategoryFilter("all");
     setItemQuery("");
+    setPageSize(PAGE_SIZES[0]);
+    setPageIndex(0);
     setView("materials");
     // The cancellation helpers only touch refs; reset whenever the selected library or account changes.
   }, [libraryId, accountId]);
@@ -321,8 +373,10 @@ export function RestorePreviewWorkbench({
     setDownloading("");
     setSelected(null);
     setPreview(null);
+    setSnapshot(null);
     setPreviewError("");
     setView("materials");
+    setPageIndex(0);
     // The cancellation helpers only touch refs; run only on dialog visibility changes.
   }, [open]);
 
@@ -330,6 +384,10 @@ export function RestorePreviewWorkbench({
     setCursor("");
     setCursorStack([]);
   }, [sourceFilter, stateFilter, jobFilter]);
+
+  useEffect(() => {
+    setPageIndex(0);
+  }, [categoryFilter, itemQuery, pageSize, preview]);
 
   const jobFilterValid = jobFilter.trim() === "" || /^[1-9]\d*$/.test(jobFilter.trim());
   const listQuery = useQuery({
@@ -351,7 +409,7 @@ export function RestorePreviewWorkbench({
   const data = listQuery.data;
   const selectedKey = selected ? materialKey(selected, libraryId) : "";
   const items = useMemo(() => preview?.items ?? [], [preview]);
-  const visibleItems = useMemo(() => {
+  const filteredItems = useMemo(() => {
     const needle = itemQuery.trim().toLowerCase();
     return items.filter((item) => {
       if (categoryFilter !== "all" && item.category !== categoryFilter) return false;
@@ -359,6 +417,18 @@ export function RestorePreviewWorkbench({
       return item.rel_path.toLowerCase().includes(needle) || item.sha256.toLowerCase().includes(needle);
     });
   }, [items, categoryFilter, itemQuery]);
+  const sortedItems = useMemo(
+    () =>
+      [...filteredItems].sort((left, right) => {
+        const priority = (CATEGORY_PRIORITY[left.category] ?? 99) - (CATEGORY_PRIORITY[right.category] ?? 99);
+        if (priority !== 0) return priority;
+        return left.rel_path.localeCompare(right.rel_path);
+      }),
+    [filteredItems],
+  );
+  const pageCount = Math.max(1, Math.ceil(sortedItems.length / pageSize));
+  const currentPage = Math.min(pageIndex, pageCount - 1);
+  const pagedItems = sortedItems.slice(currentPage * pageSize, (currentPage + 1) * pageSize);
 
   async function runPreview(item: RestoreMaterial) {
     cancelPendingPreview();
@@ -368,18 +438,26 @@ export function RestorePreviewWorkbench({
     const requestedLibraryId = libraryId;
     setSelected(item);
     setPreview(null);
+    setSnapshot(null);
     setPreviewError("");
     setCategoryFilter("all");
     setItemQuery("");
+    setPageIndex(0);
     setView("result");
     setPreviewing(true);
     try {
-      const result = await api<RestorePreview>(`/api/library/libraries/${requestedLibraryId}/restore-preview`, {
-        method: "POST",
-        json: identityFromMaterial(item),
-        signal: controller.signal,
-      });
+      const { data: result, bytes, text, response } = await apiRaw<RestorePreview>(
+        `/api/library/libraries/${requestedLibraryId}/restore-preview`,
+        {
+          method: "POST",
+          json: identityFromMaterial(item),
+          signal: controller.signal,
+        },
+      );
       if (requestId !== requestSeqRef.current || controller.signal.aborted) return;
+      if (!response.headers.get("content-type")?.toLowerCase().includes("application/json")) {
+        throw new Error("预演响应不是 JSON，结果已丢弃；请重新预演。");
+      }
       if (
         result.library?.id !== requestedLibraryId ||
         result.library?.account_id !== accountId ||
@@ -387,7 +465,19 @@ export function RestorePreviewWorkbench({
       ) {
         throw new Error("预演响应与所选账号、媒体库或 generation 不一致，结果已丢弃；请重新预演。");
       }
+      const digest = await sha256Hex(bytes);
+      if (requestId !== requestSeqRef.current || controller.signal.aborted) return;
       setPreview(result);
+      setSnapshot({
+        preview: result,
+        bytes,
+        text,
+        sha256: digest,
+        requestToken: requestId,
+        libraryId: requestedLibraryId,
+        accountId,
+        material: item,
+      });
     } catch (error) {
       if (requestId !== requestSeqRef.current || controller.signal.aborted) return;
       setPreviewError(errorMessage(error));
@@ -401,20 +491,40 @@ export function RestorePreviewWorkbench({
 
   async function download(kind: "manifest" | "report") {
     if (kind === "report") {
-      if (!preview) return;
-      // The report is the exact response of this preview request.  Do not call
-      // the legacy GET endpoint here: it re-runs the preview against the current
-      // database and may no longer describe what the user just reviewed.
+      if (!snapshot) return;
+      const report = snapshot.preview;
+      // The report is the exact UTF-8 response body of this preview request.
+      // Do not stringify the parsed object: that would round 64-bit integers.
       if (
-        preview.library.id !== libraryId ||
-        preview.library.account_id !== accountId ||
-        (selected && !sameMaterial(preview.material, selected))
+        snapshot.requestToken !== requestSeqRef.current ||
+        snapshot.libraryId !== libraryId ||
+        snapshot.accountId !== accountId ||
+        !selected ||
+        !sameMaterial(report.material, selected) ||
+        report.library.id !== libraryId ||
+        report.library.account_id !== accountId
       ) {
         toast.error("预演结果已失效，请重新选择 generation 预演后再下载报告。");
         return;
       }
-      const blob = new Blob([JSON.stringify(preview, null, 2)], { type: "application/json; charset=utf-8" });
-      saveBlob(blob, reportFilename(preview.material));
+      setDownloading("report");
+      try {
+        const currentDigest = await sha256Hex(snapshot.bytes);
+        if (currentDigest !== snapshot.sha256 || new TextDecoder("utf-8").decode(snapshot.bytes) !== snapshot.text) {
+          toast.error("预演报告快照的 SHA-256 校验失败，请重新预演。");
+          return;
+        }
+        const body = snapshot.bytes.buffer.slice(
+          snapshot.bytes.byteOffset,
+          snapshot.bytes.byteOffset + snapshot.bytes.byteLength,
+        ) as ArrayBuffer;
+        const blob = new Blob([body], { type: "application/json; charset=utf-8" });
+        saveBlob(blob, reportFilename(report.material));
+      } catch (error) {
+        toast.error(errorMessage(error));
+      } finally {
+        setDownloading("");
+      }
       return;
     }
     if (!selected) return;
@@ -659,7 +769,19 @@ export function RestorePreviewWorkbench({
 
             {previewError ? (
               <div role="alert" className="rounded-control border border-danger/30 bg-danger/5 p-3 text-xs text-danger">
-                {previewError}
+                <p>{previewError}</p>
+                {selected ? (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    icon={RefreshCw}
+                    loading={previewing}
+                    className="mt-2"
+                    onClick={() => void runPreview(selected)}
+                  >
+                    重新预演
+                  </Button>
+                ) : null}
               </div>
             ) : null}
             {previewing ? (
@@ -726,35 +848,33 @@ export function RestorePreviewWorkbench({
                   </div>
                 </dl>
 
-                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-7">
+                <div className="flex flex-wrap items-center gap-1.5" aria-label="按分类筛选预演条目">
                   {CATEGORY_FILTERS.filter((category) => category !== "all").map((category) => (
                     <button
                       key={category}
                       type="button"
                       onClick={() => setCategoryFilter(category)}
-                      className={`min-w-0 rounded-control border p-2 text-left text-[11px] ${
-                        categoryFilter === category ? "border-primary/60 bg-primary/5" : "border-line bg-surface-2/40"
+                      aria-pressed={categoryFilter === category}
+                      className={`inline-flex min-w-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] ${
+                        categoryFilter === category
+                          ? "border-primary/60 bg-primary/10 text-fg"
+                          : "border-line bg-surface-2/40 text-fg-muted"
                       }`}
                     >
-                      <span className="block truncate text-fg-subtle">{CATEGORY_LABEL[category]}</span>
-                      <span className="mt-0.5 block text-base font-semibold text-fg">
+                      <span className="truncate">{CATEGORY_LABEL[category]}</span>
+                      <span className="font-semibold text-fg">
                         {fmtNumber(preview.summary[category as keyof RestorePreview["summary"]] as number)}
                       </span>
                     </button>
                   ))}
+                  {categoryFilter !== "all" ? (
+                    <Button size="sm" variant="ghost" onClick={() => setCategoryFilter("all")}>
+                      清除分类
+                    </Button>
+                  ) : null}
                 </div>
 
                 <div className="flex flex-wrap items-end gap-2">
-                  <Field label="分类筛选" className="min-w-[150px]">
-                    <Select value={categoryFilter} onChange={(event) => setCategoryFilter(event.target.value)}>
-                      <option value="all">全部分类</option>
-                      {CATEGORY_FILTERS.filter((category) => category !== "all").map((category) => (
-                        <option key={category} value={category}>
-                          {CATEGORY_LABEL[category]}
-                        </option>
-                      ))}
-                    </Select>
-                  </Field>
                   <Field label="搜索路径或 SHA" className="min-w-[180px] flex-1">
                     <div className="relative">
                       <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-fg-subtle" aria-hidden />
@@ -766,43 +886,77 @@ export function RestorePreviewWorkbench({
                       />
                     </div>
                   </Field>
+                  <Field label="每页条数" className="min-w-[110px]">
+                    <Select value={String(pageSize)} onChange={(event) => setPageSize(Number(event.target.value))}>
+                      {PAGE_SIZES.map((size) => (
+                        <option key={size} value={size}>
+                          {size} 条
+                        </option>
+                      ))}
+                    </Select>
+                  </Field>
                 </div>
 
-                {visibleItems.length === 0 ? (
+                {sortedItems.length === 0 ? (
                   <p className="text-xs text-fg-muted">当前筛选没有条目。</p>
                 ) : (
-                  <ul className="space-y-2" aria-label="恢复预演条目">
-                    {visibleItems.map((item) => (
-                      <li key={item.rel_path} className="min-w-0 rounded-control border border-line p-3">
-                        <div className="flex flex-wrap items-start justify-between gap-2">
-                          <p className="min-w-0 break-all text-xs font-medium text-fg">{item.rel_path}</p>
-                          <Badge tone={CATEGORY_TONE[item.category] ?? "neutral"}>{CATEGORY_LABEL[item.category] ?? item.category}</Badge>
-                        </div>
-                        <p className="mt-1 break-all text-[11px] text-fg-muted">
-                          {fmtBytes(item.size)} · SHA {short(item.sha256, 16)} · 版本 {short(item.version_uuid, 16)} · 分片{" "}
-                          {fmtNumber(item.part_count)} · 来源 {item.hash_provenance || "未声明"}
-                        </p>
-                        {item.reasons.length > 0 ? (
-                          <ul className="mt-2 space-y-1 text-[11px]">
-                            {item.reasons.map((reason, index) => (
-                              <li key={`${reason.code}-${index}`} className="flex gap-1.5 text-fg-muted">
-                                <Badge tone={reason.severity === "error" ? "danger" : reason.severity === "info" ? "info" : "warn"}>
-                                  {reason.code}
-                                </Badge>
-                                <span className="min-w-0 break-words">{reason.message}</span>
-                              </li>
-                            ))}
-                          </ul>
-                        ) : null}
-                        {item.existing ? (
-                          <p className="mt-2 break-all text-[11px] text-fg-subtle">
-                            本地记录：{item.existing.live ? "存在" : "已删除"} · {item.existing.deleted ? "删除标记" : "live"} · 版本{" "}
-                            {short(item.existing.version_uuid, 16)} · {fmtBytes(item.existing.size)}
+                  <>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-fg-muted">
+                      <span>
+                        筛选后 {fmtNumber(sortedItems.length)} 条 · 第 {currentPage + 1} / {pageCount} 页
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          disabled={currentPage <= 0}
+                          onClick={() => setPageIndex(Math.max(0, currentPage - 1))}
+                        >
+                          上一页
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          disabled={currentPage >= pageCount - 1}
+                          onClick={() => setPageIndex(Math.min(pageCount - 1, currentPage + 1))}
+                        >
+                          下一页
+                        </Button>
+                      </div>
+                    </div>
+                    <ul className="space-y-2" aria-label="恢复预演条目">
+                      {pagedItems.map((item) => (
+                        <li key={item.rel_path} className="min-w-0 rounded-control border border-line p-3">
+                          <div className="flex flex-wrap items-start justify-between gap-2">
+                            <p className="min-w-0 break-all text-xs font-medium text-fg">{item.rel_path}</p>
+                            <Badge tone={CATEGORY_TONE[item.category] ?? "neutral"}>{CATEGORY_LABEL[item.category] ?? item.category}</Badge>
+                          </div>
+                          <p className="mt-1 break-all text-[11px] text-fg-muted">
+                            {fmtBytes(item.size)} · SHA {short(item.sha256, 16)} · 版本 {short(item.version_uuid, 16)} · 分片{" "}
+                            {fmtNumber(item.part_count)} · 来源 {item.hash_provenance || "未声明"}
                           </p>
-                        ) : null}
-                      </li>
-                    ))}
-                  </ul>
+                          {item.reasons.length > 0 ? (
+                            <ul className="mt-2 space-y-1 text-[11px]">
+                              {item.reasons.map((reason, index) => (
+                                <li key={`${reason.code}-${index}`} className="flex gap-1.5 text-fg-muted">
+                                  <Badge tone={reason.severity === "error" ? "danger" : reason.severity === "info" ? "info" : "warn"}>
+                                    {reason.code}
+                                  </Badge>
+                                  <span className="min-w-0 break-words">{reason.message}</span>
+                                </li>
+                              ))}
+                            </ul>
+                          ) : null}
+                          {item.existing ? (
+                            <p className="mt-2 break-all text-[11px] text-fg-subtle">
+                              本地记录：{item.existing.live ? "存在" : "已删除"} · {item.existing.deleted ? "删除标记" : "live"} · 版本{" "}
+                              {short(item.existing.version_uuid, 16)} · {fmtBytes(item.existing.size)}
+                            </p>
+                          ) : null}
+                        </li>
+                      ))}
+                    </ul>
+                  </>
                 )}
 
                 {preview.invalid_items.length > 0 ? (
@@ -838,6 +992,56 @@ export function RestorePreviewWorkbench({
                     重复路径：{preview.duplicate_paths.join("、")}
                   </p>
                 ) : null}
+
+                <details className="rounded-control border border-line p-3 text-[11px] text-fg-muted">
+                  <summary className="cursor-pointer text-xs font-medium text-fg">技术详情（引擎、Shadow 与范围证据）</summary>
+                  <dl className="mt-2 grid gap-x-4 gap-y-1 sm:grid-cols-2">
+                    <div className="min-w-0">
+                      <dt className="text-fg-subtle">验证引擎</dt>
+                      <dd className="break-all font-mono text-fg">{displayValue(preview.verification.engine)}</dd>
+                    </div>
+                    <div className="min-w-0">
+                      <dt className="text-fg-subtle">原文哈希状态</dt>
+                      <dd className="break-all font-mono text-fg">{displayValue(preview.verification.hash_state)}</dd>
+                    </div>
+                    <div className="min-w-0">
+                      <dt className="text-fg-subtle">响应原始 SHA-256</dt>
+                      <dd className="break-all font-mono text-fg">{displayValue(snapshot?.sha256)}</dd>
+                    </div>
+                    <div className="min-w-0">
+                      <dt className="text-fg-subtle">Shadow 对照</dt>
+                      <dd className="break-all font-mono text-fg">
+                        {preview.verification.shadow
+                          ? `${preview.verification.shadow.agreement ? "一致" : "不一致"}${
+                              preview.verification.shadow.mismatch_fields?.length
+                                ? ` · 差异 ${preview.verification.shadow.mismatch_fields.join(", ")}`
+                                : ""
+                            }`
+                          : "未启用"}
+                      </dd>
+                    </div>
+                    <div className="min-w-0 sm:col-span-2">
+                      <dt className="text-fg-subtle">Native 核心</dt>
+                      <dd className="break-all font-mono text-fg">
+                        {preview.verification.native
+                          ? Object.entries(preview.verification.native)
+                              .map(([key, value]) => `${key}=${displayValue(value)}`)
+                              .join(" · ")
+                          : "未启用（Python 参考合同）"}
+                      </dd>
+                    </div>
+                    <div className="min-w-0 sm:col-span-2">
+                      <dt className="text-fg-subtle">范围证据</dt>
+                      <dd className="break-all font-mono text-fg">
+                        {preview.verification.scope?.evidence
+                          ? Object.entries(preview.verification.scope.evidence)
+                              .map(([key, value]) => `${key}=${displayValue(value)}`)
+                              .join(" · ")
+                          : "—"}
+                      </dd>
+                    </div>
+                  </dl>
+                </details>
 
                 <details className="rounded-control border border-line p-3 text-[11px] text-fg-muted">
                   <summary className="cursor-pointer text-xs font-medium text-fg">边界与限制</summary>
