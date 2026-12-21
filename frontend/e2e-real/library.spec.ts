@@ -977,7 +977,7 @@ test("real backend: restore preview paginates large generations and exports exac
   await expect(result.locator("details").getByText("验证引擎")).toBeVisible();
   await expect(result.locator("details").getByText("python", { exact: true })).toBeVisible();
   await expect(result.locator("details").getByText("原文哈希状态")).toBeVisible();
-  await expect(result.locator("details").getByText("范围证据")).toBeVisible();
+  await expect(result.locator("details").getByText("范围证据", { exact: true })).toBeVisible();
 
   const reportDownloadPromise = page.waitForEvent("download");
   await result.getByRole("button", { name: "下载预演报告" }).click();
