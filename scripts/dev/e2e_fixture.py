@@ -35,6 +35,8 @@ def main() -> None:
     fixture_root = data_dir / "library"
     watch_root = data_dir / "watch"
     fixture_root.mkdir()
+    second_root = fixture_root / "second"
+    second_root.mkdir()
     watch_root.mkdir()
     fail_dir = watch_root / "fail"
     fail_dir.mkdir()
@@ -109,6 +111,18 @@ def main() -> None:
                 dav_enabled=False,
             )
             session.add(library)
+            await session.flush()
+            second_library = Library(
+                name="深链测试库",
+                account_id=account.id,
+                channel_id=9002,
+                channel_access_hash=2,
+                channel_title="深链测试频道",
+                root=str(second_root),
+                enabled=True,
+                dav_enabled=False,
+            )
+            session.add(second_library)
             await session.flush()
             source = LibraryWatchSource(
                 library_id=library.id,

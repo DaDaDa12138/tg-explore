@@ -401,6 +401,9 @@ export default function LibraryPage() {
   const client = useQueryClient();
   const [tab, setTab] = useState<TabKey>("upload");
   const [libraryId, setLibraryId] = useState<number | null>(null);
+  const [libraryLinkError, setLibraryLinkError] = useState<string | null>(null);
+  const accountHydratedRef = useRef(false);
+  const previousAccountRef = useRef<number | undefined>(undefined);
   const [jobOffset, setJobOffset] = useState(0);
   const [jobAnchor, setJobAnchor] = useState(0);
   const [jobParam, setJobParam] = useUrlState("job");
@@ -491,7 +494,16 @@ export default function LibraryPage() {
   });
 
   useEffect(() => {
+    if (selectedId === undefined) return;
+    const previous = previousAccountRef.current;
+    previousAccountRef.current = selectedId;
+    if (!accountHydratedRef.current) {
+      accountHydratedRef.current = true;
+      return;
+    }
+    if (previous === selectedId) return;
     setLibraryId(null);
+    setLibraryLinkError(null);
     setToken(null);
     setDeleteOpen(false);
     setCreateOpen(false);
@@ -526,20 +538,35 @@ export default function LibraryPage() {
   }, [deepJob.data, rows, selectedId]);
 
   useEffect(() => {
+    if (!selectedId || libraries.isLoading || !libraries.isFetched) return;
+    if (libraries.isError) {
+      if (libParam) setLibraryLinkError("无法加载当前账号的媒体库列表，请稍后重试。");
+      return;
+    }
+    if (libParam) {
+      const wanted = parseJobId(libParam);
+      if (!wanted) {
+        setLibraryId(null);
+        setLibraryLinkError("媒体库链接无效：请检查地址中的 lib 参数。");
+        return;
+      }
+      const match = rows.find((row) => row.id === wanted && row.account_id === selectedId);
+      if (match) {
+        setLibraryId(match.id);
+        setLibraryLinkError(null);
+      } else {
+        setLibraryId(null);
+        setLibraryLinkError(`找不到当前账号可访问的媒体库 #${wanted}。链接不会自动回退到其他媒体库。`);
+      }
+      return;
+    }
+    setLibraryLinkError(null);
     if (rows.length === 0) {
       if (libraryId !== null) setLibraryId(null);
       return;
     }
     if (!rows.some((row) => row.id === libraryId)) setLibraryId(rows[0].id);
-  }, [rows, libraryId]);
-
-  useEffect(() => {
-    if (!libParam || rows.length === 0) return;
-    const wanted = parseJobId(libParam);
-    const match = wanted ? rows.find((row) => row.id === wanted && row.account_id === selectedId) : null;
-    if (match) setLibraryId(match.id);
-    else setLibParam("");
-  }, [libParam, rows, selectedId, setLibParam]);
+  }, [selectedId, libraries.isLoading, libraries.isFetched, libraries.isError, rows, libParam, libraryId]);
 
   const jobs = useQuery({
     queryKey: ["library-jobs", activeLibraryId, jobOffset, jobAnchor, jobStatus, jobKind],
@@ -729,6 +756,25 @@ export default function LibraryPage() {
         <ErrorState message={errorMessage(libraries.error)} onRetry={() => void libraries.refetch()} />
       ) : libraries.isLoading ? (
         <SkeletonList rows={4} />
+      ) : libraryLinkError ? (
+        <Card>
+          <EmptyState
+            icon={AlertTriangle}
+            title="无法打开指定媒体库"
+            description={libraryLinkError}
+            action={
+              <Button
+                variant="primary"
+                onClick={() => {
+                  setLibParam("");
+                  setLibraryLinkError(null);
+                }}
+              >
+                清除媒体库链接
+              </Button>
+            }
+          />
+        </Card>
       ) : rows.length === 0 ? (
         <Card>
           <EmptyState
@@ -775,6 +821,10 @@ export default function LibraryPage() {
           ) : tab === "access" ? (
             <AccessTab
               library={library}
+              accountName={
+                accounts.find((row) => row.id === library?.account_id)?.display_name ??
+                (library ? `#${library.account_id}` : "")
+              }
               token={token}
               busy={busy}
               onGenerate={() => void createToken()}
@@ -2376,6 +2426,7 @@ function WatchSourcesCard({
 
 function AccessTab({
   library,
+  accountName,
   token,
   busy,
   onGenerate,
@@ -2386,6 +2437,7 @@ function AccessTab({
   onRestoreOpenChange,
 }: {
   library: LibraryRow | null;
+  accountName: string;
   token: { token: string; url: string; username: string } | null;
   busy: boolean;
   onGenerate: () => void;
@@ -2402,7 +2454,21 @@ function AccessTab({
   const [globalToken, setGlobalToken] = useState<{ token: string; url: string; username: string } | null>(null);
   const [globalBusy, setGlobalBusy] = useState(false);
   const [importBusy, setImportBusy] = useState(false);
-  const [importConfirmOpen, setImportConfirmOpen] = useState(false);
+  const [importConfirmTarget, setImportConfirmTarget] = useState<{
+    libraryId: number;
+    accountId: number;
+  } | null>(null);
+  useEffect(() => {
+    if (!importConfirmTarget) return;
+    if (
+      !library ||
+      importConfirmTarget.libraryId !== library.id ||
+      importConfirmTarget.accountId !== library.account_id
+    ) {
+      // Never confirm an import after the account or library scope changed.
+      setImportConfirmTarget(null);
+    }
+  }, [importConfirmTarget, library]);
   if (!library) return null;
   const currentLibraryId = library.id;
   const davUrl = `${window.location.origin}/dav/${library.id}/`;
@@ -2424,10 +2490,11 @@ function AccessTab({
     }
   }
 
-  async function rebuildIndex() {
+  async function rebuildIndex(targetLibraryId: number) {
+    if (!library || targetLibraryId !== library.id || targetLibraryId !== currentLibraryId) return;
     setImportBusy(true);
     try {
-      await api(`/api/library/libraries/${currentLibraryId}/import`, { json: { mode: "auto" } });
+      await api(`/api/library/libraries/${targetLibraryId}/import`, { json: { mode: "auto" } });
       toast.success("已开始从频道重建索引", { description: "优先读取 manifest，找不到时回退到 #tgcopy 分片消息。" });
       await onChanged();
     } catch (error) {
@@ -2635,7 +2702,13 @@ function AccessTab({
               <Button variant="primary" icon={ShieldCheck} onClick={() => onRestoreOpenChange(true)}>
                 恢复预演
               </Button>
-              <Button variant="secondary" icon={RefreshCw} onClick={() => setImportConfirmOpen(true)}>
+              <Button
+                variant="secondary"
+                icon={RefreshCw}
+                onClick={() => {
+                  setImportConfirmTarget({ libraryId: currentLibraryId, accountId: library.account_id });
+                }}
+              >
                 实际从频道重建索引
               </Button>
             </div>
@@ -2656,25 +2729,38 @@ function AccessTab({
     </div>
     <RestorePreviewWorkbench
       libraryId={currentLibraryId}
+      libraryName={library.name}
+      accountId={library.account_id}
+      accountName={accountName}
       open={restoreOpen}
       onClose={() => onRestoreOpenChange(false)}
     />
     <Dialog
-      open={importConfirmOpen}
-      onClose={() => setImportConfirmOpen(false)}
+      open={importConfirmTarget !== null}
+      onClose={() => setImportConfirmTarget(null)}
       title="实际从频道重建索引？"
       size="md"
       footer={
         <>
-          <Button variant="secondary" onClick={() => setImportConfirmOpen(false)}>
+          <Button variant="secondary" onClick={() => setImportConfirmTarget(null)}>
             取消
           </Button>
           <Button
             variant="danger"
             loading={importBusy}
             onClick={() => {
-              setImportConfirmOpen(false);
-              void rebuildIndex();
+              const target = importConfirmTarget;
+              if (
+                !target ||
+                !library ||
+                target.libraryId !== library.id ||
+                target.accountId !== library.account_id
+              ) {
+                setImportConfirmTarget(null);
+                return;
+              }
+              setImportConfirmTarget(null);
+              void rebuildIndex(target.libraryId);
             }}
           >
             确认从频道重建索引
@@ -2683,6 +2769,9 @@ function AccessTab({
       }
     >
       <div className="space-y-2 text-sm text-fg-muted">
+        <p className="text-fg">
+          影响范围：媒体库 {library.name}（#{library.id}）· 账号 {accountName || `#${library.account_id}`}。确认前会再次核对范围，切换库或账号后此确认自动失效。
+        </p>
         <p className="text-fg">这会立即排队一个 import 任务，访问当前 Telegram 频道并写入媒体库索引。</p>
         <p>它不是恢复预演，也不是只恢复某个 generation；缺失分片会标记失败，不会生成不可播放的完整文件。</p>
         <p>取消不会发送任何请求。</p>

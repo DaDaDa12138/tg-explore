@@ -45,7 +45,7 @@ def _part(idx, offset, length, message_id, *, document_id=9000):
     return part
 
 
-def _file(path, *, size=10, sha="1" * 64, version="v1", parts=None, provenance="original_local_bound"):
+def _file(path, *, size=10, sha="1" * 64, version="00000000-0000-4000-8000-000000000000", parts=None, provenance="original_local_bound"):
     return {
         "rel_path": path,
         "size": size,
@@ -112,13 +112,13 @@ def _seed(client):
             ledger_job = LibraryJob(
                 library_id=library.id, kind="upload", status="done",
                 manifest_state="sent", manifest_generation=2,
-                manifest_uuid="ledger-current-uuid", manifest_created_at=T2,
+                manifest_uuid="11111111-1111-4111-8111-111111111111", manifest_created_at=T2,
                 manifest_payload="", manifest_sha256="", manifest_size=0,
             )
             pointer_job = LibraryJob(
                 library_id=library.id, kind="upload", status="done",
                 manifest_state="sent", manifest_generation=1,
-                manifest_uuid="pointer-uuid", manifest_created_at=TP,
+                manifest_uuid="33333333-3333-4333-8333-333333333333", manifest_created_at=TP,
             )
             session.add_all([ledger_job, pointer_job])
             await session.flush()
@@ -127,103 +127,103 @@ def _seed(client):
                 library_id=library.id, job_id=ledger_job.id, rel_path="unchanged.mkv",
                 name="unchanged.mkv", media_kind="video", size=10, mtime_ns=1,
                 sha256="1" * 64, hash_provenance="original_local_bound",
-                version_uuid="v-unchanged", status=LIB_FILE_DONE, part_count=1,
+                version_uuid="00000000-0000-4000-8000-000000000001", status=LIB_FILE_DONE, part_count=1,
                 cleanup_state="retained", cleanup_reason="",
             )
             conflict_file = LibraryFile(
                 library_id=library.id, job_id=ledger_job.id, rel_path="conflict.mkv",
                 name="conflict.mkv", media_kind="video", size=20, mtime_ns=1,
                 sha256="2" * 64, hash_provenance="original_local_bound",
-                version_uuid="v-conflict", status=LIB_FILE_DONE, part_count=1,
+                version_uuid="00000000-0000-4000-8000-000000000002", status=LIB_FILE_DONE, part_count=1,
                 cleanup_state="retained", cleanup_reason="",
             )
             unknown_file = LibraryFile(
                 library_id=library.id, job_id=ledger_job.id, rel_path="unknown.mkv",
                 name="unknown.mkv", media_kind="video", size=30, mtime_ns=1,
                 sha256="4" * 64, hash_provenance="original_local_bound",
-                version_uuid="v-unknown", status=LIB_FILE_DONE, part_count=1,
+                version_uuid="00000000-0000-4000-8000-000000000003", status=LIB_FILE_DONE, part_count=1,
                 cleanup_state="retained", cleanup_reason="",
             )
             deleted_file = LibraryFile(
                 library_id=library.id, job_id=ledger_job.id, rel_path="local-deleted.mkv",
                 name="local-deleted.mkv", media_kind="video", size=40, mtime_ns=1,
                 sha256="5" * 64, hash_provenance="original_local_bound",
-                version_uuid="v-deleted", status=LIB_FILE_DONE, part_count=1,
+                version_uuid="00000000-0000-4000-8000-000000000008", status=LIB_FILE_DONE, part_count=1,
                 cleanup_state="retained", cleanup_reason="", deleted_at=T1,
             )
             session.add_all([unchanged_file, conflict_file, unknown_file, deleted_file])
             await session.flush()
             session.add_all([
                 LibraryFileVersion(
-                    file_id=unchanged_file.id, version_uuid="v-unchanged", job_id=ledger_job.id,
+                    file_id=unchanged_file.id, version_uuid="00000000-0000-4000-8000-000000000001", job_id=ledger_job.id,
                     size=10, sha256="1" * 64, hash_provenance="original_local_bound",
                     state="current", published_at=T1,
                 ),
                 LibraryFileVersion(
-                    file_id=conflict_file.id, version_uuid="v-conflict", job_id=ledger_job.id,
+                    file_id=conflict_file.id, version_uuid="00000000-0000-4000-8000-000000000002", job_id=ledger_job.id,
                     size=20, sha256="2" * 64, hash_provenance="original_local_bound",
                     state="current", published_at=T1,
                 ),
                 LibraryFileVersion(
-                    file_id=unknown_file.id, version_uuid="v-unknown", job_id=ledger_job.id,
+                    file_id=unknown_file.id, version_uuid="00000000-0000-4000-8000-000000000003", job_id=ledger_job.id,
                     size=30, sha256="4" * 64, hash_provenance="original_local_bound",
                     state="current", published_at=T1,
                 ),
                 LibraryPart(
-                    file_id=unchanged_file.id, idx=0, version_uuid="v-unchanged",
+                    file_id=unchanged_file.id, idx=0, version_uuid="00000000-0000-4000-8000-000000000001",
                     offset=0, length=10, message_id=110, channel_id=7001,
                     document_id=9001, document_dc_id=2, document_size=10, remote_account_id=account.id,
                 ),
                 LibraryPart(
-                    file_id=conflict_file.id, idx=0, version_uuid="v-conflict",
+                    file_id=conflict_file.id, idx=0, version_uuid="00000000-0000-4000-8000-000000000002",
                     offset=0, length=20, message_id=120, channel_id=7001,
                     document_id=9002, document_dc_id=2, document_size=20, remote_account_id=account.id,
                 ),
                 LibraryPart(
-                    file_id=unknown_file.id, idx=0, version_uuid="v-unknown",
+                    file_id=unknown_file.id, idx=0, version_uuid="00000000-0000-4000-8000-000000000003",
                     offset=0, length=30, message_id=130, channel_id=7001,
                     document_id=9003, document_dc_id=2, document_size=30, remote_account_id=account.id,
                 ),
             ])
 
             first_files = [
-                _file("unchanged.mkv", size=10, sha="1" * 64, version="v-unchanged",
+                _file("unchanged.mkv", size=10, sha="1" * 64, version="00000000-0000-4000-8000-000000000001",
                       parts=[_part(0, 0, 10, 110, document_id=9001)]),
-                _file("conflict.mkv", size=20, sha="3" * 64, version="v-conflict",
+                _file("conflict.mkv", size=20, sha="3" * 64, version="00000000-0000-4000-8000-000000000002",
                       parts=[_part(0, 0, 20, 120, document_id=9002)]),
-                _file("unknown.mkv", size=30, sha="4" * 64, version="v-unknown",
+                _file("unknown.mkv", size=30, sha="4" * 64, version="00000000-0000-4000-8000-000000000003",
                       parts=[_part(0, 0, 30, 130, document_id=None)]),
-                _file("added.mkv", size=50, sha="6" * 64, version="v-added",
+                _file("added.mkv", size=50, sha="6" * 64, version="00000000-0000-4000-8000-000000000004",
                       parts=[_part(0, 0, 50, 150, document_id=9005)]),
-                _file("dup.mkv", size=60, sha="7" * 64, version="v-dup",
+                _file("dup.mkv", size=60, sha="7" * 64, version="00000000-0000-4000-8000-000000000005",
                       parts=[_part(0, 0, 60, 160, document_id=9006)]),
-                _file("dup.mkv", size=60, sha="7" * 64, version="v-dup",
+                _file("dup.mkv", size=60, sha="7" * 64, version="00000000-0000-4000-8000-000000000005",
                       parts=[_part(0, 0, 60, 160, document_id=9006)]),
-                {"rel_path": "invalid.mkv", "size": 70, "sha256": "not-a-sha", "version_uuid": "v-invalid",
+                {"rel_path": "invalid.mkv", "size": 70, "sha256": "not-a-sha", "version_uuid": "00000000-0000-4000-8000-000000000006",
                  "parts": [_part(0, 0, 70, 170, document_id=9007)]},
-                _file("nosha.mkv", size=80, sha="", version="v-nosha",
+                _file("nosha.mkv", size=80, sha="", version="00000000-0000-4000-8000-000000000007",
                       parts=[_part(0, 0, 80, 180, document_id=9008)]),
-                _file("local-deleted.mkv", size=40, sha="5" * 64, version="v-deleted",
+                _file("local-deleted.mkv", size=40, sha="5" * 64, version="00000000-0000-4000-8000-000000000008",
                       parts=[_part(0, 0, 40, 140, document_id=9004)]),
                 {"rel_path": "tombstone.mkv", "tombstone": True},
             ]
-            payload1 = _payload(library.id, ledger_job.id, 1, "ledger-old-uuid", "2026-12-21T01:02:03Z", first_files)
+            payload1 = _payload(library.id, ledger_job.id, 1, "22222222-2222-4222-8222-222222222222", "2026-12-21T01:02:03Z", first_files)
             payload2 = _payload(
-                library.id, ledger_job.id, 2, "ledger-current-uuid", "2026-12-21T01:02:04Z",
+                library.id, ledger_job.id, 2, "11111111-1111-4111-8111-111111111111", "2026-12-21T01:02:04Z",
                 [
-                    _file("unchanged.mkv", size=10, sha="1" * 64, version="v-unchanged",
+                    _file("unchanged.mkv", size=10, sha="1" * 64, version="00000000-0000-4000-8000-000000000001",
                           parts=[_part(0, 0, 10, 110, document_id=9001)]),
-                    _file("gen2-only.mkv", size=90, sha="8" * 64, version="v-gen2",
+                    _file("gen2-only.mkv", size=90, sha="8" * 64, version="00000000-0000-4000-8000-000000000009",
                           parts=[_part(0, 0, 90, 190, document_id=9009)]),
                 ],
             )
             payloadp = _payload(
-                library.id, pointer_job.id, 1, "pointer-uuid", "2026-12-21T01:02:05Z",
-                [_file("pointer-added.mkv", size=100, sha="9" * 64, version="v-pointer",
+                library.id, pointer_job.id, 1, "33333333-3333-4333-8333-333333333333", "2026-12-21T01:02:05Z",
+                [_file("pointer-added.mkv", size=100, sha="9" * 64, version="00000000-0000-4000-8000-00000000000a",
                        parts=[_part(0, 0, 100, 200, document_id=9010)])],
             )
-            gen1 = _generation(ledger_job.id, 1, payload1, "ledger-old-uuid", T1)
-            gen2 = _generation(ledger_job.id, 2, payload2, "ledger-current-uuid", T2)
+            gen1 = _generation(ledger_job.id, 1, payload1, "22222222-2222-4222-8222-222222222222", T1)
+            gen2 = _generation(ledger_job.id, 2, payload2, "11111111-1111-4111-8111-111111111111", T2)
             session.add_all([gen1, gen2])
             pointer_job.manifest_payload = payloadp
             pointer_job.manifest_sha256 = hashlib.sha256(payloadp.encode("utf-8")).hexdigest()
@@ -252,16 +252,16 @@ def _identity(ids, which="gen1"):
     if which == "gen1":
         return {
             "source": "ledger", "generation_id": ids["gen1"], "job_id": ids["ledger_job"],
-            "generation": 1, "expected_uuid": "ledger-old-uuid", "expected_sha256": ids["sha1"],
+            "generation": 1, "expected_uuid": "22222222-2222-4222-8222-222222222222", "expected_sha256": ids["sha1"],
         }
     if which == "gen2":
         return {
             "source": "ledger", "generation_id": ids["gen2"], "job_id": ids["ledger_job"],
-            "generation": 2, "expected_uuid": "ledger-current-uuid", "expected_sha256": ids["sha2"],
+            "generation": 2, "expected_uuid": "11111111-1111-4111-8111-111111111111", "expected_sha256": ids["sha2"],
         }
     return {
         "source": "job_pointer", "job_id": ids["pointer_job"], "generation": 1,
-        "expected_uuid": "pointer-uuid", "expected_sha256": ids["shap"],
+        "expected_uuid": "33333333-3333-4333-8333-333333333333", "expected_sha256": ids["shap"],
     }
 
 
@@ -434,7 +434,7 @@ def test_restore_preview_rejects_wrong_scope_changed_material_and_corruption(cli
 
     ledger_available = {
         "source": "job_pointer", "job_id": ids["ledger_job"], "generation": 2,
-        "expected_uuid": "ledger-current-uuid", "expected_sha256": ids["sha2"],
+        "expected_uuid": "11111111-1111-4111-8111-111111111111", "expected_sha256": ids["sha2"],
     }
     response = client.post(f"{base}/restore-preview", json=ledger_available, headers=headers)
     assert response.status_code == 409
@@ -517,3 +517,70 @@ def test_restore_preview_never_calls_telegram_or_mutates(client, admin, source):
     response = client.post(f"{base}/restore-preview", json=identity, headers=headers)
     assert response.status_code == 200, response.text
     assert _counts(client) == before
+
+
+def test_load_existing_does_not_borrow_legacy_or_non_current_parts(client):
+    """A concrete current version must use exact parts, not legacy or old-version rows."""
+    current_uuid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    old_uuid = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+
+    async def seed():
+        async with client.app.state.db.write() as session:
+            account = Account(phone="+10006100", status="online")
+            session.add(account)
+            await session.flush()
+            library = Library(
+                name="legacy-parts", account_id=account.id, channel_id=8001,
+                root="/srv/legacy-parts", verify_mode="sample",
+            )
+            session.add(library)
+            await session.flush()
+            current = LibraryFile(
+                library_id=library.id, rel_path="current.mkv", name="current.mkv",
+                size=10, sha256="a" * 64, version_uuid=current_uuid, status=LIB_FILE_DONE,
+            )
+            legacy = LibraryFile(
+                library_id=library.id, rel_path="legacy.mkv", name="legacy.mkv",
+                size=10, sha256="b" * 64, version_uuid="", status=LIB_FILE_DONE,
+            )
+            stale = LibraryFile(
+                library_id=library.id, rel_path="stale.mkv", name="stale.mkv",
+                size=10, sha256="c" * 64, version_uuid=current_uuid, status=LIB_FILE_DONE,
+            )
+            session.add_all([current, legacy, stale])
+            await session.flush()
+            session.add_all([
+                LibraryFileVersion(file_id=current.id, version_uuid=current_uuid, state="current"),
+                LibraryFileVersion(file_id=legacy.id, version_uuid="", state="current"),
+                LibraryFileVersion(file_id=stale.id, version_uuid=current_uuid, state="current"),
+                LibraryFileVersion(file_id=stale.id, version_uuid=old_uuid, state="superseded"),
+                LibraryPart(
+                    file_id=current.id, idx=0, version_uuid="", offset=0, length=10,
+                    message_id=101, channel_id=8001,
+                ),
+                LibraryPart(
+                    file_id=legacy.id, idx=0, version_uuid="", offset=0, length=10,
+                    message_id=102, channel_id=8001,
+                ),
+                LibraryPart(
+                    file_id=stale.id, idx=0, version_uuid=old_uuid, offset=0, length=10,
+                    message_id=103, channel_id=8001,
+                ),
+            ])
+            return library.id
+
+    library_id = client.portal.call(seed)
+
+    async def read():
+        async with client.app.state.db.read() as session:
+            rows = await restore_preview._load_existing(
+                session, library_id, ["current.mkv", "legacy.mkv", "stale.mkv"],
+            )
+            return {row.rel_path: row for row in rows}
+
+    rows = client.portal.call(read)
+    assert rows["current.mkv"].part_map == ()
+    assert rows["current.mkv"].versions == (current_uuid,)
+    assert rows["legacy.mkv"].part_map == ((0, 0, 10, 102, 8001, 0, 0, 0, 0),)
+    assert rows["stale.mkv"].part_map == ()
+    assert set(rows["stale.mkv"].versions) == {current_uuid, old_uuid}

@@ -65,7 +65,7 @@ from app.db.models import (
 )
 from app.db.session import Database
 from app.library import exceptions as library_exceptions
-from app.library import importer, remote_probe, restore_preview, scanner, uploader, verification
+from app.library import importer, remote_probe, restore_preview, restore_schemas, scanner, uploader, verification
 from app.library.origin import normalize_amane_origin, normalize_origin_payload
 from app.library.runtime import AccountMismatch, library_runtime
 from app.library.source_roles import safe_source_label, source_category
@@ -5166,7 +5166,21 @@ def _restore_download_response(raw: bytes, filename: str) -> Response:
     )
 
 
-@router.get("/libraries/{library_id}/restore-manifests")
+_RESTORE_ERROR_RESPONSES = {
+    404: {"model": restore_schemas.RestoreErrorResponse},
+    409: {"model": restore_schemas.RestoreErrorResponse},
+    413: {"model": restore_schemas.RestoreErrorResponse},
+    422: {"model": restore_schemas.RestoreErrorResponse},
+    500: {"model": restore_schemas.RestoreErrorResponse},
+    503: {"model": restore_schemas.RestoreErrorResponse},
+}
+
+
+@router.get(
+    "/libraries/{library_id}/restore-manifests",
+    response_model=restore_schemas.RestoreManifestList,
+    responses=_RESTORE_ERROR_RESPONSES,
+)
 async def list_restore_manifests(
     library_id: int,
     state: str = Query(default=""),
@@ -5193,7 +5207,11 @@ async def list_restore_manifests(
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
 
-@router.post("/libraries/{library_id}/restore-preview")
+@router.post(
+    "/libraries/{library_id}/restore-preview",
+    response_model=restore_schemas.RestorePreviewReport,
+    responses=_RESTORE_ERROR_RESPONSES,
+)
 async def preview_restore_manifest(
     library_id: int,
     payload: RestorePreviewIn,
@@ -5216,7 +5234,11 @@ async def preview_restore_manifest(
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
 
-@router.get("/libraries/{library_id}/restore-manifests/download")
+@router.get(
+    "/libraries/{library_id}/restore-manifests/download",
+    responses=_RESTORE_ERROR_RESPONSES,
+    response_class=Response,
+)
 async def download_restore_manifest(
     library_id: int,
     source: str = Query(default="ledger"),
@@ -5245,7 +5267,11 @@ async def download_restore_manifest(
     return _restore_download_response(raw, filename)
 
 
-@router.get("/libraries/{library_id}/restore-preview/report")
+@router.get(
+    "/libraries/{library_id}/restore-preview/report",
+    responses=_RESTORE_ERROR_RESPONSES,
+    response_class=Response,
+)
 async def download_restore_preview_report(
     library_id: int,
     source: str = Query(default="ledger"),

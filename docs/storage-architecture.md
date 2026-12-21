@@ -1,7 +1,7 @@
 # Storage architecture review (tg-copy)
 
 - Date: 2026-12-21
-- App version: 0.1.45 (iteration 060 restore preview workbench)
+- App version: 0.1.46 (iteration 061 reliable restore preview and strict manifest contract)
 - Scope: compare Telegram-backed file storage designs and record the evolution decision for tg-copy. No production migration, new account, purchase, or upload destination was introduced.
 
 - v0.1.37 (iteration 055) turns the version table into the read/write boundary: `library_parts` is keyed by `(file_id, version_uuid, idx)`, a candidate gets its own UUID and parts, and `_publish_file_version` switches the `LibraryFile` current pointer in one transaction while the previous current stays readable. Cleanup now verifies the manifest generation ledger (sent state, receipt message/document, UUID, payload digest, size, source hash), captured upload policy/ephemeral source, and all checks for the exact version/layout/account/peer; a newer failed/interrupted/rate_limit/queued/running check blocks an older success. Automatic deletion uses a durable `deleting` receipt, a same-directory quarantine rename, post-rename identity/writer/integrity verification, and only then unlink; a missing path is recorded as `external_missing`, never as an application-confirmed `deleted`. Migration 0015 adds per-version parts, source ctime, version job id, and append-only manifest events.
@@ -269,3 +269,26 @@ All tiers had hot-cache 0 RPC, one upstream load for 8 concurrent readers, zero 
 - Restore preview is an index/manifest comparison, not an apply command: it does not restore files, modify current versions, delete markers, or prove that media bytes are playable. `hash_provenance` remains recorded evidence unless bytes are separately verified.
 - The receipt state `sent` means a local send receipt was recorded; it is not proof that a remote message still exists. Manifest hashes are compared as recorded values and are not a live Telegram verification.
 - Production preview is read-only: real non-empty generation preview and raw-byte download are verified against the production database without creating jobs, probes, reviews, manifests, or cleanup intents. No real Telegram probe/import is executed.
+
+
+## Iteration 061: reliable restore preview and strict manifest contract (v0.1.46)
+
+- The restore workbench now treats the library and account as part of the operation identity. `/library?lib=5&xrestore=1` opens the requested library only when it belongs to the current account; an invalid or inaccessible `lib` keeps the explicit request visible as an error and never silently falls back to the first library. Initial account hydration and account switches are separate: only an actual account change clears the old library/file state.
+- Preview requests use `AbortController`, a request sequence and a complete material key (library, source, ledger id or job/generation, UUID, SHA-256, size). A late response, a response for another library/account, a closed dialog or a changed generation cannot replace the current result or clear its loading state. The result view replaces the long material list, offers “返回材料列表”, and shows the library, account, generation and generation time without requiring the user to scroll past every material.
+- The report download is now the exact JSON snapshot of the preview response held in memory (including all items, not only the filtered page). The legacy `GET .../restore-preview/report` remains for API compatibility and explicitly re-runs the preview against the current database; the UI no longer uses it for the displayed report. Raw manifest download remains the exact stored bytes.
+- `backend/app/library/manifest_contract.py` is the shared strict envelope gate: strict JSON (no duplicate keys, NaN/Infinity, bounded depth), strict positive integers (no bool/float/string coercion), UUID normalization for 32-hex and hyphenated forms, timezone-aware timestamps, explicit scope evidence, raw files/parts limits and size checks before hashing. `_load_existing` uses exact current-version parts and only falls back to the legacy empty-version parts when the file's current version itself is empty. Empty manifests and incomplete scope/count evidence cannot be reported as `clean`.
+- Restore list/preview responses and structured errors have Pydantic schemas and OpenAPI contracts. `RESTORE_MANIFEST_ENGINE` accepts `python`, `shadow` or `rust`; the Python reference is active. Shadow/Rust call `app.library.manifest_native.validate_envelope` when a native wheel is present; a missing or failing native module fails closed with a structured 503 and never silently falls back. Shadow records only an agreement flag and engine name.
+- The import confirmation locks the selected library/account at open time, rechecks the target before POST and closes if the scope changes. Cancelling still sends zero requests.
+
+### Rust core decision (iteration 061)
+
+- Stage A target remains a pure Rust envelope validator exposed through a PyO3/maturin wheel and called in-process by `_verify_manifest_bytes`; it must not own SQLite, Telegram or authorization.
+- This iteration found `cargo`/`rustc` 1.100.1 and crates.io reachability, but no `maturin`/pyo3 cache, and local `MemAvailable` stayed below the project 1 GiB gate. No native wheel was built or verified, so no Rust crate is shipped or enabled in production. The Python contract and fail-closed engine switch are the rollback/forward-compatible boundary.
+- Entry gate for a later iteration: locked crate + Cargo.lock, `cargo fmt --check`, `cargo clippy`, `cargo test --locked`, wheel build/import on the runtime Python/architecture, shared contract vectors, real route tests, CI coverage, multi-stage image without Rust toolchain in runtime, and a production-like read-only smoke test. Stop if any gate fails; keep Python mode.
+
+### Known limits
+
+- The in-memory report snapshot is bound to the preview response; it does not claim that the database or remote Telegram state is unchanged after the preview. Re-run preview to compare again.
+- Scope evidence without manifest-level account/channel fields is explicitly recorded as `db_relation`; it proves the database binding, not a remote Telegram message.
+- Rust validation is not active in this release. `shadow`/`rust` modes fail closed until a verified native wheel is installed.
+- Production verification remains read-only; no real Telegram probe, import or media byte read is performed.

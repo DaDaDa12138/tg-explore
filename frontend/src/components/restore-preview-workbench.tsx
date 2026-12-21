@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Download, FileJson, RefreshCw, Search, ShieldCheck } from "lucide-react";
 import { api, errorMessage } from "../api";
@@ -172,8 +172,26 @@ function short(value: string | null | undefined, length = 12): string {
   return value.length > length ? `${value.slice(0, length)}…` : value;
 }
 
-function materialKey(item: RestoreMaterial): string {
-  return `${item.source}:${item.generation_id ?? `job:${item.job_id}:gen:${item.generation}`}:${item.uuid}`;
+function materialKey(item: RestoreMaterial, libraryId: number): string {
+  const generation = item.generation_id ?? `job:${item.job_id}:gen:${item.generation}`;
+  return `${libraryId}:${item.source}:${generation}:${item.uuid}:${item.sha256}:${item.size}`;
+}
+
+function sameMaterial(actual: RestoreMaterial, expected: RestoreMaterial): boolean {
+  return (
+    actual.source === expected.source &&
+    actual.generation_id === expected.generation_id &&
+    actual.job_id === expected.job_id &&
+    actual.generation === expected.generation &&
+    actual.uuid === expected.uuid &&
+    actual.sha256 === expected.sha256 &&
+    actual.size === expected.size
+  );
+}
+
+function reportFilename(material: RestoreMaterial): string {
+  const token = material.uuid.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 12) || "unknown";
+  return `library-${material.source}-job-${material.job_id}-gen-${material.generation}-${token}-restore-report.json`;
 }
 
 function identityFromMaterial(item: RestoreMaterial) {
@@ -197,8 +215,20 @@ function identityQuery(item: RestoreMaterial): Record<string, string | number> {
   return query;
 }
 
-async function downloadAttachment(url: string, fallbackName: string) {
-  const response = await fetch(url, { credentials: "same-origin" });
+function saveBlob(blob: Blob, filename: string) {
+  const href = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = href;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  // Give the browser a tick to start the download before releasing the blob URL.
+  window.setTimeout(() => URL.revokeObjectURL(href), 1000);
+}
+
+async function downloadAttachment(url: string, fallbackName: string, signal?: AbortSignal) {
+  const response = await fetch(url, { credentials: "same-origin", signal });
   if (!response.ok) {
     let message = `下载失败（HTTP ${response.status}）`;
     try {
@@ -216,24 +246,21 @@ async function downloadAttachment(url: string, fallbackName: string) {
   const blob = await response.blob();
   const disposition = response.headers.get("content-disposition") ?? "";
   const match = /filename="([^"]+)"/.exec(disposition);
-  const filename = match?.[1] ?? fallbackName;
-  const href = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = href;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  // Give the browser a tick to start the download before releasing the blob URL.
-  window.setTimeout(() => URL.revokeObjectURL(href), 1000);
+  saveBlob(blob, match?.[1] ?? fallbackName);
 }
 
 export function RestorePreviewWorkbench({
   libraryId,
+  libraryName,
+  accountId,
+  accountName,
   open,
   onClose,
 }: {
   libraryId: number;
+  libraryName: string;
+  accountId: number;
+  accountName: string;
   open: boolean;
   onClose: () => void;
 }) {
@@ -249,8 +276,27 @@ export function RestorePreviewWorkbench({
   const [downloading, setDownloading] = useState<"manifest" | "report" | "">("");
   const [categoryFilter, setCategoryFilter] = useState("all");
   const [itemQuery, setItemQuery] = useState("");
+  const [view, setView] = useState<"materials" | "result">("materials");
+  const requestSeqRef = useRef(0);
+  const previewAbortRef = useRef<AbortController | null>(null);
+  const downloadSeqRef = useRef(0);
+  const downloadAbortRef = useRef<AbortController | null>(null);
+
+  function cancelPendingPreview() {
+    requestSeqRef.current += 1;
+    previewAbortRef.current?.abort();
+    previewAbortRef.current = null;
+  }
+
+  function cancelPendingDownload() {
+    downloadSeqRef.current += 1;
+    downloadAbortRef.current?.abort();
+    downloadAbortRef.current = null;
+  }
 
   useEffect(() => {
+    cancelPendingPreview();
+    cancelPendingDownload();
     setSourceFilter("all");
     setStateFilter("all");
     setJobFilter("");
@@ -259,9 +305,26 @@ export function RestorePreviewWorkbench({
     setSelected(null);
     setPreview(null);
     setPreviewError("");
+    setPreviewing(false);
+    setDownloading("");
     setCategoryFilter("all");
     setItemQuery("");
-  }, [libraryId]);
+    setView("materials");
+    // The cancellation helpers only touch refs; reset whenever the selected library or account changes.
+  }, [libraryId, accountId]);
+
+  useEffect(() => {
+    if (open) return;
+    cancelPendingPreview();
+    cancelPendingDownload();
+    setPreviewing(false);
+    setDownloading("");
+    setSelected(null);
+    setPreview(null);
+    setPreviewError("");
+    setView("materials");
+    // The cancellation helpers only touch refs; run only on dialog visibility changes.
+  }, [open]);
 
   useEffect(() => {
     setCursor("");
@@ -286,7 +349,7 @@ export function RestorePreviewWorkbench({
   });
 
   const data = listQuery.data;
-  const selectedKey = selected ? materialKey(selected) : "";
+  const selectedKey = selected ? materialKey(selected, libraryId) : "";
   const items = useMemo(() => preview?.items ?? [], [preview]);
   const visibleItems = useMemo(() => {
     const needle = itemQuery.trim().toLowerCase();
@@ -298,41 +361,85 @@ export function RestorePreviewWorkbench({
   }, [items, categoryFilter, itemQuery]);
 
   async function runPreview(item: RestoreMaterial) {
+    cancelPendingPreview();
+    const requestId = requestSeqRef.current;
+    const controller = new AbortController();
+    previewAbortRef.current = controller;
+    const requestedLibraryId = libraryId;
     setSelected(item);
     setPreview(null);
     setPreviewError("");
     setCategoryFilter("all");
     setItemQuery("");
+    setView("result");
     setPreviewing(true);
     try {
-      const result = await api<RestorePreview>(`/api/library/libraries/${libraryId}/restore-preview`, {
+      const result = await api<RestorePreview>(`/api/library/libraries/${requestedLibraryId}/restore-preview`, {
         method: "POST",
         json: identityFromMaterial(item),
+        signal: controller.signal,
       });
+      if (requestId !== requestSeqRef.current || controller.signal.aborted) return;
+      if (
+        result.library?.id !== requestedLibraryId ||
+        result.library?.account_id !== accountId ||
+        !sameMaterial(result.material, item)
+      ) {
+        throw new Error("预演响应与所选账号、媒体库或 generation 不一致，结果已丢弃；请重新预演。");
+      }
       setPreview(result);
     } catch (error) {
+      if (requestId !== requestSeqRef.current || controller.signal.aborted) return;
       setPreviewError(errorMessage(error));
     } finally {
-      setPreviewing(false);
+      if (requestId === requestSeqRef.current) {
+        setPreviewing(false);
+        previewAbortRef.current = null;
+      }
     }
   }
 
   async function download(kind: "manifest" | "report") {
-    const material = kind === "manifest" ? selected : preview?.material;
-    if (!material) return;
-    const path = kind === "manifest" ? "restore-manifests/download" : "restore-preview/report";
-    setDownloading(kind);
+    if (kind === "report") {
+      if (!preview) return;
+      // The report is the exact response of this preview request.  Do not call
+      // the legacy GET endpoint here: it re-runs the preview against the current
+      // database and may no longer describe what the user just reviewed.
+      if (
+        preview.library.id !== libraryId ||
+        preview.library.account_id !== accountId ||
+        (selected && !sameMaterial(preview.material, selected))
+      ) {
+        toast.error("预演结果已失效，请重新选择 generation 预演后再下载报告。");
+        return;
+      }
+      const blob = new Blob([JSON.stringify(preview, null, 2)], { type: "application/json; charset=utf-8" });
+      saveBlob(blob, reportFilename(preview.material));
+      return;
+    }
+    if (!selected) return;
+    cancelPendingDownload();
+    const downloadId = downloadSeqRef.current;
+    const controller = new AbortController();
+    downloadAbortRef.current = controller;
+    const requestedLibraryId = libraryId;
+    setDownloading("manifest");
     try {
       await downloadAttachment(
-        `/api/library/libraries/${libraryId}/${path}?${new URLSearchParams(
-          Object.entries(identityQuery(material)).map(([key, value]) => [key, String(value)]),
+        `/api/library/libraries/${requestedLibraryId}/restore-manifests/download?${new URLSearchParams(
+          Object.entries(identityQuery(selected)).map(([key, value]) => [key, String(value)]),
         ).toString()}`,
-        kind === "manifest" ? "manifest.json" : "restore-report.json",
+        "manifest.json",
+        controller.signal,
       );
     } catch (error) {
+      if (downloadId !== downloadSeqRef.current || controller.signal.aborted) return;
       toast.error(errorMessage(error));
     } finally {
-      setDownloading("");
+      if (downloadId === downloadSeqRef.current) {
+        setDownloading("");
+        downloadAbortRef.current = null;
+      }
     }
   }
 
@@ -369,6 +476,7 @@ export function RestorePreviewWorkbench({
         <div className="rounded-control border border-info/30 bg-info/5 p-3 text-xs leading-relaxed text-fg-muted">
           <p className="font-medium text-fg">预演不会执行恢复</p>
           <p className="mt-1">
+            当前范围：媒体库 {libraryName || `#${libraryId}`}（#{libraryId}）· 账号 {accountName || `#${accountId}`}。
             sent 只表示本地发送回执，不代表远端消息仍然存在。预演中的“本地一致”只比较清单与本地索引字段，不等于媒体字节已经验证。
           </p>
         </div>
@@ -422,21 +530,21 @@ export function RestorePreviewWorkbench({
           ) : null}
         </section>
 
-        {listQuery.isLoading ? (
+        {view === "materials" && listQuery.isLoading ? (
           <SkeletonList rows={4} />
-        ) : listQuery.error ? (
+        ) : view === "materials" && listQuery.error ? (
           <ErrorState message={errorMessage(listQuery.error)} onRetry={() => void listQuery.refetch()} />
-        ) : data && data.items.length === 0 ? (
+        ) : view === "materials" && data && data.items.length === 0 ? (
           <EmptyState
             icon={FileJson}
             title="这个媒体库还没有可用的 Manifest 材料"
             description="只有账本记录或仍指向原始 payload 的历史任务指针可以预演。上传任务发送过 manifest 后，再回到这里选择具体 generation。"
           />
-        ) : data ? (
+        ) : view === "materials" && data ? (
           <section className="space-y-2" aria-label="Manifest 材料列表">
             <ul className="space-y-2">
               {data.items.map((item) => {
-                const key = materialKey(item);
+                const key = materialKey(item, libraryId);
                 const active = key === selectedKey;
                 return (
                   <li
@@ -511,13 +619,16 @@ export function RestorePreviewWorkbench({
           </section>
         ) : null}
 
-        {selected ? (
+        {selected && view === "result" ? (
           <section className="space-y-3 rounded-control border border-line p-3" aria-label="所选 generation 的预演结果">
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div className="min-w-0">
-                <h3 className="text-sm font-semibold text-fg">所选 generation</h3>
+                <Button size="sm" variant="ghost" onClick={() => setView("materials")}>
+                  ← 返回材料列表
+                </Button>
+                <h3 className="mt-2 text-sm font-semibold text-fg">所选 generation</h3>
                 <p className="break-all text-xs text-fg-muted">
-                  {selected.label} · UUID {short(selected.uuid, 16)} · 分片/大小 {fmtBytes(selected.size)}
+                  媒体库 {libraryName || `#${libraryId}`}（#{libraryId}） · 任务 #{selected.job_id} · generation {selected.generation} · {selected.label} · UUID {short(selected.uuid, 16)} · 分片/大小 {fmtBytes(selected.size)}
                 </p>
               </div>
               <div className="flex flex-wrap gap-2">
@@ -542,6 +653,9 @@ export function RestorePreviewWorkbench({
                 </Button>
               </div>
             </div>
+            <p className="text-[11px] text-fg-subtle">
+              预演报告按本次结果快照导出，不会重新查询数据库；若需最新记录，请重新预演。
+            </p>
 
             {previewError ? (
               <div role="alert" className="rounded-control border border-danger/30 bg-danger/5 p-3 text-xs text-danger">
@@ -569,6 +683,9 @@ export function RestorePreviewWorkbench({
                   </p>
                   <p className="mt-1 leading-relaxed text-fg-muted">
                     原始 Manifest 字节与记录 SHA-256、大小、库绑定均已校验；以下只比较本地索引字段，不访问 Telegram，不读取媒体字节，也不写入索引。
+                  </p>
+                  <p className="mt-1 text-[11px] text-fg-subtle">
+                    截至 {fmtDate(preview.generated_at)} · 预演库 {preview.library.name}（#{preview.library.id}） · 账号 #{preview.library.account_id}
                   </p>
                 </div>
 
