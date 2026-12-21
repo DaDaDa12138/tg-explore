@@ -6,6 +6,8 @@
 //! Python reference in ``backend/app/library/manifest_contract.py`` and this
 //! crate must agree on every golden vector.
 
+#![allow(clippy::result_large_err)]
+
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::Serialize;
 use serde_json::{Number, Value};
@@ -569,7 +571,7 @@ pub fn base_verification(raw: Option<&[u8]>, expected: &EnvelopeExpected) -> Ver
 
 fn strict_int(value: Option<&StrictValue>, name: &str, minimum: i64) -> Result<i64, String> {
     match value {
-        Some(StrictValue::Int(number)) if *number >= minimum && *number <= MAX_INT => Ok(*number),
+        Some(StrictValue::Int(number)) if *number >= minimum => Ok(*number),
         _ => Err(format!("{name} must be an integer")),
     }
 }
