@@ -2457,7 +2457,7 @@ function AccessTab({
   return (
     <>
     <div className="grid gap-4 lg:grid-cols-2">
-      <div className="space-y-4">
+      <div className="min-w-0 space-y-4">
         <Card>
           <CardHeader
             title="全部媒体库（总挂载）"
@@ -2554,7 +2554,7 @@ function AccessTab({
         </Card>
       </div>
 
-      <div className="space-y-4">
+      <div className="min-w-0 space-y-4">
         <Card>
           <CardHeader title="消费端接入（总挂载）" icon={Server} />
           <CardBody className="space-y-4 text-xs text-fg-muted">
