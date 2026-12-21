@@ -35,3 +35,7 @@ frontend/test-results/
 frontend/playwright-report/
 frontend/test-results-real
 frontend/playwright-report-real
+
+# rust build output
+rust/target/
+rust/dist/

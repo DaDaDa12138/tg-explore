@@ -733,9 +733,9 @@ test("real backend: restore preview is exact, read-only and downloadable", async
   await expect(page.locator('[role="tab"][aria-selected="true"]')).toContainText("接入");
   const restore = page.getByRole("dialog").filter({ hasText: "索引恢复预演" });
   await expect(restore).toBeVisible();
-  await expect(restore.getByText(/共 2 份材料.*账本 2.*可预演 2/)).toBeVisible({ timeout: 10_000 });
+  await expect(restore.getByText(/共 3 份材料.*账本 3.*可预演 3/)).toBeVisible({ timeout: 10_000 });
   const materials = restore.locator('section[aria-label="Manifest 材料列表"] > ul > li');
-  await expect(materials).toHaveCount(2);
+  await expect(materials).toHaveCount(3);
   const result = restore.getByRole("region", { name: "所选 generation 的预演结果" });
 
   const gen2 = materials.filter({ hasText: "generation 2" });
@@ -746,7 +746,7 @@ test("real backend: restore preview is exact, read-only and downloadable", async
   await expect(result.getByRole("button", { name: /可能新增\s*1/ })).toBeVisible();
 
   await result.getByRole("button", { name: /返回材料列表/ }).click();
-  await expect(materials).toHaveCount(2);
+  await expect(materials).toHaveCount(3);
   const gen1 = materials.filter({ hasText: "generation 1" });
   await gen1.getByRole("button", { name: /预演这个 generation/ }).click();
   await expect(result).toContainText("需要人工核查", { timeout: 10_000 });
@@ -812,7 +812,7 @@ test("real backend: restore preview is exact, read-only and downloadable", async
   await page.goto("/library?xrestore=1");
   const mobileRestore = page.getByRole("dialog").filter({ hasText: "索引恢复预演" });
   await expect(mobileRestore).toBeVisible();
-  await expect(mobileRestore.locator('section[aria-label="Manifest 材料列表"] > ul > li')).toHaveCount(2, { timeout: 10_000 });
+  await expect(mobileRestore.locator('section[aria-label="Manifest 材料列表"] > ul > li')).toHaveCount(3, { timeout: 10_000 });
   expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
   expect(await mobileRestore.evaluate((element) => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1);
   await page.screenshot({ path: testInfo.outputPath("real-restore-preview-390.png"), fullPage: true });
@@ -821,7 +821,7 @@ test("real backend: restore preview is exact, read-only and downloadable", async
   await page.goto("/library?xrestore=1");
   const narrowRestore = page.getByRole("dialog").filter({ hasText: "索引恢复预演" });
   await expect(narrowRestore).toBeVisible();
-  await expect(narrowRestore.locator('section[aria-label="Manifest 材料列表"] > ul > li')).toHaveCount(2, { timeout: 10_000 });
+  await expect(narrowRestore.locator('section[aria-label="Manifest 材料列表"] > ul > li')).toHaveCount(3, { timeout: 10_000 });
   expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
   expect(await narrowRestore.evaluate((element) => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1);
   await page.screenshot({ path: testInfo.outputPath("real-restore-preview-320.png"), fullPage: true });
@@ -885,7 +885,7 @@ test("real backend: restore deep links and preview results are bound to the requ
   const restore = page.getByRole("dialog").filter({ hasText: "索引恢复预演" });
   await expect(restore).toBeVisible();
   const materials = restore.locator('section[aria-label="Manifest 材料列表"] > ul > li');
-  await expect(materials).toHaveCount(2, { timeout: 10_000 });
+  await expect(materials).toHaveCount(3, { timeout: 10_000 });
   const result = restore.getByRole("region", { name: "所选 generation 的预演结果" });
   const gen2 = materials.filter({ hasText: "generation 2" });
   await gen2.getByRole("button", { name: /预演这个 generation/ }).click();
@@ -912,6 +912,93 @@ test("real backend: restore deep links and preview results are bound to the requ
   expect(report.material.generation).toBe(1);
   expect(Date.parse(report.generated_at)).not.toBeNaN();
   expect(reportRequests).toEqual([]);
+
+  const unexpected = errors.filter(
+    (text) => !text.includes("WebSocket connection") && !text.includes("404 (Not Found)"),
+  );
+  expect(unexpected).toEqual([]);
+});
+
+test("real backend: restore preview paginates large generations and exports exact response bytes", async ({ page }, testInfo) => {
+  const errors: string[] = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error") errors.push(msg.text());
+  });
+  page.on("pageerror", (err) => errors.push(String(err)));
+  const reportRequests: string[] = [];
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (request.method() === "GET" && url.pathname.endsWith("/restore-preview/report")) {
+      reportRequests.push(url.href);
+    }
+  });
+
+  await page.goto("/library");
+  await page.getByRole("textbox", { name: "密码" }).fill("e2e-password");
+  await page.getByRole("button", { name: /^登录$/ }).click();
+  await expect(page.locator("#main").getByRole("heading", { name: "媒体库" })).toBeVisible({ timeout: 15_000 });
+
+  await page.goto("/library?xrestore=1");
+  const restore = page.getByRole("dialog").filter({ hasText: "索引恢复预演" });
+  await expect(restore).toBeVisible();
+  const materials = restore.locator('section[aria-label="Manifest 材料列表"] > ul > li');
+  await expect(materials).toHaveCount(3, { timeout: 10_000 });
+  const gen3 = materials.filter({ hasText: "generation 3" });
+  const previewResponsePromise = page.waitForResponse((response) => {
+    const url = new URL(response.url());
+    return response.request().method() === "POST" && url.pathname === "/api/library/libraries/1/restore-preview";
+  });
+  await gen3.getByRole("button", { name: /预演这个 generation/ }).click();
+  const previewResponse = await previewResponsePromise;
+  expect(previewResponse.status()).toBe(200);
+  const rawPreviewBytes = Buffer.from(await previewResponse.body());
+
+  const result = restore.getByRole("region", { name: "所选 generation 的预演结果" });
+  await expect(result.locator("dl > div").filter({ hasText: "原始条目" })).toContainText("30", { timeout: 10_000 });
+  await expect(result.getByRole("button", { name: /可能新增\s*30/ })).toBeVisible();
+  const items = result.locator('ul[aria-label="恢复预演条目"] > li');
+  await expect(items).toHaveCount(25);
+  await expect(result.getByText(/筛选后 30 条 · 第 1 \/ 2 页/)).toBeVisible();
+
+  await result.getByRole("button", { name: "下一页", exact: true }).click();
+  await expect(items).toHaveCount(5);
+  await expect(result.getByText(/筛选后 30 条 · 第 2 \/ 2 页/)).toBeVisible();
+
+  await result.getByPlaceholder("过滤路径或 SHA-256").fill("page-30");
+  await expect(items).toHaveCount(1);
+  await expect(result.getByText(/筛选后 1 条 · 第 1 \/ 1 页/)).toBeVisible();
+  await result.getByPlaceholder("过滤路径或 SHA-256").fill("");
+
+  await result.getByRole("combobox").selectOption("50");
+  await expect(items).toHaveCount(30);
+  await expect(result.getByText(/筛选后 30 条 · 第 1 \/ 1 页/)).toBeVisible();
+
+  await result.getByText("技术详情（引擎、Shadow 与范围证据）").click();
+  await expect(result.locator("details").getByText("验证引擎")).toBeVisible();
+  await expect(result.locator("details").getByText("python", { exact: true })).toBeVisible();
+  await expect(result.locator("details").getByText("原文哈希状态")).toBeVisible();
+  await expect(result.locator("details").getByText("范围证据")).toBeVisible();
+
+  const reportDownloadPromise = page.waitForEvent("download");
+  await result.getByRole("button", { name: "下载预演报告" }).click();
+  const reportDownload = await reportDownloadPromise;
+  const reportStream = await reportDownload.createReadStream();
+  const reportChunks: Buffer[] = [];
+  for await (const chunk of reportStream) reportChunks.push(chunk);
+  expect(Buffer.concat(reportChunks).equals(rawPreviewBytes)).toBe(true);
+  expect(reportRequests).toEqual([]);
+
+  const manifestDownloadPromise = page.waitForEvent("download");
+  await result.getByRole("button", { name: "下载原始 Manifest" }).click();
+  const manifestDownload = await manifestDownloadPromise;
+  const manifestStream = await manifestDownload.createReadStream();
+  const manifestChunks: Buffer[] = [];
+  for await (const chunk of manifestStream) manifestChunks.push(chunk);
+  const manifestText = Buffer.concat(manifestChunks).toString("utf8");
+  expect(manifestText).toContain("9007199254740993");
+  expect(manifestText).toContain("9223372036854775807");
+
+  await page.screenshot({ path: testInfo.outputPath("real-restore-paginated-1440.png"), fullPage: true });
 
   const unexpected = errors.filter(
     (text) => !text.includes("WebSocket connection") && !text.includes("404 (Not Found)"),

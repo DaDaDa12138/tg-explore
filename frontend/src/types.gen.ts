@@ -5101,16 +5101,18 @@ export interface components {
             checksum: string;
             /** Bytes Verified */
             bytes_verified: boolean;
+            /** Hash State */
+            hash_state: string;
             /** Size Ok */
             size_ok: boolean;
             /** Sha256 Ok */
             sha256_ok: boolean;
             /** Computed Size */
-            computed_size: number;
+            computed_size?: number | null;
             /** Recorded Size */
             recorded_size: number;
             /** Computed Sha256 */
-            computed_sha256: string;
+            computed_sha256?: string | null;
             /** Recorded Sha256 */
             recorded_sha256: string;
             /** Encoding */
@@ -5151,6 +5153,10 @@ export interface components {
             engine?: string | null;
             /** Shadow */
             shadow?: {
+                [key: string]: unknown;
+            } | null;
+            /** Native */
+            native?: {
                 [key: string]: unknown;
             } | null;
         } & {

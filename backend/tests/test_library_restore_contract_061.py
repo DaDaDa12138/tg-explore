@@ -3,6 +3,7 @@
 These tests are deliberately DB-free: the contract is the trust boundary that
 runs before the importer and before any index comparison.
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -211,8 +212,11 @@ def test_strict_envelope_rejects_explicit_account_channel_conflicts_and_bounds()
     oversized["files"].append(second)
     with pytest.raises(ManifestContractError) as raised:
         validate_envelope(
-            _raw(oversized), _expected(_raw(oversized)),
-            max_bytes=8 * 1024 * 1024, max_files=10_000, max_parts=1,
+            _raw(oversized),
+            _expected(_raw(oversized)),
+            max_bytes=8 * 1024 * 1024,
+            max_files=10_000,
+            max_parts=1,
         )
     assert raised.value.code == "manifest_too_many_parts"
 
@@ -343,6 +347,31 @@ def test_engine_shadow_detects_native_disagreement(monkeypatch):
     assert raised.value.status_code == 500
     assert raised.value.detail["code"] == "manifest_engine_mismatch"
     assert raised.value.detail["verification"]["shadow"]["agreement"] is False
+
+
+def test_engine_rust_audits_native_data_against_reference(monkeypatch):
+    payload = _raw(_manifest()).decode("utf-8")
+    material = _material(payload)
+    library, job = _library_and_job()
+
+    def dishonest(raw, expected, *, max_bytes, max_files, max_parts):
+        verification, data = validate_envelope(
+            raw, expected, max_bytes=max_bytes, max_files=max_files, max_parts=max_parts
+        )
+        tampered = dict(data)
+        tampered["library_id"] = int(data["library_id"]) + 1
+        return verification, tampered
+
+    _install_native(monkeypatch, dishonest)
+    monkeypatch.setattr(
+        restore_preview,
+        "get_settings",
+        lambda: SimpleNamespace(restore_manifest_engine="rust"),
+    )
+    with pytest.raises(restore_preview.RestorePreviewError) as raised:
+        restore_preview._verify_manifest_bytes(material, library, job)
+    assert raised.value.status_code == 500
+    assert raised.value.detail["code"] == "manifest_engine_mismatch"
 
 
 def test_engine_rust_preserves_structured_native_contract_errors(monkeypatch):
