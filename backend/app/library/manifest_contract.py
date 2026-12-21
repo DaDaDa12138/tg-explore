@@ -134,12 +134,15 @@ def _validate_file_shape(entry: Any, index: int, verification: dict[str, Any]) -
             _strict_int(entry.get("generation"), "generation", minimum=0)
         except ValueError as exc:
             fail(str(exc))
+    parts = entry.get("parts")
+    if not isinstance(parts, list):
+        fail("parts 必须是列表")
     if "part_count" in entry:
         try:
             part_count = _strict_int(entry.get("part_count"), "part_count", minimum=0)
         except ValueError as exc:
             fail(str(exc))
-        if part_count != len(entry.get("parts", [])):
+        if part_count != len(parts):
             fail("part_count 必须等于 parts 的实际数量")
     for field in ("version_uuid", "parent_version_uuid"):
         value = entry.get(field, "")
@@ -147,9 +150,6 @@ def _validate_file_shape(entry: Any, index: int, verification: dict[str, Any]) -
             fail(f"{field} 必须是字符串")
         if value and normalize_uuid(value) is None:
             fail(f"{field} 不是合法 UUID")
-    parts = entry.get("parts")
-    if not isinstance(parts, list):
-        fail("parts 必须是列表")
     for part_index, part in enumerate(parts):
         _validate_part_shape(part, part_index, verification)
 
@@ -455,8 +455,7 @@ def validate_envelope(
             verification,
         )
     raw_parts = 0
-    for index, entry in enumerate(files):
-        _validate_file_shape(entry, index, verification)
+    for entry in files:
         if isinstance(entry, dict) and isinstance(entry.get("parts"), list):
             raw_parts += len(entry["parts"])
     if raw_parts > max_parts:
@@ -466,6 +465,8 @@ def validate_envelope(
             f"Manifest 分片总数 {raw_parts} 超过 {max_parts} 个预演上限。",
             verification,
         )
+    for index, entry in enumerate(files):
+        _validate_file_shape(entry, index, verification)
     verification.update(
         {
             "scope_ok": all(

@@ -155,6 +155,13 @@ def test_strict_envelope_rejects_extra_fields_and_bad_shapes():
     bad = _manifest()
     bad["files"][0]["parts"] = "not-a-list"
     _error(_raw(bad), "invalid_manifest_entry")
+    bad = _manifest()
+    bad["files"][0]["part_count"] = 2
+    _error(_raw(bad), "invalid_manifest_entry")
+    bad = _manifest()
+    bad["files"][0]["part_count"] = 1
+    bad["files"][0]["parts"] = None
+    _error(_raw(bad), "invalid_manifest_entry")
 
 
 def test_strict_envelope_rejects_duplicate_keys_nan_and_scope_mismatch():
@@ -194,6 +201,20 @@ def test_strict_envelope_rejects_explicit_account_channel_conflicts_and_bounds()
         validate_envelope(raw, _expected(raw), max_bytes=8, max_files=10_000, max_parts=50_000)
     assert raised.value.status_code == 413
     assert raised.value.code == "manifest_too_large"
+
+    # Raw part counts are bounded before entry shapes are validated, so a
+    # huge malformed list cannot make the validator walk it first.
+    oversized = _manifest()
+    second = json.loads(json.dumps(oversized["files"][0]))
+    second["rel_path"] = "Shows/b.mkv"
+    second["parts"][0]["idx"] = "bad"
+    oversized["files"].append(second)
+    with pytest.raises(ManifestContractError) as raised:
+        validate_envelope(
+            _raw(oversized), _expected(_raw(oversized)),
+            max_bytes=8 * 1024 * 1024, max_files=10_000, max_parts=1,
+        )
+    assert raised.value.code == "manifest_too_many_parts"
 
 
 def _material(payload: str) -> restore_preview.Material:
