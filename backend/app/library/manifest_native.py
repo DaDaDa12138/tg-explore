@@ -83,6 +83,7 @@ def native_info() -> dict[str, Any]:
         "declared_contract_version": declared,
         "abi": NATIVE_ABI,
         "implementation": NATIVE_IMPLEMENTATION,
+        "gil_released": bool(getattr(_native, "GIL_RELEASED", False)),
     }
 
 

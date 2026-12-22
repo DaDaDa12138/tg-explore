@@ -7,9 +7,13 @@ that knows how a `LibraryFile` maps onto `LibraryPart` rows.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 from bisect import bisect_right
-from typing import AsyncIterator
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Any, AsyncIterator, Mapping
 
 from sqlalchemy import select
 
@@ -23,41 +27,54 @@ log = logging.getLogger(__name__)
 
 # Sender.read_range asks Telegram for at most 512 KB per GetFile request.
 READ_SLICE = 512 * 1024
+I64_MIN = -(2**63)
+I64_MAX = 2**63 - 1
+
+
+def _strict_part_int(row: dict, key: str, index: int, *, minimum: int = 0) -> int:
+    if key not in row:
+        raise MissingPart(f"part {index}: missing {key}")
+    value = row[key]
+    if type(value) is not int:
+        raise MissingPart(f"part {index}: {key} must be an integer")
+    if value < I64_MIN or value > I64_MAX:
+        raise MissingPart(f"part {index}: {key} is outside signed 64-bit range")
+    if value < minimum:
+        raise MissingPart(f"part {index}: {key} is below {minimum}")
+    return value
+
+
+def _optional_part_int(row: dict, key: str, index: int, *, minimum: int = 0) -> int:
+    if key not in row:
+        return 0
+    return _strict_part_int(row, key, index, minimum=minimum)
 
 
 def parts_of(file_row: LibraryFile) -> list[dict]:
     """Strictly parse the legacy JSON projection.
 
     The child table is the authority; this projection is only a compatibility
-    fallback for rows with no child rows (and for callers without a DB).  A
-    malformed entry must never silently become a zero-length or zero-message
-    part.
+    fallback for rows with no child rows (and for callers without a DB).  Every
+    value must be an exact built-in int: bool, float, numeric strings and
+    overflowing values are rejected instead of silently becoming a part.
     """
     rows = file_row.parts_json or []
     if not isinstance(rows, list):
         raise MissingPart("parts_json is not a list")
     parts: list[dict] = []
-    for row in rows:
+    for index, row in enumerate(rows):
         if not isinstance(row, dict):
-            raise MissingPart("parts_json contains a non-object entry")
+            raise MissingPart(f"part {index}: entry is not an object")
         if "message_id" not in row:
-            raise MissingPart("parts_json entry is missing message_id")
-        if not row.get("message_id"):
-            raise MissingPart("parts_json entry has an empty message_id")
-        for key in ("idx", "offset", "length"):
-            if key not in row:
-                raise MissingPart(f"parts_json entry is missing {key}")
-        try:
-            idx = int(row["idx"])
-            offset = int(row["offset"])
-            length = int(row["length"])
-            message_id = int(row["message_id"])
-            channel_id = int(row.get("channel_id") or 0)
-            document_id = int(row.get("document_id") or 0)
-            document_size = int(row.get("document_size") or 0)
-            remote_account_id = int(row.get("remote_account_id") or 0)
-        except (TypeError, ValueError) as exc:
-            raise MissingPart("parts_json contains an invalid integer") from exc
+            raise MissingPart(f"part {index}: missing message_id")
+        idx = _strict_part_int(row, "idx", index)
+        offset = _strict_part_int(row, "offset", index)
+        length = _strict_part_int(row, "length", index, minimum=1)
+        message_id = _strict_part_int(row, "message_id", index, minimum=1)
+        channel_id = _optional_part_int(row, "channel_id", index, minimum=I64_MIN)
+        document_id = _optional_part_int(row, "document_id", index)
+        document_size = _optional_part_int(row, "document_size", index)
+        remote_account_id = _optional_part_int(row, "remote_account_id", index)
         parts.append(
             {
                 "idx": idx,
@@ -78,23 +95,43 @@ def parts_of(file_row: LibraryFile) -> list[dict]:
 def _validate_part_map(parts: list[dict]) -> None:
     """Reject ambiguous topologies before any byte is requested."""
     seen: set[int] = set()
-    messages: set[tuple[int, int]] = set()
+    messages: dict[int, set[int | None]] = {}
     for part in parts:
-        if part["idx"] in seen:
-            raise MissingPart(f"duplicate part index {part['idx']}")
-        seen.add(part["idx"])
+        idx = part["idx"]
+        if type(idx) is not int:
+            raise MissingPart(f"part {idx}: idx must be an integer")
+        if idx < 0:
+            raise MissingPart(f"part {idx}: idx is below 0")
+        if idx in seen:
+            raise MissingPart(f"duplicate part index {idx}")
+        seen.add(idx)
         if part["offset"] < 0 or part["length"] <= 0 or part["message_id"] <= 0:
-            raise MissingPart(f"invalid part {part['idx']}: {part}")
+            raise MissingPart(f"part {idx}: invalid offset, length or message_id")
         if part.get("document_size", 0) < 0 or part.get("remote_account_id", 0) < 0:
-            raise MissingPart(f"invalid part {part['idx']}: negative document or account metadata")
+            raise MissingPart(f"part {idx}: negative document or account metadata")
         if part["document_size"] and part["document_size"] != part["length"]:
-            raise MissingPart(f"part {part['idx']} document size does not match its range")
-        identity = (int(part.get("channel_id") or 0), int(part["message_id"]))
-        if identity in messages:
-            raise MissingPart(
-                f"duplicate message {part['message_id']} in channel {identity[0]}"
-            )
-        messages.add(identity)
+            raise MissingPart(f"part {idx}: document size does not match its range")
+        channel = int(part.get("channel_id") or 0)
+        canonical: int | None = None
+        if channel:
+            try:
+                canonical = canonical_channel_id(channel)
+            except (PeerIdentityError, TypeError, ValueError) as exc:
+                raise MissingPart(f"part {idx}: channel_id is not a channel peer") from exc
+        part["canonical_channel_id"] = canonical
+        message_id = int(part["message_id"])
+        known = messages.get(message_id)
+        if known is not None:
+            # Unknown (channel_id=0) cannot prove it is a different peer. Two
+            # unknown peers, an unknown and a known peer, or the same canonical
+            # peer seen again all fail closed. Distinct known channels may
+            # reuse a message id; the map keeps every canonical peer so a
+            # third occurrence cannot hide behind the first one.
+            if canonical is None or None in known or canonical in known:
+                raise MissingPart(f"part {idx}: duplicate message identity")
+            known.add(canonical)
+        else:
+            messages[message_id] = {canonical}
     ordered = sorted(parts, key=lambda item: item["offset"])
     for previous, current in zip(ordered, ordered[1:], strict=False):
         if previous["offset"] + previous["length"] > current["offset"]:
@@ -122,12 +159,14 @@ def _validate_part_scope(library: Library, parts: list[dict]) -> None:
         remote_account = int(part.get("remote_account_id") or 0)
         if remote_account and remote_account != account_id:
             raise MissingPart(f"part {part['idx']} belongs to another account")
-        part_channel_raw = int(part.get("channel_id") or 0)
-        if part_channel_raw:
-            try:
-                part_channel = canonical_channel_id(part_channel_raw)
-            except (PeerIdentityError, TypeError, ValueError) as exc:
-                raise MissingPart(f"part {part['idx']} has an invalid channel identity") from exc
+        if part.get("channel_id"):
+            part_channel = part.get("canonical_channel_id")
+            if part_channel is None:
+                try:
+                    part_channel = canonical_channel_id(int(part["channel_id"]))
+                except (PeerIdentityError, TypeError, ValueError) as exc:
+                    raise MissingPart(f"part {part['idx']}: channel_id is not a channel peer") from exc
+                part["canonical_channel_id"] = part_channel
             if library_channel and part_channel != library_channel:
                 raise MissingPart(f"part {part['idx']} belongs to another channel")
 
@@ -243,6 +282,106 @@ async def load_parts(db, file_row: LibraryFile) -> list[dict]:
     return out
 
 
+@dataclass(frozen=True)
+class ReadSegment:
+    part: Mapping[str, Any]
+    local_start: int
+    take: int
+
+
+@dataclass(frozen=True)
+class ReadPlan:
+    """Immutable snapshot of everything one WebDAV read needs.
+
+    The plan binds the file version, byte range, part topology and the locked
+    legacy document identities.  A caller that has a plan must not reload the
+    part map or silently fall back to a second snapshot.
+    """
+
+    library_id: int
+    account_id: int
+    channel_id: int
+    file_id: int
+    file_size: int
+    file_mtime_ns: int
+    version_uuid: str
+    version: str
+    start: int
+    end: int
+    part_count: int
+    fingerprint: str
+    segments: tuple[ReadSegment, ...]
+    touched_parts: tuple[Mapping[str, Any], ...]
+    legacy_touched_parts: int
+    identity_locked: bool
+
+
+def _plan_fingerprint(parts: list[Mapping[str, Any]]) -> str:
+    rows = []
+    for part in sorted(parts, key=lambda item: item["idx"]):
+        rows.append(
+            {
+                "idx": int(part["idx"]),
+                "offset": int(part["offset"]),
+                "length": int(part["length"]),
+                "message_id": int(part["message_id"]),
+                "channel_id": part.get("canonical_channel_id"),
+                "document_id": str(part.get("document_id") or ""),
+                "document_size": int(part.get("document_size") or 0),
+                "remote_account_id": int(part.get("remote_account_id") or 0),
+            }
+        )
+    payload = json.dumps(rows, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _freeze_plan(
+    library: Library,
+    file_row: LibraryFile,
+    start: int,
+    length: int,
+    version: str,
+    segments: list[tuple[dict, int, int]],
+    part_count: int,
+    *,
+    fingerprint: str | None = None,
+) -> ReadPlan:
+    touched = _touched_parts(segments)
+    frozen_by_idx: dict[int, Mapping[str, Any]] = {}
+    frozen_parts: list[Mapping[str, Any]] = []
+    for part in touched:
+        frozen = MappingProxyType(dict(part))
+        frozen_by_idx[part["idx"]] = frozen
+        frozen_parts.append(frozen)
+    frozen_segments = tuple(
+        ReadSegment(frozen_by_idx[part["idx"]], local, take)
+        for part, local, take in segments
+    )
+    legacy = sum(1 for part in touched if not part.get("document_id"))
+    try:
+        channel_id = canonical_channel_id(int(getattr(library, "channel_id", 0) or 0))
+    except (PeerIdentityError, TypeError, ValueError):
+        channel_id = 0
+    return ReadPlan(
+        library_id=int(getattr(library, "id", 0) or 0),
+        account_id=int(getattr(library, "account_id", 0) or 0),
+        channel_id=channel_id,
+        file_id=int(getattr(file_row, "id", 0) or 0),
+        file_size=int(getattr(file_row, "size", 0) or 0),
+        file_mtime_ns=int(getattr(file_row, "mtime_ns", 0) or 0),
+        version_uuid=str(getattr(file_row, "version_uuid", "") or ""),
+        version=version,
+        start=int(start),
+        end=int(start + length),
+        part_count=int(part_count),
+        fingerprint=fingerprint if fingerprint is not None else _plan_fingerprint(frozen_parts),
+        segments=frozen_segments,
+        touched_parts=tuple(frozen_parts),
+        legacy_touched_parts=legacy,
+        identity_locked=legacy == 0,
+    )
+
+
 class LibraryStreamer:
     def __init__(
         self,
@@ -275,37 +414,42 @@ class LibraryStreamer:
         need a metadata lookup; all of them are resolved before any byte is
         yielded, so an equal-length replacement cannot be spliced mid-read.
         """
-        for part in parts:
-            remote_account = int(part.get("remote_account_id") or 0)
-            if remote_account and remote_account != int(getattr(library, "account_id", 0) or 0):
-                raise MissingPart(
-                    f"part {part['idx']} belongs to another account"
+        before_calls = observer.metadata_calls if observer is not None else 0
+        try:
+            for part in parts:
+                remote_account = int(part.get("remote_account_id") or 0)
+                if remote_account and remote_account != int(getattr(library, "account_id", 0) or 0):
+                    raise MissingPart(
+                        f"part {part['idx']} belongs to another account"
+                    )
+                effective_channel = int(
+                    part.get("channel_id") or getattr(library, "channel_id", 0) or 0
                 )
-            effective_channel = int(
-                part.get("channel_id") or getattr(library, "channel_id", 0) or 0
-            )
-            if part.get("document_id"):
-                continue
-            message = await self.messages.get(
-                runtime,
-                library,
-                int(part["message_id"]),
-                version=version,
-                channel_id=effective_channel,
-                document_id="",
-                document_size=int(part["length"]),
-                force=True,
-                observer=observer,
-            )
-            document = getattr(message, "document", None)
-            document_id = str(getattr(document, "id", "") or "")
-            if not document_id:
-                raise MissingPart(
-                    f"message {part['message_id']} has no document identity"
+                if part.get("document_id"):
+                    continue
+                message = await self.messages.get(
+                    runtime,
+                    library,
+                    int(part["message_id"]),
+                    version=version,
+                    channel_id=effective_channel,
+                    document_id="",
+                    document_size=int(part["length"]),
+                    force=True,
+                    observer=observer,
                 )
-            part["document_id"] = document_id
-            if not part.get("document_size"):
-                part["document_size"] = int(part["length"])
+                document = getattr(message, "document", None)
+                document_id = str(getattr(document, "id", "") or "")
+                if not document_id:
+                    raise MissingPart(
+                        f"part {part['idx']}: message has no document identity"
+                    )
+                part["document_id"] = document_id
+                if not part.get("document_size"):
+                    part["document_size"] = int(part["length"])
+        finally:
+            if observer is not None:
+                observer.note_identity_lock_call(observer.metadata_calls - before_calls)
 
     async def _prepare_read(
         self,
@@ -339,6 +483,96 @@ class LibraryStreamer:
             parts = await load_parts(self.db, file_row)
         return await self._prepare_read(library, file_row, parts, start, length)
 
+    async def build_read_plan(
+        self,
+        library: Library,
+        file_row: LibraryFile,
+        start: int,
+        length: int,
+        *,
+        parts: list[dict] | None = None,
+    ) -> ReadPlan:
+        """Build a local, immutable plan without contacting Telegram."""
+        _validate_request_bounds(file_row, start, length)
+        version = file_version(int(file_row.size), int(getattr(file_row, "mtime_ns", 0) or 0))
+        if length == 0:
+            return _freeze_plan(
+                library,
+                file_row,
+                start,
+                0,
+                version,
+                [],
+                len(parts or []),
+                fingerprint=_plan_fingerprint(parts or []),
+            )
+        if parts is None:
+            parts = await load_parts(self.db, file_row)
+        version, segments = await self._prepare_read(library, file_row, parts, start, length)
+        return _freeze_plan(
+            library,
+            file_row,
+            start,
+            length,
+            version,
+            segments,
+            len(parts),
+            fingerprint=_plan_fingerprint(parts),
+        )
+
+    async def lock_read_plan(
+        self,
+        plan: ReadPlan,
+        library: Library,
+        *,
+        observer=None,
+    ) -> ReadPlan:
+        """Lock touched legacy document identities and return a new plan."""
+        if plan.library_id != int(getattr(library, "id", 0) or 0):
+            raise MissingPart("read plan belongs to another library")
+        if plan.account_id != int(getattr(library, "account_id", 0) or 0):
+            raise MissingPart("read plan belongs to another account")
+        try:
+            expected_channel = canonical_channel_id(int(getattr(library, "channel_id", 0) or 0))
+        except (PeerIdentityError, TypeError, ValueError) as exc:
+            raise MissingPart("library has an invalid channel identity") from exc
+        if plan.channel_id != expected_channel:
+            raise MissingPart("read plan belongs to another channel")
+        if plan.identity_locked:
+            return plan
+        runtime = library_runtime(self.runtimes, library.account_id)
+        if runtime is None or runtime.client is None:
+            raise MissingPart("account is not connected")
+        working = [dict(part) for part in plan.touched_parts]
+        await self._resolve_read_identity(
+            runtime, library, working, plan.version, observer=observer
+        )
+        locked = {part["idx"]: part for part in working}
+        segments = [
+            (locked[segment.part["idx"]], segment.local_start, segment.take)
+            for segment in plan.segments
+        ]
+        locked_plan = _freeze_plan(
+            library,
+            type(
+                "PlanFile",
+                (),
+                {
+                    "id": plan.file_id,
+                    "size": plan.file_size,
+                    "mtime_ns": plan.file_mtime_ns,
+                    "version_uuid": plan.version_uuid,
+                },
+            )(),
+            plan.start,
+            plan.end - plan.start,
+            plan.version,
+            segments,
+            plan.part_count,
+            fingerprint=plan.fingerprint,
+        )
+        return locked_plan
+
     async def iter_range(
         self,
         library: Library,
@@ -347,34 +581,58 @@ class LibraryStreamer:
         length: int,
         *,
         observer=None,
+        plan: ReadPlan | None = None,
     ) -> AsyncIterator[bytes]:
         if length < 0:
             raise MissingPart(f"invalid range {start}+{length}")
         _validate_request_bounds(file_row, start, length)
         if length == 0:
             return
-        parts = await load_parts(self.db, file_row)
-        version, segments = await self._prepare_read(library, file_row, parts, start, length)
+        if plan is None:
+            plan = await self.build_read_plan(
+                library, file_row, start, length
+            )
+            plan = await self.lock_read_plan(plan, library, observer=observer)
+        else:
+            if (
+                plan.file_id != int(getattr(file_row, "id", 0) or 0)
+                or plan.file_size != int(getattr(file_row, "size", 0) or 0)
+                or plan.file_mtime_ns != int(getattr(file_row, "mtime_ns", 0) or 0)
+                or plan.version_uuid != str(getattr(file_row, "version_uuid", "") or "")
+                or plan.start != start
+                or plan.end != start + length
+            ):
+                raise MissingPart("read plan does not match the requested file snapshot")
+            if plan.library_id != int(getattr(library, "id", 0) or 0):
+                raise MissingPart("read plan belongs to another library")
+            if plan.account_id != int(getattr(library, "account_id", 0) or 0):
+                raise MissingPart("read plan belongs to another account")
+            try:
+                expected_channel = canonical_channel_id(int(getattr(library, "channel_id", 0) or 0))
+            except (PeerIdentityError, TypeError, ValueError) as exc:
+                raise MissingPart("library has an invalid channel identity") from exc
+            if plan.channel_id != expected_channel:
+                raise MissingPart("read plan belongs to another channel")
+            if not plan.identity_locked:
+                plan = await self.lock_read_plan(plan, library, observer=observer)
         runtime = library_runtime(self.runtimes, library.account_id)
         if runtime is None or runtime.client is None:
             raise MissingPart("account is not connected")
-        await self._resolve_read_identity(
-            runtime, library, _touched_parts(segments), version, observer=observer
-        )
         first = True
-        for part, local_start, take in segments:
+        for segment in plan.segments:
             async for chunk in self._iter_part(
                 runtime,
                 library,
                 file_row,
-                part,
-                local_start,
-                local_start + take,
-                single_part=len(parts) == 1,
+                dict(segment.part),
+                segment.local_start,
+                segment.local_start + segment.take,
+                single_part=plan.part_count == 1,
                 observer=observer,
+                version=plan.version,
             ):
                 if first and observer is not None:
-                    observer.mark_first_byte()
+                    observer.mark_reader_first_chunk()
                     first = False
                 yield chunk
 
@@ -389,9 +647,10 @@ class LibraryStreamer:
         *,
         single_part: bool = False,
         observer=None,
+        version: str | None = None,
     ) -> AsyncIterator[bytes]:
         chunk_size = self.cache.chunk_bytes
-        version = file_version(int(file_row.size), int(getattr(file_row, "mtime_ns", 0) or 0))
+        version = version or file_version(int(file_row.size), int(getattr(file_row, "mtime_ns", 0) or 0))
         # A file-level tg_file_id only represents a single-part document.  For
         # a split file use a per-part id when the manifest captured one; never
         # apply part 0's document id to every part.

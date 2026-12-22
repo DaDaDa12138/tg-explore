@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
+import anyio
 from sqlalchemy import and_, case, exists, func, literal, null, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -118,6 +119,60 @@ class Material:
     preview_ready: bool
     receipt: dict[str, Any]
     payload: str | None = None
+
+
+@dataclass(frozen=True)
+class _PreviewLibrary:
+    id: int
+    name: str
+    account_id: int
+    channel_id: int
+
+
+@dataclass(frozen=True)
+class _PreviewJob:
+    id: int
+
+
+_PREVIEW_LIMITERS: dict[int, anyio.CapacityLimiter] = {}
+
+
+def _preview_limiter(limit: int) -> anyio.CapacityLimiter:
+    limit = max(1, int(limit))
+    limiter = _PREVIEW_LIMITERS.get(limit)
+    if limiter is None:
+        limiter = anyio.CapacityLimiter(limit)
+        _PREVIEW_LIMITERS[limit] = limiter
+    return limiter
+
+
+async def _run_preview_cpu(function, *args):
+    """Run one CPU phase in a bounded worker; never pass an AsyncSession.
+
+    The limiter bounds both admission and active CPU work.  A cancelled
+    request waits for its bounded CPU thread to return before releasing the
+    limiter, so cancellation cannot silently exceed the configured worker
+    concurrency; the cancelled result is discarded.
+    """
+    settings = get_settings()
+    limiter = _preview_limiter(int(settings.restore_preview_cpu_concurrency or 1))
+    timeout = float(settings.restore_preview_cpu_timeout or 0)
+    try:
+        if timeout > 0:
+            with anyio.fail_after(timeout):
+                await limiter.acquire()
+        else:
+            await limiter.acquire()
+    except TimeoutError as exc:
+        raise RestorePreviewError(
+            503,
+            "preview_busy",
+            "预演计算资源繁忙，请稍后重试。",
+        ) from exc
+    try:
+        return await anyio.to_thread.run_sync(function, *args)
+    finally:
+        limiter.release()
 
 
 def _safe_filename(material: Material, suffix: str = "manifest") -> str:
@@ -1517,42 +1572,34 @@ def _verify_manifest_bytes(
     )
 
 
-async def preview_manifest(
-    session: AsyncSession,
-    library_id: int,
-    identity: MaterialIdentity,
-) -> dict[str, Any]:
-    material, library, job = await load_material(session, library_id, identity)
-    raw, verification, parsed_meta, parsed = _verify_manifest_bytes(material, library, job)
-    assert parsed is not None
+def _preview_paths(parsed: importer.ParsedImport) -> list[str]:
     parsed_files = list(parsed.files)
     tombstones = list(parsed.tombstones)
     duplicate_paths = list(parsed.duplicate_paths)
-    errors = list(parsed.errors)
-    duplicate_errors = int(getattr(parsed, "duplicate_errors", 0) or 0)
-    invalid_errors = list(getattr(parsed, "invalid_errors", []) or [])
-    all_paths = sorted(
+    return sorted(
         {
             *[file.rel_path for file in parsed_files],
             *tombstones,
             *duplicate_paths,
         }
     )
-    existing = await _load_existing(session, library_id, all_paths)
+
+
+def _build_preview_report(
+    material: Material,
+    library: _PreviewLibrary,
+    verification: dict[str, Any],
+    parsed: importer.ParsedImport,
+    existing: list[importer.ExistingFile],
+    file_ids_by_path: dict[str, int],
+) -> dict[str, Any]:
+    parsed_files = list(parsed.files)
+    tombstones = list(parsed.tombstones)
+    duplicate_paths = list(parsed.duplicate_paths)
+    errors = list(parsed.errors)
+    duplicate_errors = int(getattr(parsed, "duplicate_errors", 0) or 0)
+    invalid_errors = list(getattr(parsed, "invalid_errors", []) or [])
     existing_rows: list[tuple[importer.ExistingFile, int]] = []
-    file_ids_by_path: dict[str, int] = {}
-    for row in existing:
-        file_ids_by_path[row.rel_path] = 0
-    if existing:
-        for chunk in _chunks(all_paths, MAX_EXISTING_CHUNK):
-            result = await session.execute(
-                select(LibraryFile.id, LibraryFile.rel_path).where(
-                    LibraryFile.library_id == library_id,
-                    LibraryFile.rel_path.in_(chunk),
-                )
-            )
-            for file_id, rel_path in result.all():
-                file_ids_by_path[str(rel_path)] = int(file_id)
     for row in existing:
         existing_rows.append((row, file_ids_by_path.get(row.rel_path, 0)))
     plan = importer.plan_restore(
@@ -1632,6 +1679,59 @@ async def preview_manifest(
     report["material"]["filename"] = _safe_filename(material)
     report["material"]["payload_bytes"] = int(verification["computed_size"])
     return report
+
+
+async def preview_manifest(
+    session: AsyncSession,
+    library_id: int,
+    identity: MaterialIdentity,
+) -> dict[str, Any]:
+    material, library, job = await load_material(session, library_id, identity)
+    library_snapshot = _PreviewLibrary(
+        id=int(library.id),
+        name=str(library.name or ""),
+        account_id=int(library.account_id or 0),
+        channel_id=int(library.channel_id or 0),
+    )
+    job_snapshot = _PreviewJob(id=int(job.id))
+    # The material dataclass is immutable and contains no session/ORM state;
+    # the snapshots below are the only library/job values the worker sees.
+    _raw, verification, _parsed_meta, parsed = await _run_preview_cpu(
+        _verify_manifest_bytes, material, library_snapshot, job_snapshot
+    )
+    assert parsed is not None
+    settings = get_settings()
+    if isinstance(verification, dict):
+        verification["cpu_worker"] = {
+            "mode": "anyio.to_thread",
+            "concurrency": int(settings.restore_preview_cpu_concurrency or 1),
+            "admission_timeout_seconds": float(settings.restore_preview_cpu_timeout or 0),
+            "python_audit": verification.get("engine") in {"rust", "shadow"},
+        }
+    all_paths = await _run_preview_cpu(_preview_paths, parsed)
+    existing = await _load_existing(session, library_id, all_paths)
+    file_ids_by_path: dict[str, int] = {}
+    for row in existing:
+        file_ids_by_path[row.rel_path] = 0
+    if existing:
+        for chunk in _chunks(all_paths, MAX_EXISTING_CHUNK):
+            result = await session.execute(
+                select(LibraryFile.id, LibraryFile.rel_path).where(
+                    LibraryFile.library_id == library_id,
+                    LibraryFile.rel_path.in_(chunk),
+                )
+            )
+            for file_id, rel_path in result.all():
+                file_ids_by_path[str(rel_path)] = int(file_id)
+    return await _run_preview_cpu(
+        _build_preview_report,
+        material,
+        library_snapshot,
+        verification,
+        parsed,
+        existing,
+        file_ids_by_path,
+    )
 
 
 async def list_manifests(

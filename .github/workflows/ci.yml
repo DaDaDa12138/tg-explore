@@ -127,14 +127,14 @@ jobs:
         run: |
           mkdir -p .tmp
           PYTHONPATH=backend .venv/bin/python scripts/dev/bench_manifest_contract.py \
-            --require-native --out .tmp/bench-manifest-063.json
+            --require-native --out .tmp/bench-manifest-064.json
 
       - name: Upload manifest benchmark evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: manifest-contract-benchmark
-          path: .tmp/bench-manifest-063.json
+          path: .tmp/bench-manifest-064.json
           if-no-files-found: warn
           retention-days: 7
 

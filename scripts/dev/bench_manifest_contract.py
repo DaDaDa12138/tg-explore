@@ -15,6 +15,7 @@ import asyncio
 import gc
 import hashlib
 import json
+import math
 import os
 import platform
 import resource
@@ -24,6 +25,7 @@ import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 # Make the benchmark runnable on a bare CI checkout (tests normally set these).
 os.environ.setdefault("DATA_DIR", tempfile.mkdtemp(prefix="tgcopy-bench-"))
@@ -35,6 +37,11 @@ from app.config import get_settings
 from app.db.models import Account, Base, Library, LibraryJob
 from app.db.session import Database
 from app.library import importer, restore_preview
+from app.library.cache import ChunkCache
+from app.library.read_diagnostics import ReadDiagnostics
+from app.library.stream import LibraryStreamer
+from app.library.uploader import file_version
+from app.library.webdav import WebDAVApp
 
 try:
     from app.library import manifest_native
@@ -116,6 +123,42 @@ def _build_manifest(parts_count: int, files_count: int) -> bytes:
     return json.dumps(manifest, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
 
+def _percentile_ms(ordered: list[float], fraction: float) -> float | None:
+    """Nearest-rank percentile: ceil(p*n)-1, never a raw array index."""
+    if not ordered:
+        return None
+    if fraction >= 0.95 and len(ordered) < 20:
+        return None
+    index = max(0, min(len(ordered) - 1, math.ceil(fraction * len(ordered)) - 1))
+    return ordered[index]
+
+
+def _latency_stats(samples: list[float]) -> dict:
+    ordered = sorted(samples)
+    if not ordered:
+        return {
+            "samples": 0,
+            "method": "nearest-rank",
+            "min_ms": None,
+            "p50_ms": None,
+            "p95_ms": None,
+            "max_ms": None,
+        }
+    p50 = _percentile_ms(ordered, 0.50)
+    p95 = _percentile_ms(ordered, 0.95)
+    assert p50 is not None and p50 <= ordered[-1]
+    if p95 is not None:
+        assert p50 <= p95 <= ordered[-1]
+    return {
+        "samples": len(ordered),
+        "method": "nearest-rank",
+        "min_ms": round(ordered[0], 4),
+        "p50_ms": round(p50, 4),
+        "p95_ms": round(p95, 4) if p95 is not None else None,
+        "max_ms": round(ordered[-1], 4),
+    }
+
+
 def _timed(call, iterations: int, warmup: int = 1) -> dict:
     for _ in range(warmup):
         call()
@@ -126,17 +169,16 @@ def _timed(call, iterations: int, warmup: int = 1) -> dict:
         call()
         samples.append((time.perf_counter_ns() - started) / 1_000_000)
     cpu = time.process_time() - cpu_started
-    ordered = sorted(samples)
-    return {
-        "iterations": iterations,
-        "warmup": warmup,
-        "min_ms": round(ordered[0], 4),
-        "p50_ms": round(statistics.median(ordered), 4),
-        "p95_ms": round(ordered[max(0, int(len(ordered) * 0.95) - 1)], 4),
-        "max_ms": round(ordered[-1], 4),
-        "mean_ms": round(statistics.fmean(ordered), 4),
-        "cpu_seconds": round(cpu, 4),
-    }
+    stats = _latency_stats(samples)
+    stats.update(
+        {
+            "iterations": iterations,
+            "warmup": warmup,
+            "mean_ms": round(statistics.fmean(samples), 4),
+            "cpu_seconds": round(cpu, 4),
+        }
+    )
+    return stats
 
 
 def _preview_core(raw: bytes, expected: EnvelopeExpected, verifier=validate_envelope):
@@ -231,42 +273,203 @@ async def _measure_route(
     *,
     concurrent: int = 1,
 ) -> dict:
-    lag_ms = 0.0
+    import httpx
+
     stop = asyncio.Event()
+    lag_samples: list[float] = []
+    health_samples: list[float] = []
+    cache_samples: list[float] = []
 
     async def heartbeat() -> None:
-        nonlocal lag_ms
         while not stop.is_set():
             started = time.perf_counter()
             await asyncio.sleep(0.001)
-            lag_ms = max(lag_ms, (time.perf_counter() - started - 0.001) * 1000)
+            lag_samples.append(max(0.0, (time.perf_counter() - started - 0.001) * 1000))
 
-    task = asyncio.create_task(heartbeat())
-    samples: list[float] = []
-    cpu_started = time.process_time()
-    try:
-        for _ in range(iterations):
-            started = time.perf_counter_ns()
-            if concurrent > 1:
-                await asyncio.gather(*(_route_once(db, expected) for _ in range(concurrent)))
-            else:
-                await _route_once(db, expected)
-            samples.append((time.perf_counter_ns() - started) / 1_000_000)
-    finally:
-        stop.set()
-        await task
+    async def health_app(scope, receive, send):
+        if scope["type"] != "http":
+            return
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"content-type", b"application/json")],
+            }
+        )
+        await send({"type": "http.response.body", "body": b'{"status":"ok"}'})
+
+    with tempfile.TemporaryDirectory(prefix="tgcopy-bench-probe-") as probe_dir:
+        cache = ChunkCache(
+            Path(probe_dir),
+            max_bytes=8 * 1024 * 1024,
+            chunk_bytes=64 * 1024,
+        )
+        chunk = b"x" * 4096
+        cache_path = cache.path_for(1, "b" * 64, 0, 0)
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_bytes(chunk)
+
+        # Exercise the real WebDAV GET path (not just the cache primitive)
+        # against a synthetic one-part file whose chunk is already cached.
+        # The streamer never contacts Telegram: a cache miss would need a
+        # sender, while this probe must stay a cache-hit read.
+        library = SimpleNamespace(
+            id=1,
+            account_id=1,
+            channel_id=9001,
+            channel_access_hash=0,
+            name="benchmark",
+        )
+        file_row = SimpleNamespace(
+            id=1,
+            rel_path="cache.bin",
+            name="cache.bin",
+            size=len(chunk),
+            mtime_ns=123456789,
+            version_uuid="11111111-2222-4333-8444-555555555555",
+            sha256="b" * 64,
+            mime="application/octet-stream",
+            uploaded_at=CREATED_AT,
+            updated_at=CREATED_AT,
+            created_at=CREATED_AT,
+            parts_json=[
+                {
+                    "idx": 0,
+                    "offset": 0,
+                    "length": len(chunk),
+                    "message_id": 100,
+                    "channel_id": 9001,
+                    "document_id": 101,
+                    "document_size": len(chunk),
+                    "remote_account_id": 1,
+                }
+            ],
+        )
+        version = file_version(len(chunk), file_row.mtime_ns)
+        webdav_cache_path = cache.path_for(
+            library.id,
+            file_row.sha256,
+            0,
+            0,
+            version=version,
+            message_id=100,
+            channel_id=9001,
+            document_id="101",
+            offset=0,
+            part_length=len(chunk),
+            account_id=1,
+            channel_access_hash=0,
+        )
+        webdav_cache_path.parent.mkdir(parents=True, exist_ok=True)
+        webdav_cache_path.write_bytes(chunk)
+        runtime = SimpleNamespace(account_id=1, client=object(), sender=object())
+        streamer = LibraryStreamer(
+            db=None,
+            runtimes={1: runtime},
+            cache=cache,
+            messages=None,
+        )
+        webdav_app = WebDAVApp(
+            settings=SimpleNamespace(
+                library_stream_concurrency=2,
+                library_stream_slot_timeout=5.0,
+            ),
+            db=None,
+            streamer=streamer,
+            cache=cache,
+            diagnostics=ReadDiagnostics(),
+        )
+
+        async def webdav_files(library_arg, rel):
+            return [file_row]
+
+        webdav_app._files = webdav_files
+
+        async def webdav_send(message):
+            return None
+
+        async def webdav_receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        webdav_scope = {
+            "type": "http",
+            "method": "GET",
+            "headers": [],
+            "asgi": {"spec_version": "2.4"},
+        }
+
+        transport = httpx.ASGITransport(app=health_app)
+        client = httpx.AsyncClient(transport=transport, base_url="http://bench")
+
+        async def health_probe() -> None:
+            while not stop.is_set():
+                started = time.perf_counter()
+                response = await client.get("/healthz")
+                health_samples.append((time.perf_counter() - started) * 1000)
+                if response.status_code != 200:
+                    raise AssertionError(f"healthz returned {response.status_code}")
+                await asyncio.sleep(0.002)
+
+        async def cache_range_probe() -> None:
+            while not stop.is_set():
+                started = time.perf_counter()
+                await webdav_app._get(
+                    webdav_scope,
+                    webdav_receive,
+                    webdav_send,
+                    library,
+                    file_row.rel_path,
+                    head=False,
+                )
+                cache_samples.append((time.perf_counter() - started) * 1000)
+                await asyncio.sleep(0.002)
+
+        tasks = [
+            asyncio.create_task(heartbeat()),
+            asyncio.create_task(health_probe()),
+            asyncio.create_task(cache_range_probe()),
+        ]
+        samples: list[float] = []
+        cpu_started = time.process_time()
+        try:
+            await asyncio.sleep(0)
+            for _ in range(iterations):
+                started = time.perf_counter_ns()
+                if concurrent > 1:
+                    await asyncio.gather(*(_route_once(db, expected) for _ in range(concurrent)))
+                else:
+                    await _route_once(db, expected)
+                samples.append((time.perf_counter_ns() - started) / 1_000_000)
+        finally:
+            stop.set()
+            await asyncio.gather(*tasks)
+            await client.aclose()
     cpu = time.process_time() - cpu_started
-    ordered = sorted(samples)
-    return {
-        "iterations": iterations,
-        "concurrency": concurrent,
-        "min_ms": round(ordered[0], 4),
-        "p50_ms": round(statistics.median(ordered), 4),
-        "p95_ms": round(ordered[max(0, int(len(ordered) * 0.95) - 1)], 4),
-        "max_ms": round(ordered[-1], 4),
-        "cpu_seconds": round(cpu, 4),
-        "event_loop_max_lag_ms": round(lag_ms, 4),
+    route = _latency_stats(samples)
+    route.update(
+        {
+            "iterations": iterations,
+            "concurrency": concurrent,
+            "cpu_seconds": round(cpu, 4),
+        }
+    )
+    route["event_loop"] = {
+        "method": "nearest-rank",
+        **_latency_stats(lag_samples),
+        "note": "1 ms sleep heartbeat; p95 requires >=20 samples",
     }
+    route["healthz_probe"] = _latency_stats(health_samples)
+    route["webdav_cache_hit_range_probe"] = _latency_stats(cache_samples)
+    return route
+
+def _current_rss_kib() -> int:
+    try:
+        for line in Path("/proc/self/status").read_text(encoding="utf-8").splitlines():
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1])
+    except OSError:
+        pass
+    return int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
 
 
 def _set_engine(engine: str) -> None:
@@ -278,9 +481,9 @@ def _fixture_plan(target_bytes: int) -> tuple[int, int, int]:
     if target_bytes <= 16 * 1024:
         parts, files, iterations = 60, 6, 20
     elif target_bytes <= 2 * 1024 * 1024:
-        parts, files, iterations = 6000, 600, 10
+        parts, files, iterations = 6000, 600, 20
     else:
-        parts, files, iterations = 47600, 4760, 3
+        parts, files, iterations = 47600, 4760, 10
     return parts, files, iterations
 
 
@@ -392,11 +595,11 @@ def main() -> int:
                     try:
                         _seed_route_database(db, raw, expected)
                         size_result["timings"]["route_rust"] = asyncio.run(
-                            _measure_route(db, expected, max(1, iterations // 2))
+                            _measure_route(db, expected, max(20, iterations))
                         )
                         if target <= 1024 * 1024:
                             size_result["timings"]["route_rust_concurrent_2"] = asyncio.run(
-                                _measure_route(db, expected, 2, concurrent=2)
+                                _measure_route(db, expected, max(20, 2), concurrent=2)
                             )
                     finally:
                         asyncio.run(db.close())
@@ -404,18 +607,28 @@ def main() -> int:
             _set_engine("python")
 
         if not args.skip_route:
+            _set_engine("python")
             with tempfile.TemporaryDirectory(prefix="tgcopy-bench-route-") as directory:
                 db = Database(f"sqlite+aiosqlite:///{Path(directory) / 'route.db'}")
                 try:
                     _seed_route_database(db, raw, expected)
                     size_result["timings"]["route_python"] = asyncio.run(
-                        _measure_route(db, expected, max(1, iterations // 2))
+                        _measure_route(db, expected, max(20, iterations))
                     )
                 finally:
                     asyncio.run(db.close())
 
         gc.collect()
-        size_result["rss_kib"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        rss_baseline = _current_rss_kib()
+        rss_peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        size_result["rss"] = {
+            "method": "process high-water mark (ru_maxrss) + current VmRSS",
+            "baseline_kib": rss_baseline,
+            "peak_kib": rss_peak,
+            "delta_kib": max(0, rss_peak - rss_baseline),
+            "note": "peak is a process high-water mark; delta is not a per-call incremental RSS",
+        }
+        size_result["rss_kib"] = rss_peak
         results["sizes"].append(size_result)
 
     results["pid"] = os.getpid()

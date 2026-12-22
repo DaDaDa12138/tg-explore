@@ -841,12 +841,22 @@ async function installApi(page: Page) {
               failed: 0,
               rejected_requests: 0,
               metadata_only_requests: 0,
+              webdav_metadata_requests: 0,
               bytes_sent: 0,
               bytes_expected: 0,
+              reader_bytes: 0,
               upstream_media_bytes: 0,
               metadata_calls: 0,
+              telegram_metadata_calls: 0,
+              touched_parts: 0,
+              legacy_touched_parts: 0,
+              identity_lock_calls: 0,
               cache: { hits: 0, misses: 0, coalesced: 0, bypasses: 0 },
-              first_byte_ms: { samples: 0, p50: null, p95: null },
+              cache_hits_with_identity_rpc: 0,
+              cache_hits_without_identity_rpc: 0,
+              first_byte_ms: { samples: 0, p50: null, p95: null, method: "fixed-histogram-upper-bound" },
+              server_first_body_ms: { samples: 0, p50: null, p95: null, method: "fixed-histogram-upper-bound" },
+              reader_first_chunk_ms: { samples: 0, p50: null, p95: null, method: "fixed-histogram-upper-bound" },
               last_media_at: null,
               last_metadata_at: null,
               last_error: null,
@@ -859,12 +869,22 @@ async function installApi(page: Page) {
               failed: 0,
               rejected_requests: 1,
               metadata_only_requests: 2,
+              webdav_metadata_requests: 2,
               bytes_sent: 300,
               bytes_expected: 300,
+              reader_bytes: 300,
               upstream_media_bytes: 200,
               metadata_calls: 1,
+              telegram_metadata_calls: 1,
+              touched_parts: 4,
+              legacy_touched_parts: 1,
+              identity_lock_calls: 1,
               cache: { hits: 2, misses: 1, coalesced: 1, bypasses: 0 },
-              first_byte_ms: { samples: 3, p50: 20, p95: 35 },
+              cache_hits_with_identity_rpc: 1,
+              cache_hits_without_identity_rpc: 1,
+              first_byte_ms: { samples: 3, p50: 20, p95: 35, method: "fixed-histogram-upper-bound" },
+              server_first_body_ms: { samples: 3, p50: 20, p95: 35, method: "fixed-histogram-upper-bound" },
+              reader_first_chunk_ms: { samples: 3, p50: 10, p95: 20, method: "fixed-histogram-upper-bound" },
               last_media_at: now,
               last_metadata_at: now,
               last_error: "invalid_range",
@@ -883,13 +903,23 @@ async function installApi(page: Page) {
                 status: "complete",
                 sent_bytes: 100,
                 expected_bytes: 100,
+                reader_bytes: 100,
                 upstream_bytes: 100,
                 metadata_calls: 0,
+                touched_parts: 2,
+                legacy_touched_parts: 1,
+                identity_lock_calls: 1,
                 cache_hits: 1,
                 cache_misses: 0,
                 cache_coalesced: 0,
                 cache_bypasses: 0,
+                cache_hits_with_identity_rpc: 1,
+                cache_hits_without_identity_rpc: 0,
                 first_byte_ms: 10,
+                preflight_ms: 2,
+                identity_lock_ms: 3,
+                server_first_body_ms: 10,
+                reader_first_chunk_ms: 4,
                 error_code: null,
               },
               {
@@ -903,13 +933,23 @@ async function installApi(page: Page) {
                 status: "failed",
                 sent_bytes: 0,
                 expected_bytes: 100,
+                reader_bytes: 0,
                 upstream_bytes: 0,
                 metadata_calls: 0,
+                touched_parts: 2,
+                legacy_touched_parts: 0,
+                identity_lock_calls: 0,
                 cache_hits: 0,
                 cache_misses: 1,
                 cache_coalesced: 0,
                 cache_bypasses: 0,
+                cache_hits_with_identity_rpc: 0,
+                cache_hits_without_identity_rpc: 0,
                 first_byte_ms: null,
+                preflight_ms: null,
+                identity_lock_ms: null,
+                server_first_body_ms: null,
+                reader_first_chunk_ms: null,
                 error_code: "invalid_range",
               },
             ],
@@ -919,8 +959,16 @@ async function installApi(page: Page) {
           cache_namespace: "library/1/account/1/version/...",
           metadata_cache: "MessageCache",
           coalescing: "ChunkCache singleflight",
+          diagnostics_window: "rolling-24h",
+          diagnostics_bucket_seconds: "300",
         },
-        limits: { max_scopes: 64, max_recent: 20, max_age_seconds: 86400 },
+        limits: {
+          max_scopes: 64,
+          max_recent: 20,
+          max_age_seconds: 86400,
+          bucket_seconds: 300,
+          buckets: 288,
+        },
       });
     }
 
@@ -1679,15 +1727,20 @@ test("read diagnostics shows empty, populated and failure states within the curr
   await expect(card).toContainText("范围或分片映射无效");
   await expect(card).toContainText("检查文件范围与分片索引");
   await expect(card).toContainText("完成 2");
-  await expect(card).toContainText("首字节 p95");
+  await expect(card).toContainText("服务端首个响应块 p95");
   expect(state.diagnosticsRequests.length).toBeGreaterThan(before);
   expect(state.diagnosticsRequests.at(-1)?.get("account_id")).toBe("1");
+  await expect(page.getByTestId("read-diagnostics-table")).toBeVisible();
   await page.screenshot({ path: testInfo.outputPath("read-diagnostics-1440.png"), fullPage: true });
 
   await page.setViewportSize({ width: 390, height: 900 });
+  await expect(page.getByTestId("read-diagnostics-cards")).toBeVisible();
+  await expect(page.getByTestId("read-diagnostics-table")).toBeHidden();
+  await expect(page.getByTestId("read-diagnostics-cards")).toContainText("Telegram 元数据 RPC");
   expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
   await page.screenshot({ path: testInfo.outputPath("read-diagnostics-390.png"), fullPage: true });
   await page.setViewportSize({ width: 320, height: 760 });
+  await expect(page.getByTestId("read-diagnostics-cards")).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
   await page.screenshot({ path: testInfo.outputPath("read-diagnostics-320.png"), fullPage: true });
 

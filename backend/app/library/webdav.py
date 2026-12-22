@@ -142,6 +142,48 @@ def _etag(file_row: LibraryFile) -> str:
     return f'"{digest}-{file_row.size}"'
 
 
+class _ObservedSend:
+    """Record ASGI acceptance, not reader production, for one response."""
+
+    def __init__(self, send, observation) -> None:
+        self._send = send
+        self.observation = observation
+        self.headers_sent = False
+        self.completed = False
+        self.send_failed = False
+        self.error: BaseException | None = None
+        self.accepted_bytes = 0
+
+    async def __call__(self, message) -> None:
+        try:
+            await self._send(message)
+        except BaseException as exc:
+            self.send_failed = True
+            self.error = exc
+            raise
+        kind = message.get("type")
+        if kind == "http.response.start":
+            self.headers_sent = True
+            self.observation.mark_headers_sent()
+        elif kind == "http.response.body":
+            body = message.get("body", b"") or b""
+            if body:
+                self.accepted_bytes += len(body)
+                self.observation.note_asgi_accepted(len(body))
+                self.observation.mark_server_first_body()
+            if not message.get("more_body", False):
+                self.completed = True
+
+
+def _identity_lock_status(exc: BaseException) -> int:
+    code = classify_read_error(exc)
+    return (
+        503
+        if code in {"rate_limited", "account_unavailable", "upstream_timeout", "cache_unavailable"}
+        else 500
+    )
+
+
 class WebDAVApp:
     def __init__(
         self,
@@ -1161,8 +1203,21 @@ class WebDAVApp:
         parts.append("</d:multistatus>")
         return "".join(parts)
 
-    def _iter_range(self, library, file_row, start, length, observation):
-        """Pass the observer only to streamers that accept it.
+    def _iter_range_accepts_plan(self) -> bool:
+        """Whether the active streamer consumes the immutable plan."""
+        method = getattr(self.streamer, "iter_range", None)
+        if method is None:
+            return True
+        try:
+            parameters = inspect.signature(method).parameters
+        except (TypeError, ValueError):
+            return True
+        return "plan" in parameters or any(
+            item.kind == inspect.Parameter.VAR_KEYWORD for item in parameters.values()
+        )
+
+    def _iter_range(self, library, file_row, start, length, observation, plan=None):
+        """Pass observer/plan only to streamers that accept them.
 
         A few socket/legacy tests replace ``iter_range`` with a four-argument
         fake; keeping that shape working avoids changing the read contract.
@@ -1170,14 +1225,20 @@ class WebDAVApp:
         method = self.streamer.iter_range
         try:
             parameters = inspect.signature(method).parameters
-            accepts = "observer" in parameters or any(
+            has_kwargs = any(
                 item.kind == inspect.Parameter.VAR_KEYWORD for item in parameters.values()
             )
+            accepts_observer = has_kwargs or "observer" in parameters
+            accepts_plan = has_kwargs or "plan" in parameters
         except (TypeError, ValueError):
-            accepts = True
-        if accepts:
-            return method(library, file_row, start, length, observer=observation)
-        return method(library, file_row, start, length)
+            accepts_observer = True
+            accepts_plan = True
+        kwargs = {}
+        if accepts_observer:
+            kwargs["observer"] = observation
+        if plan is not None and accepts_plan:
+            kwargs["plan"] = plan
+        return method(library, file_row, start, length, **kwargs)
 
     async def _get(
         self,
@@ -1246,23 +1307,33 @@ class WebDAVApp:
                 range_end=end + 1,
             )
 
-        def finish_observation(status: str, sent: int = 0, *, error: str | None = None) -> None:
+        def finish_observation(status: str, *, error: str | None = None) -> None:
             if observation is None:
                 return
             if error:
                 observation.fail(error)
-            observation.finish(status, sent_bytes=sent, expected_bytes=length)
+            observation.finish(status, expected_bytes=length)
 
+        plan = None
         if not head and length:
-            # Refuse an incomplete index before any header goes out. A body
-            # that ends before this Content-Length makes uvicorn abort the
-            # connection and clients report a truncated read.
+            # Build one immutable snapshot before any header goes out. The
+            # preflight and the eventual body must use the same part map and
+            # the same locked legacy identities.
             try:
                 indexed = await load_parts(self.db, file_row)
-                if indexed:
-                    plan = getattr(self.streamer, "plan_read", None)
-                    if plan is not None:
-                        await plan(library, file_row, start, length, parts=indexed)
+                builder = getattr(self.streamer, "build_read_plan", None)
+                if builder is not None:
+                    plan = await builder(
+                        library, file_row, start, length, parts=indexed
+                    )
+                    observation.note_touched(
+                        total=len(plan.touched_parts),
+                        legacy=plan.legacy_touched_parts,
+                    )
+                elif indexed:
+                    planner = getattr(self.streamer, "plan_read", None)
+                    if planner is not None:
+                        await planner(library, file_row, start, length, parts=indexed)
                     else:
                         _segments(indexed, start, end + 1)
             except MissingPart as exc:
@@ -1271,6 +1342,8 @@ class WebDAVApp:
                 headers.pop("content-length", None)
                 await self._plain(send, 500, f"file index is incomplete: {exc}")
                 return
+            if observation is not None:
+                observation.mark_preflight_complete()
         if head:
             await Response(b"", status_code=status, headers=headers)(
                 {"type": "http"}, self._noop_receive, send
@@ -1313,10 +1386,55 @@ class WebDAVApp:
                 released = True
                 self._stream_slots.release()
 
+        # Legacy parts have no document_id until Telegram confirms it. Lock
+        # those identities after the slot is reserved but before any response
+        # header exists: a 200/206 followed by a short body would be a worse
+        # failure than a classified 5xx.
+        if (
+            plan is not None
+            and not plan.identity_locked
+            and self._iter_range_accepts_plan()
+        ):
+            locker = getattr(self.streamer, "lock_read_plan", None)
+            if locker is not None:
+                observation.mark_identity_lock_start()
+                try:
+                    plan = await locker(plan, library, observer=observation)
+                    observation.mark_identity_lock_complete()
+                except (GeneratorExit, asyncio.CancelledError):
+                    observation.mark_identity_lock_complete()
+                    finish_observation("cancelled", error="cancelled")
+                    release()
+                    raise
+                except BaseException as exc:
+                    observation.mark_identity_lock_complete()
+                    finish_observation("failed", error=classify_read_error(exc))
+                    release()
+                    status_code = _identity_lock_status(exc)
+                    if status_code == 503:
+                        headers["retry-after"] = "5"
+                    headers.pop("content-length", None)
+                    headers.pop("content-range", None)
+                    log.warning(
+                        "library stream %s: identity lock failed before headers: %s",
+                        file_row.rel_path,
+                        exc,
+                    )
+                    await self._plain(
+                        send,
+                        status_code,
+                        "read identity could not be locked",
+                        extra=headers,
+                    )
+                    return
+
         if length <= BUFFERED_BODY_BYTES:
             try:
                 payload = bytearray()
-                async for chunk in self._iter_range(library, file_row, start, length, observation):
+                async for chunk in self._iter_range(
+                    library, file_row, start, length, observation, plan
+                ):
+                    observation.note_reader_bytes(len(chunk))
                     payload.extend(chunk)
                 if len(payload) != length:
                     raise RuntimeError(
@@ -1338,152 +1456,172 @@ class WebDAVApp:
                 release()
                 raise
             release()
+            observed = _ObservedSend(send, observation)
             try:
                 await Response(
-                    bytes(payload),
-                    status_code=status,
-                    headers=headers,
-                    media_type=headers.pop("content-type", None),
-                )(scope, receive, send)
+                    bytes(payload), status_code=status, headers=headers
+                )({"type": "http"}, self._noop_receive, observed)
+            except (GeneratorExit, asyncio.CancelledError):
+                finish_observation("cancelled", error="cancelled")
+                raise
             except BaseException as exc:
-                cancelled = isinstance(exc, (GeneratorExit, asyncio.CancelledError))
-                # The ASGI send failed mid-response; we cannot know how many
-                # bytes reached the peer, so do not claim the whole buffer.
                 finish_observation(
-                    "cancelled" if cancelled else "failed",
-                    error="cancelled" if cancelled else classify_read_error(exc),
+                    "failed",
+                    error=classify_read_error(exc) if isinstance(exc, MissingPart) else "send_failed",
+                )
+                log.info(
+                    "library stream %s: buffered response failed after %d of %d accepted bytes: %s",
+                    file_row.rel_path,
+                    observed.accepted_bytes,
+                    length,
+                    f"{type(exc).__name__}: {exc}",
                 )
                 raise
-            finish_observation("complete", sent=len(payload))
+            if observed.completed and observed.accepted_bytes == length:
+                finish_observation("complete")
+            else:
+                finish_observation("failed", error="short_read")
             return
 
-        body_state = {"completed": False, "sent": 0, "failed": False, "error": ""}
+        body_state: dict = {
+            "completed": False,
+            "failed": False,
+            "error": "",
+            "error_code": "read_failed",
+        }
 
         async def body():
             try:
-                async for chunk in self._iter_range(library, file_row, start, length, observation):
-                    body_state["sent"] += len(chunk)
+                async for chunk in self._iter_range(
+                    library, file_row, start, length, observation, plan
+                ):
+                    observation.note_reader_bytes(len(chunk))
                     yield chunk
                 body_state["completed"] = True
-                finish_observation("complete", sent=body_state["sent"])
             except MissingPart as exc:
                 body_state["failed"] = True
-                body_state["error"] = f"MissingPart: {exc}"
-                finish_observation("failed", sent=body_state["sent"], error=classify_read_error(exc))
-                log.warning("library stream %s failed: %s", file_row.rel_path, exc)
+                body_state["error"] = str(exc)
+                body_state["error_code"] = classify_read_error(exc)
                 raise
             except (GeneratorExit, asyncio.CancelledError):
-                # A client close cancels/ closes the body; that is not an
-                # upstream failure and must keep the cancellation path.
-                finish_observation("cancelled", sent=body_state["sent"], error="cancelled")
                 raise
             except BaseException as exc:
                 body_state["failed"] = True
                 body_state["error"] = f"{type(exc).__name__}: {exc}"
-                finish_observation("failed", sent=body_state["sent"], error=classify_read_error(exc))
+                body_state["error_code"] = classify_read_error(exc)
                 raise
             finally:
                 release()
 
+        observed = _ObservedSend(send, observation)
         try:
             await StreamingResponse(
                 body(),
                 status_code=status,
                 headers=headers,
                 media_type=headers.pop("content-type", None),
-            )(scope, receive, send)
-            # Starlette can return immediately after the final body send while
-            # uvicorn's connection_lost callback is still queued. If the peer
-            # closed first, uvicorn dropped that final empty frame and its
-            # run_asgi() then reports an incomplete response. Yield once after
-            # a successful streaming return so connection_lost can set
-            # disconnected; this covers the full-body image probe case that
-            # does not raise the Content-Length RuntimeError above.
+            )(scope, receive, observed)
             await asyncio.sleep(0.05)
+            if observed.completed and observed.accepted_bytes == length and not body_state["failed"]:
+                finish_observation("complete")
+            elif body_state["failed"]:
+                finish_observation("failed", error=body_state["error_code"])
+            else:
+                finish_observation("cancelled", error="cancelled")
+            release()
+            return
         except RuntimeError as exc:
-            # A client that aborts a range request after the headers can make
-            # uvicorn reject the final empty body. A body generator that
-            # actually finished with fewer bytes is a real short read, not a
-            # disconnect: never hide that behind a late http.disconnect.
-            if "shorter than Content-Length" in str(exc):
-                sent = int(body_state["sent"])
-                if body_state["failed"]:
-                    # The generator raised after producing bytes; uvicorn's
-                    # final length check must not relabel an upstream failure
-                    # as a client cancellation.
-                    finish_observation("failed", sent=sent, error="read_failed")
-                    log.error(
-                        "library stream %s: body failed after %d of %d bytes: %s",
-                        file_row.rel_path,
-                        sent,
-                        length,
-                        body_state["error"] or "unknown error",
-                    )
-                    release()
-                    raise
-                if not body_state["completed"]:
-                    # The body iterator was cancelled before it finished. In
-                    # practice this is a client that read what it needed and
-                    # closed (Jellyfin image probes do this constantly), and
-                    # BaseHTTPMiddleware often hides the http.disconnect event
-                    # from receive(). A real streamer failure raises its own
-                    # exception, not this uvicorn length check, so this is not
-                    # a short read.
-                    finish_observation("cancelled", sent=sent, error="cancelled")
-                    log.info(
-                        "library stream %s: client closed after %d of %d bytes",
-                        file_row.rel_path,
-                        sent,
-                        length,
-                    )
-                    # Starlette may observe http.disconnect before uvicorn's
-                    # connection_lost callback flips its own disconnected flag.
-                    # Returning immediately then logs "ASGI callable returned
-                    # without completing response" even though the client is
-                    # gone. Yield briefly so uvicorn sees the disconnect and
-                    # suppresses that false error.
-                    await asyncio.sleep(0.05)
-                    release()
-                    return
-                if sent < length:
-                    finish_observation("failed", sent=sent, error="short_read")
-                    log.error(
-                        "library stream %s: short body after %d of %d bytes",
-                        file_row.rel_path,
-                        sent,
-                        length,
-                    )
-                    release()
-                    raise
-                # Every byte was yielded; uvicorn only saw the peer close while
-                # the final empty body was being written.
-                finish_observation("complete", sent=sent)
-                log.info(
-                    "library stream %s: client closed after the full %d-byte body",
+            if "shorter than Content-Length" not in str(exc):
+                failed = body_state["failed"] or (
+                    observed.send_failed and observed.accepted_bytes < length
+                )
+                finish_observation(
+                    "failed" if failed else "cancelled",
+                    error=(
+                        "send_failed"
+                        if failed and observed.send_failed
+                        else (
+                            body_state["error_code"]
+                            if failed and body_state["failed"]
+                            else ("read_failed" if failed else "cancelled")
+                        )
+                    ),
+                )
+                release()
+                raise
+            if body_state["failed"]:
+                finish_observation("failed", error=body_state["error_code"])
+                log.error(
+                    "library stream %s: body failed after %d of %d bytes: %s",
                     file_row.rel_path,
+                    observed.accepted_bytes,
+                    length,
+                    body_state["error"],
+                )
+                release()
+                raise
+            if not body_state["completed"]:
+                finish_observation("cancelled", error="cancelled")
+                log.info(
+                    "library stream %s: client closed after %d of %d bytes",
+                    file_row.rel_path,
+                    observed.accepted_bytes,
                     length,
                 )
                 await asyncio.sleep(0.05)
                 release()
                 return
+            if observed.accepted_bytes < length:
+                finish_observation("failed", error="short_read")
+                log.error(
+                    "library stream %s: short body after %d of %d bytes",
+                    file_row.rel_path,
+                    observed.accepted_bytes,
+                    length,
+                )
+                release()
+                raise
+            # Every byte was accepted; uvicorn only saw the peer close while
+            # the final empty body frame was being written. This is not a
+            # complete response: the terminal frame did not succeed.
+            finish_observation("cancelled", error="cancelled")
+            log.info(
+                "library stream %s: client closed after the full %d-byte body",
+                file_row.rel_path,
+                length,
+            )
+            await asyncio.sleep(0.05)
             release()
-            raise
+            return
         except BaseException as exc:
             # The body generator never ran (client gone before the first send),
             # so its finally block cannot release the slot. A real upstream
             # timeout/failure is logged here; GeneratorExit/CancelledError do
             # not set failed and stay a quiet shutdown/client cancel.
-            if body_state["failed"]:
-                finish_observation("failed", sent=int(body_state["sent"]), error="read_failed")
+            if body_state["failed"] or (
+                observed.send_failed and observed.accepted_bytes < length
+            ):
+                finish_observation(
+                    "failed",
+                    error=(
+                        "send_failed"
+                        if observed.send_failed
+                        else (
+                            body_state["error_code"]
+                            if body_state["failed"]
+                            else "read_failed"
+                        )
+                    ),
+                )
                 log.error(
                     "library stream %s: body failed after %d of %d bytes: %s",
                     file_row.rel_path,
-                    int(body_state["sent"]),
+                    observed.accepted_bytes,
                     length,
                     body_state["error"] or f"{type(exc).__name__}: {exc}",
                 )
             else:
-                finish_observation("cancelled", sent=int(body_state["sent"]), error="cancelled")
+                finish_observation("cancelled", error="cancelled")
             release()
             raise
 
