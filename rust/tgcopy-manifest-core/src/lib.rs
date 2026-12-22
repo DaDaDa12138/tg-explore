@@ -287,9 +287,55 @@ fn reject_overflowing_integer_tokens(text: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn normalize_negative_zero_integer_tokens(text: &str) -> String {
+    // serde_json parses ``-0`` as a float, while Python's json module keeps it
+    // as the integer zero.  Normalize only the exact integer token outside
+    // strings so both contract implementations agree; ``-0.0`` and ``-0e1``
+    // remain floats.
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if in_string {
+            out.push(byte);
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            index += 1;
+            continue;
+        }
+        if byte == b'"' {
+            in_string = true;
+            out.push(byte);
+            index += 1;
+            continue;
+        }
+        if byte == b'-' && bytes.get(index + 1) == Some(&b'0') {
+            let after = bytes.get(index + 2).copied();
+            let continues_number = matches!(after, Some(b'0'..=b'9' | b'.' | b'e' | b'E'));
+            if !continues_number {
+                out.push(b'0');
+                index += 2;
+                continue;
+            }
+        }
+        out.push(byte);
+        index += 1;
+    }
+    String::from_utf8(out).expect("input was valid UTF-8")
+}
+
 pub fn parse_strict_json(text: &str) -> Result<StrictValue, String> {
     reject_overflowing_integer_tokens(text)?;
-    let mut deserializer = serde_json::Deserializer::from_str(text);
+    let normalized = normalize_negative_zero_integer_tokens(text);
+    let mut deserializer = serde_json::Deserializer::from_str(&normalized);
     let value = StrictSeed { depth: 0 }
         .deserialize(&mut deserializer)
         .map_err(|error| error.to_string())?;
@@ -1202,6 +1248,22 @@ mod tests {
         assert!(parse_strict_json(r#"{"a":-9223372036854775809}"#).is_err());
         assert!(parse_strict_json(r#"{"a":"18446744073709551616"}"#).is_ok());
         assert!(parse_strict_json(r#"{"a":10.0}"#).is_ok());
+        assert!(matches!(
+            parse_strict_json(r#"{"a":-0}"#)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .get("a"),
+            Some(StrictValue::Int(0))
+        ));
+        assert!(matches!(
+            parse_strict_json(r#"{"a":-0.0}"#).unwrap().as_object().unwrap().get("a"),
+            Some(StrictValue::Float(value)) if *value == 0.0
+        ));
+        assert!(matches!(
+            parse_strict_json(r#"{"a":"-0"}"#).unwrap().as_object().unwrap().get("a"),
+            Some(StrictValue::Str(value)) if value == "-0"
+        ));
     }
 
     #[test]
