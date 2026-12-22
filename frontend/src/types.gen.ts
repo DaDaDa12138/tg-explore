@@ -1724,6 +1724,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/library/libraries/{library_id}/read-diagnostics": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Library Read Diagnostics */
+        get: operations["library_read_diagnostics_api_library_libraries__library_id__read_diagnostics_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/library/libraries/{library_id}/remote-probes/preview": {
         parameters: {
             query?: never;
@@ -4307,6 +4324,136 @@ export interface components {
             filters: components["schemas"]["RawFolderOut"][];
             /** Probes */
             probes: components["schemas"]["RawFolderProbeOut"][];
+        };
+        /** ReadDiagnosticCache */
+        ReadDiagnosticCache: {
+            /** Hits */
+            hits: number;
+            /** Misses */
+            misses: number;
+            /** Coalesced */
+            coalesced: number;
+            /** Bypasses */
+            bypasses: number;
+        };
+        /** ReadDiagnosticFirstByte */
+        ReadDiagnosticFirstByte: {
+            /** Samples */
+            samples: number;
+            /** P50 */
+            p50: number | null;
+            /** P95 */
+            p95: number | null;
+        };
+        /** ReadDiagnosticRecent */
+        ReadDiagnosticRecent: {
+            /** Id */
+            id: number;
+            /** Started At */
+            started_at: string;
+            /** Finished At */
+            finished_at: string | null;
+            /** Kind */
+            kind: string;
+            /** Source */
+            source: string;
+            /** Range Start */
+            range_start: number;
+            /** Range End */
+            range_end: number;
+            /** Status */
+            status: string;
+            /** Sent Bytes */
+            sent_bytes: number;
+            /** Expected Bytes */
+            expected_bytes: number;
+            /** Upstream Bytes */
+            upstream_bytes: number;
+            /** Metadata Calls */
+            metadata_calls: number;
+            /** Cache Hits */
+            cache_hits: number;
+            /** Cache Misses */
+            cache_misses: number;
+            /** Cache Coalesced */
+            cache_coalesced: number;
+            /** Cache Bypasses */
+            cache_bypasses: number;
+            /** First Byte Ms */
+            first_byte_ms: number | null;
+            /** Error Code */
+            error_code: string | null;
+        };
+        /** ReadDiagnosticScope */
+        ReadDiagnosticScope: {
+            /** Library Id */
+            library_id: number;
+            /** Account Id */
+            account_id: number;
+        };
+        /** ReadDiagnosticSummary */
+        ReadDiagnosticSummary: {
+            /** Media Requests */
+            media_requests: number;
+            /** Active */
+            active: number;
+            /** Completed */
+            completed: number;
+            /** Cancelled */
+            cancelled: number;
+            /** Failed */
+            failed: number;
+            /** Rejected Requests */
+            rejected_requests: number;
+            /** Metadata Only Requests */
+            metadata_only_requests: number;
+            /** Bytes Sent */
+            bytes_sent: number;
+            /** Bytes Expected */
+            bytes_expected: number;
+            /** Upstream Media Bytes */
+            upstream_media_bytes: number;
+            /** Metadata Calls */
+            metadata_calls: number;
+            cache: components["schemas"]["ReadDiagnosticCache"];
+            first_byte_ms: components["schemas"]["ReadDiagnosticFirstByte"];
+            /** Last Media At */
+            last_media_at: string | null;
+            /** Last Metadata At */
+            last_metadata_at: string | null;
+            /** Last Error */
+            last_error: string | null;
+        };
+        /** ReadDiagnosticsLimits */
+        ReadDiagnosticsLimits: {
+            /** Max Scopes */
+            max_scopes: number;
+            /** Max Recent */
+            max_recent: number;
+            /** Max Age Seconds */
+            max_age_seconds: number;
+        };
+        /** ReadDiagnosticsResponse */
+        ReadDiagnosticsResponse: {
+            scope: components["schemas"]["ReadDiagnosticScope"];
+            /** Process Local */
+            process_local: boolean;
+            /** Shared Across Workers */
+            shared_across_workers: boolean;
+            /** Observed Since */
+            observed_since: string;
+            /** Updated At */
+            updated_at: string | null;
+            /** Window Seconds */
+            window_seconds: number;
+            summary: components["schemas"]["ReadDiagnosticSummary"];
+            /** Recent */
+            recent: components["schemas"]["ReadDiagnosticRecent"][];
+            /** Technical */
+            technical: {
+                [key: string]: string;
+            };
+            limits: components["schemas"]["ReadDiagnosticsLimits"];
         };
         /** ReindexRequest */
         ReindexRequest: {
@@ -9596,6 +9743,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    library_read_diagnostics_api_library_libraries__library_id__read_diagnostics_get: {
+        parameters: {
+            query?: {
+                account_id?: number | null;
+            };
+            header?: never;
+            path: {
+                library_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReadDiagnosticsResponse"];
                 };
             };
             /** @description Validation Error */

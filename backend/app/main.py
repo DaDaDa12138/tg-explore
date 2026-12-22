@@ -44,6 +44,7 @@ from app.db.maintenance import reset_running_jobs
 from app.db.session import Database
 from app.library.cache import ChunkCache, MessageCache
 from app.library.jobs import LibraryWorker
+from app.library.read_diagnostics import ReadDiagnostics
 from app.library.stream import LibraryStreamer
 from app.library.webdav import WebDAVApp
 from app.obs import logbuffer, logfile, logfilter
@@ -143,6 +144,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         min_free_bytes=settings.library_cache_min_free_bytes,
         guard_reserve_bytes=settings.library_cache_guard_reserve_bytes,
     )
+    read_diagnostics = ReadDiagnostics()
     library_streamer = LibraryStreamer(
         db=db,
         runtimes=runtimes,
@@ -272,6 +274,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(rss_router)
     app.include_router(rss_admin)
     app.include_router(ws.router)
+    app.state.read_diagnostics = read_diagnostics
     # The WebDAV endpoint is an ASGI app, not a FastAPI router: rclone speaks the
     # protocol directly and must not be wrapped in JSON validation.
     app.mount(
@@ -281,6 +284,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             db=db,
             streamer=library_streamer,
             cache=library_cache,
+            diagnostics=read_diagnostics,
         ),
         name="library-dav",
     )

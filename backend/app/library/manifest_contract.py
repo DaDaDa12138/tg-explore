@@ -311,6 +311,242 @@ def parse_strict_json(text: str) -> Any:
     return _strict_json(text)
 
 
+MAX_STRICT_JSON_NODES = 2_000_000
+MANIFEST_ERROR_STATUS = {
+    "invalid_manifest_entry": 422,
+    "manifest_too_large": 413,
+    "material_corrupt": 422,
+    "invalid_manifest": 422,
+    "invalid_format": 422,
+    "invalid_identity": 422,
+    "scope_mismatch": 422,
+    "manifest_too_many_files": 422,
+    "manifest_too_many_parts": 422,
+    "invalid_utf8": 422,
+    "invalid_json": 422,
+}
+SCOPE_EVIDENCE_VALUES = ACCEPTED_SCOPE_EVIDENCE | {"recorded_missing", "unverified"}
+
+
+class StrictJsonError(ValueError):
+    """A bounded, type-sensitive JSON validation failure."""
+
+    def __init__(self, category: str, message: str):
+        super().__init__(message)
+        self.category = category
+
+
+def validate_strict_json_value(
+    value: Any,
+    *,
+    max_depth: int = MAX_JSON_DEPTH,
+    max_nodes: int = MAX_STRICT_JSON_NODES,
+) -> None:
+    """Reject values that are not finite, bounded, acyclic JSON values.
+
+    Exact built-in types are intentional: tuples, subclasses, bytes, arbitrary
+    objects and self-referential containers must never enter a native-result
+    comparison.  Signed zero floats compare numerically equal; ``-0`` in a
+    JSON integer token is parsed by the reference as integer zero.
+    """
+    active: set[int] = set()
+    nodes = 0
+
+    def visit(item: Any, depth: int) -> None:
+        nonlocal nodes
+        nodes += 1
+        if nodes > max_nodes:
+            raise StrictJsonError("too_many_nodes", "strict JSON value has too many nodes")
+        kind = type(item)
+        if item is None or kind is bool or kind is int:
+            if kind is int and (item < MIN_INT or item > MAX_INT):
+                raise StrictJsonError("int_range", "integer is outside the signed 64-bit range")
+            return
+        if kind is float:
+            if not math.isfinite(item):
+                raise StrictJsonError("non_finite", "non-finite float")
+            return
+        if kind is str:
+            if any(0xD800 <= ord(char) <= 0xDFFF for char in item):
+                raise StrictJsonError("unpaired_surrogate", "unpaired surrogate in string")
+            return
+        if kind is list:
+            if depth + 1 > max_depth:
+                raise StrictJsonError("too_deep", "JSON nesting is too deep")
+            marker = id(item)
+            if marker in active:
+                raise StrictJsonError("cycle", "cyclic JSON value")
+            active.add(marker)
+            try:
+                for child in item:
+                    visit(child, depth + 1)
+            finally:
+                active.remove(marker)
+            return
+        if kind is dict:
+            if depth + 1 > max_depth:
+                raise StrictJsonError("too_deep", "JSON nesting is too deep")
+            marker = id(item)
+            if marker in active:
+                raise StrictJsonError("cycle", "cyclic JSON value")
+            active.add(marker)
+            try:
+                for key, child in item.items():
+                    if type(key) is not str:
+                        raise StrictJsonError("invalid_key", "JSON object keys must be strings")
+                    if any(0xD800 <= ord(char) <= 0xDFFF for char in key):
+                        raise StrictJsonError("unpaired_surrogate", "unpaired surrogate in object key")
+                    visit(child, depth + 1)
+            finally:
+                active.remove(marker)
+            return
+        raise StrictJsonError("invalid_type", "value is not a JSON type")
+
+    visit(value, 0)
+
+
+def strict_json_equal(left: Any, right: Any) -> bool:
+    """Type-sensitive, bounded, recursive JSON equality.
+
+    Objects must have identical key sets, arrays identical order/length, and
+    ``None`` is distinct from a missing key.  bool/int/float/string are
+    distinct types; finite floats use numeric equality (``-0.0 == 0.0``).
+    """
+    validate_strict_json_value(left)
+    validate_strict_json_value(right)
+    stack: list[tuple[Any, Any, int]] = [(left, right, 0)]
+    while stack:
+        a, b, depth = stack.pop()
+        if type(a) is not type(b):
+            return False
+        kind = type(a)
+        if kind is dict:
+            if set(a) != set(b):
+                return False
+            for key, value in a.items():
+                stack.append((value, b[key], depth + 1))
+        elif kind is list:
+            if len(a) != len(b):
+                return False
+            stack.extend((x, y, depth + 1) for x, y in zip(a, b, strict=False))
+        elif kind is float:
+            if a != b:
+                return False
+        elif a != b:
+            return False
+    return True
+
+
+def validate_verification_evidence(
+    verification: Any,
+    *,
+    allow_scope_errors: bool = False,
+) -> None:
+    """Validate the bounded verification/evidence shape returned by a native engine."""
+    if type(verification) is not dict:
+        raise StrictJsonError("verification_type", "verification must be an object")
+    validate_strict_json_value(verification)
+    allowed = {
+        "checksum",
+        "hash_state",
+        "bytes_verified",
+        "size_ok",
+        "sha256_ok",
+        "computed_size",
+        "recorded_size",
+        "computed_sha256",
+        "recorded_sha256",
+        "encoding",
+        "format",
+        "manifest_uuid",
+        "manifest_generation",
+        "manifest_library_id",
+        "manifest_job_id",
+        "scope",
+        "scope_ok",
+        "raw_entries",
+        "raw_parts",
+        "parsed_files",
+        "tombstones",
+        "duplicate_entries",
+        "invalid_entries",
+        "parser_errors_total",
+        "counts_consistent",
+    }
+    if allow_scope_errors:
+        allowed.add("scope_errors")
+    if set(verification) - allowed:
+        raise StrictJsonError("verification_keys", "verification contains undeclared fields")
+    required = allowed - {"scope_errors"}
+    if required - set(verification):
+        raise StrictJsonError("verification_keys", "verification is missing required fields")
+    for field in ("bytes_verified", "size_ok", "sha256_ok", "scope_ok", "counts_consistent"):
+        if field in verification and type(verification[field]) is not bool:
+            raise StrictJsonError("verification_type", f"{field} must be boolean")
+    for field in ("checksum", "hash_state", "encoding"):
+        if field in verification and type(verification[field]) is not str:
+            raise StrictJsonError("verification_type", f"{field} must be string")
+    for field in ("checksum", "hash_state"):
+        if verification.get(field) not in {"not_computed", "verified", "failed"}:
+            raise StrictJsonError("verification_type", f"{field} has an unknown state")
+    if verification.get("encoding") != "utf-8":
+        raise StrictJsonError("verification_type", "encoding must be utf-8")
+    for field in (
+        "computed_size",
+        "recorded_size",
+        "manifest_generation",
+        "manifest_library_id",
+        "manifest_job_id",
+        "raw_entries",
+        "raw_parts",
+        "parsed_files",
+        "tombstones",
+        "duplicate_entries",
+        "invalid_entries",
+        "parser_errors_total",
+    ):
+        if field in verification:
+            value = verification[field]
+            if value is not None and type(value) is not int:
+                raise StrictJsonError("verification_type", f"{field} must be integer or null")
+    for field in ("computed_sha256", "recorded_sha256", "format", "manifest_uuid"):
+        if field in verification:
+            value = verification[field]
+            if value is not None and type(value) is not str:
+                raise StrictJsonError("verification_type", f"{field} must be string or null")
+    if "scope" in verification:
+        scope = verification["scope"]
+        if type(scope) is not dict:
+            raise StrictJsonError("scope_type", "scope must be an object")
+        scope_keys = {"library_id", "account_id", "channel_id", "job_library_id", "evidence"}
+        if set(scope) != scope_keys:
+            raise StrictJsonError("scope_keys", "scope must contain exactly the declared fields")
+        for key in ("library_id", "account_id", "channel_id", "job_library_id"):
+            if type(scope[key]) is not int:
+                raise StrictJsonError("scope_type", f"scope.{key} must be integer")
+        evidence = scope["evidence"]
+        if type(evidence) is not dict:
+            raise StrictJsonError("scope_type", "scope.evidence must be an object")
+        allowed_evidence = {
+            "library_id",
+            "job_id",
+            "manifest_uuid",
+            "generation",
+            "created_at",
+            "account_id",
+            "channel_id",
+        }
+        if set(evidence) != allowed_evidence:
+            raise StrictJsonError("scope_keys", "scope.evidence must contain exactly the declared fields")
+        for key, value in evidence.items():
+            if type(value) is not str or value not in SCOPE_EVIDENCE_VALUES:
+                raise StrictJsonError("scope_type", f"scope.evidence.{key} is not a known evidence value")
+    if "scope_errors" in verification:
+        errors = verification["scope_errors"]
+        if type(errors) is not list or any(type(item) is not str for item in errors):
+            raise StrictJsonError("scope_type", "scope_errors must be a list of strings")
+
+
 def base_verification(material_payload: Any, expected: EnvelopeExpected) -> dict[str, Any]:
     # Keep this shape stable: existing clients read the verification fields as
     # evidence, not as a promise that remote media bytes were checked.  A

@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "TG Copy",
-    "version": "0.1.47"
+    "version": "0.1.48"
   },
   "paths": {
     "/healthz": {
@@ -4558,6 +4558,65 @@
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/library/libraries/{library_id}/read-diagnostics": {
+      "get": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Library Read Diagnostics",
+        "operationId": "library_read_diagnostics_api_library_libraries__library_id__read_diagnostics_get",
+        "parameters": [
+          {
+            "name": "library_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Library Id"
+            }
+          },
+          {
+            "name": "account_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Account Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReadDiagnosticsResponse"
+                }
               }
             }
           },
@@ -12488,6 +12547,413 @@
         ],
         "title": "RawFoldersOut",
         "description": "GET /api/folders/raw — diagnostics only, no database rows involved."
+      },
+      "ReadDiagnosticCache": {
+        "properties": {
+          "hits": {
+            "type": "integer",
+            "title": "Hits"
+          },
+          "misses": {
+            "type": "integer",
+            "title": "Misses"
+          },
+          "coalesced": {
+            "type": "integer",
+            "title": "Coalesced"
+          },
+          "bypasses": {
+            "type": "integer",
+            "title": "Bypasses"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "hits",
+          "misses",
+          "coalesced",
+          "bypasses"
+        ],
+        "title": "ReadDiagnosticCache"
+      },
+      "ReadDiagnosticFirstByte": {
+        "properties": {
+          "samples": {
+            "type": "integer",
+            "title": "Samples"
+          },
+          "p50": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "P50"
+          },
+          "p95": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "P95"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "samples",
+          "p50",
+          "p95"
+        ],
+        "title": "ReadDiagnosticFirstByte"
+      },
+      "ReadDiagnosticRecent": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "started_at": {
+            "type": "string",
+            "title": "Started At"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          },
+          "kind": {
+            "type": "string",
+            "title": "Kind"
+          },
+          "source": {
+            "type": "string",
+            "title": "Source"
+          },
+          "range_start": {
+            "type": "integer",
+            "title": "Range Start"
+          },
+          "range_end": {
+            "type": "integer",
+            "title": "Range End"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "sent_bytes": {
+            "type": "integer",
+            "title": "Sent Bytes"
+          },
+          "expected_bytes": {
+            "type": "integer",
+            "title": "Expected Bytes"
+          },
+          "upstream_bytes": {
+            "type": "integer",
+            "title": "Upstream Bytes"
+          },
+          "metadata_calls": {
+            "type": "integer",
+            "title": "Metadata Calls"
+          },
+          "cache_hits": {
+            "type": "integer",
+            "title": "Cache Hits"
+          },
+          "cache_misses": {
+            "type": "integer",
+            "title": "Cache Misses"
+          },
+          "cache_coalesced": {
+            "type": "integer",
+            "title": "Cache Coalesced"
+          },
+          "cache_bypasses": {
+            "type": "integer",
+            "title": "Cache Bypasses"
+          },
+          "first_byte_ms": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "First Byte Ms"
+          },
+          "error_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Code"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "id",
+          "started_at",
+          "finished_at",
+          "kind",
+          "source",
+          "range_start",
+          "range_end",
+          "status",
+          "sent_bytes",
+          "expected_bytes",
+          "upstream_bytes",
+          "metadata_calls",
+          "cache_hits",
+          "cache_misses",
+          "cache_coalesced",
+          "cache_bypasses",
+          "first_byte_ms",
+          "error_code"
+        ],
+        "title": "ReadDiagnosticRecent"
+      },
+      "ReadDiagnosticScope": {
+        "properties": {
+          "library_id": {
+            "type": "integer",
+            "title": "Library Id"
+          },
+          "account_id": {
+            "type": "integer",
+            "title": "Account Id"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "library_id",
+          "account_id"
+        ],
+        "title": "ReadDiagnosticScope"
+      },
+      "ReadDiagnosticSummary": {
+        "properties": {
+          "media_requests": {
+            "type": "integer",
+            "title": "Media Requests"
+          },
+          "active": {
+            "type": "integer",
+            "title": "Active"
+          },
+          "completed": {
+            "type": "integer",
+            "title": "Completed"
+          },
+          "cancelled": {
+            "type": "integer",
+            "title": "Cancelled"
+          },
+          "failed": {
+            "type": "integer",
+            "title": "Failed"
+          },
+          "rejected_requests": {
+            "type": "integer",
+            "title": "Rejected Requests"
+          },
+          "metadata_only_requests": {
+            "type": "integer",
+            "title": "Metadata Only Requests"
+          },
+          "bytes_sent": {
+            "type": "integer",
+            "title": "Bytes Sent"
+          },
+          "bytes_expected": {
+            "type": "integer",
+            "title": "Bytes Expected"
+          },
+          "upstream_media_bytes": {
+            "type": "integer",
+            "title": "Upstream Media Bytes"
+          },
+          "metadata_calls": {
+            "type": "integer",
+            "title": "Metadata Calls"
+          },
+          "cache": {
+            "$ref": "#/components/schemas/ReadDiagnosticCache"
+          },
+          "first_byte_ms": {
+            "$ref": "#/components/schemas/ReadDiagnosticFirstByte"
+          },
+          "last_media_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Media At"
+          },
+          "last_metadata_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Metadata At"
+          },
+          "last_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Error"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "media_requests",
+          "active",
+          "completed",
+          "cancelled",
+          "failed",
+          "rejected_requests",
+          "metadata_only_requests",
+          "bytes_sent",
+          "bytes_expected",
+          "upstream_media_bytes",
+          "metadata_calls",
+          "cache",
+          "first_byte_ms",
+          "last_media_at",
+          "last_metadata_at",
+          "last_error"
+        ],
+        "title": "ReadDiagnosticSummary"
+      },
+      "ReadDiagnosticsLimits": {
+        "properties": {
+          "max_scopes": {
+            "type": "integer",
+            "title": "Max Scopes"
+          },
+          "max_recent": {
+            "type": "integer",
+            "title": "Max Recent"
+          },
+          "max_age_seconds": {
+            "type": "integer",
+            "title": "Max Age Seconds"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "max_scopes",
+          "max_recent",
+          "max_age_seconds"
+        ],
+        "title": "ReadDiagnosticsLimits"
+      },
+      "ReadDiagnosticsResponse": {
+        "properties": {
+          "scope": {
+            "$ref": "#/components/schemas/ReadDiagnosticScope"
+          },
+          "process_local": {
+            "type": "boolean",
+            "title": "Process Local"
+          },
+          "shared_across_workers": {
+            "type": "boolean",
+            "title": "Shared Across Workers"
+          },
+          "observed_since": {
+            "type": "string",
+            "title": "Observed Since"
+          },
+          "updated_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Updated At"
+          },
+          "window_seconds": {
+            "type": "integer",
+            "title": "Window Seconds"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/ReadDiagnosticSummary"
+          },
+          "recent": {
+            "items": {
+              "$ref": "#/components/schemas/ReadDiagnosticRecent"
+            },
+            "type": "array",
+            "title": "Recent"
+          },
+          "technical": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Technical"
+          },
+          "limits": {
+            "$ref": "#/components/schemas/ReadDiagnosticsLimits"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "scope",
+          "process_local",
+          "shared_across_workers",
+          "observed_since",
+          "updated_at",
+          "window_seconds",
+          "summary",
+          "recent",
+          "technical",
+          "limits"
+        ],
+        "title": "ReadDiagnosticsResponse"
       },
       "ReindexRequest": {
         "properties": {

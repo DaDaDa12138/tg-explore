@@ -33,11 +33,16 @@ from app.db.models import (
 from app.library import importer
 from app.library.manifest_contract import (
     ACCEPTED_SCOPE_EVIDENCE,
+    MANIFEST_ERROR_STATUS,
     EnvelopeExpected,
     ManifestContractError,
+    StrictJsonError,
     base_verification,
     normalize_uuid,
+    strict_json_equal,
     validate_envelope,
+    validate_strict_json_value,
+    validate_verification_evidence,
 )
 from app.utils import now, utc_iso
 
@@ -820,7 +825,7 @@ def _classify_items(
                 reasons.append(_reason("no_local_row", "本地没有同逻辑路径记录；仅为可能新增索引。"))
             elif category == "unchanged":
                 reasons.append(
-                    _reason("comparable_fields_match", "清单与本地记录的可比较字段一致；不等于媒体字节已验证。")
+                    _reason("comparable_fields_match", "清单与本地记录的可比较字段一致；不等于媒体字节已验证。", "info")
                 )
             elif category == "deleted_markers":
                 if path in tombstones:
@@ -996,6 +1001,8 @@ def _native_metadata(module: Any) -> dict[str, Any]:
     if callable(info):
         try:
             value = info()
+        except ManifestContractError:
+            raise
         except Exception:  # pragma: no cover - defensive against a broken wheel
             value = None
         if isinstance(value, dict):
@@ -1008,6 +1015,15 @@ def _native_metadata(module: Any) -> dict[str, Any]:
     if "core_version" not in metadata:
         metadata["core_version"] = "unknown"
     return metadata
+
+
+def _same_field(mapping: dict[str, Any], key: str, wanted: Any) -> bool:
+    if key not in mapping:
+        return False
+    try:
+        return strict_json_equal(mapping[key], wanted)
+    except StrictJsonError:
+        return False
 
 
 def _audit_native_result(
@@ -1025,11 +1041,19 @@ def _audit_native_result(
     Native code is allowed to do the parsing, but its return value is never
     trusted blindly: every security-relevant field is recomputed or checked
     here, and the returned data must equal the strict Python JSON parse.
+    Comparisons are type-sensitive: ``1``, ``1.0`` and ``True`` are different
+    values, and a missing key is distinct from ``None``.
     """
-    if not isinstance(verification, dict):
+    if type(verification) is not dict:
         return ["verification_type"]
-    if not isinstance(data, dict):
+    if type(data) is not dict:
         return ["data_type"]
+    try:
+        validate_strict_json_value(verification)
+        validate_strict_json_value(data)
+        validate_verification_evidence(verification, allow_scope_errors=False)
+    except StrictJsonError as exc:
+        return [f"json:{exc.category}"]
     problems: list[str] = []
     digest = hashlib.sha256(raw).hexdigest()
     expected_fields = {
@@ -1045,9 +1069,9 @@ def _audit_native_result(
         "encoding": "utf-8",
     }
     for field, wanted in expected_fields.items():
-        if verification.get(field) != wanted:
+        if not _same_field(verification, field, wanted):
             problems.append(field)
-    if verification.get("format") != data.get("format"):
+    if not _same_field(verification, "format", data.get("format")):
         problems.append("format")
     for verification_key, data_key in (
         ("manifest_uuid", "manifest_uuid"),
@@ -1055,27 +1079,29 @@ def _audit_native_result(
         ("manifest_library_id", "library_id"),
         ("manifest_job_id", "job_id"),
     ):
-        if verification.get(verification_key) != data.get(data_key):
+        if data_key not in data or not _same_field(verification, verification_key, data[data_key]):
             problems.append(verification_key)
     if verification.get("scope_ok") is not True:
         problems.append("scope_ok")
     scope = verification.get("scope")
-    if not isinstance(scope, dict):
+    if type(scope) is not dict:
         problems.append("scope")
     else:
+        if set(scope) != {"library_id", "account_id", "channel_id", "job_library_id", "evidence"}:
+            problems.append("scope.keys")
         for key, wanted in (
             ("library_id", expected.library_id),
             ("account_id", expected.account_id),
             ("channel_id", expected.channel_id),
             ("job_library_id", expected.library_id),
         ):
-            if scope.get(key) != wanted:
+            if not _same_field(scope, key, wanted):
                 problems.append(f"scope.{key}")
         evidence = scope.get("evidence")
-        if not isinstance(evidence, dict):
+        if type(evidence) is not dict:
             problems.append("scope.evidence")
         else:
-            for key in (
+            expected_evidence_keys = {
                 "library_id",
                 "job_id",
                 "manifest_uuid",
@@ -1083,24 +1109,31 @@ def _audit_native_result(
                 "created_at",
                 "account_id",
                 "channel_id",
-            ):
-                if evidence.get(key) not in ACCEPTED_SCOPE_EVIDENCE:
+            }
+            if set(evidence) != expected_evidence_keys:
+                problems.append("scope.evidence.keys")
+            for key in sorted(expected_evidence_keys):
+                if key not in evidence or type(evidence[key]) is not str:
+                    problems.append(f"scope.evidence.{key}")
+                elif evidence[key] not in ACCEPTED_SCOPE_EVIDENCE:
                     problems.append(f"scope.evidence.{key}")
     files = data.get("files")
-    if not isinstance(files, list):
+    if type(files) is not list:
         problems.append("files")
     else:
         if len(files) > max_files:
             problems.append("files.limit")
         raw_parts = 0
         for entry in files:
-            if isinstance(entry, dict) and isinstance(entry.get("parts"), list):
-                raw_parts += len(entry["parts"])
+            if type(entry) is not dict or type(entry.get("parts")) is not list:
+                problems.append("files.entry")
+                continue
+            raw_parts += len(entry["parts"])
         if raw_parts > max_parts:
             problems.append("parts.limit")
-        if verification.get("raw_entries") != len(files):
+        if not _same_field(verification, "raw_entries", len(files)):
             problems.append("raw_entries")
-        if verification.get("raw_parts") != raw_parts:
+        if not _same_field(verification, "raw_parts", raw_parts):
             problems.append("raw_parts")
     for field in (
         "parsed_files",
@@ -1109,7 +1142,7 @@ def _audit_native_result(
         "invalid_entries",
         "parser_errors_total",
     ):
-        if verification.get(field) != 0:
+        if not _same_field(verification, field, 0):
             problems.append(field)
     if verification.get("counts_consistent") is not False:
         problems.append("counts_consistent")
@@ -1127,11 +1160,18 @@ def _audit_native_result(
             return problems
     else:
         reference_verification, reference_data = reference
-    ignored = {"engine", "shadow", "native", "scope_errors"}
-    for field in sorted((set(reference_verification) | set(verification)) - ignored):
-        if verification.get(field) != reference_verification.get(field):
+    try:
+        validate_strict_json_value(reference_verification)
+        validate_strict_json_value(reference_data)
+    except StrictJsonError:
+        problems.append("reference_json")
+        return problems
+    if set(reference_verification) != set(verification):
+        problems.append("verification.keys")
+    for field in sorted(set(reference_verification) & set(verification)):
+        if not strict_json_equal(reference_verification[field], verification[field]):
             problems.append(field)
-    if data != reference_data:
+    if not strict_json_equal(reference_data, data):
         problems.append("data")
     return problems
 
@@ -1142,10 +1182,22 @@ def _shadow_mismatches(
     native_verification: dict[str, Any],
     native_data: dict[str, Any],
 ) -> tuple[list[str], list[str]]:
-    ignored = {"engine", "shadow", "native", "scope_errors"}
-    fields = sorted((set(python_verification) | set(native_verification)) - ignored)
-    mismatches = [field for field in fields if python_verification.get(field) != native_verification.get(field)]
-    if python_data != native_data:
+    try:
+        validate_strict_json_value(python_verification)
+        validate_strict_json_value(python_data)
+        validate_strict_json_value(native_verification)
+        validate_strict_json_value(native_data)
+    except StrictJsonError:
+        return [], ["json"]
+    fields = sorted(set(python_verification) | set(native_verification))
+    mismatches = [
+        field
+        for field in fields
+        if field not in python_verification
+        or field not in native_verification
+        or not strict_json_equal(python_verification[field], native_verification[field])
+    ]
+    if not strict_json_equal(python_data, native_data):
         mismatches.append("data")
     return fields, mismatches
 
@@ -1198,22 +1250,38 @@ def _verify_manifest_bytes(
 
     def map_native_error(exc: Exception, fallback: dict[str, Any]) -> RestorePreviewError:
         # A native binding may raise the same structured contract error shape.
-        # Keep the business protocol independent from exception text.
+        # Keep the business protocol independent from exception text, and do
+        # not accept bool/range-invalid statuses or malformed evidence.
         code = getattr(exc, "code", None)
         status = getattr(exc, "status_code", None)
         message = getattr(exc, "message", None)
         evidence = getattr(exc, "verification", None)
-        if isinstance(code, str) and isinstance(status, int) and isinstance(message, str):
-            return RestorePreviewError(
-                status,
-                code,
-                message,
-                verification=evidence if isinstance(evidence, dict) and evidence else fallback,
-            )
+        allowed_status = {**MANIFEST_ERROR_STATUS, "manifest_engine_failed": 503}
+        if (
+            type(code) is str
+            and code in allowed_status
+            and type(status) is int
+            and status == allowed_status[code]
+            and type(message) is str
+            and len(message) <= 4096
+            and type(evidence) is dict
+        ):
+            try:
+                validate_strict_json_value(evidence)
+                validate_verification_evidence(evidence, allow_scope_errors=True)
+            except StrictJsonError:
+                pass
+            else:
+                return RestorePreviewError(status, code, message, verification=evidence)
         detail = getattr(exc, "detail", None)
-        if isinstance(detail, dict) and isinstance(detail.get("code"), str) and isinstance(detail.get("message"), str):
+        if (
+            type(detail) is dict
+            and type(detail.get("code")) is str
+            and type(detail.get("message")) is str
+            and len(detail["message"]) <= 4096
+        ):
             return RestorePreviewError(
-                int(status or 503),
+                503,
                 detail["code"],
                 detail["message"],
                 verification=fallback,
@@ -1246,7 +1314,10 @@ def _verify_manifest_bytes(
                 f"RESTORE_MANIFEST_ENGINE={engine} 的 native manifest 核心缺少 validate_envelope。",
                 verification=base_verification(raw, expected),
             )
-        metadata = _native_metadata(manifest_native)
+        try:
+            metadata = _native_metadata(manifest_native)
+        except ManifestContractError as exc:
+            raise map_contract_error(exc) from exc
         if engine == "shadow":
             # Python remains the authority in shadow mode.  Reject malformed
             # input through the reference contract before asking native code

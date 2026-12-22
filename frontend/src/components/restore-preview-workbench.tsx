@@ -182,6 +182,10 @@ const CATEGORY_TONE: Record<string, Tone> = {
   invalid: "danger",
 };
 
+const REASON_LABEL: Record<string, string> = {
+  comparable_fields_match: "字段一致",
+};
+
 const STATE_LABEL: Record<string, string> = {
   sent: "已发送回执",
   pending: "等待发送",
@@ -738,7 +742,7 @@ export function RestorePreviewWorkbench({
                 </Button>
                 <h3 className="mt-2 text-sm font-semibold text-fg">所选 generation</h3>
                 <p className="break-all text-xs text-fg-muted">
-                  媒体库 {libraryName || `#${libraryId}`}（#{libraryId}） · 任务 #{selected.job_id} · generation {selected.generation} · {selected.label} · UUID {short(selected.uuid, 16)} · 分片/大小 {fmtBytes(selected.size)}
+                  媒体库 {libraryName || `#${libraryId}`}（#{libraryId}） · 任务 #{selected.job_id} · generation {selected.generation} · {selected.label} · UUID {short(selected.uuid, 16)} · 原始 Manifest 大小 {fmtBytes(selected.size)}
                 </p>
               </div>
               <div className="flex flex-wrap gap-2">
@@ -939,8 +943,11 @@ export function RestorePreviewWorkbench({
                             <ul className="mt-2 space-y-1 text-[11px]">
                               {item.reasons.map((reason, index) => (
                                 <li key={`${reason.code}-${index}`} className="flex gap-1.5 text-fg-muted">
-                                  <Badge tone={reason.severity === "error" ? "danger" : reason.severity === "info" ? "info" : "warn"}>
-                                    {reason.code}
+                                  <Badge
+                                    tone={reason.code === "comparable_fields_match" ? "neutral" : reason.severity === "error" ? "danger" : reason.severity === "info" ? "info" : "warn"}
+                                    title={reason.code}
+                                  >
+                                    {REASON_LABEL[reason.code] ?? reason.code}
                                   </Badge>
                                   <span className="min-w-0 break-words">{reason.message}</span>
                                 </li>
@@ -997,8 +1004,22 @@ export function RestorePreviewWorkbench({
                   <summary className="cursor-pointer text-xs font-medium text-fg">技术详情（引擎、Shadow 与范围证据）</summary>
                   <dl className="mt-2 grid gap-x-4 gap-y-1 sm:grid-cols-2">
                     <div className="min-w-0">
-                      <dt className="text-fg-subtle">验证引擎</dt>
-                      <dd className="break-all font-mono text-fg">{displayValue(preview.verification.engine)}</dd>
+                      <dt className="text-fg-subtle">验证模式</dt>
+                      <dd className="break-all font-mono text-fg">
+                        {preview.verification.engine === "rust"
+                          ? "rust（Rust 核心 + Python 独立审计）"
+                          : preview.verification.shadow
+                            ? "shadow（Python 参考 + Rust 对照）"
+                            : "python（Python 参考合同）"}
+                      </dd>
+                    </div>
+                    <div className="min-w-0">
+                      <dt className="text-fg-subtle">Python 独立审计</dt>
+                      <dd className="break-all font-mono text-fg">
+                        {preview.verification.engine === "rust" || preview.verification.shadow
+                          ? "已执行（参考合同逐字段审计）"
+                          : "仅 Python 参考合同"}
+                      </dd>
                     </div>
                     <div className="min-w-0">
                       <dt className="text-fg-subtle">原文哈希状态</dt>
@@ -1017,17 +1038,31 @@ export function RestorePreviewWorkbench({
                                 ? ` · 差异 ${preview.verification.shadow.mismatch_fields.join(", ")}`
                                 : ""
                             }`
-                          : "未启用"}
+                          : preview.verification.engine === "rust"
+                            ? "未启用（不影响 Python 独立审计）"
+                            : "未启用（Python 参考合同）"}
                       </dd>
                     </div>
                     <div className="min-w-0 sm:col-span-2">
                       <dt className="text-fg-subtle">Native 核心</dt>
                       <dd className="break-all font-mono text-fg">
-                        {preview.verification.native
-                          ? Object.entries(preview.verification.native)
-                              .map(([key, value]) => `${key}=${displayValue(value)}`)
-                              .join(" · ")
-                          : "未启用（Python 参考合同）"}
+                        {(() => {
+                          const shadow = preview.verification.shadow;
+                          const native =
+                            preview.verification.native ??
+                            (shadow
+                              ? Object.fromEntries(
+                                  Object.entries(shadow).filter(([key]) =>
+                                    ["module", "core_version", "contract_version", "declared_contract_version", "abi", "implementation"].includes(key)
+                                  )
+                                )
+                              : null);
+                          return native && Object.keys(native).length > 0
+                            ? Object.entries(native)
+                                .map(([key, value]) => `${key}=${displayValue(value)}`)
+                                .join(" · ")
+                            : "未启用（Python 参考合同）";
+                        })()}
                       </dd>
                     </div>
                     <div className="min-w-0 sm:col-span-2">

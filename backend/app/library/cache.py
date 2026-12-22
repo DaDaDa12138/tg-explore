@@ -149,9 +149,12 @@ class ChunkCache:
         part_length: int = 0,
         account_id: int = 0,
         channel_access_hash: int = 0,
+        observer=None,
     ) -> bytes:
         if self.max_bytes <= 0:
             self.bypasses += 1
+            if observer is not None:
+                observer.cache_bypass()
             return self._checked(await loader(), expected)
         path = self.path_for(
             library_id,
@@ -183,6 +186,8 @@ class ChunkCache:
                         if self._index is not None:
                             self._index[path] = (time.time_ns(), len(data))
                         self.hits += 1
+                        if observer is not None:
+                            observer.cache_hit()
                         return data
                 except OSError:
                     pass
@@ -198,6 +203,8 @@ class ChunkCache:
             async with self._budget_lock:
                 await asyncio.to_thread(self.evict_until_free)
             self.bypasses += 1
+            if observer is not None:
+                observer.cache_bypass()
             return self._checked(await loader(), expected)
         key = str(path)
         async with self._lock:
@@ -207,6 +214,8 @@ class ChunkCache:
                 future = asyncio.get_running_loop().create_future()
                 self._inflight[key] = future
         if not owner:
+            if observer is not None:
+                observer.cache_coalesced()
             try:
                 return await asyncio.shield(future)
             except asyncio.CancelledError:
@@ -230,6 +239,7 @@ class ChunkCache:
                     part_length=part_length,
                     account_id=account_id,
                     channel_access_hash=channel_access_hash,
+                    observer=observer,
                 )
         try:
             data = self._checked(await loader(), expected)
@@ -237,8 +247,12 @@ class ChunkCache:
                 async with self._budget_lock:
                     if not await asyncio.to_thread(self._install_budget, len(data)):
                         self.bypasses += 1
+                        if observer is not None:
+                            observer.cache_bypass()
                         future.set_result(data)
                         self.misses += 1
+                        if observer is not None:
+                            observer.cache_miss()
                         return data
                     old_size = 0
                     if self._index is not None:
@@ -250,6 +264,8 @@ class ChunkCache:
                     if self._index is not None:
                         self._index[path] = (time.time_ns(), len(data))
                     self.misses += 1
+                    if observer is not None:
+                        observer.cache_miss()
                     self._writes += 1
                     if self._usage_bytes is not None and self._usage_bytes > self.soft_bytes:
                         await asyncio.to_thread(self.evict)
@@ -573,6 +589,7 @@ class MessageCache:
         document_id: str = "",
         document_size: int = 0,
         force: bool = False,
+        observer=None,
     ) -> types.Message:
         key = self._key(
             library,
@@ -605,12 +622,18 @@ class MessageCache:
             raise MissingPart("account is not connected")
         peer = self._peer(library)
         try:
+            if observer is not None:
+                observer.note_metadata_call()
             message = await client.get_messages(peer, ids=int(message_id))
         except (errors.ChannelInvalidError, errors.ChannelPrivateError, ValueError):
             # The stored access hash may belong to a previous session or a channel
             # that was migrated; one entity lookup is cheaper than failing a stream.
+            if observer is not None:
+                observer.note_metadata_call()
             entity = await client.get_entity(types.PeerChannel(int(library.channel_id)))
             library.channel_access_hash = int(getattr(entity, "access_hash", 0) or 0)
+            if observer is not None:
+                observer.note_metadata_call()
             message = await client.get_messages(self._peer(library), ids=int(message_id))
         if message is None or getattr(message, "document", None) is None:
             raise MissingPart(f"message {message_id} has no document")

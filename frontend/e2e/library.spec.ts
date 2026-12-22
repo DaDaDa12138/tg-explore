@@ -42,6 +42,8 @@ type MockState = {
   accountStatus: string;
   runtimeMode: "fresh" | "blocked" | "stale" | "invalid" | "unavailable" | "error";
   reviewMode: "fresh" | "zero" | "partial";
+  diagnosticsMode: "empty" | "data" | "error" | "mismatch";
+  diagnosticsRequests: URLSearchParams[];
   entry3Storage: Record<string, unknown> | null;
 };
 const state: MockState = {
@@ -52,6 +54,8 @@ const state: MockState = {
   accountStatus: "online",
   runtimeMode: "fresh",
   reviewMode: "fresh",
+  diagnosticsMode: "empty",
+  diagnosticsRequests: [],
   entry3Storage: null,
 };
 
@@ -810,6 +814,115 @@ async function installApi(page: Page) {
       return json(route, { files: { done: 42, failed: 0 }, bytes: 1048576, last_job: null, cache: {} });
     }
     if (path === "/api/library/libraries/1/watch-sources") return json(route, { items: [] });
+    if (path === "/api/library/libraries/1/read-diagnostics") {
+      state.diagnosticsRequests.push(url.searchParams);
+      if (state.diagnosticsMode === "error") {
+        return json(route, { detail: "fixture diagnostics failure" }, 503);
+      }
+      const scope =
+        state.diagnosticsMode === "mismatch"
+          ? { library_id: 1, account_id: 2 }
+          : { library_id: 1, account_id: 1 };
+      const now = "2026-12-22T12:00:00Z";
+      const empty = state.diagnosticsMode === "empty";
+      return json(route, {
+        scope,
+        process_local: true,
+        shared_across_workers: false,
+        observed_since: now,
+        updated_at: now,
+        window_seconds: 86400,
+        summary: empty
+          ? {
+              media_requests: 0,
+              active: 0,
+              completed: 0,
+              cancelled: 0,
+              failed: 0,
+              rejected_requests: 0,
+              metadata_only_requests: 0,
+              bytes_sent: 0,
+              bytes_expected: 0,
+              upstream_media_bytes: 0,
+              metadata_calls: 0,
+              cache: { hits: 0, misses: 0, coalesced: 0, bypasses: 0 },
+              first_byte_ms: { samples: 0, p50: null, p95: null },
+              last_media_at: null,
+              last_metadata_at: null,
+              last_error: null,
+            }
+          : {
+              media_requests: 3,
+              active: 0,
+              completed: 2,
+              cancelled: 1,
+              failed: 0,
+              rejected_requests: 1,
+              metadata_only_requests: 2,
+              bytes_sent: 300,
+              bytes_expected: 300,
+              upstream_media_bytes: 200,
+              metadata_calls: 1,
+              cache: { hits: 2, misses: 1, coalesced: 1, bypasses: 0 },
+              first_byte_ms: { samples: 3, p50: 20, p95: 35 },
+              last_media_at: now,
+              last_metadata_at: now,
+              last_error: "invalid_range",
+            },
+        recent: empty
+          ? []
+          : [
+              {
+                id: 1,
+                started_at: now,
+                finished_at: now,
+                kind: "range",
+                source: "webdav",
+                range_start: 0,
+                range_end: 99,
+                status: "complete",
+                sent_bytes: 100,
+                expected_bytes: 100,
+                upstream_bytes: 100,
+                metadata_calls: 0,
+                cache_hits: 1,
+                cache_misses: 0,
+                cache_coalesced: 0,
+                cache_bypasses: 0,
+                first_byte_ms: 10,
+                error_code: null,
+              },
+              {
+                id: 2,
+                started_at: now,
+                finished_at: now,
+                kind: "range",
+                source: "webdav",
+                range_start: 100,
+                range_end: 199,
+                status: "failed",
+                sent_bytes: 0,
+                expected_bytes: 100,
+                upstream_bytes: 0,
+                metadata_calls: 0,
+                cache_hits: 0,
+                cache_misses: 1,
+                cache_coalesced: 0,
+                cache_bypasses: 0,
+                first_byte_ms: null,
+                error_code: "invalid_range",
+              },
+            ],
+        technical: {
+          planner_engine: "python",
+          range_planning: "local-first",
+          cache_namespace: "library/1/account/1/version/...",
+          metadata_cache: "MessageCache",
+          coalescing: "ChunkCache singleflight",
+        },
+        limits: { max_scopes: 64, max_recent: 20, max_age_seconds: 86400 },
+      });
+    }
 
     if (path === "/api/library/libraries/1/archive-receipts") {
       const category = url.searchParams.get("category");
@@ -984,6 +1097,8 @@ test.beforeEach(async ({ page }) => {
   state.accountStatus = "online";
   state.runtimeMode = "fresh";
   state.reviewMode = "fresh";
+  state.diagnosticsMode = "empty";
+  state.diagnosticsRequests = [];
   await installApi(page);
 });
 
@@ -1546,4 +1661,43 @@ test("a legacy row without trusted hash or source cannot be promoted to a remote
   await expect(dialog).toContainText("历史记录，来源未知");
   await expect(dialog.locator('option[value="full"]')).toBeDisabled();
   expect(await dialog.locator("select").inputValue()).toBe("size");
+});
+
+test("read diagnostics shows empty, populated and failure states within the current scope", async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/library?lib=1");
+  await page.getByRole("tab", { name: /接入/ }).click();
+  const card = page.getByTestId("read-diagnostics-card");
+  await expect(card).toBeVisible();
+  await expect(card).toContainText("尚未观察到媒体读取");
+  await expect(card).toContainText("仅本进程");
+  await expect(card.getByRole("button", { name: "复制摘要" })).toBeEnabled();
+
+  const before = state.diagnosticsRequests.length;
+  state.diagnosticsMode = "data";
+  await card.getByRole("button", { name: "刷新" }).click();
+  await expect(card).toContainText("范围或分片映射无效");
+  await expect(card).toContainText("检查文件范围与分片索引");
+  await expect(card).toContainText("完成 2");
+  await expect(card).toContainText("首字节 p95");
+  expect(state.diagnosticsRequests.length).toBeGreaterThan(before);
+  expect(state.diagnosticsRequests.at(-1)?.get("account_id")).toBe("1");
+  await page.screenshot({ path: testInfo.outputPath("read-diagnostics-1440.png"), fullPage: true });
+
+  await page.setViewportSize({ width: 390, height: 900 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
+  await page.screenshot({ path: testInfo.outputPath("read-diagnostics-390.png"), fullPage: true });
+  await page.setViewportSize({ width: 320, height: 760 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
+  await page.screenshot({ path: testInfo.outputPath("read-diagnostics-320.png"), fullPage: true });
+
+  state.diagnosticsMode = "error";
+  await card.getByRole("button", { name: "刷新" }).click();
+  await expect(card).toContainText("读取诊断加载失败");
+  await expect(card.getByRole("button", { name: "复制摘要" })).toBeDisabled();
+
+  state.diagnosticsMode = "mismatch";
+  await card.getByRole("button", { name: "刷新" }).click();
+  await expect(card).toContainText("诊断范围与当前账号或媒体库不一致");
+  await expect(card.getByRole("button", { name: "复制摘要" })).toBeDisabled();
 });

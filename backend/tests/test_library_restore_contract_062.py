@@ -203,21 +203,31 @@ def test_verify_manifest_bytes_rejects_unencodable_surrogate_as_invalid_utf8():
 def test_native_wheel_matches_shared_golden_vectors():
     pytest.importorskip("tgcopy_manifest_native")
     from app.library import manifest_native
+    from app.library.manifest_contract import strict_json_equal
 
     for vector in _load_vectors()["vectors"]:
         raw = bytes.fromhex(vector["raw_hex"])
         limits = _limits(vector)
+        expected = _expected(vector)
         try:
-            verification, data = manifest_native.validate_envelope(raw, _expected(vector), **limits)
+            py_verification, py_data = validate_envelope(raw, expected, **limits)
+            py_status, py_code = 200, "ok"
+        except ManifestContractError as exc:
+            py_verification, py_status, py_code = exc.verification, exc.status_code, exc.code
+        try:
+            verification, data = manifest_native.validate_envelope(raw, expected, **limits)
             status, code = 200, "ok"
         except ManifestContractError as exc:
             verification, status, code = exc.verification, exc.status_code, exc.code
             for forbidden in vector.get("forbidden_message_substrings", []):
                 assert forbidden not in exc.message
         assert (status, code) == (vector["status"], vector["code"]), vector["name"]
-        _assert_checks(verification, vector)
+        assert (status, code) == (py_status, py_code), vector["name"]
+        assert strict_json_equal(verification, py_verification), vector["name"]
         if status == 200:
+            assert strict_json_equal(data, py_data), vector["name"]
             assert data["library_id"] == vector["expected"]["library_id"]
+        _assert_checks(verification, vector)
 
 
 def test_native_shim_rejects_wrong_contract_version(monkeypatch):

@@ -220,7 +220,75 @@ impl<'de> Visitor<'de> for StrictVisitor {
     }
 }
 
+fn reject_overflowing_integer_tokens(text: &str) -> Result<(), String> {
+    // serde_json converts integer tokens beyond u64::MAX into f64, while the
+    // Python reference rejects every integer token outside i64.  Scan tokens
+    // outside strings first so both implementations agree on the contract.
+    let bytes = text.as_bytes();
+    let mut index = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            index += 1;
+            continue;
+        }
+        if byte == b'"' {
+            in_string = true;
+            index += 1;
+            continue;
+        }
+        if byte == b'-' || byte.is_ascii_digit() {
+            let start = index;
+            if bytes[index] == b'-' {
+                index += 1;
+            }
+            let digits_start = index;
+            while index < bytes.len() && bytes[index].is_ascii_digit() {
+                index += 1;
+            }
+            if index == digits_start {
+                index = start + 1;
+                continue;
+            }
+            let mut is_float = false;
+            if index < bytes.len() && bytes[index] == b'.' {
+                is_float = true;
+                index += 1;
+                while index < bytes.len() && bytes[index].is_ascii_digit() {
+                    index += 1;
+                }
+            }
+            if index < bytes.len() && (bytes[index] == b'e' || bytes[index] == b'E') {
+                is_float = true;
+                index += 1;
+                if index < bytes.len() && (bytes[index] == b'+' || bytes[index] == b'-') {
+                    index += 1;
+                }
+                while index < bytes.len() && bytes[index].is_ascii_digit() {
+                    index += 1;
+                }
+            }
+            if !is_float && text[start..index].parse::<i64>().is_err() {
+                return Err("integer is outside the signed 64-bit range".to_owned());
+            }
+            continue;
+        }
+        index += 1;
+    }
+    Ok(())
+}
+
 pub fn parse_strict_json(text: &str) -> Result<StrictValue, String> {
+    reject_overflowing_integer_tokens(text)?;
     let mut deserializer = serde_json::Deserializer::from_str(text);
     let value = StrictSeed { depth: 0 }
         .deserialize(&mut deserializer)
@@ -1130,6 +1198,9 @@ mod tests {
         assert!(parse_strict_json(r#"{"a":NaN}"#).is_err());
         assert!(parse_strict_json(r#"{"a":1e400}"#).is_err());
         assert!(parse_strict_json(r#"{"a":9223372036854775808}"#).is_err());
+        assert!(parse_strict_json(r#"{"a":18446744073709551616}"#).is_err());
+        assert!(parse_strict_json(r#"{"a":-9223372036854775809}"#).is_err());
+        assert!(parse_strict_json(r#"{"a":"18446744073709551616"}"#).is_ok());
         assert!(parse_strict_json(r#"{"a":10.0}"#).is_ok());
     }
 
