@@ -1321,7 +1321,11 @@ class WebDAVApp:
             # the same locked legacy identities.
             try:
                 indexed = await load_parts(self.db, file_row)
-                builder = getattr(self.streamer, "build_read_plan", None)
+                builder = (
+                    getattr(self.streamer, "build_read_plan", None)
+                    if self._iter_range_accepts_plan()
+                    else None
+                )
                 if builder is not None:
                     plan = await builder(
                         library, file_row, start, length, parts=indexed
