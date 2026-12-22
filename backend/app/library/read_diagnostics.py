@@ -1,25 +1,30 @@
 """Bounded, process-local read diagnostics for the library WebDAV path.
 
-The collector intentionally keeps only aggregate counters, a fixed histogram
+The collector intentionally keeps only aggregate counters, fixed histograms
 and a small ring of recent requests.  It never stores media paths, document
-ids, tokens or response bodies.  Metrics belong to one process; a restarted
-worker starts with an empty window and multiple workers do not share values.
+ids, tokens or response bodies.  Metrics belong to one process and a rolling
+24-hour window made of 5-minute buckets: old buckets are discarded even when
+the scope itself stays active.  A restarted worker starts empty and multiple
+workers do not share values.
 """
 from __future__ import annotations
 
+import math
 import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
-from datetime import datetime
-from typing import Any
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable
 
 from pydantic import BaseModel, ConfigDict
 
-from app.utils import now, utc_iso
+from app.utils import utc_iso
 
 MAX_SCOPES = 64
 MAX_RECENT = 20
 MAX_AGE_SECONDS = 24 * 60 * 60
+BUCKET_SECONDS = 5 * 60
+BUCKET_COUNT = MAX_AGE_SECONDS // BUCKET_SECONDS
 HIST_BUCKETS_MS = (1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 30000, 60000)
 MIN_P50_SAMPLES = 5
 MIN_P95_SAMPLES = 20
@@ -29,6 +34,8 @@ TECHNICAL_INFO = {
     "cache_namespace": "library/account/version/part/chunk/document",
     "metadata_cache": "MessageCache",
     "coalescing": "ChunkCache singleflight",
+    "diagnostics_window": "rolling-24h",
+    "diagnostics_bucket_seconds": str(BUCKET_SECONDS),
 }
 
 
@@ -46,11 +53,12 @@ class ReadDiagnosticCache(BaseModel):
     bypasses: int
 
 
-class ReadDiagnosticFirstByte(BaseModel):
+class ReadDiagnosticPercentile(BaseModel):
     model_config = ConfigDict(extra="forbid")
     samples: int
     p50: float | None
     p95: float | None
+    method: str = "fixed-histogram-upper-bound"
 
 
 class ReadDiagnosticSummary(BaseModel):
@@ -62,12 +70,22 @@ class ReadDiagnosticSummary(BaseModel):
     failed: int
     rejected_requests: int
     metadata_only_requests: int
+    webdav_metadata_requests: int
     bytes_sent: int
     bytes_expected: int
+    reader_bytes: int
     upstream_media_bytes: int
     metadata_calls: int
+    telegram_metadata_calls: int
+    touched_parts: int
+    legacy_touched_parts: int
+    identity_lock_calls: int
     cache: ReadDiagnosticCache
-    first_byte_ms: ReadDiagnosticFirstByte
+    cache_hits_with_identity_rpc: int
+    cache_hits_without_identity_rpc: int
+    first_byte_ms: ReadDiagnosticPercentile
+    server_first_body_ms: ReadDiagnosticPercentile
+    reader_first_chunk_ms: ReadDiagnosticPercentile
     last_media_at: str | None
     last_metadata_at: str | None
     last_error: str | None
@@ -85,13 +103,23 @@ class ReadDiagnosticRecent(BaseModel):
     status: str
     sent_bytes: int
     expected_bytes: int
+    reader_bytes: int
     upstream_bytes: int
     metadata_calls: int
+    touched_parts: int
+    legacy_touched_parts: int
+    identity_lock_calls: int
     cache_hits: int
     cache_misses: int
     cache_coalesced: int
     cache_bypasses: int
+    cache_hits_with_identity_rpc: int
+    cache_hits_without_identity_rpc: int
     first_byte_ms: float | None
+    server_first_body_ms: float | None
+    reader_first_chunk_ms: float | None
+    preflight_ms: float | None
+    identity_lock_ms: float | None
     error_code: str | None
 
 
@@ -100,6 +128,8 @@ class ReadDiagnosticsLimits(BaseModel):
     max_scopes: int
     max_recent: int
     max_age_seconds: int
+    bucket_seconds: int
+    buckets: int
 
 
 class ReadDiagnosticsResponse(BaseModel):
@@ -124,7 +154,7 @@ def classify_read_error(exc: BaseException) -> str:
         return "rate_limited"
     if "cancelled" in name or "generator" in name:
         return "cancelled"
-    if "another account" in text or "another channel" in text or "channel" in text:
+    if "another account" in text or "another channel" in text or "another library" in text:
         return "scope_mismatch"
     # Structural planning failures are invalid ranges, even when the message
     # mentions a document size. Keep this before the identity checks below,
@@ -140,11 +170,27 @@ def classify_read_error(exc: BaseException) -> str:
         or "duplicate" in text
         or "not contiguous" in text
         or "document size does not match" in text
+        or "is not a channel peer" in text
+        or "invalid channel identity" in text
+        or "parts_json" in text
+        or "must be an integer" in text
+        or "outside signed 64-bit" in text
+        or "is below" in text
+        or "negative document" in text
+        or "missing message_id" in text
+        or "entry is not an object" in text
+        or "has no uploaded parts" in text
     ):
         return "invalid_range"
     if "short" in text or "no data" in text or "ended at" in text:
         return "short_read"
-    if "document" in text or "belongs to another" in text or "expected document" in text:
+    if (
+        "document" in text
+        or "belongs to another" in text
+        or "expected document" in text
+        or "file snapshot" in text
+        or "has no message_id" in text
+    ):
         return "identity_changed"
     if "not connected" in text or "no sender" in text:
         return "account_unavailable"
@@ -155,15 +201,16 @@ def classify_read_error(exc: BaseException) -> str:
     return "read_failed"
 
 
+def _hist_bucket(value_ms: float) -> int:
+    for index, upper in enumerate(HIST_BUCKETS_MS):
+        if value_ms <= upper:
+            return index
+    return len(HIST_BUCKETS_MS) - 1
+
+
 @dataclass
-class _Scope:
-    library_id: int
-    account_id: int
-    created_at: datetime = field(default_factory=now)
-    updated_at: datetime = field(default_factory=now)
-    last_seen_monotonic: float = field(default_factory=time.monotonic)
+class _Bucket:
     media_requests: int = 0
-    active: int = 0
     completed: int = 0
     cancelled: int = 0
     failed: int = 0
@@ -171,18 +218,39 @@ class _Scope:
     metadata_only_requests: int = 0
     bytes_sent: int = 0
     bytes_expected: int = 0
+    reader_bytes: int = 0
     upstream_media_bytes: int = 0
     metadata_calls: int = 0
+    touched_parts: int = 0
+    legacy_touched_parts: int = 0
+    identity_lock_calls: int = 0
     cache_hits: int = 0
     cache_misses: int = 0
     cache_coalesced: int = 0
     cache_bypasses: int = 0
-    histogram: list[int] = field(default_factory=lambda: [0] * len(HIST_BUCKETS_MS))
-    first_byte_samples: int = 0
+    cache_hits_with_identity_rpc: int = 0
+    cache_hits_without_identity_rpc: int = 0
+    server_histogram: list[int] = field(default_factory=lambda: [0] * len(HIST_BUCKETS_MS))
+    server_samples: int = 0
+    reader_histogram: list[int] = field(default_factory=lambda: [0] * len(HIST_BUCKETS_MS))
+    reader_samples: int = 0
+
+
+@dataclass
+class _Scope:
+    library_id: int
+    account_id: int
+    created_at: datetime
+    updated_at: datetime
+    last_seen_monotonic: float
+    buckets: OrderedDict[int, _Bucket] = field(default_factory=OrderedDict)
+    recent: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=MAX_RECENT))
+    active: int = 0
     last_media_at: datetime | None = None
     last_metadata_at: datetime | None = None
     last_error: str | None = None
-    recent: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=MAX_RECENT))
+    last_error_at: datetime | None = None
+    tracked: bool = True
 
 
 class ReadObservation:
@@ -193,9 +261,19 @@ class ReadObservation:
         "scope",
         "record",
         "started_monotonic",
-        "first_byte_seconds",
+        "reader_first_chunk_seconds",
+        "server_first_body_seconds",
+        "headers_sent_seconds",
+        "preflight_seconds",
+        "identity_lock_seconds",
+        "identity_lock_started",
         "upstream_bytes",
+        "reader_bytes",
+        "asgi_accepted_bytes",
         "metadata_calls",
+        "touched_parts",
+        "legacy_touched_parts",
+        "identity_lock_calls",
         "cache_hits",
         "cache_misses",
         "cache_coalesced_count",
@@ -208,10 +286,20 @@ class ReadObservation:
         self.diagnostics = diagnostics
         self.scope = scope
         self.record = record
-        self.started_monotonic = time.monotonic()
-        self.first_byte_seconds: float | None = None
+        self.started_monotonic = self.diagnostics._monotonic()
+        self.reader_first_chunk_seconds: float | None = None
+        self.server_first_body_seconds: float | None = None
+        self.headers_sent_seconds: float | None = None
+        self.preflight_seconds: float | None = None
+        self.identity_lock_seconds: float | None = None
+        self.identity_lock_started: float | None = None
         self.upstream_bytes = 0
+        self.reader_bytes = 0
+        self.asgi_accepted_bytes = 0
         self.metadata_calls = 0
+        self.touched_parts = 0
+        self.legacy_touched_parts = 0
+        self.identity_lock_calls = 0
         self.cache_hits = 0
         self.cache_misses = 0
         self.cache_coalesced_count = 0
@@ -219,9 +307,50 @@ class ReadObservation:
         self.error_code: str | None = None
         self._finished = False
 
-    def mark_first_byte(self) -> None:
-        if self.first_byte_seconds is None:
-            self.first_byte_seconds = max(0.0, time.monotonic() - self.started_monotonic)
+    def mark_reader_first_chunk(self) -> None:
+        if self.reader_first_chunk_seconds is None:
+            self.reader_first_chunk_seconds = max(
+                0.0, self.diagnostics._monotonic() - self.started_monotonic
+            )
+
+    def mark_server_first_body(self) -> None:
+        if self.server_first_body_seconds is None:
+            self.server_first_body_seconds = max(
+                0.0, self.diagnostics._monotonic() - self.started_monotonic
+            )
+
+    def mark_headers_sent(self) -> None:
+        if self.headers_sent_seconds is None:
+            self.headers_sent_seconds = max(
+                0.0, self.diagnostics._monotonic() - self.started_monotonic
+            )
+
+    def mark_preflight_complete(self) -> None:
+        if self.preflight_seconds is None:
+            self.preflight_seconds = max(
+                0.0, self.diagnostics._monotonic() - self.started_monotonic
+            )
+
+    def mark_identity_lock_start(self) -> None:
+        if self.identity_lock_started is None:
+            self.identity_lock_started = self.diagnostics._monotonic()
+
+    def mark_identity_lock_complete(self) -> None:
+        if self.identity_lock_seconds is None:
+            started = (
+                self.identity_lock_started
+                if self.identity_lock_started is not None
+                else self.started_monotonic
+            )
+            self.identity_lock_seconds = max(0.0, self.diagnostics._monotonic() - started)
+
+    def note_reader_bytes(self, size: int) -> None:
+        if size > 0:
+            self.reader_bytes += int(size)
+
+    def note_asgi_accepted(self, size: int) -> None:
+        if size > 0:
+            self.asgi_accepted_bytes += int(size)
 
     def note_upstream(self, size: int) -> None:
         if size > 0:
@@ -229,6 +358,14 @@ class ReadObservation:
 
     def note_metadata_call(self) -> None:
         self.metadata_calls += 1
+
+    def note_touched(self, *, total: int, legacy: int) -> None:
+        self.touched_parts = max(self.touched_parts, int(total))
+        self.legacy_touched_parts = max(self.legacy_touched_parts, int(legacy))
+
+    def note_identity_lock_call(self, count: int = 1) -> None:
+        if count > 0:
+            self.identity_lock_calls += int(count)
 
     def cache_hit(self) -> None:
         self.cache_hits += 1
@@ -246,11 +383,20 @@ class ReadObservation:
         if not self.error_code:
             self.error_code = error_code
 
-    def finish(self, status: str, *, sent_bytes: int = 0, expected_bytes: int = 0) -> None:
+    def finish(self, status: str, *, sent_bytes: int | None = None, expected_bytes: int = 0) -> None:
         if self._finished:
             return
         self._finished = True
-        self.diagnostics._finish(self, status, sent_bytes=sent_bytes, expected_bytes=expected_bytes)
+        if (
+            status == "complete"
+            and sent_bytes is not None
+            and self.asgi_accepted_bytes == 0
+        ):
+            # Backwards-compatible path for legacy unit tests that never
+            # observed ASGI sends. Failed/cancelled responses never invent
+            # accepted bytes; real WebDAV paths do not pass sent_bytes.
+            self.asgi_accepted_bytes = max(0, int(sent_bytes))
+        self.diagnostics._finish(self, status, expected_bytes=expected_bytes)
 
 
 class ReadDiagnostics:
@@ -262,38 +408,102 @@ class ReadDiagnostics:
         max_scopes: int = MAX_SCOPES,
         max_recent: int = MAX_RECENT,
         max_age_seconds: int = MAX_AGE_SECONDS,
+        clock: Callable[[], float] | None = None,
+        monotonic: Callable[[], float] | None = None,
     ) -> None:
         self.max_scopes = max(1, int(max_scopes))
         self.max_recent = max(1, int(max_recent))
-        self.max_age_seconds = max(60, int(max_age_seconds))
+        self.max_age_seconds = max(BUCKET_SECONDS, int(max_age_seconds))
+        self.bucket_seconds = BUCKET_SECONDS
+        self.bucket_count = max(1, self.max_age_seconds // self.bucket_seconds)
+        self._clock = clock or time.time
+        self._monotonic = monotonic or time.monotonic
         self._scopes: OrderedDict[tuple[int, int], _Scope] = OrderedDict()
         self._sequence = 0
-        self.started_at = now()
+        self.started_at = self._now()
+
+    def _now(self) -> datetime:
+        return datetime.fromtimestamp(self._clock(), tz=timezone.utc).replace(tzinfo=None)
+
+    def _new_scope(self, library_id: int, account_id: int, *, tracked: bool = True) -> _Scope:
+        current = self._now()
+        return _Scope(
+            library_id=int(library_id),
+            account_id=int(account_id),
+            created_at=current,
+            updated_at=current,
+            last_seen_monotonic=self._monotonic(),
+            recent=deque(maxlen=self.max_recent),
+            tracked=tracked,
+        )
+
+    def _prune_scope(self, scope: _Scope, now_ts: float) -> None:
+        current_index = int(now_ts // self.bucket_seconds)
+        if scope.buckets and current_index < max(scope.buckets):
+            # A wall-clock rollback must not create negative buckets or keep
+            # values that would look like the future. Start a fresh window.
+            scope.buckets.clear()
+            scope.recent.clear()
+            scope.last_media_at = None
+            scope.last_metadata_at = None
+            scope.last_error = None
+            scope.last_error_at = None
+        cutoff_index = current_index - self.bucket_count + 1
+        for index in list(scope.buckets):
+            if index < cutoff_index:
+                scope.buckets.pop(index, None)
+        cutoff_ts = now_ts - self.max_age_seconds
+        while scope.recent and float(scope.recent[0].get("_started_epoch", now_ts)) < cutoff_ts:
+            scope.recent.popleft()
+        cutoff_dt = datetime.fromtimestamp(cutoff_ts, tz=timezone.utc).replace(tzinfo=None)
+        if scope.last_media_at is not None and scope.last_media_at < cutoff_dt:
+            scope.last_media_at = None
+        if scope.last_metadata_at is not None and scope.last_metadata_at < cutoff_dt:
+            scope.last_metadata_at = None
+        if scope.last_error_at is not None and scope.last_error_at < cutoff_dt:
+            scope.last_error = None
+            scope.last_error_at = None
 
     def _prune(self) -> None:
-        cutoff = time.monotonic() - self.max_age_seconds
-        stale = [key for key, scope in self._scopes.items() if scope.last_seen_monotonic < cutoff]
-        for key in stale:
-            self._scopes.pop(key, None)
+        now_ts = self._clock()
+        for scope in list(self._scopes.values()):
+            self._prune_scope(scope, now_ts)
+            if not scope.tracked:
+                self._scopes.pop((scope.library_id, scope.account_id), None)
+                continue
+            if scope.active == 0 and not scope.buckets and not scope.recent:
+                self._scopes.pop((scope.library_id, scope.account_id), None)
         while len(self._scopes) > self.max_scopes:
-            self._scopes.popitem(last=False)
+            candidates = [key for key, scope in self._scopes.items() if scope.active == 0]
+            if not candidates:
+                break
+            self._scopes.pop(candidates[0], None)
 
     def _scope(self, library_id: int, account_id: int) -> _Scope:
         self._prune()
         key = (int(library_id), int(account_id))
         scope = self._scopes.get(key)
-        if scope is None:
-            scope = _Scope(
-                library_id=key[0],
-                account_id=key[1],
-                recent=deque(maxlen=self.max_recent),
-            )
-            self._scopes[key] = scope
-        else:
+        if scope is not None:
             self._scopes.move_to_end(key)
-        scope.last_seen_monotonic = time.monotonic()
-        scope.updated_at = now()
+            scope.updated_at = self._now()
+            scope.last_seen_monotonic = self._monotonic()
+            return scope
+        if len(self._scopes) >= self.max_scopes:
+            # Active scopes are pinned. If every slot is active we do not
+            # evict one; the new request is still served, but its process-local
+            # counters are detached and therefore not exposed as another scope.
+            return self._new_scope(key[0], key[1], tracked=False)
+        scope = self._new_scope(key[0], key[1])
+        self._scopes[key] = scope
         return scope
+
+    def _bucket(self, scope: _Scope, now_ts: float) -> _Bucket:
+        index = int(now_ts // self.bucket_seconds)
+        bucket = scope.buckets.get(index)
+        if bucket is None:
+            bucket = _Bucket()
+            scope.buckets[index] = bucket
+        return bucket
 
     def begin_media(
         self,
@@ -304,11 +514,16 @@ class ReadDiagnostics:
         range_end: int,
         source: str = "webdav",
     ) -> ReadObservation:
+        now_ts = self._clock()
+        now_dt = self._now()
         scope = self._scope(library_id, account_id)
+        self._prune_scope(scope, now_ts)
+        bucket = self._bucket(scope, now_ts)
         self._sequence += 1
         record: dict[str, Any] = {
             "id": self._sequence,
-            "started_at": utc_iso(now()),
+            "started_at": utc_iso(now_dt),
+            "_started_epoch": now_ts,
             "finished_at": None,
             "kind": "media",
             "source": source,
@@ -317,68 +532,128 @@ class ReadDiagnostics:
             "status": "active",
             "sent_bytes": 0,
             "expected_bytes": int(max(0, range_end - range_start)),
+            "reader_bytes": 0,
             "upstream_bytes": 0,
             "metadata_calls": 0,
+            "touched_parts": 0,
+            "legacy_touched_parts": 0,
+            "identity_lock_calls": 0,
             "cache_hits": 0,
             "cache_misses": 0,
             "cache_coalesced": 0,
             "cache_bypasses": 0,
+            "cache_hits_with_identity_rpc": 0,
+            "cache_hits_without_identity_rpc": 0,
             "first_byte_ms": None,
+            "server_first_body_ms": None,
+            "reader_first_chunk_ms": None,
+            "preflight_ms": None,
+            "identity_lock_ms": None,
             "error_code": None,
         }
         scope.recent.append(record)
-        scope.media_requests += 1
+        bucket.media_requests += 1
         scope.active += 1
-        scope.last_media_at = now()
+        scope.last_media_at = now_dt
+        scope.updated_at = now_dt
+        scope.last_seen_monotonic = self._monotonic()
         return ReadObservation(self, scope, record)
 
-    def _finish(self, observation: ReadObservation, status: str, *, sent_bytes: int, expected_bytes: int) -> None:
+    def _finish(self, observation: ReadObservation, status: str, *, expected_bytes: int) -> None:
         scope = observation.scope
+        now_ts = self._clock()
+        now_dt = self._now()
+        self._prune_scope(scope, now_ts)
+        bucket = self._bucket(scope, now_ts)
+        start_index = int(float(observation.record.get("_started_epoch", now_ts)) // self.bucket_seconds)
+        if start_index not in scope.buckets:
+            # The request began before the rolling window. Keep its final
+            # outcome visible in the current window instead of dropping it
+            # when the old bucket is pruned while the request is active.
+            bucket.media_requests += 1
         scope.active = max(0, scope.active - 1)
         if status == "complete":
-            scope.completed += 1
+            bucket.completed += 1
         elif status == "cancelled":
-            scope.cancelled += 1
+            bucket.cancelled += 1
         else:
-            scope.failed += 1
-        sent = max(0, int(sent_bytes))
+            status = "failed"
+            bucket.failed += 1
+        sent = max(0, int(observation.asgi_accepted_bytes))
         expected = max(0, int(expected_bytes))
-        scope.bytes_sent += sent
-        scope.bytes_expected += expected
-        scope.upstream_media_bytes += observation.upstream_bytes
-        scope.metadata_calls += observation.metadata_calls
-        scope.cache_hits += observation.cache_hits
-        scope.cache_misses += observation.cache_misses
-        scope.cache_coalesced += observation.cache_coalesced_count
-        scope.cache_bypasses += observation.cache_bypasses_count
-        if observation.first_byte_seconds is not None:
-            first_ms = observation.first_byte_seconds * 1000.0
-            bucket = len(HIST_BUCKETS_MS) - 1
-            for index, upper in enumerate(HIST_BUCKETS_MS):
-                if first_ms <= upper:
-                    bucket = index
-                    break
-            scope.histogram[bucket] += 1
-            scope.first_byte_samples += 1
+        bucket.bytes_sent += sent
+        bucket.bytes_expected += expected
+        bucket.reader_bytes += observation.reader_bytes
+        bucket.upstream_media_bytes += observation.upstream_bytes
+        bucket.metadata_calls += observation.metadata_calls
+        bucket.touched_parts += observation.touched_parts
+        bucket.legacy_touched_parts += observation.legacy_touched_parts
+        bucket.identity_lock_calls += observation.identity_lock_calls
+        bucket.cache_hits += observation.cache_hits
+        bucket.cache_misses += observation.cache_misses
+        bucket.cache_coalesced += observation.cache_coalesced_count
+        bucket.cache_bypasses += observation.cache_bypasses_count
+        if observation.identity_lock_calls > 0:
+            bucket.cache_hits_with_identity_rpc += observation.cache_hits
+        else:
+            bucket.cache_hits_without_identity_rpc += observation.cache_hits
+        if observation.server_first_body_seconds is not None:
+            bucket.server_histogram[_hist_bucket(observation.server_first_body_seconds * 1000.0)] += 1
+            bucket.server_samples += 1
+        if observation.reader_first_chunk_seconds is not None:
+            bucket.reader_histogram[_hist_bucket(observation.reader_first_chunk_seconds * 1000.0)] += 1
+            bucket.reader_samples += 1
+        scope.last_media_at = now_dt
         if observation.error_code:
             scope.last_error = observation.error_code
-        scope.updated_at = now()
-        scope.last_seen_monotonic = time.monotonic()
+            scope.last_error_at = now_dt
+        scope.updated_at = now_dt
+        scope.last_seen_monotonic = self._monotonic()
         observation.record.update(
             {
-                "finished_at": utc_iso(now()),
+                "finished_at": utc_iso(now_dt),
                 "status": status,
                 "sent_bytes": sent,
                 "expected_bytes": expected,
+                "reader_bytes": observation.reader_bytes,
                 "upstream_bytes": observation.upstream_bytes,
                 "metadata_calls": observation.metadata_calls,
+                "touched_parts": observation.touched_parts,
+                "legacy_touched_parts": observation.legacy_touched_parts,
+                "identity_lock_calls": observation.identity_lock_calls,
                 "cache_hits": observation.cache_hits,
                 "cache_misses": observation.cache_misses,
                 "cache_coalesced": observation.cache_coalesced_count,
                 "cache_bypasses": observation.cache_bypasses_count,
+                "cache_hits_with_identity_rpc": (
+                    observation.cache_hits if observation.identity_lock_calls > 0 else 0
+                ),
+                "cache_hits_without_identity_rpc": (
+                    0 if observation.identity_lock_calls > 0 else observation.cache_hits
+                ),
                 "first_byte_ms": (
-                    round(observation.first_byte_seconds * 1000.0, 3)
-                    if observation.first_byte_seconds is not None
+                    round(observation.server_first_body_seconds * 1000.0, 3)
+                    if observation.server_first_body_seconds is not None
+                    else None
+                ),
+                "server_first_body_ms": (
+                    round(observation.server_first_body_seconds * 1000.0, 3)
+                    if observation.server_first_body_seconds is not None
+                    else None
+                ),
+                "reader_first_chunk_ms": (
+                    round(observation.reader_first_chunk_seconds * 1000.0, 3)
+                    if observation.reader_first_chunk_seconds is not None
+                    else None
+                ),
+                "preflight_ms": (
+                    round(observation.preflight_seconds * 1000.0, 3)
+                    if observation.preflight_seconds is not None
+                    else None
+                ),
+                "identity_lock_ms": (
+                    round(observation.identity_lock_seconds * 1000.0, 3)
+                    if observation.identity_lock_seconds is not None
                     else None
                 ),
                 "error_code": observation.error_code,
@@ -386,10 +661,14 @@ class ReadDiagnostics:
         )
 
     def record_metadata(self, library_id: int, account_id: int, method: str) -> None:
+        now_ts = self._clock()
         scope = self._scope(library_id, account_id)
-        scope.metadata_only_requests += 1
-        scope.last_metadata_at = now()
-        scope.updated_at = now()
+        self._prune_scope(scope, now_ts)
+        bucket = self._bucket(scope, now_ts)
+        bucket.metadata_only_requests += 1
+        scope.last_metadata_at = self._now()
+        scope.updated_at = scope.last_metadata_at
+        scope.last_seen_monotonic = self._monotonic()
 
     def record_rejected(
         self,
@@ -401,16 +680,23 @@ class ReadDiagnostics:
         range_end: int = 0,
         source: str = "webdav",
     ) -> None:
+        now_ts = self._clock()
+        now_dt = self._now()
         scope = self._scope(library_id, account_id)
+        self._prune_scope(scope, now_ts)
+        bucket = self._bucket(scope, now_ts)
         self._sequence += 1
-        scope.rejected_requests += 1
+        bucket.rejected_requests += 1
         scope.last_error = error_code
-        scope.updated_at = now()
+        scope.last_error_at = now_dt
+        scope.updated_at = now_dt
+        scope.last_seen_monotonic = self._monotonic()
         scope.recent.append(
             {
                 "id": self._sequence,
-                "started_at": utc_iso(now()),
-                "finished_at": utc_iso(now()),
+                "started_at": utc_iso(now_dt),
+                "_started_epoch": now_ts,
+                "finished_at": utc_iso(now_dt),
                 "kind": "media",
                 "source": source,
                 "range_start": int(range_start),
@@ -418,106 +704,263 @@ class ReadDiagnostics:
                 "status": "failed",
                 "sent_bytes": 0,
                 "expected_bytes": int(max(0, range_end - range_start)),
+                "reader_bytes": 0,
                 "upstream_bytes": 0,
                 "metadata_calls": 0,
+                "touched_parts": 0,
+                "legacy_touched_parts": 0,
+                "identity_lock_calls": 0,
                 "cache_hits": 0,
                 "cache_misses": 0,
                 "cache_coalesced": 0,
                 "cache_bypasses": 0,
+                "cache_hits_with_identity_rpc": 0,
+                "cache_hits_without_identity_rpc": 0,
                 "first_byte_ms": None,
+                "server_first_body_ms": None,
+                "reader_first_chunk_ms": None,
+                "preflight_ms": None,
+                "identity_lock_ms": None,
                 "error_code": error_code,
             }
         )
 
     @staticmethod
-    def _percentile(scope: _Scope, fraction: float) -> float | None:
-        total = scope.first_byte_samples
-        if total <= 0:
+    def _percentile(histogram: list[int], samples: int, fraction: float) -> float | None:
+        minimum = MIN_P50_SAMPLES if fraction <= 0.50 else MIN_P95_SAMPLES
+        if samples < minimum:
             return None
-        target = max(1, int((total * fraction) + 0.999999))
+        target = min(samples, max(1, int(math.ceil(fraction * samples))))
         cumulative = 0
-        for index, count in enumerate(scope.histogram):
+        for index, count in enumerate(histogram):
             cumulative += count
             if cumulative >= target:
                 return float(HIST_BUCKETS_MS[index])
         return float(HIST_BUCKETS_MS[-1])
+
+    def _empty_snapshot(self, key: tuple[int, int]) -> dict[str, Any]:
+        return {
+            "scope": {"library_id": key[0], "account_id": key[1]},
+            "process_local": True,
+            "shared_across_workers": False,
+            "observed_since": utc_iso(self.started_at),
+            "updated_at": None,
+            "window_seconds": self.max_age_seconds,
+            "summary": self._summary(
+                media_requests=0,
+                active=0,
+                completed=0,
+                cancelled=0,
+                failed=0,
+                rejected_requests=0,
+                metadata_only_requests=0,
+                bytes_sent=0,
+                bytes_expected=0,
+                reader_bytes=0,
+                upstream_media_bytes=0,
+                metadata_calls=0,
+                touched_parts=0,
+                legacy_touched_parts=0,
+                identity_lock_calls=0,
+                cache_hits=0,
+                cache_misses=0,
+                cache_coalesced=0,
+                cache_bypasses=0,
+                cache_hits_with_identity_rpc=0,
+                cache_hits_without_identity_rpc=0,
+                server_histogram=[0] * len(HIST_BUCKETS_MS),
+                server_samples=0,
+                reader_histogram=[0] * len(HIST_BUCKETS_MS),
+                reader_samples=0,
+                last_media_at=None,
+                last_metadata_at=None,
+                last_error=None,
+            ),
+            "recent": [],
+            "technical": dict(TECHNICAL_INFO),
+            "limits": self._limits(),
+        }
+
+    def _limits(self) -> dict[str, int]:
+        return {
+            "max_scopes": self.max_scopes,
+            "max_recent": self.max_recent,
+            "max_age_seconds": self.max_age_seconds,
+            "bucket_seconds": self.bucket_seconds,
+            "buckets": self.bucket_count,
+        }
+
+    def _summary(
+        self,
+        *,
+        media_requests: int,
+        active: int,
+        completed: int,
+        cancelled: int,
+        failed: int,
+        rejected_requests: int,
+        metadata_only_requests: int,
+        bytes_sent: int,
+        bytes_expected: int,
+        reader_bytes: int,
+        upstream_media_bytes: int,
+        metadata_calls: int,
+        touched_parts: int,
+        legacy_touched_parts: int,
+        identity_lock_calls: int,
+        cache_hits: int,
+        cache_misses: int,
+        cache_coalesced: int,
+        cache_bypasses: int,
+        cache_hits_with_identity_rpc: int,
+        cache_hits_without_identity_rpc: int,
+        server_histogram: list[int],
+        server_samples: int,
+        reader_histogram: list[int],
+        reader_samples: int,
+        last_media_at: datetime | None,
+        last_metadata_at: datetime | None,
+        last_error: str | None,
+    ) -> dict[str, Any]:
+        server_p50 = self._percentile(server_histogram, server_samples, 0.50)
+        server_p95 = self._percentile(server_histogram, server_samples, 0.95)
+        if server_p50 is not None and server_p95 is not None and server_p95 < server_p50:
+            server_p95 = server_p50
+        reader_p50 = self._percentile(reader_histogram, reader_samples, 0.50)
+        reader_p95 = self._percentile(reader_histogram, reader_samples, 0.95)
+        if reader_p50 is not None and reader_p95 is not None and reader_p95 < reader_p50:
+            reader_p95 = reader_p50
+        return {
+            "media_requests": media_requests,
+            "active": active,
+            "completed": completed,
+            "cancelled": cancelled,
+            "failed": failed,
+            "rejected_requests": rejected_requests,
+            "metadata_only_requests": metadata_only_requests,
+            "webdav_metadata_requests": metadata_only_requests,
+            "bytes_sent": bytes_sent,
+            "bytes_expected": bytes_expected,
+            "reader_bytes": reader_bytes,
+            "upstream_media_bytes": upstream_media_bytes,
+            "metadata_calls": metadata_calls,
+            "telegram_metadata_calls": metadata_calls,
+            "touched_parts": touched_parts,
+            "legacy_touched_parts": legacy_touched_parts,
+            "identity_lock_calls": identity_lock_calls,
+            "cache": {
+                "hits": cache_hits,
+                "misses": cache_misses,
+                "coalesced": cache_coalesced,
+                "bypasses": cache_bypasses,
+            },
+            "cache_hits_with_identity_rpc": cache_hits_with_identity_rpc,
+            "cache_hits_without_identity_rpc": cache_hits_without_identity_rpc,
+            "first_byte_ms": {
+                "samples": server_samples,
+                "p50": server_p50,
+                "p95": server_p95,
+                "method": "fixed-histogram-upper-bound",
+            },
+            "server_first_body_ms": {
+                "samples": server_samples,
+                "p50": server_p50,
+                "p95": server_p95,
+                "method": "fixed-histogram-upper-bound",
+            },
+            "reader_first_chunk_ms": {
+                "samples": reader_samples,
+                "p50": reader_p50,
+                "p95": reader_p95,
+                "method": "fixed-histogram-upper-bound",
+            },
+            "last_media_at": utc_iso(last_media_at),
+            "last_metadata_at": utc_iso(last_metadata_at),
+            "last_error": last_error,
+        }
 
     def snapshot(self, library_id: int, account_id: int) -> dict[str, Any]:
         self._prune()
         key = (int(library_id), int(account_id))
         scope = self._scopes.get(key)
         if scope is None:
-            return {
-                "scope": {"library_id": key[0], "account_id": key[1]},
-                "process_local": True,
-                "shared_across_workers": False,
-                "observed_since": utc_iso(self.started_at),
-                "updated_at": None,
-                "window_seconds": int((now() - self.started_at).total_seconds()),
-                "summary": {
-                    "media_requests": 0,
-                    "active": 0,
-                    "completed": 0,
-                    "cancelled": 0,
-                    "failed": 0,
-                    "rejected_requests": 0,
-                    "metadata_only_requests": 0,
-                    "bytes_sent": 0,
-                    "bytes_expected": 0,
-                    "upstream_media_bytes": 0,
-                    "metadata_calls": 0,
-                    "cache": {"hits": 0, "misses": 0, "coalesced": 0, "bypasses": 0},
-                    "first_byte_ms": {"samples": 0, "p50": None, "p95": None},
-                    "last_media_at": None,
-                    "last_metadata_at": None,
-                    "last_error": None,
-                },
-                "recent": [],
-                "technical": dict(TECHNICAL_INFO),
-                "limits": {
-                    "max_scopes": self.max_scopes,
-                    "max_recent": self.max_recent,
-                    "max_age_seconds": self.max_age_seconds,
-                },
-            }
-        samples = scope.first_byte_samples
-        p50 = self._percentile(scope, 0.50) if samples >= MIN_P50_SAMPLES else None
-        p95 = self._percentile(scope, 0.95) if samples >= MIN_P95_SAMPLES else None
+            return self._empty_snapshot(key)
+        now_ts = self._clock()
+        self._prune_scope(scope, now_ts)
+        totals = _Bucket()
+        for bucket in scope.buckets.values():
+            for name in (
+                "media_requests",
+                "completed",
+                "cancelled",
+                "failed",
+                "rejected_requests",
+                "metadata_only_requests",
+                "bytes_sent",
+                "bytes_expected",
+                "reader_bytes",
+                "upstream_media_bytes",
+                "metadata_calls",
+                "touched_parts",
+                "legacy_touched_parts",
+                "identity_lock_calls",
+                "cache_hits",
+                "cache_misses",
+                "cache_coalesced",
+                "cache_bypasses",
+                "cache_hits_with_identity_rpc",
+                "cache_hits_without_identity_rpc",
+                "server_samples",
+                "reader_samples",
+            ):
+                setattr(totals, name, getattr(totals, name) + getattr(bucket, name))
+            for index, count in enumerate(bucket.server_histogram):
+                totals.server_histogram[index] += count
+            for index, count in enumerate(bucket.reader_histogram):
+                totals.reader_histogram[index] += count
+        window_start = max(self.started_at, self._now() - timedelta(seconds=self.max_age_seconds))
+        recent = [
+            {k: v for k, v in item.items() if not k.startswith("_")}
+            for item in list(scope.recent)[-self.max_recent :]
+        ]
         return {
             "scope": {"library_id": scope.library_id, "account_id": scope.account_id},
             "process_local": True,
             "shared_across_workers": False,
-            "observed_since": utc_iso(scope.created_at),
+            "observed_since": utc_iso(window_start),
             "updated_at": utc_iso(scope.updated_at),
-            "window_seconds": int((now() - scope.created_at).total_seconds()),
-            "summary": {
-                "media_requests": scope.media_requests,
-                "active": scope.active,
-                "completed": scope.completed,
-                "cancelled": scope.cancelled,
-                "failed": scope.failed,
-                "rejected_requests": scope.rejected_requests,
-                "metadata_only_requests": scope.metadata_only_requests,
-                "bytes_sent": scope.bytes_sent,
-                "bytes_expected": scope.bytes_expected,
-                "upstream_media_bytes": scope.upstream_media_bytes,
-                "metadata_calls": scope.metadata_calls,
-                "cache": {
-                    "hits": scope.cache_hits,
-                    "misses": scope.cache_misses,
-                    "coalesced": scope.cache_coalesced,
-                    "bypasses": scope.cache_bypasses,
-                },
-                "first_byte_ms": {"samples": samples, "p50": p50, "p95": p95},
-                "last_media_at": utc_iso(scope.last_media_at),
-                "last_metadata_at": utc_iso(scope.last_metadata_at),
-                "last_error": scope.last_error,
-            },
-            "recent": [dict(item) for item in list(scope.recent)[-self.max_recent :]],
+            "window_seconds": self.max_age_seconds,
+            "summary": self._summary(
+                media_requests=totals.media_requests,
+                active=scope.active,
+                completed=totals.completed,
+                cancelled=totals.cancelled,
+                failed=totals.failed,
+                rejected_requests=totals.rejected_requests,
+                metadata_only_requests=totals.metadata_only_requests,
+                bytes_sent=totals.bytes_sent,
+                bytes_expected=totals.bytes_expected,
+                reader_bytes=totals.reader_bytes,
+                upstream_media_bytes=totals.upstream_media_bytes,
+                metadata_calls=totals.metadata_calls,
+                touched_parts=totals.touched_parts,
+                legacy_touched_parts=totals.legacy_touched_parts,
+                identity_lock_calls=totals.identity_lock_calls,
+                cache_hits=totals.cache_hits,
+                cache_misses=totals.cache_misses,
+                cache_coalesced=totals.cache_coalesced,
+                cache_bypasses=totals.cache_bypasses,
+                cache_hits_with_identity_rpc=totals.cache_hits_with_identity_rpc,
+                cache_hits_without_identity_rpc=totals.cache_hits_without_identity_rpc,
+                server_histogram=totals.server_histogram,
+                server_samples=totals.server_samples,
+                reader_histogram=totals.reader_histogram,
+                reader_samples=totals.reader_samples,
+                last_media_at=scope.last_media_at,
+                last_metadata_at=scope.last_metadata_at,
+                last_error=scope.last_error,
+            ),
+            "recent": recent,
             "technical": dict(TECHNICAL_INFO),
-            "limits": {
-                "max_scopes": self.max_scopes,
-                "max_recent": self.max_recent,
-                "max_age_seconds": self.max_age_seconds,
-            },
+            "limits": self._limits(),
         }

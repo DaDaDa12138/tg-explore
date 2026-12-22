@@ -127,6 +127,13 @@ interface RestorePreview {
       [key: string]: unknown;
     } | null;
     native?: Record<string, unknown> | null;
+    cpu_worker?: {
+      mode?: string;
+      concurrency?: number;
+      admission_timeout_seconds?: number;
+      python_audit?: boolean;
+      [key: string]: unknown;
+    } | null;
   };
   summary: {
     entries: number;
@@ -1041,6 +1048,32 @@ export function RestorePreviewWorkbench({
                           : preview.verification.engine === "rust"
                             ? "未启用（不影响 Python 独立审计）"
                             : "未启用（Python 参考合同）"}
+                      </dd>
+                    </div>
+                    <div className="min-w-0">
+                      <dt className="text-fg-subtle">GIL 释放</dt>
+                      <dd className="break-all font-mono text-fg">
+                        {(() => {
+                          const native = preview.verification.native ?? preview.verification.shadow;
+                          if (!native || preview.verification.engine === "python") {
+                            return "未启用（Python 参考合同）";
+                          }
+                          return native.gil_released === true
+                            ? "已释放（纯 Rust 校验阶段）"
+                            : "未确认（绑定未声明）";
+                        })()}
+                      </dd>
+                    </div>
+                    <div className="min-w-0">
+                      <dt className="text-fg-subtle">CPU worker</dt>
+                      <dd className="break-all font-mono text-fg">
+                        {preview.verification.cpu_worker
+                          ? `${preview.verification.cpu_worker.mode ?? "worker"} · 并发上限 ${
+                              preview.verification.cpu_worker.concurrency ?? "?"
+                            } · 排队超时 ${
+                              preview.verification.cpu_worker.admission_timeout_seconds ?? "?"
+                            }s`
+                          : "—"}
                       </dd>
                     </div>
                     <div className="min-w-0 sm:col-span-2">

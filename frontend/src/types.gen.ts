@@ -4336,14 +4336,19 @@ export interface components {
             /** Bypasses */
             bypasses: number;
         };
-        /** ReadDiagnosticFirstByte */
-        ReadDiagnosticFirstByte: {
+        /** ReadDiagnosticPercentile */
+        ReadDiagnosticPercentile: {
             /** Samples */
             samples: number;
             /** P50 */
             p50: number | null;
             /** P95 */
             p95: number | null;
+            /**
+             * Method
+             * @default fixed-histogram-upper-bound
+             */
+            method: string;
         };
         /** ReadDiagnosticRecent */
         ReadDiagnosticRecent: {
@@ -4367,10 +4372,18 @@ export interface components {
             sent_bytes: number;
             /** Expected Bytes */
             expected_bytes: number;
+            /** Reader Bytes */
+            reader_bytes: number;
             /** Upstream Bytes */
             upstream_bytes: number;
             /** Metadata Calls */
             metadata_calls: number;
+            /** Touched Parts */
+            touched_parts: number;
+            /** Legacy Touched Parts */
+            legacy_touched_parts: number;
+            /** Identity Lock Calls */
+            identity_lock_calls: number;
             /** Cache Hits */
             cache_hits: number;
             /** Cache Misses */
@@ -4379,8 +4392,20 @@ export interface components {
             cache_coalesced: number;
             /** Cache Bypasses */
             cache_bypasses: number;
+            /** Cache Hits With Identity Rpc */
+            cache_hits_with_identity_rpc: number;
+            /** Cache Hits Without Identity Rpc */
+            cache_hits_without_identity_rpc: number;
             /** First Byte Ms */
             first_byte_ms: number | null;
+            /** Server First Body Ms */
+            server_first_body_ms: number | null;
+            /** Reader First Chunk Ms */
+            reader_first_chunk_ms: number | null;
+            /** Preflight Ms */
+            preflight_ms: number | null;
+            /** Identity Lock Ms */
+            identity_lock_ms: number | null;
             /** Error Code */
             error_code: string | null;
         };
@@ -4407,16 +4432,34 @@ export interface components {
             rejected_requests: number;
             /** Metadata Only Requests */
             metadata_only_requests: number;
+            /** Webdav Metadata Requests */
+            webdav_metadata_requests: number;
             /** Bytes Sent */
             bytes_sent: number;
             /** Bytes Expected */
             bytes_expected: number;
+            /** Reader Bytes */
+            reader_bytes: number;
             /** Upstream Media Bytes */
             upstream_media_bytes: number;
             /** Metadata Calls */
             metadata_calls: number;
+            /** Telegram Metadata Calls */
+            telegram_metadata_calls: number;
+            /** Touched Parts */
+            touched_parts: number;
+            /** Legacy Touched Parts */
+            legacy_touched_parts: number;
+            /** Identity Lock Calls */
+            identity_lock_calls: number;
             cache: components["schemas"]["ReadDiagnosticCache"];
-            first_byte_ms: components["schemas"]["ReadDiagnosticFirstByte"];
+            /** Cache Hits With Identity Rpc */
+            cache_hits_with_identity_rpc: number;
+            /** Cache Hits Without Identity Rpc */
+            cache_hits_without_identity_rpc: number;
+            first_byte_ms: components["schemas"]["ReadDiagnosticPercentile"];
+            server_first_body_ms: components["schemas"]["ReadDiagnosticPercentile"];
+            reader_first_chunk_ms: components["schemas"]["ReadDiagnosticPercentile"];
             /** Last Media At */
             last_media_at: string | null;
             /** Last Metadata At */
@@ -4432,6 +4475,10 @@ export interface components {
             max_recent: number;
             /** Max Age Seconds */
             max_age_seconds: number;
+            /** Bucket Seconds */
+            bucket_seconds: number;
+            /** Buckets */
+            buckets: number;
         };
         /** ReadDiagnosticsResponse */
         ReadDiagnosticsResponse: {
@@ -5304,6 +5351,10 @@ export interface components {
             } | null;
             /** Native */
             native?: {
+                [key: string]: unknown;
+            } | null;
+            /** Cpu Worker */
+            cpu_worker?: {
                 [key: string]: unknown;
             } | null;
         } & {

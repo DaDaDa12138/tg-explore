@@ -977,6 +977,9 @@ test("real backend: restore preview paginates large generations and exports exac
   await expect(result.locator("details").getByText("验证模式", { exact: true })).toBeVisible();
   await expect(result.locator("details").getByText("python（Python 参考合同）", { exact: true })).toBeVisible();
   await expect(result.locator("details").getByText("Python 独立审计", { exact: true })).toBeVisible();
+  await expect(result.locator("details").getByText("GIL 释放", { exact: true })).toBeVisible();
+  await expect(result.locator("details").getByText("CPU worker", { exact: true })).toBeVisible();
+  await expect(result.locator("details").getByText(/anyio\.to_thread/)).toBeVisible();
   await expect(result.locator("details").getByText("原文哈希状态")).toBeVisible();
   await expect(result.locator("details").getByText("范围证据", { exact: true })).toBeVisible();
 
@@ -1028,7 +1031,7 @@ test("real backend: read diagnostics follows the selected library and never wide
   await expect(card).toBeVisible();
   await expect(card).toContainText("读取诊断");
   await expect(card).toContainText("媒体库 #1");
-  await expect(card).toContainText(/尚未观察到媒体读取|目前只有元数据请求/);
+  await expect(card).toContainText(/尚未观察到媒体读取|目前只有 WebDAV 元数据请求/);
   await expect(card).toContainText("仅本进程");
 
   const before = requests.length;
@@ -1038,7 +1041,7 @@ test("real backend: read diagnostics follows the selected library and never wide
 
   await page.getByLabel("选择媒体库").selectOption("2");
   await expect(card).toContainText("媒体库 #2");
-  await expect(card).toContainText(/尚未观察到媒体读取|目前只有元数据请求/);
+  await expect(card).toContainText(/尚未观察到媒体读取|目前只有 WebDAV 元数据请求/);
   await expect.poll(() => requests.at(-1) ?? "").toContain("account_id=1");
 
   await page.setViewportSize({ width: 390, height: 900 });

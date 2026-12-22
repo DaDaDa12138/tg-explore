@@ -1,8 +1,6 @@
 """Read diagnostics: bounded process-local counters and scoped API."""
 from __future__ import annotations
 
-import time
-
 from app.db.models import Account, Destination, Library
 from app.library.cache import MissingPart
 from app.library.read_diagnostics import (
@@ -15,23 +13,30 @@ def test_diagnostics_are_bounded_and_percentiles_need_enough_samples():
     diagnostics = ReadDiagnostics(max_scopes=2, max_recent=2, max_age_seconds=3600)
     for index in range(4):
         obs = diagnostics.begin_media(1, 2, range_start=index * 10, range_end=index * 10 + 10)
-        obs.first_byte_seconds = 0.010
+        obs.mark_server_first_body()
+        obs.mark_reader_first_chunk()
         obs.note_upstream(5)
         obs.cache_hit()
         obs.finish("complete", sent_bytes=10, expected_bytes=10)
     snap = diagnostics.snapshot(1, 2)
     assert snap["summary"]["media_requests"] == 4
     assert snap["summary"]["completed"] == 4
-    assert snap["summary"]["first_byte_ms"] == {"samples": 4, "p50": None, "p95": None}
+    assert snap["summary"]["first_byte_ms"]["samples"] == 4
+    assert snap["summary"]["first_byte_ms"]["p50"] is None
+    assert snap["summary"]["first_byte_ms"]["p95"] is None
+    assert snap["summary"]["first_byte_ms"]["method"] == "fixed-histogram-upper-bound"
     assert len(snap["recent"]) == 2
     assert [item["id"] for item in snap["recent"]] == [3, 4]
 
     for _ in range(21):
         obs = diagnostics.begin_media(1, 2, range_start=0, range_end=10)
-        obs.first_byte_seconds = 0.010
+        obs.mark_server_first_body()
         obs.finish("complete", sent_bytes=10, expected_bytes=10)
     snap = diagnostics.snapshot(1, 2)
-    assert snap["summary"]["first_byte_ms"] == {"samples": 25, "p50": 10.0, "p95": 10.0}
+    assert snap["summary"]["first_byte_ms"]["samples"] == 25
+    assert snap["summary"]["first_byte_ms"]["p50"] == 1.0
+    assert snap["summary"]["first_byte_ms"]["p95"] == 1.0
+    assert snap["summary"]["reader_first_chunk_ms"]["samples"] == 4
     assert len(snap["recent"]) == 2
     assert set(snap["summary"]["cache"]) == {"hits", "misses", "coalesced", "bypasses"}
 
@@ -55,8 +60,13 @@ def test_diagnostics_scope_isolation_and_rejections():
     assert "path" not in str(one["recent"]).lower()
 
 
-def test_diagnostics_finish_is_idempotent_and_ttl_prunes_old_scopes():
-    diagnostics = ReadDiagnostics(max_age_seconds=60)
+def test_diagnostics_finish_is_idempotent_and_rolling_window_prunes_old_buckets():
+    now = [1_700_000_000.0]
+    diagnostics = ReadDiagnostics(
+        max_age_seconds=600,
+        clock=lambda: now[0],
+        monotonic=lambda: now[0],
+    )
     obs = diagnostics.begin_media(1, 2, range_start=0, range_end=10)
     obs.fail("cancelled")
     obs.finish("cancelled", sent_bytes=0, expected_bytes=10)
@@ -66,8 +76,9 @@ def test_diagnostics_finish_is_idempotent_and_ttl_prunes_old_scopes():
     assert snap["summary"]["failed"] == 0
     assert snap["summary"]["active"] == 0
 
-    scope = diagnostics._scopes[(1, 2)]
-    scope.last_seen_monotonic = time.monotonic() - 120
+    # The scope is still alive (and could keep receiving requests), but the
+    # old bucket must age out on its own.
+    now[0] += 601
     pruned = diagnostics.snapshot(1, 2)
     assert pruned["summary"]["media_requests"] == 0
     assert pruned["recent"] == []
@@ -80,7 +91,7 @@ def test_diagnostics_never_store_tokens_paths_or_bodies():
     obs.finish("complete", sent_bytes=100, expected_bytes=100)
     snap = diagnostics.snapshot(1, 2)
     rendered = repr(snap)
-    for forbidden in ("token", "secret", "/movies/", "body"):
+    for forbidden in ("token", "secret", "/movies/", "response_body", "payload"):
         assert forbidden not in rendered.lower()
     assert snap["process_local"] is True
     assert snap["shared_across_workers"] is False
@@ -103,6 +114,7 @@ def test_classify_read_error_categories():
     assert classify_read_error(MissingPart("short chunk at part 0 offset 0")) == "short_read"
     assert classify_read_error(MissingPart("part 0 ends at 10, before 11")) == "invalid_range"
     assert classify_read_error(MissingPart("account is not connected")) == "account_unavailable"
+    assert classify_read_error(MissingPart("file has no uploaded parts")) == "invalid_range"
 
 
 def _seed_library(client, account_id: int = 1) -> int:

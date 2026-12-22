@@ -173,6 +173,7 @@ class RestoreVerification(BaseModel):
     engine: str | None = None
     shadow: dict[str, Any] | None = None
     native: dict[str, Any] | None = None
+    cpu_worker: dict[str, Any] | None = None
 
 
 class RestorePreviewReport(BaseModel):

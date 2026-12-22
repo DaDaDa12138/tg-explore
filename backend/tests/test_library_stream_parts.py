@@ -389,3 +389,140 @@ async def test_all_touched_legacy_parts_are_resolved_before_the_first_byte():
         seen_before_first_byte = list(streamer.messages.calls)
         break
     assert seen_before_first_byte == [10, 11]
+
+
+def test_parts_of_rejects_weak_legacy_numeric_types_and_overflow():
+    base = {"idx": 0, "offset": 0, "length": 10, "message_id": 10}
+    cases = [
+        ("length", True),
+        ("length", 10.0),
+        ("length", "10"),
+        ("message_id", 2**63),
+        ("offset", -1),
+        ("document_size", 2**63),
+        ("channel_id", True),
+        ("remote_account_id", 2**64),
+    ]
+    for field, value in cases:
+        row = SimpleNamespace(parts_json=[{**base, field: value}])
+        with pytest.raises(MissingPart) as raised:
+            parts_of(row)
+        message = str(raised.value)
+        assert "part 0" in message and field in message
+
+
+def test_parts_of_rejects_marked_user_or_group_channel_ids():
+    for value in (-123, -100777001):
+        row = SimpleNamespace(
+            parts_json=[
+                {"idx": 0, "offset": 0, "length": 10, "message_id": 10, "channel_id": value}
+            ]
+        )
+        with pytest.raises(MissingPart) as raised:
+            parts_of(row)
+        assert "channel_id is not a channel peer" in str(raised.value)
+
+
+def test_parts_of_rejects_unknown_channel_duplicate_messages():
+    row = SimpleNamespace(
+        parts_json=[
+            {"idx": 0, "offset": 0, "length": 10, "message_id": 10, "channel_id": 0},
+            {"idx": 1, "offset": 10, "length": 10, "message_id": 10, "channel_id": 777001},
+        ]
+    )
+    with pytest.raises(MissingPart) as raised:
+        parts_of(row)
+    assert "duplicate message identity" in str(raised.value)
+
+
+def test_parts_of_rejects_a_third_duplicate_in_an_earlier_channel():
+    row = SimpleNamespace(
+        parts_json=[
+            {"idx": 0, "offset": 0, "length": 10, "message_id": 10, "channel_id": 777001},
+            {"idx": 1, "offset": 10, "length": 10, "message_id": 10, "channel_id": 777002},
+            {"idx": 2, "offset": 20, "length": 10, "message_id": 10, "channel_id": 777001},
+        ]
+    )
+    with pytest.raises(MissingPart) as raised:
+        parts_of(row)
+    assert "duplicate message identity" in str(raised.value)
+
+
+def test_parts_of_rejects_raw_and_marked_duplicate_channel_messages():
+    from app.telegram.peers import marked_channel_id
+
+    raw = 777001
+    marked = marked_channel_id(raw)
+    row = SimpleNamespace(
+        parts_json=[
+            {"idx": 0, "offset": 0, "length": 10, "message_id": 10, "channel_id": marked},
+            {"idx": 1, "offset": 10, "length": 10, "message_id": 10, "channel_id": raw},
+        ]
+    )
+    with pytest.raises(MissingPart) as raised:
+        parts_of(row)
+    assert "duplicate message identity" in str(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_plan_is_reused_without_reloading_parts(monkeypatch):
+    parts = contiguous(parts=2, length=100)
+    for part in parts:
+        part["document_id"] = 1000 + part["idx"]
+        part["document_size"] = 100
+    streamer, library, row, runtime = make_streamer(parts)
+    plan = await streamer.build_read_plan(library, row, 0, 200, parts=parts)
+    assert plan.identity_locked is True
+    assert plan.touched_parts
+
+    async def fail_load(*_args, **_kwargs):
+        raise AssertionError("load_parts must not be called when a plan is supplied")
+
+    monkeypatch.setattr("app.library.stream.load_parts", fail_load)
+    # Simulate a database snapshot change after the plan was built: the
+    # existing plan must still serve its own immutable parts.
+    row.parts_json = [
+        {"idx": 0, "offset": 0, "length": 50, "message_id": 99, "document_id": 999, "document_size": 50}
+    ]
+    out = bytearray()
+    async for chunk in streamer.iter_range(library, row, 0, 200, plan=plan):
+        out.extend(chunk)
+    assert bytes(out) == (bytes(range(256)) * 4)[:200]
+    assert runtime.sender.calls
+
+
+@pytest.mark.asyncio
+async def test_plan_fails_closed_when_file_snapshot_changes():
+    parts = contiguous(parts=2, length=100)
+    for part in parts:
+        part["document_id"] = 1000 + part["idx"]
+        part["document_size"] = 100
+    streamer, library, row, runtime = make_streamer(parts)
+    plan = await streamer.build_read_plan(library, row, 0, 200, parts=parts)
+    row.size = 300
+    with pytest.raises(MissingPart, match="file snapshot"):
+        async for _chunk in streamer.iter_range(library, row, 0, 200, plan=plan):
+            pass
+    assert runtime.sender.calls == []
+
+
+@pytest.mark.asyncio
+async def test_plan_fails_closed_when_library_scope_changes():
+    parts = contiguous(parts=2, length=100)
+    for part in parts:
+        part["document_id"] = 1000 + part["idx"]
+        part["document_size"] = 100
+    streamer, library, row, runtime = make_streamer(parts)
+    plan = await streamer.build_read_plan(library, row, 0, 200, parts=parts)
+
+    library.account_id = 999
+    with pytest.raises(MissingPart, match="another account"):
+        async for _chunk in streamer.iter_range(library, row, 0, 200, plan=plan):
+            pass
+
+    library.account_id = 1
+    library.channel_id = 777002
+    with pytest.raises(MissingPart, match="another channel"):
+        async for _chunk in streamer.iter_range(library, row, 0, 200, plan=plan):
+            pass
+    assert runtime.sender.calls == []

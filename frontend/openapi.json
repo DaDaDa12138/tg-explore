@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "TG Copy",
-    "version": "0.1.48"
+    "version": "0.1.49"
   },
   "paths": {
     "/healthz": {
@@ -12577,7 +12577,7 @@
         ],
         "title": "ReadDiagnosticCache"
       },
-      "ReadDiagnosticFirstByte": {
+      "ReadDiagnosticPercentile": {
         "properties": {
           "samples": {
             "type": "integer",
@@ -12604,6 +12604,11 @@
               }
             ],
             "title": "P95"
+          },
+          "method": {
+            "type": "string",
+            "title": "Method",
+            "default": "fixed-histogram-upper-bound"
           }
         },
         "additionalProperties": false,
@@ -12613,7 +12618,7 @@
           "p50",
           "p95"
         ],
-        "title": "ReadDiagnosticFirstByte"
+        "title": "ReadDiagnosticPercentile"
       },
       "ReadDiagnosticRecent": {
         "properties": {
@@ -12664,6 +12669,10 @@
             "type": "integer",
             "title": "Expected Bytes"
           },
+          "reader_bytes": {
+            "type": "integer",
+            "title": "Reader Bytes"
+          },
           "upstream_bytes": {
             "type": "integer",
             "title": "Upstream Bytes"
@@ -12671,6 +12680,18 @@
           "metadata_calls": {
             "type": "integer",
             "title": "Metadata Calls"
+          },
+          "touched_parts": {
+            "type": "integer",
+            "title": "Touched Parts"
+          },
+          "legacy_touched_parts": {
+            "type": "integer",
+            "title": "Legacy Touched Parts"
+          },
+          "identity_lock_calls": {
+            "type": "integer",
+            "title": "Identity Lock Calls"
           },
           "cache_hits": {
             "type": "integer",
@@ -12688,6 +12709,14 @@
             "type": "integer",
             "title": "Cache Bypasses"
           },
+          "cache_hits_with_identity_rpc": {
+            "type": "integer",
+            "title": "Cache Hits With Identity Rpc"
+          },
+          "cache_hits_without_identity_rpc": {
+            "type": "integer",
+            "title": "Cache Hits Without Identity Rpc"
+          },
           "first_byte_ms": {
             "anyOf": [
               {
@@ -12698,6 +12727,50 @@
               }
             ],
             "title": "First Byte Ms"
+          },
+          "server_first_body_ms": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Server First Body Ms"
+          },
+          "reader_first_chunk_ms": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reader First Chunk Ms"
+          },
+          "preflight_ms": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Preflight Ms"
+          },
+          "identity_lock_ms": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Identity Lock Ms"
           },
           "error_code": {
             "anyOf": [
@@ -12724,13 +12797,23 @@
           "status",
           "sent_bytes",
           "expected_bytes",
+          "reader_bytes",
           "upstream_bytes",
           "metadata_calls",
+          "touched_parts",
+          "legacy_touched_parts",
+          "identity_lock_calls",
           "cache_hits",
           "cache_misses",
           "cache_coalesced",
           "cache_bypasses",
+          "cache_hits_with_identity_rpc",
+          "cache_hits_without_identity_rpc",
           "first_byte_ms",
+          "server_first_body_ms",
+          "reader_first_chunk_ms",
+          "preflight_ms",
+          "identity_lock_ms",
           "error_code"
         ],
         "title": "ReadDiagnosticRecent"
@@ -12784,6 +12867,10 @@
             "type": "integer",
             "title": "Metadata Only Requests"
           },
+          "webdav_metadata_requests": {
+            "type": "integer",
+            "title": "Webdav Metadata Requests"
+          },
           "bytes_sent": {
             "type": "integer",
             "title": "Bytes Sent"
@@ -12791,6 +12878,10 @@
           "bytes_expected": {
             "type": "integer",
             "title": "Bytes Expected"
+          },
+          "reader_bytes": {
+            "type": "integer",
+            "title": "Reader Bytes"
           },
           "upstream_media_bytes": {
             "type": "integer",
@@ -12800,11 +12891,41 @@
             "type": "integer",
             "title": "Metadata Calls"
           },
+          "telegram_metadata_calls": {
+            "type": "integer",
+            "title": "Telegram Metadata Calls"
+          },
+          "touched_parts": {
+            "type": "integer",
+            "title": "Touched Parts"
+          },
+          "legacy_touched_parts": {
+            "type": "integer",
+            "title": "Legacy Touched Parts"
+          },
+          "identity_lock_calls": {
+            "type": "integer",
+            "title": "Identity Lock Calls"
+          },
           "cache": {
             "$ref": "#/components/schemas/ReadDiagnosticCache"
           },
+          "cache_hits_with_identity_rpc": {
+            "type": "integer",
+            "title": "Cache Hits With Identity Rpc"
+          },
+          "cache_hits_without_identity_rpc": {
+            "type": "integer",
+            "title": "Cache Hits Without Identity Rpc"
+          },
           "first_byte_ms": {
-            "$ref": "#/components/schemas/ReadDiagnosticFirstByte"
+            "$ref": "#/components/schemas/ReadDiagnosticPercentile"
+          },
+          "server_first_body_ms": {
+            "$ref": "#/components/schemas/ReadDiagnosticPercentile"
+          },
+          "reader_first_chunk_ms": {
+            "$ref": "#/components/schemas/ReadDiagnosticPercentile"
           },
           "last_media_at": {
             "anyOf": [
@@ -12850,12 +12971,22 @@
           "failed",
           "rejected_requests",
           "metadata_only_requests",
+          "webdav_metadata_requests",
           "bytes_sent",
           "bytes_expected",
+          "reader_bytes",
           "upstream_media_bytes",
           "metadata_calls",
+          "telegram_metadata_calls",
+          "touched_parts",
+          "legacy_touched_parts",
+          "identity_lock_calls",
           "cache",
+          "cache_hits_with_identity_rpc",
+          "cache_hits_without_identity_rpc",
           "first_byte_ms",
+          "server_first_body_ms",
+          "reader_first_chunk_ms",
           "last_media_at",
           "last_metadata_at",
           "last_error"
@@ -12875,6 +13006,14 @@
           "max_age_seconds": {
             "type": "integer",
             "title": "Max Age Seconds"
+          },
+          "bucket_seconds": {
+            "type": "integer",
+            "title": "Bucket Seconds"
+          },
+          "buckets": {
+            "type": "integer",
+            "title": "Buckets"
           }
         },
         "additionalProperties": false,
@@ -12882,7 +13021,9 @@
         "required": [
           "max_scopes",
           "max_recent",
-          "max_age_seconds"
+          "max_age_seconds",
+          "bucket_seconds",
+          "buckets"
         ],
         "title": "ReadDiagnosticsLimits"
       },
@@ -14951,6 +15092,18 @@
               }
             ],
             "title": "Native"
+          },
+          "cpu_worker": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cpu Worker"
           }
         },
         "additionalProperties": true,

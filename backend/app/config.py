@@ -250,6 +250,11 @@ class Settings(BaseSettings):
     # implementation; ``shadow`` additionally calls the native core and compares
     # results; ``rust`` requires the native core and never falls back silently.
     restore_manifest_engine: str = "python"
+    # Restore previews verify/parse/classify in a bounded worker so a large
+    # manifest cannot block the event loop. Admission waits at most this long
+    # before returning a stable 503.
+    restore_preview_cpu_concurrency: int = 2
+    restore_preview_cpu_timeout: float = 30.0
     # 0 hashes every file before upload. A positive value skips the pre-hash for
     # files above it and relies on the post-upload size/sample verification.
     library_hash_max_bytes: int = 0
@@ -367,6 +372,28 @@ class Settings(BaseSettings):
         if engine not in {"python", "shadow", "rust"}:
             raise ValueError("RESTORE_MANIFEST_ENGINE must be python, shadow or rust")
         return engine
+
+    @field_validator("restore_preview_cpu_concurrency", mode="before")
+    @classmethod
+    def _parse_preview_concurrency(cls, value: object) -> object:
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError):
+            raise ValueError("RESTORE_PREVIEW_CPU_CONCURRENCY must be a positive integer") from None
+        if parsed < 1 or parsed > 16:
+            raise ValueError("RESTORE_PREVIEW_CPU_CONCURRENCY must be between 1 and 16")
+        return parsed
+
+    @field_validator("restore_preview_cpu_timeout", mode="before")
+    @classmethod
+    def _parse_preview_timeout(cls, value: object) -> object:
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError):
+            raise ValueError("RESTORE_PREVIEW_CPU_TIMEOUT must be positive seconds") from None
+        if parsed <= 0 or parsed > 300:
+            raise ValueError("RESTORE_PREVIEW_CPU_TIMEOUT must be between 0 and 300 seconds")
+        return parsed
 
     @field_validator("per_account_rate", "per_dest_rate", mode="before")
     @classmethod

@@ -3,6 +3,7 @@
 use pyo3::exceptions::{PyKeyError, PyRuntimeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use tgcopy_manifest_core::{
     validate_envelope as validate_core, EnvelopeExpected, Limits, CONTRACT_VERSION,
 };
@@ -80,7 +81,24 @@ fn validate_envelope(
         max_files,
         max_parts,
     };
-    let result = validate_core(raw.as_bytes(), &expected, &limits);
+    // Extract every Python-owned input first.  The validation itself is pure
+    // Rust (no Python object is touched inside the closure), so it can run
+    // without the GIL and other Python threads/event loops keep making
+    // progress while a large manifest is parsed and hashed.
+    let raw_bytes = raw.as_bytes().to_vec();
+    let result = py.detach(|| {
+        catch_unwind(AssertUnwindSafe(|| {
+            validate_core(&raw_bytes, &expected, &limits)
+        }))
+    });
+    let result = match result {
+        Ok(result) => result,
+        Err(_) => {
+            return Err(PyRuntimeError::new_err(
+                "manifest core panicked; validation was rejected",
+            ));
+        }
+    };
     let output = PyDict::new(py);
     output.set_item("contract_version", CONTRACT_VERSION)?;
     match result {
@@ -136,5 +154,6 @@ fn tgcopy_manifest_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(core_version, module)?)?;
     module.add_function(wrap_pyfunction!(engine_name, module)?)?;
     module.add("CONTRACT_VERSION", CONTRACT_VERSION)?;
+    module.add("GIL_RELEASED", true)?;
     Ok(())
 }
