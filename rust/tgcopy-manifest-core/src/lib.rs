@@ -1057,6 +1057,7 @@ pub fn validate_envelope(
         },
     }
 
+    verification.scope.evidence = evidence.clone();
     if let Some(value) = object.get("library_name") {
         if !matches!(value, StrictValue::Str(_)) {
             return Err(ContractError::new(
@@ -1107,6 +1108,7 @@ pub fn validate_envelope(
             "recorded_missing".to_owned()
         };
     }
+    verification.scope.evidence = evidence.clone();
     if let Some(value) = object.get("channel_id") {
         let raw_channel = strict_int(Some(value), "channel_id", 1)
             .map_err(|message| identity_error(message, &verification))?;
@@ -1124,6 +1126,7 @@ pub fn validate_envelope(
             "recorded_missing".to_owned()
         };
     }
+    verification.scope.evidence = evidence.clone();
     if !scope_errors.is_empty() {
         verification.scope_errors = Some(scope_errors.clone());
         return Err(ContractError::new(

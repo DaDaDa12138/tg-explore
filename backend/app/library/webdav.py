@@ -23,6 +23,7 @@ import base64
 import binascii
 import hashlib
 import hmac
+import inspect
 import logging
 import mimetypes
 import os
@@ -1160,6 +1161,24 @@ class WebDAVApp:
         parts.append("</d:multistatus>")
         return "".join(parts)
 
+    def _iter_range(self, library, file_row, start, length, observation):
+        """Pass the observer only to streamers that accept it.
+
+        A few socket/legacy tests replace ``iter_range`` with a four-argument
+        fake; keeping that shape working avoids changing the read contract.
+        """
+        method = self.streamer.iter_range
+        try:
+            parameters = inspect.signature(method).parameters
+            accepts = "observer" in parameters or any(
+                item.kind == inspect.Parameter.VAR_KEYWORD for item in parameters.values()
+            )
+        except (TypeError, ValueError):
+            accepts = True
+        if accepts:
+            return method(library, file_row, start, length, observer=observation)
+        return method(library, file_row, start, length)
+
     async def _get(
         self,
         scope: Scope,
@@ -1240,11 +1259,12 @@ class WebDAVApp:
             # connection and clients report a truncated read.
             try:
                 indexed = await load_parts(self.db, file_row)
-                plan = getattr(self.streamer, "plan_read", None)
-                if plan is not None:
-                    await plan(library, file_row, start, length, parts=indexed)
-                elif indexed:
-                    _segments(indexed, start, end + 1)
+                if indexed:
+                    plan = getattr(self.streamer, "plan_read", None)
+                    if plan is not None:
+                        await plan(library, file_row, start, length, parts=indexed)
+                    else:
+                        _segments(indexed, start, end + 1)
             except MissingPart as exc:
                 finish_observation("failed", error=classify_read_error(exc))
                 log.warning("library stream %s is not readable: %s", file_row.rel_path, exc)
@@ -1296,9 +1316,7 @@ class WebDAVApp:
         if length <= BUFFERED_BODY_BYTES:
             try:
                 payload = bytearray()
-                async for chunk in self.streamer.iter_range(
-                    library, file_row, start, length, observer=observation
-                ):
+                async for chunk in self._iter_range(library, file_row, start, length, observation):
                     payload.extend(chunk)
                 if len(payload) != length:
                     raise RuntimeError(
@@ -1343,9 +1361,7 @@ class WebDAVApp:
 
         async def body():
             try:
-                async for chunk in self.streamer.iter_range(
-                    library, file_row, start, length, observer=observation
-                ):
+                async for chunk in self._iter_range(library, file_row, start, length, observation):
                     body_state["sent"] += len(chunk)
                     yield chunk
                 body_state["completed"] = True
