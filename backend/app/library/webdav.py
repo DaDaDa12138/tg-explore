@@ -23,6 +23,7 @@ import base64
 import binascii
 import hashlib
 import hmac
+import inspect
 import logging
 import mimetypes
 import os
@@ -53,6 +54,7 @@ from app.db.models import (
 )
 from app.library import scanner
 from app.library.cache import ChunkCache, MissingPart
+from app.library.read_diagnostics import ReadDiagnostics, classify_read_error
 from app.library.runtime import library_runtime
 from app.library.stream import LibraryStreamer, _segments, load_parts
 from app.utils import now
@@ -72,6 +74,10 @@ class WriteError(RuntimeError):
 READ_METHODS = "OPTIONS, PROPFIND, GET, HEAD"
 WRITE_METHODS = "OPTIONS, PROPFIND, GET, HEAD, PUT, DELETE, MKCOL, MOVE, PROPPATCH, LOCK, UNLOCK"
 READY_STATUSES = (LIB_FILE_DONE, LIB_FILE_VERIFYING)
+
+
+def _diagnostic_account_id(library) -> int:
+    return int(getattr(library, "account_id", 0) or 0)
 WRITE_CONTENT_METHODS = {"PUT", "DELETE", "MKCOL", "MOVE", "COPY", "PROPPATCH", "LOCK", "UNLOCK"}
 RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 # Small ranges are sent as one ASGI body frame.  Starlette's streaming
@@ -144,11 +150,13 @@ class WebDAVApp:
         db,
         streamer: LibraryStreamer,
         cache: ChunkCache,
+        diagnostics: ReadDiagnostics | None = None,
     ) -> None:
         self.settings = settings
         self.db = db
         self.streamer = streamer
         self.cache = cache
+        self.diagnostics = diagnostics or ReadDiagnostics()
         self._stream_slots = asyncio.Semaphore(
             max(1, int(getattr(settings, "library_stream_concurrency", 2) or 1))
         )
@@ -1029,6 +1037,7 @@ class WebDAVApp:
         if depth == "infinity":
             await self._plain(send, 403, "Depth: infinity is not supported")
             return
+        self.diagnostics.record_metadata(library.id, _diagnostic_account_id(library), "PROPFIND")
         rows = await self._files(library, rel)
         explicit_dirs = await self._dirs(library, rel)
         exact = next((row for row in rows if row.rel_path == rel), None)
@@ -1152,6 +1161,24 @@ class WebDAVApp:
         parts.append("</d:multistatus>")
         return "".join(parts)
 
+    def _iter_range(self, library, file_row, start, length, observation):
+        """Pass the observer only to streamers that accept it.
+
+        A few socket/legacy tests replace ``iter_range`` with a four-argument
+        fake; keeping that shape working avoids changing the read contract.
+        """
+        method = self.streamer.iter_range
+        try:
+            parameters = inspect.signature(method).parameters
+            accepts = "observer" in parameters or any(
+                item.kind == inspect.Parameter.VAR_KEYWORD for item in parameters.values()
+            )
+        except (TypeError, ValueError):
+            accepts = True
+        if accepts:
+            return method(library, file_row, start, length, observer=observation)
+        return method(library, file_row, start, length)
+
     async def _get(
         self,
         scope: Scope,
@@ -1184,6 +1211,7 @@ class WebDAVApp:
         }
         inm = self._header(scope, "if-none-match")
         if inm and (inm.strip() == "*" or etag in [item.strip() for item in inm.split(",")]):
+            self.diagnostics.record_metadata(library.id, _diagnostic_account_id(library), "HEAD" if head else "GET")
             await Response(b"", status_code=304, headers=headers)({"type": "http"}, self._noop_receive, send)
             return
         start, end, status = 0, size - 1, 200
@@ -1191,6 +1219,12 @@ class WebDAVApp:
         if range_header:
             parsed = self._parse_range(range_header, size)
             if parsed is None:
+                self.diagnostics.record_rejected(
+                    library.id,
+                    _diagnostic_account_id(library),
+                    error_code="invalid_range",
+                    source="webdav",
+                )
                 headers["content-range"] = f"bytes */{size}"
                 await self._plain(send, 416, "range not satisfiable", extra=headers)
                 return
@@ -1199,6 +1233,26 @@ class WebDAVApp:
             headers["content-range"] = f"bytes {start}-{end}/{size}"
         length = max(0, end - start + 1)
         headers["content-length"] = str(length)
+        if head or length == 0:
+            self.diagnostics.record_metadata(
+                library.id, _diagnostic_account_id(library), "HEAD" if head else "GET"
+            )
+        observation = None
+        if not head and length:
+            observation = self.diagnostics.begin_media(
+                library.id,
+                _diagnostic_account_id(library),
+                range_start=start,
+                range_end=end + 1,
+            )
+
+        def finish_observation(status: str, sent: int = 0, *, error: str | None = None) -> None:
+            if observation is None:
+                return
+            if error:
+                observation.fail(error)
+            observation.finish(status, sent_bytes=sent, expected_bytes=length)
+
         if not head and length:
             # Refuse an incomplete index before any header goes out. A body
             # that ends before this Content-Length makes uvicorn abort the
@@ -1206,8 +1260,13 @@ class WebDAVApp:
             try:
                 indexed = await load_parts(self.db, file_row)
                 if indexed:
-                    _segments(indexed, start, end + 1)
+                    plan = getattr(self.streamer, "plan_read", None)
+                    if plan is not None:
+                        await plan(library, file_row, start, length, parts=indexed)
+                    else:
+                        _segments(indexed, start, end + 1)
             except MissingPart as exc:
+                finish_observation("failed", error=classify_read_error(exc))
                 log.warning("library stream %s is not readable: %s", file_row.rel_path, exc)
                 headers.pop("content-length", None)
                 await self._plain(send, 500, f"file index is incomplete: {exc}")
@@ -1234,6 +1293,7 @@ class WebDAVApp:
             else:
                 await self._stream_slots.acquire()
         except TimeoutError:
+            finish_observation("failed", error="slot_timeout")
             headers["retry-after"] = "5"
             headers.pop("content-length", None)
             headers.pop("content-range", None)
@@ -1256,50 +1316,71 @@ class WebDAVApp:
         if length <= BUFFERED_BODY_BYTES:
             try:
                 payload = bytearray()
-                async for chunk in self.streamer.iter_range(library, file_row, start, length):
+                async for chunk in self._iter_range(library, file_row, start, length, observation):
                     payload.extend(chunk)
                 if len(payload) != length:
                     raise RuntimeError(
                         f"buffered body ended at {len(payload)} of {length} bytes"
                     )
             except MissingPart as exc:
+                finish_observation("failed", error=classify_read_error(exc))
                 log.warning("library stream %s is not readable: %s", file_row.rel_path, exc)
                 release()
                 headers.pop("content-length", None)
                 await self._plain(send, 500, f"file index is incomplete: {exc}")
                 return
-            except BaseException:
+            except (GeneratorExit, asyncio.CancelledError):
+                finish_observation("cancelled", error="cancelled")
+                release()
+                raise
+            except BaseException as exc:
+                finish_observation("failed", error=classify_read_error(exc))
                 release()
                 raise
             release()
-            await Response(
-                bytes(payload),
-                status_code=status,
-                headers=headers,
-                media_type=headers.pop("content-type", None),
-            )(scope, receive, send)
+            try:
+                await Response(
+                    bytes(payload),
+                    status_code=status,
+                    headers=headers,
+                    media_type=headers.pop("content-type", None),
+                )(scope, receive, send)
+            except BaseException as exc:
+                cancelled = isinstance(exc, (GeneratorExit, asyncio.CancelledError))
+                # The ASGI send failed mid-response; we cannot know how many
+                # bytes reached the peer, so do not claim the whole buffer.
+                finish_observation(
+                    "cancelled" if cancelled else "failed",
+                    error="cancelled" if cancelled else classify_read_error(exc),
+                )
+                raise
+            finish_observation("complete", sent=len(payload))
             return
 
         body_state = {"completed": False, "sent": 0, "failed": False, "error": ""}
 
         async def body():
             try:
-                async for chunk in self.streamer.iter_range(library, file_row, start, length):
+                async for chunk in self._iter_range(library, file_row, start, length, observation):
                     body_state["sent"] += len(chunk)
                     yield chunk
                 body_state["completed"] = True
+                finish_observation("complete", sent=body_state["sent"])
             except MissingPart as exc:
                 body_state["failed"] = True
                 body_state["error"] = f"MissingPart: {exc}"
+                finish_observation("failed", sent=body_state["sent"], error=classify_read_error(exc))
                 log.warning("library stream %s failed: %s", file_row.rel_path, exc)
                 raise
             except (GeneratorExit, asyncio.CancelledError):
                 # A client close cancels/ closes the body; that is not an
                 # upstream failure and must keep the cancellation path.
+                finish_observation("cancelled", sent=body_state["sent"], error="cancelled")
                 raise
             except BaseException as exc:
                 body_state["failed"] = True
                 body_state["error"] = f"{type(exc).__name__}: {exc}"
+                finish_observation("failed", sent=body_state["sent"], error=classify_read_error(exc))
                 raise
             finally:
                 release()
@@ -1330,6 +1411,7 @@ class WebDAVApp:
                     # The generator raised after producing bytes; uvicorn's
                     # final length check must not relabel an upstream failure
                     # as a client cancellation.
+                    finish_observation("failed", sent=sent, error="read_failed")
                     log.error(
                         "library stream %s: body failed after %d of %d bytes: %s",
                         file_row.rel_path,
@@ -1347,6 +1429,7 @@ class WebDAVApp:
                     # from receive(). A real streamer failure raises its own
                     # exception, not this uvicorn length check, so this is not
                     # a short read.
+                    finish_observation("cancelled", sent=sent, error="cancelled")
                     log.info(
                         "library stream %s: client closed after %d of %d bytes",
                         file_row.rel_path,
@@ -1363,6 +1446,7 @@ class WebDAVApp:
                     release()
                     return
                 if sent < length:
+                    finish_observation("failed", sent=sent, error="short_read")
                     log.error(
                         "library stream %s: short body after %d of %d bytes",
                         file_row.rel_path,
@@ -1373,6 +1457,7 @@ class WebDAVApp:
                     raise
                 # Every byte was yielded; uvicorn only saw the peer close while
                 # the final empty body was being written.
+                finish_observation("complete", sent=sent)
                 log.info(
                     "library stream %s: client closed after the full %d-byte body",
                     file_row.rel_path,
@@ -1389,6 +1474,7 @@ class WebDAVApp:
             # timeout/failure is logged here; GeneratorExit/CancelledError do
             # not set failed and stay a quiet shutdown/client cancel.
             if body_state["failed"]:
+                finish_observation("failed", sent=int(body_state["sent"]), error="read_failed")
                 log.error(
                     "library stream %s: body failed after %d of %d bytes: %s",
                     file_row.rel_path,
@@ -1396,6 +1482,8 @@ class WebDAVApp:
                     length,
                     body_state["error"] or f"{type(exc).__name__}: {exc}",
                 )
+            else:
+                finish_observation("cancelled", sent=int(body_state["sent"]), error="cancelled")
             release()
             raise
 

@@ -53,9 +53,20 @@ class FakeMessage:
 class FakeMessages:
     def __init__(self, payload: dict[int, bytes]) -> None:
         self.payload = payload
+        self.calls: list[int] = []
+        self.cache: dict[tuple[int, str], FakeMessage] = {}
 
     async def get(self, runtime, library, message_id, **kwargs):
-        return FakeMessage(self.payload[int(message_id)], int(message_id))
+        document_id = str(kwargs.get("document_id") or "")
+        force = bool(kwargs.get("force"))
+        key = (int(message_id), document_id)
+        if not force and document_id and key in self.cache:
+            return self.cache[key]
+        self.calls.append(int(message_id))
+        message = FakeMessage(self.payload[int(message_id)], int(message_id))
+        observed = document_id or str(message.document.id)
+        self.cache[(int(message_id), observed)] = message
+        return message
 
 
 class FakeSender:
@@ -277,3 +288,104 @@ async def test_stream_passes_per_part_document_identity_to_the_cache():
     assert {item["document_id"] for item in seen} == {"111", "222"}
     assert {item["channel_id"] for item in seen} == {777001}
     assert {item["part_idx"] for item in seen} == {0, 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "negative_start",
+        "negative_length",
+        "beyond_size",
+        "gap",
+        "overlap",
+        "duplicate_idx",
+        "negative_document_size",
+        "account_mismatch",
+        "channel_mismatch",
+        "document_size_mismatch",
+        "document_size_mismatch_legacy",
+    ],
+)
+async def test_invalid_reads_are_rejected_locally_before_metadata_or_payload(case):
+    parts = contiguous(parts=2, length=100)
+    size = None
+    library_extra = {}
+    start, length = 0, 100
+    if case == "negative_start":
+        start = -1
+    elif case == "negative_length":
+        length = -1
+    elif case == "beyond_size":
+        size = 50
+        length = 100
+    elif case == "gap":
+        parts = [
+            {"idx": 0, "offset": 0, "length": 100, "message_id": 10},
+            {"idx": 1, "offset": 200, "length": 100, "message_id": 11},
+        ]
+        start, length = 50, 200
+    elif case == "overlap":
+        parts = [
+            {"idx": 0, "offset": 0, "length": 150, "message_id": 10},
+            {"idx": 1, "offset": 100, "length": 100, "message_id": 11},
+        ]
+        start, length = 120, 60
+    elif case == "duplicate_idx":
+        parts = [
+            {"idx": 0, "offset": 0, "length": 100, "message_id": 10},
+            {"idx": 0, "offset": 100, "length": 100, "message_id": 11},
+        ]
+    elif case == "negative_document_size":
+        parts[0]["document_size"] = -1
+    elif case == "account_mismatch":
+        parts[0]["remote_account_id"] = 2
+    elif case == "channel_mismatch":
+        parts[0]["channel_id"] = 777002
+        library_extra["channel_id"] = 777001
+    elif case == "document_size_mismatch":
+        parts[0]["document_id"] = 123
+        parts[0]["document_size"] = 99
+    elif case == "document_size_mismatch_legacy":
+        parts[0]["document_size"] = 99
+
+    streamer, library, row, runtime = make_streamer(parts, size=size)
+    for key, value in library_extra.items():
+        setattr(library, key, value)
+    messages = streamer.messages
+    with pytest.raises(MissingPart):
+        async for _chunk in streamer.iter_range(library, row, start, length):
+            pass
+    assert messages.calls == []
+    assert runtime.sender.calls == []
+
+
+@pytest.mark.asyncio
+async def test_only_touched_legacy_parts_need_metadata_resolution():
+    parts = contiguous(parts=3, length=100)
+    for part in parts[:2]:
+        part["document_id"] = 1000 + part["idx"]
+        part["document_size"] = 100
+    streamer, library, row, runtime = make_streamer(parts)
+    out = bytearray()
+    async for chunk in streamer.iter_range(library, row, 0, 100):
+        out.extend(chunk)
+    assert bytes(out) == (bytes(range(256)) * 4)[:100]
+    assert streamer.messages.calls == [10]
+
+    out.clear()
+    async for chunk in streamer.iter_range(library, row, 250, 50):
+        out.extend(chunk)
+    assert bytes(out) == (bytes(range(256)) * 4)[250:300]
+    assert streamer.messages.calls == [10, 12]
+
+
+@pytest.mark.asyncio
+async def test_all_touched_legacy_parts_are_resolved_before_the_first_byte():
+    parts = contiguous(parts=2, length=100)
+    streamer, library, row, _runtime = make_streamer(parts)
+    seen_before_first_byte: list[int] = []
+    async for _chunk in streamer.iter_range(library, row, 50, 100):
+        seen_before_first_byte = list(streamer.messages.calls)
+        break
+    assert seen_before_first_byte == [10, 11]

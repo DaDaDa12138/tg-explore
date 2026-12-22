@@ -974,8 +974,9 @@ test("real backend: restore preview paginates large generations and exports exac
   await expect(result.getByText(/筛选后 30 条 · 第 1 \/ 1 页/)).toBeVisible();
 
   await result.getByText("技术详情（引擎、Shadow 与范围证据）").click();
-  await expect(result.locator("details").getByText("验证引擎")).toBeVisible();
-  await expect(result.locator("details").getByText("python", { exact: true })).toBeVisible();
+  await expect(result.locator("details").getByText("验证模式", { exact: true })).toBeVisible();
+  await expect(result.locator("details").getByText("python（Python 参考合同）", { exact: true })).toBeVisible();
+  await expect(result.locator("details").getByText("Python 独立审计", { exact: true })).toBeVisible();
   await expect(result.locator("details").getByText("原文哈希状态")).toBeVisible();
   await expect(result.locator("details").getByText("范围证据", { exact: true })).toBeVisible();
 
@@ -1000,6 +1001,49 @@ test("real backend: restore preview paginates large generations and exports exac
 
   await page.screenshot({ path: testInfo.outputPath("real-restore-paginated-1440.png"), fullPage: true });
 
+  const unexpected = errors.filter(
+    (text) => !text.includes("WebSocket connection") && !text.includes("404 (Not Found)"),
+  );
+  expect(unexpected).toEqual([]);
+});
+
+test("real backend: read diagnostics follows the selected library and never widens scope", async ({ page }, testInfo) => {
+  const errors: string[] = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error") errors.push(msg.text());
+  });
+  page.on("pageerror", (err) => errors.push(String(err)));
+  const requests: string[] = [];
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (url.pathname.endsWith("/read-diagnostics")) requests.push(url.search);
+  });
+
+  await page.goto("/library");
+  await page.getByRole("textbox", { name: "密码" }).fill("e2e-password");
+  await page.getByRole("button", { name: /^登录$/ }).click();
+  await expect(page.locator("#main").getByRole("heading", { name: "媒体库" })).toBeVisible({ timeout: 15_000 });
+  await page.getByRole("tab", { name: /接入/ }).click();
+  const card = page.getByTestId("read-diagnostics-card");
+  await expect(card).toBeVisible();
+  await expect(card).toContainText("读取诊断");
+  await expect(card).toContainText("媒体库 #1");
+  await expect(card).toContainText(/尚未观察到媒体读取|目前只有元数据请求/);
+  await expect(card).toContainText("仅本进程");
+
+  const before = requests.length;
+  await card.getByRole("button", { name: "刷新" }).click();
+  await expect.poll(() => requests.length).toBeGreaterThan(before);
+  expect(requests.at(-1)).toContain("account_id=1");
+
+  await page.getByLabel("选择媒体库").selectOption("2");
+  await expect(card).toContainText("媒体库 #2");
+  await expect(card).toContainText(/尚未观察到媒体读取|目前只有元数据请求/);
+  await expect.poll(() => requests.at(-1) ?? "").toContain("account_id=1");
+
+  await page.setViewportSize({ width: 390, height: 900 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
+  await page.screenshot({ path: testInfo.outputPath("real-read-diagnostics-390.png"), fullPage: true });
   const unexpected = errors.filter(
     (text) => !text.includes("WebSocket connection") && !text.includes("404 (Not Found)"),
   );

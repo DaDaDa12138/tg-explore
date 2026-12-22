@@ -388,6 +388,59 @@ async def one_case(chunk_bytes: int, scratch: str, seed: int = 53) -> dict:
         }
 
 
+async def planner_case(iterations: int = 2000) -> dict:
+    """Profile the pure local range-planning step used before any Telegram call."""
+    from app.library.stream import LibraryStreamer
+
+    part_bytes = 64 * 1024
+    parts = [
+        {
+            "idx": index,
+            "offset": index * part_bytes,
+            "length": part_bytes,
+            "message_id": 1000 + index,
+            "channel_id": 100,
+            "document_id": 5000 + index,
+            "document_size": part_bytes,
+            "remote_account_id": 1,
+        }
+        for index in range(FILE_BYTES // part_bytes)
+    ]
+    library = SimpleNamespace(id=1, account_id=1, channel_id=100)
+    file_row = SimpleNamespace(size=FILE_BYTES, mtime_ns=1)
+    streamer = LibraryStreamer(db=None, runtimes={}, cache=None, messages=None)
+    samples: list[float] = []
+    rng = random.Random(63)
+    for _ in range(iterations):
+        start = rng.randrange(0, FILE_BYTES - 1)
+        length = min(rng.choice((4096, 512 * 1024, 1024 * 1024)), FILE_BYTES - start)
+        started = time.perf_counter_ns()
+        _version, segments = await streamer.plan_read(library, file_row, start, length, parts=parts)
+        samples.append((time.perf_counter_ns() - started) / 1000.0)
+        assert segments
+    samples.sort()
+    rejected: list[float] = []
+    for _ in range(iterations // 4):
+        started = time.perf_counter_ns()
+        try:
+            await streamer.plan_read(library, file_row, -1, 10, parts=parts)
+        except Exception:
+            pass
+        rejected.append((time.perf_counter_ns() - started) / 1000.0)
+    rejected.sort()
+    return {
+        "iterations": iterations,
+        "parts": len(parts),
+        "file_bytes": FILE_BYTES,
+        "valid_plan_p50_us": round(samples[len(samples) // 2], 2),
+        "valid_plan_p95_us": round(samples[int(len(samples) * 0.95)], 2),
+        "valid_plan_max_us": round(samples[-1], 2),
+        "rejected_plan_p50_us": round(rejected[len(rejected) // 2], 2),
+        "metadata_requests": 0,
+        "payload_requests": 0,
+    }
+
+
 async def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--scratch", default=".tmp")
@@ -399,7 +452,12 @@ async def main() -> None:
     rows = []
     for chunk in (int(value) for value in args.chunk_sizes.split(",")):
         rows.append(await one_case(chunk, args.scratch, args.seed))
-    payload = {"file_bytes": FILE_BYTES, "seed": args.seed, "runs": rows}
+    payload = {
+        "file_bytes": FILE_BYTES,
+        "seed": args.seed,
+        "runs": rows,
+        "planner": await planner_case(),
+    }
     text = json.dumps(payload, ensure_ascii=False, indent=2)
     print(text)
     if args.out:

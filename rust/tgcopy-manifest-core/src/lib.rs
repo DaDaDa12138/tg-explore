@@ -220,8 +220,122 @@ impl<'de> Visitor<'de> for StrictVisitor {
     }
 }
 
+fn reject_overflowing_integer_tokens(text: &str) -> Result<(), String> {
+    // serde_json converts integer tokens beyond u64::MAX into f64, while the
+    // Python reference rejects every integer token outside i64.  Scan tokens
+    // outside strings first so both implementations agree on the contract.
+    let bytes = text.as_bytes();
+    let mut index = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            index += 1;
+            continue;
+        }
+        if byte == b'"' {
+            in_string = true;
+            index += 1;
+            continue;
+        }
+        if byte == b'-' || byte.is_ascii_digit() {
+            let start = index;
+            if bytes[index] == b'-' {
+                index += 1;
+            }
+            let digits_start = index;
+            while index < bytes.len() && bytes[index].is_ascii_digit() {
+                index += 1;
+            }
+            if index == digits_start {
+                index = start + 1;
+                continue;
+            }
+            let mut is_float = false;
+            if index < bytes.len() && bytes[index] == b'.' {
+                is_float = true;
+                index += 1;
+                while index < bytes.len() && bytes[index].is_ascii_digit() {
+                    index += 1;
+                }
+            }
+            if index < bytes.len() && (bytes[index] == b'e' || bytes[index] == b'E') {
+                is_float = true;
+                index += 1;
+                if index < bytes.len() && (bytes[index] == b'+' || bytes[index] == b'-') {
+                    index += 1;
+                }
+                while index < bytes.len() && bytes[index].is_ascii_digit() {
+                    index += 1;
+                }
+            }
+            if !is_float && text[start..index].parse::<i64>().is_err() {
+                return Err("integer is outside the signed 64-bit range".to_owned());
+            }
+            continue;
+        }
+        index += 1;
+    }
+    Ok(())
+}
+
+fn normalize_negative_zero_integer_tokens(text: &str) -> String {
+    // serde_json parses ``-0`` as a float, while Python's json module keeps it
+    // as the integer zero.  Normalize only the exact integer token outside
+    // strings so both contract implementations agree; ``-0.0`` and ``-0e1``
+    // remain floats.
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if in_string {
+            out.push(byte);
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            index += 1;
+            continue;
+        }
+        if byte == b'"' {
+            in_string = true;
+            out.push(byte);
+            index += 1;
+            continue;
+        }
+        if byte == b'-' && bytes.get(index + 1) == Some(&b'0') {
+            let after = bytes.get(index + 2).copied();
+            let continues_number = matches!(after, Some(b'0'..=b'9' | b'.' | b'e' | b'E'));
+            if !continues_number {
+                out.push(b'0');
+                index += 2;
+                continue;
+            }
+        }
+        out.push(byte);
+        index += 1;
+    }
+    String::from_utf8(out).expect("input was valid UTF-8")
+}
+
 pub fn parse_strict_json(text: &str) -> Result<StrictValue, String> {
-    let mut deserializer = serde_json::Deserializer::from_str(text);
+    reject_overflowing_integer_tokens(text)?;
+    let normalized = normalize_negative_zero_integer_tokens(text);
+    let mut deserializer = serde_json::Deserializer::from_str(&normalized);
     let value = StrictSeed { depth: 0 }
         .deserialize(&mut deserializer)
         .map_err(|error| error.to_string())?;
@@ -943,6 +1057,7 @@ pub fn validate_envelope(
         },
     }
 
+    verification.scope.evidence = evidence.clone();
     if let Some(value) = object.get("library_name") {
         if !matches!(value, StrictValue::Str(_)) {
             return Err(ContractError::new(
@@ -993,6 +1108,7 @@ pub fn validate_envelope(
             "recorded_missing".to_owned()
         };
     }
+    verification.scope.evidence = evidence.clone();
     if let Some(value) = object.get("channel_id") {
         let raw_channel = strict_int(Some(value), "channel_id", 1)
             .map_err(|message| identity_error(message, &verification))?;
@@ -1010,6 +1126,7 @@ pub fn validate_envelope(
             "recorded_missing".to_owned()
         };
     }
+    verification.scope.evidence = evidence.clone();
     if !scope_errors.is_empty() {
         verification.scope_errors = Some(scope_errors.clone());
         return Err(ContractError::new(
@@ -1130,7 +1247,26 @@ mod tests {
         assert!(parse_strict_json(r#"{"a":NaN}"#).is_err());
         assert!(parse_strict_json(r#"{"a":1e400}"#).is_err());
         assert!(parse_strict_json(r#"{"a":9223372036854775808}"#).is_err());
+        assert!(parse_strict_json(r#"{"a":18446744073709551616}"#).is_err());
+        assert!(parse_strict_json(r#"{"a":-9223372036854775809}"#).is_err());
+        assert!(parse_strict_json(r#"{"a":"18446744073709551616"}"#).is_ok());
         assert!(parse_strict_json(r#"{"a":10.0}"#).is_ok());
+        assert!(matches!(
+            parse_strict_json(r#"{"a":-0}"#)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .get("a"),
+            Some(StrictValue::Int(0))
+        ));
+        assert!(matches!(
+            parse_strict_json(r#"{"a":-0.0}"#).unwrap().as_object().unwrap().get("a"),
+            Some(StrictValue::Float(value)) if *value == 0.0
+        ));
+        assert!(matches!(
+            parse_strict_json(r#"{"a":"-0"}"#).unwrap().as_object().unwrap().get("a"),
+            Some(StrictValue::Str(value)) if value == "-0"
+        ));
     }
 
     #[test]

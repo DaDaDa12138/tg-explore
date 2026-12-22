@@ -17,6 +17,7 @@ from app.db.models import Library, LibraryFile, LibraryPart
 from app.library.cache import ChunkCache, MessageCache, MissingPart
 from app.library.runtime import library_runtime
 from app.library.uploader import file_version
+from app.telegram.peers import PeerIdentityError, canonical_channel_id
 
 log = logging.getLogger(__name__)
 
@@ -84,7 +85,9 @@ def _validate_part_map(parts: list[dict]) -> None:
         seen.add(part["idx"])
         if part["offset"] < 0 or part["length"] <= 0 or part["message_id"] <= 0:
             raise MissingPart(f"invalid part {part['idx']}: {part}")
-        if part["document_id"] and part["document_size"] and part["document_size"] != part["length"]:
+        if part.get("document_size", 0) < 0 or part.get("remote_account_id", 0) < 0:
+            raise MissingPart(f"invalid part {part['idx']}: negative document or account metadata")
+        if part["document_size"] and part["document_size"] != part["length"]:
             raise MissingPart(f"part {part['idx']} document size does not match its range")
         identity = (int(part.get("channel_id") or 0), int(part["message_id"]))
         if identity in messages:
@@ -92,6 +95,52 @@ def _validate_part_map(parts: list[dict]) -> None:
                 f"duplicate message {part['message_id']} in channel {identity[0]}"
             )
         messages.add(identity)
+    ordered = sorted(parts, key=lambda item: item["offset"])
+    for previous, current in zip(ordered, ordered[1:], strict=False):
+        if previous["offset"] + previous["length"] > current["offset"]:
+            raise MissingPart(
+                f"parts {previous['idx']} and {current['idx']} overlap at {current['offset']}"
+            )
+
+
+def _validate_request_bounds(file_row: LibraryFile, start: int, length: int) -> None:
+    if start < 0 or length < 0:
+        raise MissingPart(f"invalid range {start}+{length}")
+    size = int(getattr(file_row, "size", 0) or 0)
+    if start > size or start + length > size:
+        raise MissingPart(f"range {start}+{length} exceeds file size {size}")
+
+
+def _validate_part_scope(library: Library, parts: list[dict]) -> None:
+    """Validate account and channel scope locally, before any Telegram call."""
+    account_id = int(getattr(library, "account_id", 0) or 0)
+    try:
+        library_channel = canonical_channel_id(int(getattr(library, "channel_id", 0) or 0))
+    except (PeerIdentityError, TypeError, ValueError) as exc:
+        raise MissingPart("library has an invalid channel identity") from exc
+    for part in parts:
+        remote_account = int(part.get("remote_account_id") or 0)
+        if remote_account and remote_account != account_id:
+            raise MissingPart(f"part {part['idx']} belongs to another account")
+        part_channel_raw = int(part.get("channel_id") or 0)
+        if part_channel_raw:
+            try:
+                part_channel = canonical_channel_id(part_channel_raw)
+            except (PeerIdentityError, TypeError, ValueError) as exc:
+                raise MissingPart(f"part {part['idx']} has an invalid channel identity") from exc
+            if library_channel and part_channel != library_channel:
+                raise MissingPart(f"part {part['idx']} belongs to another channel")
+
+
+def _touched_parts(segments: list[tuple[dict, int, int]]) -> list[dict]:
+    seen: set[int] = set()
+    out: list[dict] = []
+    for part, _local, _take in segments:
+        marker = id(part)
+        if marker not in seen:
+            seen.add(marker)
+            out.append(part)
+    return out
 
 def _segments(parts: list[dict], start: int, end: int) -> list[tuple[dict, int, int]]:
     """Map [start, end) onto parts, refusing gaps and overlaps.
@@ -104,6 +153,7 @@ def _segments(parts: list[dict], start: int, end: int) -> list[tuple[dict, int, 
         raise MissingPart(f"invalid range {start}+{end - start}")
     if not parts:
         raise MissingPart("file has no uploaded parts")
+    parts = sorted(parts, key=lambda item: item["offset"])
     offsets = [part["offset"] for part in parts]
     index = bisect_right(offsets, start) - 1
     if index < 0:
@@ -210,18 +260,24 @@ class LibraryStreamer:
         self.read_slice = max(4 * 1024, int(read_slice))
 
     async def _resolve_read_identity(
-        self, runtime, library: Library, parts: list[dict], version: str
+        self,
+        runtime,
+        library: Library,
+        parts: list[dict],
+        version: str,
+        *,
+        observer=None,
     ) -> None:
-        """Lock every part to the document identity observed for this read.
+        """Lock every part touched by this read to its observed document identity.
 
-        Legacy rows carry no per-part document id.  Fetch one bounded metadata
-        observation now, then use that real id for the whole read and for the
-        cache namespace.  A later equal-length replacement therefore cannot
-        be spliced into bytes already returned for the old document.
+        The caller has already validated the global part map, request bounds,
+        scope and segments.  Only legacy parts actually touched by this read
+        need a metadata lookup; all of them are resolved before any byte is
+        yielded, so an equal-length replacement cannot be spliced mid-read.
         """
         for part in parts:
             remote_account = int(part.get("remote_account_id") or 0)
-            if remote_account and remote_account != int(library.account_id or 0):
+            if remote_account and remote_account != int(getattr(library, "account_id", 0) or 0):
                 raise MissingPart(
                     f"part {part['idx']} belongs to another account"
                 )
@@ -239,6 +295,7 @@ class LibraryStreamer:
                 document_id="",
                 document_size=int(part["length"]),
                 force=True,
+                observer=observer,
             )
             document = getattr(message, "document", None)
             document_id = str(getattr(document, "id", "") or "")
@@ -250,27 +307,75 @@ class LibraryStreamer:
             if not part.get("document_size"):
                 part["document_size"] = int(part["length"])
 
+    async def _prepare_read(
+        self,
+        library: Library,
+        file_row: LibraryFile,
+        parts: list[dict],
+        start: int,
+        length: int,
+    ) -> tuple[str, list[tuple[dict, int, int]]]:
+        version = file_version(int(file_row.size), int(getattr(file_row, "mtime_ns", 0) or 0))
+        _validate_part_map(parts)
+        _validate_request_bounds(file_row, start, length)
+        _validate_part_scope(library, parts)
+        segments = _segments(parts, start, start + length)
+        return version, segments
+
+    async def plan_read(
+        self,
+        library: Library,
+        file_row: LibraryFile,
+        start: int,
+        length: int,
+        *,
+        parts: list[dict] | None = None,
+    ) -> tuple[str, list[tuple[dict, int, int]]]:
+        """Plan and validate a read locally without contacting Telegram."""
+        _validate_request_bounds(file_row, start, length)
+        if length == 0:
+            return file_version(int(file_row.size), int(getattr(file_row, "mtime_ns", 0) or 0)), []
+        if parts is None:
+            parts = await load_parts(self.db, file_row)
+        return await self._prepare_read(library, file_row, parts, start, length)
+
     async def iter_range(
         self,
         library: Library,
         file_row: LibraryFile,
         start: int,
         length: int,
+        *,
+        observer=None,
     ) -> AsyncIterator[bytes]:
-        if length <= 0:
+        if length < 0:
+            raise MissingPart(f"invalid range {start}+{length}")
+        _validate_request_bounds(file_row, start, length)
+        if length == 0:
             return
+        parts = await load_parts(self.db, file_row)
+        version, segments = await self._prepare_read(library, file_row, parts, start, length)
         runtime = library_runtime(self.runtimes, library.account_id)
         if runtime is None or runtime.client is None:
             raise MissingPart("account is not connected")
-        parts = await load_parts(self.db, file_row)
-        version = file_version(int(file_row.size), int(getattr(file_row, "mtime_ns", 0) or 0))
-        await self._resolve_read_identity(runtime, library, parts, version)
-        end = start + length
-        for part, local_start, take in _segments(parts, start, end):
+        await self._resolve_read_identity(
+            runtime, library, _touched_parts(segments), version, observer=observer
+        )
+        first = True
+        for part, local_start, take in segments:
             async for chunk in self._iter_part(
-                runtime, library, file_row, part, local_start, local_start + take,
+                runtime,
+                library,
+                file_row,
+                part,
+                local_start,
+                local_start + take,
                 single_part=len(parts) == 1,
+                observer=observer,
             ):
+                if first and observer is not None:
+                    observer.mark_first_byte()
+                    first = False
                 yield chunk
 
     async def _iter_part(
@@ -283,6 +388,7 @@ class LibraryStreamer:
         local_end: int,
         *,
         single_part: bool = False,
+        observer=None,
     ) -> AsyncIterator[bytes]:
         chunk_size = self.cache.chunk_bytes
         version = file_version(int(file_row.size), int(getattr(file_row, "mtime_ns", 0) or 0))
@@ -318,6 +424,7 @@ class LibraryStreamer:
                     channel_id=effective_channel,
                     document_id=document_id,
                     part_length=int(part["length"]),
+                    observer=observer,
                 ),
                 expected=block_len,
                 version=version,
@@ -328,6 +435,7 @@ class LibraryStreamer:
                 part_length=int(part["length"]),
                 account_id=int(getattr(library, "account_id", 0) or 0),
                 channel_access_hash=access_hash,
+                observer=observer,
             )
             take_from = max(0, pos - chunk_start)
             take_to = min(len(block), local_end - chunk_start)
@@ -351,6 +459,7 @@ class LibraryStreamer:
         channel_id: int,
         document_id: str,
         part_length: int,
+        observer=None,
     ) -> bytes:
         message = await self.messages.get(
             runtime,
@@ -360,6 +469,7 @@ class LibraryStreamer:
             channel_id=channel_id,
             document_id=document_id,
             document_size=part_length,
+            observer=observer,
         )
         sender = runtime.sender
         if sender is None:
@@ -374,6 +484,8 @@ class LibraryStreamer:
                 raise MissingPart(f"Telegram returned no data at {cursor} of message {message_id}")
             if len(data) > want:
                 data = data[:want]
+            if observer is not None:
+                observer.note_upstream(len(data))
             out.extend(data)
             cursor += len(data)
             remaining -= len(data)
@@ -388,17 +500,25 @@ class LibraryStreamer:
         *,
         force: bool = False,
         parts: list[dict] | None = None,
+        observer=None,
     ) -> bytes:
         """Direct read used by verification; bypasses the disk cache on purpose."""
+        if length < 0:
+            raise MissingPart(f"invalid range {offset}+{length}")
+        _validate_request_bounds(file_row, offset, length)
+        if length == 0:
+            return b""
+        if parts is None:
+            parts = await load_parts(self.db, file_row)
+        version, segments = await self._prepare_read(library, file_row, parts, offset, length)
         runtime = library_runtime(self.runtimes, library.account_id)
         if runtime is None or runtime.client is None:
             raise MissingPart("account is not connected")
-        version = file_version(int(file_row.size), int(getattr(file_row, "mtime_ns", 0) or 0))
-        if parts is None:
-            parts = await load_parts(self.db, file_row)
-        await self._resolve_read_identity(runtime, library, parts, version)
+        await self._resolve_read_identity(
+            runtime, library, _touched_parts(segments), version, observer=observer
+        )
         out = bytearray()
-        for part, local, want in _segments(parts, offset, offset + length):
+        for part, local, want in segments:
             effective_channel = int(
                 part.get("channel_id") or getattr(library, "channel_id", 0) or 0
             )
@@ -419,6 +539,7 @@ class LibraryStreamer:
                 ),
                 document_size=int(part["length"]),
                 force=force,
+                observer=observer,
             )
             sender = runtime.sender
             if sender is None:
@@ -431,6 +552,8 @@ class LibraryStreamer:
                     raise MissingPart(f"short read at {offset + len(out) + got}")
                 if len(data) > slice_len:
                     data = data[:slice_len]
+                if observer is not None:
+                    observer.note_upstream(len(data))
                 out.extend(data)
                 got += len(data)
         return bytes(out)
@@ -445,17 +568,25 @@ class LibraryStreamer:
         block: int = 4 * 1024 * 1024,
         force: bool = False,
         parts: list[dict] | None = None,
+        observer=None,
     ) -> str:
         """SHA-256 of a remote range without holding the whole range in memory."""
         import hashlib
 
+        if length < 0:
+            raise MissingPart(f"invalid range {offset}+{length}")
+        _validate_request_bounds(file_row, offset, length)
+        if length == 0:
+            return hashlib.sha256().hexdigest()
+        if parts is None:
+            parts = await load_parts(self.db, file_row)
+        version, segments = await self._prepare_read(library, file_row, parts, offset, length)
         runtime = library_runtime(self.runtimes, library.account_id)
         if runtime is None or runtime.client is None:
             raise MissingPart("account is not connected")
-        version = file_version(int(file_row.size), int(getattr(file_row, "mtime_ns", 0) or 0))
-        if parts is None:
-            parts = await load_parts(self.db, file_row)
-            await self._resolve_read_identity(runtime, library, parts, version)
+        await self._resolve_read_identity(
+            runtime, library, _touched_parts(segments), version, observer=observer
+        )
         digest = hashlib.sha256()
         cursor = offset
         remaining = length
@@ -463,7 +594,7 @@ class LibraryStreamer:
             want = min(block, remaining)
             digest.update(
                 await self.read_exact(
-                    library, file_row, cursor, want, force=force, parts=parts
+                    library, file_row, cursor, want, force=force, parts=parts, observer=observer
                 )
             )
             cursor += want

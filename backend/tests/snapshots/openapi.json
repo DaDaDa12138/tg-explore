@@ -49,6 +49,7 @@
   "GET /api/library/libraries/{library_id}/exceptions": null,
   "GET /api/library/libraries/{library_id}/exceptions/export": null,
   "GET /api/library/libraries/{library_id}/exceptions/{file_id}": null,
+  "GET /api/library/libraries/{library_id}/read-diagnostics": "ReadDiagnosticsResponse",
   "GET /api/library/libraries/{library_id}/remote-probes": "RemoteProbeListOut",
   "GET /api/library/libraries/{library_id}/restore-manifests": "RestoreManifestList",
   "GET /api/library/libraries/{library_id}/restore-manifests/download": null,

@@ -67,6 +67,7 @@ from app.db.session import Database
 from app.library import exceptions as library_exceptions
 from app.library import importer, remote_probe, restore_preview, restore_schemas, scanner, uploader, verification
 from app.library.origin import normalize_amane_origin, normalize_origin_payload
+from app.library.read_diagnostics import ReadDiagnosticsResponse
 from app.library.runtime import AccountMismatch, library_runtime
 from app.library.source_roles import safe_source_label, source_category
 from app.library.webdav import GLOBAL_TOKEN_KEY, folder_name
@@ -1697,6 +1698,28 @@ async def library_stats(
         "last_job": _job_out(last_job) if last_job is not None else None,
         "cache": cache.stats() if cache is not None else {},
     }
+
+
+@router.get(
+    "/libraries/{library_id}/read-diagnostics",
+    response_model=ReadDiagnosticsResponse,
+    response_model_exclude_none=False,
+)
+async def library_read_diagnostics(
+    library_id: int,
+    request: Request,
+    account_id: int | None = Query(default=None, ge=0),
+    db: Database = Depends(get_db),
+    _user=Depends(current_user),
+):
+    library = await _get_library(db, library_id)
+    actual_account_id = int(getattr(library, "account_id", 0) or 0)
+    if account_id is not None and int(account_id) != actual_account_id:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "read diagnostics scope does not match library account")
+    diagnostics = getattr(request.app.state, "read_diagnostics", None)
+    if diagnostics is None:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "read diagnostics are unavailable")
+    return diagnostics.snapshot(library.id, actual_account_id)
 
 
 def _root_for(db: Database, settings: Settings, library_id: int, rel: str, root_id: str | None):
