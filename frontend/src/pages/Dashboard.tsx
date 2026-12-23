@@ -163,7 +163,7 @@ export default function Dashboard() {
     nextActions.push({
       key: "account",
       title: selectedAccount.paused ? "账号已暂停" : `账号${selectedAccount.status === "flood" ? "被限流" : "未在线"}`,
-      detail: selectedAccount.last_error?.trim() || "检查登录状态或重新连接后再继续投递。",
+      detail: selectedAccount.health?.label || "检查登录状态或重新连接后再继续投递。",
       to: "/accounts",
       cta: "查看账号",
     });

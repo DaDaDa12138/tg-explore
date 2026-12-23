@@ -10,15 +10,21 @@ an instruction to apply anything.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
 import re
+import threading
+import weakref
+from collections.abc import Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from types import MappingProxyType
 from typing import Any
 
-import anyio
 from sqlalchemy import and_, case, exists, func, literal, null, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -81,10 +87,21 @@ PART_FIELDS = (
 class RestorePreviewError(Exception):
     """Structured, operator-readable failure from a read-only preview."""
 
-    def __init__(self, status_code: int, code: str, message: str, **extra: Any) -> None:
+    def __init__(
+        self,
+        status_code: int,
+        code: str,
+        message: str,
+        *,
+        retry_after: int | None = None,
+        **extra: Any,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.retry_after = retry_after
         self.detail: dict[str, Any] = {"code": code, "message": message, **extra}
+        if retry_after is not None:
+            self.detail["retry_after"] = retry_after
 
 
 @dataclass(frozen=True)
@@ -97,7 +114,7 @@ class MaterialIdentity:
     expected_sha256: str = ""
 
 
-@dataclass
+@dataclass(frozen=True)
 class Material:
     source: str
     generation_id: int | None
@@ -117,8 +134,13 @@ class Material:
     receipt_complete: bool
     is_current_pointer: bool
     preview_ready: bool
-    receipt: dict[str, Any]
+    receipt: Mapping[str, Any]
     payload: str | None = None
+
+    def __post_init__(self) -> None:
+        # Frozen only protects attribute assignment; freeze the nested receipt
+        # too so no worker or report builder can mutate an in-flight snapshot.
+        object.__setattr__(self, "receipt", MappingProxyType(dict(self.receipt)))
 
 
 @dataclass(frozen=True)
@@ -134,45 +156,266 @@ class _PreviewJob:
     id: int
 
 
-_PREVIEW_LIMITERS: dict[int, anyio.CapacityLimiter] = {}
+@dataclass
+class _PreviewPool:
+    executor: ThreadPoolExecutor
+    lock: threading.Lock
+    pending: int = 0
+    active: int = 0
 
 
-def _preview_limiter(limit: int) -> anyio.CapacityLimiter:
-    limit = max(1, int(limit))
-    limiter = _PREVIEW_LIMITERS.get(limit)
-    if limiter is None:
-        limiter = anyio.CapacityLimiter(limit)
-        _PREVIEW_LIMITERS[limit] = limiter
-    return limiter
+_PREVIEW_POOLS: dict[int, _PreviewPool] = {}
+_PREVIEW_POOLS_LOCK = threading.Lock()
+
+
+def _preview_pool(workers: int) -> _PreviewPool:
+    workers = max(1, int(workers))
+    with _PREVIEW_POOLS_LOCK:
+        pool = _PREVIEW_POOLS.get(workers)
+        if pool is None:
+            pool = _PreviewPool(
+                executor=ThreadPoolExecutor(
+                    max_workers=workers,
+                    thread_name_prefix="tgcopy-preview",
+                ),
+                lock=threading.Lock(),
+            )
+            _PREVIEW_POOLS[workers] = pool
+        return pool
+
+
+def _submit_preview_cpu(
+    function, *args, workers: int, waiters: int, on_start=None
+) -> Future:
+    pool = _preview_pool(workers)
+    with pool.lock:
+        if pool.pending + pool.active >= workers + max(0, waiters):
+            raise RestorePreviewError(
+                503,
+                "preview_busy",
+                "预演计算资源繁忙，请稍后重试。",
+                retry_after=5,
+            )
+        pool.pending += 1
+    state = {"started": False}
+
+    def runner():
+        with pool.lock:
+            pool.pending -= 1
+            pool.active += 1
+            state["started"] = True
+        if on_start is not None:
+            on_start()
+        try:
+            return function(*args)
+        finally:
+            with pool.lock:
+                pool.active -= 1
+
+    try:
+        future = pool.executor.submit(runner)
+    except BaseException:
+        with pool.lock:
+            pool.pending -= 1
+        raise
+
+    def done(completed: Future) -> None:
+        # A queued future cancelled before it starts never runs `runner`, so
+        # release its queue reservation here. A running thread releases active
+        # in its own finally block after the real function exits.
+        if completed.cancelled():
+            with pool.lock:
+                if not state["started"]:
+                    pool.pending -= 1
+
+    future.add_done_callback(done)
+    return future
 
 
 async def _run_preview_cpu(function, *args):
-    """Run one CPU phase in a bounded worker; never pass an AsyncSession.
+    """Run one CPU phase on an owned, bounded thread pool.
 
-    The limiter bounds both admission and active CPU work.  A cancelled
-    request waits for its bounded CPU thread to return before releasing the
-    limiter, so cancellation cannot silently exceed the configured worker
-    concurrency; the cancelled result is discarded.
+    The admission permit is tied to the real worker thread: a cancelled HTTP
+    awaiter may stop waiting, but the pool slot stays occupied until the
+    function actually returns. This is deliberately independent of AnyIO's
+    cancellation behaviour.
     """
     settings = get_settings()
-    limiter = _preview_limiter(int(settings.restore_preview_cpu_concurrency or 1))
-    timeout = float(settings.restore_preview_cpu_timeout or 0)
+    workers = int(getattr(settings, "restore_preview_cpu_concurrency", 1) or 1)
+    waiters = int(getattr(settings, "restore_preview_cpu_waiters", 8) or 0)
+    timeout = float(getattr(settings, "restore_preview_cpu_timeout", 0) or 0)
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    done = asyncio.Event()
+
+    def mark_started() -> None:
+        try:
+            loop.call_soon_threadsafe(started.set)
+        except RuntimeError:
+            pass
+
+    future = _submit_preview_cpu(
+        function,
+        *args,
+        workers=workers,
+        waiters=waiters,
+        on_start=mark_started,
+    )
+
+    def wake(_completed: Future) -> None:
+        try:
+            loop.call_soon_threadsafe(done.set)
+        except RuntimeError:
+            # The waiting task/loop is gone; the worker still releases its
+            # own pool slot when it returns.
+            pass
+
+    future.add_done_callback(wake)
     try:
+        # Timeout applies to queue admission only. Once the real thread starts
+        # it may run to completion; cancelling the awaiter does not free its
+        # pool slot.
         if timeout > 0:
-            with anyio.fail_after(timeout):
-                await limiter.acquire()
+            await asyncio.wait_for(started.wait(), timeout)
         else:
-            await limiter.acquire()
+            await started.wait()
     except TimeoutError as exc:
+        future.cancel()
         raise RestorePreviewError(
             503,
             "preview_busy",
             "预演计算资源繁忙，请稍后重试。",
+            retry_after=5,
         ) from exc
+    except asyncio.CancelledError:
+        future.cancel()
+        raise
     try:
-        return await anyio.to_thread.run_sync(function, *args)
+        await done.wait()
+    except asyncio.CancelledError:
+        future.cancel()
+        raise
+    return future.result()
+
+
+def shutdown_preview_workers() -> None:
+    """Stop accepting preview work and cancel only work that has not started."""
+    with _PREVIEW_POOLS_LOCK:
+        pools = list(_PREVIEW_POOLS.values())
+        _PREVIEW_POOLS.clear()
+    for pool in pools:
+        pool.executor.shutdown(wait=False, cancel_futures=True)
+
+
+@dataclass
+class _PreviewAdmissionState:
+    condition: asyncio.Condition
+    active: int = 0
+    waiters: int = 0
+    reserved: int = 0
+
+
+_ADMISSION_STATES: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _PreviewAdmissionState]" = (
+    weakref.WeakKeyDictionary()
+)
+_ADMISSION_LOCK = threading.Lock()
+
+
+def _admission_state(loop: asyncio.AbstractEventLoop) -> _PreviewAdmissionState:
+    with _ADMISSION_LOCK:
+        state = _ADMISSION_STATES.get(loop)
+        if state is None:
+            state = _PreviewAdmissionState(condition=asyncio.Condition())
+            _ADMISSION_STATES[loop] = state
+        return state
+
+
+@asynccontextmanager
+async def _preview_admission():
+    """Bound accepted preview requests, their waiters, and reserved bytes.
+
+    Admission is established before `load_material` so a queued request does
+    not already hold a manifest, parsed tree, existing-file list, or report.
+    The deadline covers queue wait; CPU phases have their own bounded pool.
+    """
+    settings = get_settings()
+    max_active = max(
+        1, int(getattr(settings, "restore_preview_admission_concurrency", 2) or 2)
+    )
+    max_waiters = max(
+        0, int(getattr(settings, "restore_preview_admission_waiters", 8) or 0)
+    )
+    reserve = max(
+        1,
+        int(
+            getattr(
+                settings,
+                "restore_preview_admission_reserve_bytes",
+                MAX_MANIFEST_BYTES,
+            )
+            or MAX_MANIFEST_BYTES
+        ),
+    )
+    max_bytes = max(
+        reserve,
+        int(
+            getattr(
+                settings,
+                "restore_preview_admission_max_bytes",
+                32 * 1024 * 1024,
+            )
+            or 32 * 1024 * 1024
+        ),
+    )
+    timeout = float(
+        getattr(
+            settings,
+            "restore_preview_admission_timeout",
+            getattr(settings, "restore_preview_cpu_timeout", 0),
+        )
+        or 0
+    )
+    loop = asyncio.get_running_loop()
+    state = _admission_state(loop)
+    async with state.condition:
+        can_admit = lambda: (
+            state.active < max_active
+            and state.reserved + reserve <= max_bytes
+        )
+        if not can_admit():
+            if state.waiters >= max_waiters:
+                raise RestorePreviewError(
+                    503,
+                    "preview_busy",
+                    "预演计算资源繁忙，请稍后重试。",
+                    retry_after=5,
+                )
+            state.waiters += 1
+            try:
+                if timeout > 0:
+                    await asyncio.wait_for(
+                        state.condition.wait_for(can_admit), timeout
+                    )
+                else:
+                    await state.condition.wait_for(can_admit)
+            except TimeoutError as exc:
+                raise RestorePreviewError(
+                    503,
+                    "preview_busy",
+                    "预演计算资源繁忙，请稍后重试。",
+                    retry_after=5,
+                ) from exc
+            finally:
+                state.waiters -= 1
+        state.active += 1
+        state.reserved += reserve
+    try:
+        yield
     finally:
-        limiter.release()
+        async with state.condition:
+            state.active -= 1
+            state.reserved -= reserve
+            state.condition.notify_all()
 
 
 def _safe_filename(material: Material, suffix: str = "manifest") -> str:
@@ -357,7 +600,7 @@ def _material_dict(material: Material, *, checksum_state: str = "unverified") ->
         "label": _material_label(material),
         "note": _material_note(material),
         "filename": _safe_filename(material),
-        "receipt": material.receipt,
+        "receipt": dict(material.receipt),
     }
 
 
@@ -1259,8 +1502,8 @@ def _shadow_mismatches(
 
 def _verify_manifest_bytes(
     material: Material,
-    library: Library,
-    job: LibraryJob,
+    library: _PreviewLibrary,
+    job: _PreviewJob,
 ) -> tuple[bytes, dict[str, Any], dict[str, Any], importer.ParsedImport | None]:
     payload = str(material.payload or "")
     expected = EnvelopeExpected(
@@ -1686,6 +1929,31 @@ async def preview_manifest(
     library_id: int,
     identity: MaterialIdentity,
 ) -> dict[str, Any]:
+    settings = get_settings()
+    total_timeout = float(
+        getattr(settings, "restore_preview_total_timeout", 60.0) or 60.0
+    )
+    deadline = asyncio.timeout(total_timeout) if total_timeout > 0 else nullcontext()
+    try:
+        async with deadline:
+            async with _preview_admission():
+                return await _preview_manifest_admitted(session, library_id, identity)
+    except TimeoutError as exc:
+        # The owned worker keeps its active slot until its real thread exits.
+        # Only this request stops waiting and reports the bounded deadline.
+        raise RestorePreviewError(
+            503,
+            "preview_busy",
+            "预演计算资源繁忙，请稍后重试。",
+            retry_after=5,
+        ) from exc
+
+
+async def _preview_manifest_admitted(
+    session: AsyncSession,
+    library_id: int,
+    identity: MaterialIdentity,
+) -> dict[str, Any]:
     material, library, job = await load_material(session, library_id, identity)
     library_snapshot = _PreviewLibrary(
         id=int(library.id),
@@ -1703,7 +1971,7 @@ async def preview_manifest(
     settings = get_settings()
     if isinstance(verification, dict):
         verification["cpu_worker"] = {
-            "mode": "anyio.to_thread",
+            "mode": "owned_thread_pool",
             "concurrency": int(settings.restore_preview_cpu_concurrency or 1),
             "admission_timeout_seconds": float(settings.restore_preview_cpu_timeout or 0),
             "python_audit": verification.get("engine") in {"rust", "shadow"},

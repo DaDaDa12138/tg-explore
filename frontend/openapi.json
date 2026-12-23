@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "TG Copy",
-    "version": "0.1.49"
+    "version": "0.1.50"
   },
   "paths": {
     "/healthz": {
@@ -2313,6 +2313,65 @@
         }
       }
     },
+    "/api/deliveries/{delivery_id}": {
+      "get": {
+        "tags": [
+          "stats"
+        ],
+        "summary": "Get Delivery",
+        "description": "One delivery for a scoped deep link; never reveals another account's row.",
+        "operationId": "get_delivery_api_deliveries__delivery_id__get",
+        "parameters": [
+          {
+            "name": "delivery_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Delivery Id"
+            }
+          },
+          {
+            "name": "account_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Account Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/deliveries/{delivery_id}/retry": {
       "post": {
         "tags": [
@@ -3974,6 +4033,87 @@
                 "schema": {
                   "$ref": "#/components/schemas/HostSampleOut"
                 }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/library/libraries/{library_id}/identity-inventory": {
+      "get": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Identity Inventory",
+        "description": "Read-only aggregate of legacy/current remote identity evidence.\n\nThis never contacts Telegram and never returns a document, message or\nchannel identifier.  Only bounded, server-side aggregates are exposed.",
+        "operationId": "identity_inventory_api_library_libraries__library_id__identity_inventory_get",
+        "parameters": [
+          {
+            "name": "library_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Library Id"
+            }
+          },
+          {
+            "name": "account_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Account Id"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "default": 50,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Offset"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
               }
             }
           },
@@ -8164,6 +8304,316 @@
         "title": "AccountBriefOut",
         "description": "The four fields a finished login hands back.\n\nNever the session string: the account row is stored, and the browser only needs\nenough to show \"signed in as ...\" before the account list is refetched."
       },
+      "AccountCatchupHealthOut": {
+        "properties": {
+          "unreadable_sources": {
+            "type": "integer",
+            "title": "Unreadable Sources"
+          },
+          "sources_with_errors": {
+            "type": "integer",
+            "title": "Sources With Errors"
+          },
+          "last_failure_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Failure At"
+          },
+          "code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Code"
+          },
+          "label": {
+            "type": "string",
+            "title": "Label"
+          },
+          "source": {
+            "type": "string",
+            "title": "Source"
+          }
+        },
+        "type": "object",
+        "required": [
+          "unreadable_sources",
+          "sources_with_errors",
+          "last_failure_at",
+          "code",
+          "label",
+          "source"
+        ],
+        "title": "AccountCatchupHealthOut"
+      },
+      "AccountDeliveryHealthOut": {
+        "properties": {
+          "pending": {
+            "type": "integer",
+            "title": "Pending"
+          },
+          "sending": {
+            "type": "integer",
+            "title": "Sending"
+          },
+          "retrying": {
+            "type": "integer",
+            "title": "Retrying"
+          },
+          "failed": {
+            "type": "integer",
+            "title": "Failed"
+          },
+          "exhausted": {
+            "type": "integer",
+            "title": "Exhausted"
+          },
+          "next_retry_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Retry At"
+          },
+          "max_attempts": {
+            "type": "integer",
+            "title": "Max Attempts"
+          },
+          "affected_pending": {
+            "type": "integer",
+            "title": "Affected Pending"
+          },
+          "recent_successes": {
+            "items": {
+              "$ref": "#/components/schemas/AccountSuccessOut"
+            },
+            "type": "array",
+            "title": "Recent Successes"
+          }
+        },
+        "type": "object",
+        "required": [
+          "pending",
+          "sending",
+          "retrying",
+          "failed",
+          "exhausted",
+          "next_retry_at",
+          "max_attempts",
+          "affected_pending",
+          "recent_successes"
+        ],
+        "title": "AccountDeliveryHealthOut"
+      },
+      "AccountFloodHealthOut": {
+        "properties": {
+          "active": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Active"
+          },
+          "remaining_seconds": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Remaining Seconds"
+          },
+          "until": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Until"
+          },
+          "last_observed_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Observed At"
+          },
+          "last_observed_seconds": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Observed Seconds"
+          },
+          "label": {
+            "type": "string",
+            "title": "Label"
+          },
+          "source": {
+            "type": "string",
+            "title": "Source"
+          }
+        },
+        "type": "object",
+        "required": [
+          "active",
+          "remaining_seconds",
+          "until",
+          "last_observed_at",
+          "last_observed_seconds",
+          "label",
+          "source"
+        ],
+        "title": "AccountFloodHealthOut"
+      },
+      "AccountHealthEventOut": {
+        "properties": {
+          "at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "At"
+          },
+          "delivery_id": {
+            "type": "integer",
+            "title": "Delivery Id"
+          },
+          "kind": {
+            "type": "string",
+            "title": "Kind"
+          },
+          "label": {
+            "type": "string",
+            "title": "Label"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "attempts": {
+            "type": "integer",
+            "title": "Attempts"
+          },
+          "next_retry_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Retry At"
+          },
+          "flood_seconds": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Flood Seconds"
+          }
+        },
+        "type": "object",
+        "required": [
+          "at",
+          "delivery_id",
+          "kind",
+          "label",
+          "status",
+          "attempts",
+          "next_retry_at",
+          "flood_seconds"
+        ],
+        "title": "AccountHealthEventOut"
+      },
+      "AccountHealthOut": {
+        "properties": {
+          "state": {
+            "type": "string",
+            "title": "State"
+          },
+          "label": {
+            "type": "string",
+            "title": "Label"
+          },
+          "delivery": {
+            "$ref": "#/components/schemas/AccountDeliveryHealthOut"
+          },
+          "flood": {
+            "$ref": "#/components/schemas/AccountFloodHealthOut"
+          },
+          "catchup": {
+            "$ref": "#/components/schemas/AccountCatchupHealthOut"
+          },
+          "recent": {
+            "items": {
+              "$ref": "#/components/schemas/AccountHealthEventOut"
+            },
+            "type": "array",
+            "title": "Recent"
+          },
+          "process_local": {
+            "type": "boolean",
+            "title": "Process Local"
+          },
+          "generated_at": {
+            "type": "string",
+            "title": "Generated At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "state",
+          "label",
+          "delivery",
+          "flood",
+          "catchup",
+          "recent",
+          "process_local",
+          "generated_at"
+        ],
+        "title": "AccountHealthOut"
+      },
       "AccountOut": {
         "properties": {
           "id": {
@@ -8326,6 +8776,16 @@
           "unreadable_sources": {
             "type": "integer",
             "title": "Unreadable Sources"
+          },
+          "health": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AccountHealthOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -8375,6 +8835,41 @@
         ],
         "title": "AccountPauseOut",
         "description": "POST /api/accounts/{account_id}/pause and /resume."
+      },
+      "AccountSuccessOut": {
+        "properties": {
+          "at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "At"
+          },
+          "delivery_id": {
+            "type": "integer",
+            "title": "Delivery Id"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "attempts": {
+            "type": "integer",
+            "title": "Attempts"
+          }
+        },
+        "type": "object",
+        "required": [
+          "at",
+          "delivery_id",
+          "status",
+          "attempts"
+        ],
+        "title": "AccountSuccessOut"
       },
       "AccountTransferOut": {
         "properties": {
@@ -12609,6 +13104,21 @@
             "type": "string",
             "title": "Method",
             "default": "fixed-histogram-upper-bound"
+          },
+          "p50_overflow": {
+            "type": "boolean",
+            "title": "P50 Overflow",
+            "default": false
+          },
+          "p95_overflow": {
+            "type": "boolean",
+            "title": "P95 Overflow",
+            "default": false
+          },
+          "overflow_samples": {
+            "type": "integer",
+            "title": "Overflow Samples",
+            "default": 0
           }
         },
         "additionalProperties": false,
@@ -13039,6 +13549,26 @@
           "shared_across_workers": {
             "type": "boolean",
             "title": "Shared Across Workers"
+          },
+          "coverage": {
+            "type": "string",
+            "title": "Coverage",
+            "default": "full"
+          },
+          "tracked": {
+            "type": "boolean",
+            "title": "Tracked",
+            "default": true
+          },
+          "evicted_scopes": {
+            "type": "integer",
+            "title": "Evicted Scopes",
+            "default": 0
+          },
+          "untracked_requests": {
+            "type": "integer",
+            "title": "Untracked Requests",
+            "default": 0
           },
           "observed_since": {
             "type": "string",

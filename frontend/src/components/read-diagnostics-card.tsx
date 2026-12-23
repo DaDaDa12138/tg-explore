@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Activity, Copy, RefreshCw } from "lucide-react";
 import { api, errorMessage } from "../api";
@@ -13,12 +14,19 @@ interface Percentile {
   p50: number | null;
   p95: number | null;
   method?: string;
+  p50_overflow?: boolean;
+  p95_overflow?: boolean;
+  overflow_samples?: number;
 }
 
 interface DiagnosticsResponse {
   scope: { library_id: number; account_id: number };
   process_local: boolean;
   shared_across_workers: boolean;
+  coverage: "full" | "partial" | "untracked" | string;
+  tracked: boolean;
+  evicted_scopes: number;
+  untracked_requests: number;
   observed_since: string;
   updated_at: string | null;
   window_seconds: number;
@@ -177,21 +185,31 @@ export function ReadDiagnosticsCard({
   });
 
   const data = query.data;
+  const [showAll, setShowAll] = useState(false);
   const scopeMismatch =
     data !== undefined &&
     (data.scope.library_id !== libraryId || data.scope.account_id !== accountId);
-  const recent = data ? [...data.recent].reverse().slice(0, 10) : [];
+  const orderedRecent = data
+    ? [...data.recent].sort((left, right) => {
+        const rank = (status: string) =>
+          status === "failed" ? 0 : status === "cancelled" ? 1 : status === "active" ? 2 : 3;
+        return rank(left.status) - rank(right.status) || right.id - left.id;
+      })
+    : [];
+  const recent = showAll ? orderedRecent : orderedRecent.slice(0, 4);
 
   function copySummary() {
     if (!data) return;
     const summary = data.summary;
     const lines = [
       `读取诊断 · 媒体库 #${data.scope.library_id} · 账号 #${data.scope.account_id}`,
-      `当前进程近 24 小时（窗口 ${fmtDuration(data.window_seconds)}） · 媒体读取 ${summary.media_requests}（完成 ${summary.completed}，中断 ${summary.cancelled + summary.failed}，进行中 ${summary.active}）`,
+      `当前进程近 24 小时（窗口 ${fmtDuration(data.window_seconds)}，5 分钟桶） · 覆盖 ${data.coverage}${data.tracked ? "" : "（当前范围未跟踪）"} · 媒体读取 ${summary.media_requests}（完成 ${summary.completed}，中断 ${summary.cancelled + summary.failed}，进行中 ${summary.active}）`,
       `服务端首个响应块 p95 ${fmtMs(summary.server_first_body_ms.p95)}（p50 ${fmtMs(summary.server_first_body_ms.p50)}，样本 ${summary.server_first_body_ms.samples}，ASGI 首帧不含客户端 RTT）`,
       `发送/预期 ${fmtBytes(summary.bytes_sent)}/${fmtBytes(summary.bytes_expected)} · reader ${fmtBytes(summary.reader_bytes)} · 上游媒体 ${fmtBytes(summary.upstream_media_bytes)}`,
       `缓存 命中 ${summary.cache.hits}（含身份 RPC ${summary.cache_hits_with_identity_rpc} / 无 ${summary.cache_hits_without_identity_rpc}）/ 未命中 ${summary.cache.misses} / 合并 ${summary.cache.coalesced} / 绕过 ${summary.cache.bypasses}`,
       `WebDAV 元数据 ${summary.webdav_metadata_requests} · Telegram 元数据 RPC ${summary.telegram_metadata_calls} · 身份锁定 ${summary.identity_lock_calls}（touched ${summary.touched_parts} / legacy ${summary.legacy_touched_parts}）`,
+      `覆盖：已淘汰 scope ${data.evicted_scopes}，未跟踪请求 ${data.untracked_requests}；未跟踪不等于零流量`,
+      `缓存命中是 chunk 命中，不等于整次请求命中；发送字节是 ASGI 成功接受字节，不等于客户端已收到`,
       `最近错误 ${summary.last_error ? (ERROR_LABEL[summary.last_error] ?? summary.last_error) : "无"}`,
       `下一步 ${summary.last_error ? (ERROR_NEXT_STEP[summary.last_error] ?? "查看服务日志") : "无需处理"}`,
     ];
@@ -255,7 +273,18 @@ export function ReadDiagnosticsCard({
               <span>更新于 {data.updated_at ? fmtShortDate(data.updated_at) : "—"}</span>
             </div>
 
-            {data.summary.media_requests === 0 && data.summary.rejected_requests === 0 ? (
+            {data.coverage !== "full" || !data.tracked ? (
+              <div
+                data-testid="read-diagnostics-coverage"
+                className="rounded-control border border-warn/30 bg-warn/10 px-3 py-2 text-[11px] text-warn"
+              >
+                覆盖不完整：{data.tracked ? "部分范围已被淘汰" : "当前范围未跟踪"}。
+                已淘汰 {fmtNumber(data.evicted_scopes)} 个范围，未跟踪 {fmtNumber(data.untracked_requests)} 次请求。
+                未跟踪请求不计入下面的数字，不能把这里当作“零流量”的确认；重启进程或降低同时访问的库/账号数可恢复完整覆盖。
+              </div>
+            ) : null}
+
+            {data.summary.media_requests === 0 && data.summary.rejected_requests === 0 && data.summary.active === 0 ? (
               <EmptyState
                 compact
                 icon={Activity}
@@ -280,23 +309,33 @@ export function ReadDiagnosticsCard({
                   />
                   <Metric
                     label="服务端首个响应块 p95"
-                    value={fmtMs(data.summary.server_first_body_ms.p95)}
+                    value={
+                      data.summary.server_first_body_ms.p95_overflow
+                        ? ">60 s"
+                        : fmtMs(data.summary.server_first_body_ms.p95)
+                    }
                     title="ASGI 成功接受首个非空响应 body frame 的时间；不含客户端 RTT"
                     hint={
                       data.summary.server_first_body_ms.p95 === null
                         ? `样本 ${fmtNumber(data.summary.server_first_body_ms.samples)}（需 20 条才显示 p95）`
-                        : `p50 ${fmtMs(data.summary.server_first_body_ms.p50)} · 样本 ${fmtNumber(data.summary.server_first_body_ms.samples)} · 不含客户端 RTT`
+                        : `p50 ${fmtMs(data.summary.server_first_body_ms.p50)}${
+                            data.summary.server_first_body_ms.p50_overflow ? "（overflow）" : ""
+                          } · 样本 ${fmtNumber(data.summary.server_first_body_ms.samples)} · 不含客户端 RTT${
+                            data.summary.server_first_body_ms.overflow_samples
+                              ? ` · >60s ${fmtNumber(data.summary.server_first_body_ms.overflow_samples)} 条`
+                              : ""
+                          }`
                     }
                   />
                   <Metric
-                    label="发送 / 读取字节"
+                    label="ASGI 接受 / 读取字节"
                     value={`${fmtBytes(data.summary.bytes_sent)} / ${fmtBytes(data.summary.reader_bytes)}`}
-                    hint={`请求预期 ${fmtBytes(data.summary.bytes_expected)} · 上游媒体 ${fmtBytes(data.summary.upstream_media_bytes)}`}
+                    hint={`ASGI accepted 不等于客户端已收到 · 请求预期 ${fmtBytes(data.summary.bytes_expected)} · 上游媒体 ${fmtBytes(data.summary.upstream_media_bytes)}`}
                   />
                   <Metric
-                    label="缓存 / 元数据"
+                    label="缓存 chunk / 元数据"
                     value={`${fmtNumber(data.summary.cache.hits)} 命中 · ${fmtNumber(data.summary.cache.misses)} 未命中`}
-                    hint={`合并 ${fmtNumber(data.summary.cache.coalesced)} · 绕过 ${fmtNumber(data.summary.cache.bypasses)} · WebDAV 元数据 ${fmtNumber(data.summary.webdav_metadata_requests)} · Telegram 元数据 RPC ${fmtNumber(data.summary.telegram_metadata_calls)}`}
+                    hint={`chunk 命中不等于整次请求命中 · 合并 ${fmtNumber(data.summary.cache.coalesced)} · 绕过 ${fmtNumber(data.summary.cache.bypasses)} · WebDAV 元数据 ${fmtNumber(data.summary.webdav_metadata_requests)} · Telegram 元数据 RPC ${fmtNumber(data.summary.telegram_metadata_calls)}`}
                   />
                 </div>
                 <div className="flex flex-wrap items-center gap-x-4 gap-y-1 rounded-control border border-line px-3 py-2 text-[11px]">
@@ -312,38 +351,44 @@ export function ReadDiagnosticsCard({
               </>
             )}
 
-            {recent.length > 0 ? (
+            {orderedRecent.length > 0 ? (
               <div className="space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <p className="font-medium text-fg">最近请求（最多 {data.limits.max_recent} 条，展示最新 10 条）</p>
-                  <span className="text-[11px] text-fg-subtle">仅摘要，不含路径、文档 ID 或令牌</span>
+                  <p className="font-medium text-fg">
+                    最近请求（异常优先，默认 4 条 / 最多 {data.limits.max_recent} 条）
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[11px] text-fg-subtle">仅摘要，不含路径、文档 ID 或令牌</span>
+                    {orderedRecent.length > 4 ? (
+                      <Button size="sm" variant="ghost" onClick={() => setShowAll((value) => !value)}>
+                        {showAll ? "收起" : `展开全部 ${orderedRecent.length} 条`}
+                      </Button>
+                    ) : null}
+                  </div>
                 </div>
 
                 <div
                   data-testid="read-diagnostics-table"
-                  className="hidden overflow-x-auto rounded-control border border-line md:block"
+                  className="hidden overflow-hidden rounded-control border border-line md:block"
                 >
-                  <table className="w-full min-w-[860px] text-left text-[11px]">
+                  <table className="w-full table-fixed text-left text-[11px]">
                     <thead className="bg-surface-2 text-fg-subtle">
                       <tr>
-                        <th className="px-2 py-1.5 font-medium">开始</th>
-                        <th className="px-2 py-1.5 font-medium">范围</th>
-                        <th className="px-2 py-1.5 font-medium">状态</th>
-                        <th className="px-2 py-1.5 font-medium">服务端首块</th>
-                        <th className="px-2 py-1.5 font-medium">发送/预期</th>
-                        <th className="px-2 py-1.5 font-medium">缓存</th>
-                        <th className="px-2 py-1.5 font-medium">元数据 / 身份</th>
-                        <th className="px-2 py-1.5 font-medium">下一步</th>
+                        <th className="w-[22%] px-2 py-1.5 font-medium">开始 / 范围</th>
+                        <th className="w-[17%] px-2 py-1.5 font-medium">状态</th>
+                        <th className="w-[20%] px-2 py-1.5 font-medium">服务端首块</th>
+                        <th className="w-[20%] px-2 py-1.5 font-medium">发送 / 预期</th>
+                        <th className="w-[21%] px-2 py-1.5 font-medium">详情</th>
                       </tr>
                     </thead>
                     <tbody>
                       {recent.map((item) => (
                         <tr key={item.id} className="border-t border-line align-top">
-                          <td className="px-2 py-1.5 font-mono text-fg-muted" title={fmtShortDate(item.started_at)}>
-                            {fmtShortDate(item.started_at)}
-                          </td>
-                          <td className="px-2 py-1.5 font-mono text-fg">
-                            {item.range_start}–{item.range_end}
+                          <td className="px-2 py-1.5 font-mono text-fg-muted">
+                            <span title={fmtShortDate(item.started_at)}>{fmtShortDate(item.started_at)}</span>
+                            <p className="mt-1 break-words text-[10px] text-fg-subtle">
+                              {item.range_start}–{item.range_end}
+                            </p>
                           </td>
                           <td className="px-2 py-1.5">
                             <Badge
@@ -360,7 +405,7 @@ export function ReadDiagnosticsCard({
                               {STATUS_LABEL[item.status] ?? item.status}
                             </Badge>
                             {item.error_code ? (
-                              <p className="mt-1 text-[10px] text-danger">
+                              <p className="mt-1 break-words text-[10px] text-danger">
                                 {ERROR_LABEL[item.error_code] ?? item.error_code}
                               </p>
                             ) : null}
@@ -371,25 +416,24 @@ export function ReadDiagnosticsCard({
                               规划 {fmtMs(item.preflight_ms)} · 锁定 {fmtMs(item.identity_lock_ms)}
                             </p>
                           </td>
-                          <td className="px-2 py-1.5 font-mono text-fg-muted">
+                          <td className="px-2 py-1.5 break-words font-mono text-fg-muted">
                             {fmtBytes(item.sent_bytes)} / {fmtBytes(item.expected_bytes)}
-                          </td>
-                          <td className="px-2 py-1.5 font-mono text-fg-muted">
-                            {item.cache_hits} / {item.cache_misses} / {item.cache_coalesced}
-                            {item.cache_hits_with_identity_rpc > 0 ? (
-                              <p className="mt-1 text-[10px] text-fg-subtle">
-                                含身份 RPC {item.cache_hits_with_identity_rpc}
-                              </p>
-                            ) : null}
-                          </td>
-                          <td className="px-2 py-1.5 font-mono text-fg-muted">
-                            Telegram {item.metadata_calls} · 锁定 {item.identity_lock_calls}
                             <p className="mt-1 text-[10px] text-fg-subtle">
-                              touched {item.touched_parts} / legacy {item.legacy_touched_parts}
+                              读取 {fmtBytes(item.reader_bytes)} · 上游 {fmtBytes(item.upstream_bytes)}
                             </p>
                           </td>
                           <td className="px-2 py-1.5 text-fg-muted">
-                            {item.error_code ? (ERROR_NEXT_STEP[item.error_code] ?? "查看服务日志") : "—"}
+                            <details className="min-w-0">
+                              <summary className="cursor-pointer text-[10px] text-primary">阶段 / 身份 / 缓存</summary>
+                              <div className="mt-1 space-y-1 break-words text-[10px]">
+                                <p>缓存 chunk 命中 {item.cache_hits}（含身份 RPC {item.cache_hits_with_identity_rpc}）/ 未命中 {item.cache_misses}</p>
+                                <p>合并 {item.cache_coalesced} · 绕过 {item.cache_bypasses} · Telegram 元数据 {item.metadata_calls}</p>
+                                <p>身份锁定 {item.identity_lock_calls} · touched {item.touched_parts} · legacy {item.legacy_touched_parts}</p>
+                                {item.error_code ? (
+                                  <p>下一步：{ERROR_NEXT_STEP[item.error_code] ?? "查看服务日志"}</p>
+                                ) : null}
+                              </div>
+                            </details>
                           </td>
                         </tr>
                       ))}
@@ -402,7 +446,7 @@ export function ReadDiagnosticsCard({
                     <div key={item.id} className="min-w-0 rounded-control border border-line p-2.5">
                       <div className="flex flex-wrap items-start justify-between gap-x-2 gap-y-1">
                         <div className="min-w-0">
-                          <p className="font-mono text-[11px] text-fg-muted">
+                          <p className="break-words font-mono text-[11px] text-fg-muted">
                             {fmtShortDate(item.started_at)} · {item.range_start}–{item.range_end}
                           </p>
                           <div className="mt-1 flex flex-wrap items-center gap-1.5">
@@ -420,7 +464,7 @@ export function ReadDiagnosticsCard({
                               {STATUS_LABEL[item.status] ?? item.status}
                             </Badge>
                             {item.error_code ? (
-                              <span className="text-[10px] text-danger">
+                              <span className="break-words text-[10px] text-danger">
                                 {ERROR_LABEL[item.error_code] ?? item.error_code}
                               </span>
                             ) : null}
@@ -430,44 +474,57 @@ export function ReadDiagnosticsCard({
                           {fmtBytes(item.sent_bytes)} / {fmtBytes(item.expected_bytes)}
                         </span>
                       </div>
-                      <dl className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1.5 text-[11px]">
+                      <div className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1.5 text-[11px]">
                         <div className="min-w-0">
-                          <dt className="text-fg-subtle">服务端首块</dt>
-                          <dd className="break-words font-mono text-fg">{fmtMs(item.server_first_body_ms)}</dd>
+                          <p className="text-fg-subtle">服务端首块</p>
+                          <p className="break-words font-mono text-fg">{fmtMs(item.server_first_body_ms)}</p>
                         </div>
                         <div className="min-w-0">
-                          <dt className="text-fg-subtle">规划 / 身份锁定</dt>
-                          <dd className="break-words font-mono text-fg">
+                          <p className="text-fg-subtle">规划 / 锁定</p>
+                          <p className="break-words font-mono text-fg">
                             {fmtMs(item.preflight_ms)} / {fmtMs(item.identity_lock_ms)}
-                          </dd>
+                          </p>
                         </div>
-                        <div className="min-w-0">
-                          <dt className="text-fg-subtle">缓存</dt>
-                          <dd className="break-words font-mono text-fg">
-                            {item.cache_hits} / {item.cache_misses} / {item.cache_coalesced}
-                          </dd>
-                        </div>
-                        <div className="min-w-0">
-                          <dt className="text-fg-subtle">Telegram 元数据 RPC</dt>
-                          <dd className="break-words font-mono text-fg">{item.metadata_calls}</dd>
-                        </div>
-                        <div className="min-w-0">
-                          <dt className="text-fg-subtle">身份锁定</dt>
-                          <dd className="break-words font-mono text-fg">
-                            {item.identity_lock_calls}（legacy {item.legacy_touched_parts}）
-                          </dd>
-                        </div>
-                        <div className="min-w-0">
-                          <dt className="text-fg-subtle">缓存命中含身份 RPC</dt>
-                          <dd className="break-words font-mono text-fg">{item.cache_hits_with_identity_rpc}</dd>
-                        </div>
-                        <div className="min-w-0">
-                          <dt className="text-fg-subtle">下一步</dt>
-                          <dd className="break-words text-fg">
-                            {item.error_code ? (ERROR_NEXT_STEP[item.error_code] ?? "查看服务日志") : "—"}
-                          </dd>
-                        </div>
-                      </dl>
+                      </div>
+                      <details className="mt-2 text-[11px]">
+                        <summary className="cursor-pointer text-[10px] text-primary">阶段 / 身份 / 缓存</summary>
+                        <dl className="mt-1.5 grid grid-cols-2 gap-x-3 gap-y-1.5">
+                          <div className="min-w-0">
+                            <dt className="text-fg-subtle">缓存 chunk 命中 / 未命中</dt>
+                            <dd className="break-words font-mono text-fg">
+                              {item.cache_hits} / {item.cache_misses}
+                            </dd>
+                          </div>
+                          <div className="min-w-0">
+                            <dt className="text-fg-subtle">命中含身份 RPC</dt>
+                            <dd className="break-words font-mono text-fg">{item.cache_hits_with_identity_rpc}</dd>
+                          </div>
+                          <div className="min-w-0">
+                            <dt className="text-fg-subtle">Telegram 元数据 RPC</dt>
+                            <dd className="break-words font-mono text-fg">{item.metadata_calls}</dd>
+                          </div>
+                          <div className="min-w-0">
+                            <dt className="text-fg-subtle">身份锁定</dt>
+                            <dd className="break-words font-mono text-fg">
+                              {item.identity_lock_calls}（legacy {item.legacy_touched_parts}）
+                            </dd>
+                          </div>
+                          <div className="min-w-0">
+                            <dt className="text-fg-subtle">读取 / 上游</dt>
+                            <dd className="break-words font-mono text-fg">
+                              {fmtBytes(item.reader_bytes)} / {fmtBytes(item.upstream_bytes)}
+                            </dd>
+                          </div>
+                          {item.error_code ? (
+                            <div className="col-span-2 min-w-0">
+                              <dt className="text-fg-subtle">下一步</dt>
+                              <dd className="break-words text-fg">
+                                {ERROR_NEXT_STEP[item.error_code] ?? "查看服务日志"}
+                              </dd>
+                            </div>
+                          ) : null}
+                        </dl>
+                      </details>
                     </div>
                   ))}
                 </div>
@@ -510,7 +567,10 @@ export function ReadDiagnosticsCard({
                 </div>
               </dl>
               <p className="mt-2 text-[11px] leading-relaxed text-fg-subtle">
-                计数仅来自真实 WebDAV 读路径与缓存/元数据调用；不包含额外探测 I/O。服务端首个响应块以 ASGI 成功接受首个非空 body frame 为准，不含客户端 RTT；buffered 读取要等完整 buffer 后才计。p50/p95 基于固定桶直方图，样本不足时保持为空。
+                计数仅来自真实 WebDAV 读路径与缓存/元数据调用；不包含额外探测 I/O。服务端首个响应块以 ASGI 成功接受首个非空 body frame 为准，不含客户端 RTT；buffered 读取要等完整 buffer 后才计。发送字节是 ASGI 成功接受的字节，不等于客户端已收到；缓存命中是 chunk 命中，不等于整次请求命中。p50/p95 基于固定桶直方图，超过 60s 的样本进入 overflow 桶，方法标记为 fixed-histogram-overflow，不会把超过 60s 的延迟写成 60s 上界；样本不足时保持为空。
+              </p>
+              <p className="mt-2 text-[11px] leading-relaxed text-fg-subtle">
+                时间窗口为近 24 小时、5 分钟桶；observed_since 是当前进程实际可观察起点，不早于滚动窗口起点。覆盖不完整时（有范围被淘汰或请求未跟踪），未跟踪请求不计入统计，不能当作零流量；覆盖信息按进程本地统计。
               </p>
             </details>
           </>

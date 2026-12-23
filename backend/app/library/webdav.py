@@ -30,6 +30,7 @@ import os
 import re
 import shutil
 import uuid
+from contextlib import aclosing
 from datetime import timezone
 from email.utils import formatdate
 from pathlib import Path
@@ -201,6 +202,9 @@ class WebDAVApp:
         self.diagnostics = diagnostics or ReadDiagnostics()
         self._stream_slots = asyncio.Semaphore(
             max(1, int(getattr(settings, "library_stream_concurrency", 2) or 1))
+        )
+        self._buffer_slots = asyncio.Semaphore(
+            max(1, int(getattr(settings, "library_stream_buffer_concurrency", 4) or 1))
         )
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -1346,6 +1350,17 @@ class WebDAVApp:
                 headers.pop("content-length", None)
                 await self._plain(send, 500, f"file index is incomplete: {exc}")
                 return
+            except (GeneratorExit, asyncio.CancelledError):
+                finish_observation("cancelled", error="cancelled")
+                raise
+            except BaseException as exc:
+                finish_observation("failed", error=classify_read_error(exc))
+                log.warning(
+                    "library stream %s: preflight failed before headers: %s",
+                    file_row.rel_path,
+                    exc,
+                )
+                raise
             if observation is not None:
                 observation.mark_preflight_complete()
         if head:
@@ -1381,6 +1396,12 @@ class WebDAVApp:
                 extra=headers,
             )
             return
+        except (GeneratorExit, asyncio.CancelledError):
+            finish_observation("cancelled", error="cancelled")
+            raise
+        except BaseException as exc:
+            finish_observation("failed", error=classify_read_error(exc))
+            raise
 
         released = False
 
@@ -1433,59 +1454,99 @@ class WebDAVApp:
                     return
 
         if length <= BUFFERED_BODY_BYTES:
+            buffer_acquired = False
             try:
-                payload = bytearray()
-                async for chunk in self._iter_range(
-                    library, file_row, start, length, observation, plan
-                ):
-                    observation.note_reader_bytes(len(chunk))
-                    payload.extend(chunk)
-                if len(payload) != length:
-                    raise RuntimeError(
-                        f"buffered body ended at {len(payload)} of {length} bytes"
+                try:
+                    if timeout > 0:
+                        await asyncio.wait_for(self._buffer_slots.acquire(), timeout=timeout)
+                    else:
+                        await self._buffer_slots.acquire()
+                    buffer_acquired = True
+                except TimeoutError:
+                    finish_observation("failed", error="buffer_slot_timeout")
+                    release()
+                    headers["retry-after"] = "5"
+                    headers.pop("content-length", None)
+                    headers.pop("content-range", None)
+                    await self._plain(
+                        send,
+                        503,
+                        "too many buffered reads, retry shortly",
+                        extra=headers,
                     )
-            except MissingPart as exc:
-                finish_observation("failed", error=classify_read_error(exc))
-                log.warning("library stream %s is not readable: %s", file_row.rel_path, exc)
+                    return
+                except (GeneratorExit, asyncio.CancelledError):
+                    finish_observation("cancelled", error="cancelled")
+                    release()
+                    raise
+                except BaseException as exc:
+                    finish_observation("failed", error=classify_read_error(exc))
+                    release()
+                    raise
+                payload = bytearray()
+                try:
+                    async with aclosing(
+                        self._iter_range(library, file_row, start, length, observation, plan)
+                    ) as stream:
+                        async for chunk in stream:
+                            observation.note_reader_bytes(len(chunk))
+                            payload.extend(chunk)
+                    if len(payload) != length:
+                        raise RuntimeError(
+                            f"buffered body ended at {len(payload)} of {length} bytes"
+                        )
+                except MissingPart as exc:
+                    finish_observation("failed", error=classify_read_error(exc))
+                    log.warning("library stream %s is not readable: %s", file_row.rel_path, exc)
+                    release()
+                    headers.pop("content-length", None)
+                    await self._plain(send, 500, f"file index is incomplete: {exc}")
+                    return
+                except (GeneratorExit, asyncio.CancelledError):
+                    finish_observation("cancelled", error="cancelled")
+                    release()
+                    raise
+                except BaseException as exc:
+                    finish_observation("failed", error=classify_read_error(exc))
+                    release()
+                    raise
+                # The stream slot is released before the network send, but the
+                # buffer slot stays held until the send completes. Otherwise a
+                # slow client can pin an unbounded number of full payloads.
                 release()
-                headers.pop("content-length", None)
-                await self._plain(send, 500, f"file index is incomplete: {exc}")
+                observed = _ObservedSend(send, observation)
+                try:
+                    await Response(
+                        bytes(payload), status_code=status, headers=headers
+                    )({"type": "http"}, self._noop_receive, observed)
+                except (GeneratorExit, asyncio.CancelledError):
+                    finish_observation("cancelled", error="cancelled")
+                    raise
+                except BaseException as exc:
+                    finish_observation(
+                        "failed",
+                        error=(
+                            classify_read_error(exc)
+                            if isinstance(exc, MissingPart)
+                            else "send_failed"
+                        ),
+                    )
+                    log.info(
+                        "library stream %s: buffered response failed after %d of %d accepted bytes: %s",
+                        file_row.rel_path,
+                        observed.accepted_bytes,
+                        length,
+                        f"{type(exc).__name__}: {exc}",
+                    )
+                    raise
+                if observed.completed and observed.accepted_bytes == length:
+                    finish_observation("complete")
+                else:
+                    finish_observation("failed", error="short_read")
                 return
-            except (GeneratorExit, asyncio.CancelledError):
-                finish_observation("cancelled", error="cancelled")
-                release()
-                raise
-            except BaseException as exc:
-                finish_observation("failed", error=classify_read_error(exc))
-                release()
-                raise
-            release()
-            observed = _ObservedSend(send, observation)
-            try:
-                await Response(
-                    bytes(payload), status_code=status, headers=headers
-                )({"type": "http"}, self._noop_receive, observed)
-            except (GeneratorExit, asyncio.CancelledError):
-                finish_observation("cancelled", error="cancelled")
-                raise
-            except BaseException as exc:
-                finish_observation(
-                    "failed",
-                    error=classify_read_error(exc) if isinstance(exc, MissingPart) else "send_failed",
-                )
-                log.info(
-                    "library stream %s: buffered response failed after %d of %d accepted bytes: %s",
-                    file_row.rel_path,
-                    observed.accepted_bytes,
-                    length,
-                    f"{type(exc).__name__}: {exc}",
-                )
-                raise
-            if observed.completed and observed.accepted_bytes == length:
-                finish_observation("complete")
-            else:
-                finish_observation("failed", error="short_read")
-            return
+            finally:
+                if buffer_acquired:
+                    self._buffer_slots.release()
 
         body_state: dict = {
             "completed": False,
@@ -1496,11 +1557,12 @@ class WebDAVApp:
 
         async def body():
             try:
-                async for chunk in self._iter_range(
-                    library, file_row, start, length, observation, plan
-                ):
-                    observation.note_reader_bytes(len(chunk))
-                    yield chunk
+                async with aclosing(
+                    self._iter_range(library, file_row, start, length, observation, plan)
+                ) as stream:
+                    async for chunk in stream:
+                        observation.note_reader_bytes(len(chunk))
+                        yield chunk
                 body_state["completed"] = True
             except MissingPart as exc:
                 body_state["failed"] = True

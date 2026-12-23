@@ -45,6 +45,7 @@ from app.db.session import Database
 from app.library.cache import ChunkCache, MessageCache
 from app.library.jobs import LibraryWorker
 from app.library.read_diagnostics import ReadDiagnostics
+from app.library.restore_preview import shutdown_preview_workers
 from app.library.stream import LibraryStreamer
 from app.library.webdav import WebDAVApp
 from app.obs import logbuffer, logfile, logfilter
@@ -201,6 +202,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await warmer.stop()
             await runtimes.stop_all()
             await login.close_all()
+            shutdown_preview_workers()
             await db.close()
             lock.release()
 

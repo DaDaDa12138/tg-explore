@@ -216,6 +216,66 @@ class AccountTransferOut(BaseModel):
     upload_rate: float
 
 
+class AccountHealthEventOut(BaseModel):
+    at: str | None
+    delivery_id: int
+    kind: str
+    label: str
+    status: str
+    attempts: int
+    next_retry_at: str | None
+    flood_seconds: int | None
+
+
+class AccountSuccessOut(BaseModel):
+    at: str | None
+    delivery_id: int
+    status: str
+    attempts: int
+
+
+class AccountDeliveryHealthOut(BaseModel):
+    pending: int
+    sending: int
+    retrying: int
+    failed: int
+    exhausted: int
+    next_retry_at: str | None
+    max_attempts: int
+    affected_pending: int
+    recent_successes: list[AccountSuccessOut]
+
+
+class AccountFloodHealthOut(BaseModel):
+    active: bool | None
+    remaining_seconds: int | None
+    until: str | None
+    last_observed_at: str | None
+    last_observed_seconds: int | None
+    label: str
+    source: str
+
+
+class AccountCatchupHealthOut(BaseModel):
+    unreadable_sources: int
+    sources_with_errors: int
+    last_failure_at: str | None
+    code: str | None
+    label: str
+    source: str
+
+
+class AccountHealthOut(BaseModel):
+    state: str
+    label: str
+    delivery: AccountDeliveryHealthOut
+    flood: AccountFloodHealthOut
+    catchup: AccountCatchupHealthOut
+    recent: list[AccountHealthEventOut]
+    process_local: bool
+    generated_at: str
+
+
 class AccountOut(BaseModel):
     """GET /api/accounts — one row per logged-in account."""
 
@@ -242,6 +302,7 @@ class AccountOut(BaseModel):
     routes: int
     pending: int
     unreadable_sources: int
+    health: AccountHealthOut | None = None
 
 
 class DestinationStatsOut(BaseModel):

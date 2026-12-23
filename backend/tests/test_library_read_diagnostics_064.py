@@ -40,12 +40,15 @@ def test_active_scope_is_not_evicted_when_max_scopes_is_full():
     one = diagnostics.snapshot(1, 2)
     assert one["summary"]["media_requests"] == 1
     assert one["summary"]["active"] == 1
+    assert one["coverage"] == "partial"
 
     # The second scope cannot displace an active scope. Its counters remain
     # process-local but are deliberately not exposed as another bounded scope.
     two = diagnostics.snapshot(3, 4)
     assert two["summary"]["media_requests"] == 0
-    assert two["summary"]["active"] == 0
+    assert two["summary"]["active"] == 1
+    assert two["coverage"] == "untracked"
+    assert two["tracked"] is False
     assert len(diagnostics._scopes) == 1
 
     pinned.finish("complete", sent_bytes=10, expected_bytes=10)
@@ -186,3 +189,144 @@ def test_legacy_sent_bytes_never_represents_accepted_bytes_for_failures():
     summary = diagnostics.snapshot(1, 2)["summary"]
     assert summary["bytes_sent"] == 0
     assert summary["failed"] == 1
+
+
+def test_mixed_scope_eviction_prefers_least_recently_used_inactive_scope():
+    diagnostics = ReadDiagnostics(max_scopes=2)
+    first = diagnostics.begin_media(1, 2, range_start=0, range_end=10)
+    first.finish("complete", sent_bytes=10, expected_bytes=10)
+    second = diagnostics.begin_media(3, 4, range_start=0, range_end=10)
+    second.finish("complete", sent_bytes=10, expected_bytes=10)
+    # Touch the older scope so the second one becomes the eviction victim.
+    diagnostics.record_rejected(1, 2, error_code="invalid_range")
+    third = diagnostics.begin_media(5, 6, range_start=0, range_end=10)
+    third.finish("complete", sent_bytes=10, expected_bytes=10)
+
+    assert diagnostics.evicted_scopes == 1
+    assert diagnostics.snapshot(1, 2)["summary"]["media_requests"] == 1
+    assert diagnostics.snapshot(3, 4)["summary"]["media_requests"] == 0
+    assert diagnostics.snapshot(3, 4)["coverage"] == "partial"
+    assert diagnostics.snapshot(5, 6)["summary"]["media_requests"] == 1
+
+
+def test_untracked_scope_remains_partial_after_its_request_finishes():
+    diagnostics = ReadDiagnostics(max_scopes=1)
+    pinned = diagnostics.begin_media(1, 2, range_start=0, range_end=10)
+    detached = diagnostics.begin_media(3, 4, range_start=0, range_end=10)
+    detached.finish("complete", sent_bytes=10, expected_bytes=10)
+    snap = diagnostics.snapshot(3, 4)
+    assert snap["summary"]["active"] == 0
+    assert snap["summary"]["media_requests"] == 0
+    assert snap["coverage"] == "partial"
+    assert snap["untracked_requests"] == 1
+    pinned.finish("complete", sent_bytes=10, expected_bytes=10)
+
+
+def test_capacity_one_recovers_after_the_pinned_scope_finishes():
+    diagnostics = ReadDiagnostics(max_scopes=1)
+    pinned = diagnostics.begin_media(1, 2, range_start=0, range_end=10)
+    detached = diagnostics.begin_media(3, 4, range_start=0, range_end=10)
+    detached.finish("complete", sent_bytes=10, expected_bytes=10)
+    assert diagnostics.snapshot(3, 4)["coverage"] == "partial"
+    assert diagnostics.snapshot(3, 4)["untracked_requests"] == 1
+    pinned.finish("complete", sent_bytes=10, expected_bytes=10)
+
+    recovered = diagnostics.begin_media(5, 6, range_start=0, range_end=10)
+    recovered.finish("complete", sent_bytes=10, expected_bytes=10)
+    snap = diagnostics.snapshot(5, 6)
+    assert snap["tracked"] is True
+    assert snap["summary"]["media_requests"] == 1
+    assert diagnostics.evicted_scopes == 1
+
+
+def test_histogram_overflow_bucket_is_explicit_at_sixty_seconds():
+    def summary_for(value_ms: float):
+        now = [1000.0]
+        diagnostics = ReadDiagnostics(monotonic=lambda: now[0])
+        for _ in range(20):
+            obs = diagnostics.begin_media(1, 2, range_start=0, range_end=10)
+            now[0] += value_ms / 1000.0
+            obs.mark_server_first_body()
+            obs.finish("complete", expected_bytes=10)
+        return diagnostics.snapshot(1, 2)["summary"]["server_first_body_ms"]
+
+    at_59999 = summary_for(59999)
+    assert at_59999["p50"] == 60000.0
+    assert at_59999["p95"] == 60000.0
+    assert at_59999["p95_overflow"] is False
+    assert at_59999["overflow_samples"] == 0
+
+    at_60000 = summary_for(60000)
+    assert at_60000["p95"] == 60000.0
+    assert at_60000["overflow_samples"] == 0
+
+    over = summary_for(60001)
+    assert over["p50"] == 60001.0
+    assert over["p95"] == 60001.0
+    assert over["p50_overflow"] is True
+    assert over["p95_overflow"] is True
+    assert over["overflow_samples"] == 20
+    assert over["method"] == "fixed-histogram-overflow"
+
+    far = summary_for(90000)
+    assert far["p95"] == 60001.0
+    assert far["overflow_samples"] == 20
+    assert far["method"] == "fixed-histogram-overflow"
+
+
+def test_observed_since_never_predates_scope_creation_or_oldest_bucket():
+    now = [1_700_000_000.0]
+    diagnostics = ReadDiagnostics(
+        max_age_seconds=600,
+        clock=lambda: now[0],
+        monotonic=lambda: now[0],
+    )
+    now[0] += 123
+    obs = diagnostics.begin_media(1, 2, range_start=0, range_end=10)
+    obs.finish("complete", sent_bytes=10, expected_bytes=10)
+    snap = diagnostics.snapshot(1, 2)
+    expected = "2023-11-14T22:15:23Z"
+    assert snap["observed_since"] == expected
+    assert snap["observed_since"] != diagnostics.started_at.isoformat()
+
+
+def test_full_scope_table_evicts_the_oldest_inactive_scope_at_capacity_64():
+    diagnostics = ReadDiagnostics(max_scopes=64)
+    for library_id in range(1, 65):
+        observation = diagnostics.begin_media(
+            library_id, 1, range_start=0, range_end=1
+        )
+        observation.finish("complete", sent_bytes=1, expected_bytes=1)
+    assert len(diagnostics._scopes) == 64
+
+    observation = diagnostics.begin_media(65, 1, range_start=0, range_end=1)
+    observation.finish("complete", sent_bytes=1, expected_bytes=1)
+    assert len(diagnostics._scopes) == 64
+    assert diagnostics.evicted_scopes == 1
+
+    newest = diagnostics.snapshot(65, 1)
+    assert newest["coverage"] == "partial"
+    assert newest["tracked"] is True
+    assert newest["summary"]["media_requests"] == 1
+
+    evicted = diagnostics.snapshot(1, 1)
+    assert evicted["coverage"] == "partial"
+    assert evicted["summary"]["media_requests"] == 0
+
+
+def test_begin_and_finish_in_different_buckets_conserve_counts():
+    now = [1_700_000_400.0]
+    diagnostics = ReadDiagnostics(
+        max_age_seconds=600,
+        clock=lambda: now[0],
+        monotonic=lambda: now[0],
+    )
+    obs = diagnostics.begin_media(1, 2, range_start=0, range_end=10)
+    now[0] += 300
+    obs.finish("complete", sent_bytes=10, expected_bytes=10)
+    snapshot = diagnostics.snapshot(1, 2)
+    assert snapshot["summary"]["media_requests"] == 1
+    assert snapshot["summary"]["completed"] == 1
+    assert snapshot["summary"]["active"] == 0
+    assert snapshot["summary"]["bytes_sent"] == 10
+    assert snapshot["summary"]["bytes_expected"] == 10

@@ -979,7 +979,7 @@ test("real backend: restore preview paginates large generations and exports exac
   await expect(result.locator("details").getByText("Python 独立审计", { exact: true })).toBeVisible();
   await expect(result.locator("details").getByText("GIL 释放", { exact: true })).toBeVisible();
   await expect(result.locator("details").getByText("CPU worker", { exact: true })).toBeVisible();
-  await expect(result.locator("details").getByText(/anyio\.to_thread/)).toBeVisible();
+  await expect(result.locator("details").getByText(/owned_thread_pool/)).toBeVisible();
   await expect(result.locator("details").getByText("原文哈希状态")).toBeVisible();
   await expect(result.locator("details").getByText("范围证据", { exact: true })).toBeVisible();
 

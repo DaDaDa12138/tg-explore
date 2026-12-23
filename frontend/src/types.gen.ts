@@ -885,6 +885,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/deliveries/{delivery_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Delivery
+         * @description One delivery for a scoped deep link; never reveals another account's row.
+         */
+        get: operations["get_delivery_api_deliveries__delivery_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/deliveries/{delivery_id}/retry": {
         parameters: {
             query?: never;
@@ -1527,6 +1547,29 @@ export interface paths {
          *     no session. An unset token keeps the endpoint invisible, like /metrics.
          */
         post: operations["push_host_sample_api_traffic_host_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/library/libraries/{library_id}/identity-inventory": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Identity Inventory
+         * @description Read-only aggregate of legacy/current remote identity evidence.
+         *
+         *     This never contacts Telegram and never returns a document, message or
+         *     channel identifier.  Only bounded, server-side aggregates are exposed.
+         */
+        get: operations["identity_inventory_api_library_libraries__library_id__identity_inventory_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2662,6 +2705,94 @@ export interface components {
             /** Username */
             username?: string | null;
         };
+        /** AccountCatchupHealthOut */
+        AccountCatchupHealthOut: {
+            /** Unreadable Sources */
+            unreadable_sources: number;
+            /** Sources With Errors */
+            sources_with_errors: number;
+            /** Last Failure At */
+            last_failure_at: string | null;
+            /** Code */
+            code: string | null;
+            /** Label */
+            label: string;
+            /** Source */
+            source: string;
+        };
+        /** AccountDeliveryHealthOut */
+        AccountDeliveryHealthOut: {
+            /** Pending */
+            pending: number;
+            /** Sending */
+            sending: number;
+            /** Retrying */
+            retrying: number;
+            /** Failed */
+            failed: number;
+            /** Exhausted */
+            exhausted: number;
+            /** Next Retry At */
+            next_retry_at: string | null;
+            /** Max Attempts */
+            max_attempts: number;
+            /** Affected Pending */
+            affected_pending: number;
+            /** Recent Successes */
+            recent_successes: components["schemas"]["AccountSuccessOut"][];
+        };
+        /** AccountFloodHealthOut */
+        AccountFloodHealthOut: {
+            /** Active */
+            active: boolean | null;
+            /** Remaining Seconds */
+            remaining_seconds: number | null;
+            /** Until */
+            until: string | null;
+            /** Last Observed At */
+            last_observed_at: string | null;
+            /** Last Observed Seconds */
+            last_observed_seconds: number | null;
+            /** Label */
+            label: string;
+            /** Source */
+            source: string;
+        };
+        /** AccountHealthEventOut */
+        AccountHealthEventOut: {
+            /** At */
+            at: string | null;
+            /** Delivery Id */
+            delivery_id: number;
+            /** Kind */
+            kind: string;
+            /** Label */
+            label: string;
+            /** Status */
+            status: string;
+            /** Attempts */
+            attempts: number;
+            /** Next Retry At */
+            next_retry_at: string | null;
+            /** Flood Seconds */
+            flood_seconds: number | null;
+        };
+        /** AccountHealthOut */
+        AccountHealthOut: {
+            /** State */
+            state: string;
+            /** Label */
+            label: string;
+            delivery: components["schemas"]["AccountDeliveryHealthOut"];
+            flood: components["schemas"]["AccountFloodHealthOut"];
+            catchup: components["schemas"]["AccountCatchupHealthOut"];
+            /** Recent */
+            recent: components["schemas"]["AccountHealthEventOut"][];
+            /** Process Local */
+            process_local: boolean;
+            /** Generated At */
+            generated_at: string;
+        };
         /**
          * AccountOut
          * @description GET /api/accounts — one row per logged-in account.
@@ -2712,6 +2843,7 @@ export interface components {
             pending: number;
             /** Unreadable Sources */
             unreadable_sources: number;
+            health?: components["schemas"]["AccountHealthOut"] | null;
         };
         /**
          * AccountPauseOut
@@ -2722,6 +2854,17 @@ export interface components {
             ok: boolean;
             /** Paused */
             paused: boolean;
+        };
+        /** AccountSuccessOut */
+        AccountSuccessOut: {
+            /** At */
+            at: string | null;
+            /** Delivery Id */
+            delivery_id: number;
+            /** Status */
+            status: string;
+            /** Attempts */
+            attempts: number;
         };
         /**
          * AccountTransferOut
@@ -4349,6 +4492,21 @@ export interface components {
              * @default fixed-histogram-upper-bound
              */
             method: string;
+            /**
+             * P50 Overflow
+             * @default false
+             */
+            p50_overflow: boolean;
+            /**
+             * P95 Overflow
+             * @default false
+             */
+            p95_overflow: boolean;
+            /**
+             * Overflow Samples
+             * @default 0
+             */
+            overflow_samples: number;
         };
         /** ReadDiagnosticRecent */
         ReadDiagnosticRecent: {
@@ -4487,6 +4645,26 @@ export interface components {
             process_local: boolean;
             /** Shared Across Workers */
             shared_across_workers: boolean;
+            /**
+             * Coverage
+             * @default full
+             */
+            coverage: string;
+            /**
+             * Tracked
+             * @default true
+             */
+            tracked: boolean;
+            /**
+             * Evicted Scopes
+             * @default 0
+             */
+            evicted_scopes: number;
+            /**
+             * Untracked Requests
+             * @default 0
+             */
+            untracked_requests: number;
             /** Observed Since */
             observed_since: string;
             /** Updated At */
@@ -8395,6 +8573,39 @@ export interface operations {
             };
         };
     };
+    get_delivery_api_deliveries__delivery_id__get: {
+        parameters: {
+            query?: {
+                account_id?: number | null;
+            };
+            header?: never;
+            path: {
+                delivery_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     retry_delivery_api_deliveries__delivery_id__retry_post: {
         parameters: {
             query?: never;
@@ -9354,6 +9565,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HostSampleOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    identity_inventory_api_library_libraries__library_id__identity_inventory_get: {
+        parameters: {
+            query?: {
+                account_id?: number | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path: {
+                library_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
                 };
             };
             /** @description Validation Error */

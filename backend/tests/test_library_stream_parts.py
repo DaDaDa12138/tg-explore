@@ -526,3 +526,67 @@ async def test_plan_fails_closed_when_library_scope_changes():
         async for _chunk in streamer.iter_range(library, row, 0, 200, plan=plan):
             pass
     assert runtime.sender.calls == []
+
+
+class _FakeScalars:
+    def __init__(self, rows):
+        self._rows = rows
+
+    def all(self):
+        return list(self._rows)
+
+
+class _FakeResult:
+    def __init__(self, rows):
+        self._rows = rows
+
+    def scalars(self):
+        return _FakeScalars(self._rows)
+
+
+class _FakeRead:
+    def __init__(self, rows):
+        self._rows = rows
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def execute(self, _query):
+        return _FakeResult(self._rows)
+
+
+class _FakeDB:
+    def __init__(self, rows):
+        self._rows = rows
+
+    def read(self):
+        return _FakeRead(self._rows)
+
+
+async def test_load_parts_never_borrows_empty_uuid_or_parts_json_for_concrete_version():
+    from app.library.stream import load_parts
+
+    file_row = SimpleNamespace(
+        id=1,
+        version_uuid="v2",
+        parts_json=[{"idx": 0, "offset": 0, "length": 4, "message_id": 9}],
+        size=4,
+    )
+    with pytest.raises(MissingPart, match="refusing an empty-UUID or parts_json fallback"):
+        await load_parts(_FakeDB([]), file_row)
+
+
+async def test_load_parts_keeps_legacy_empty_uuid_fallback():
+    from app.library.stream import load_parts
+
+    file_row = SimpleNamespace(
+        id=1,
+        version_uuid="",
+        parts_json=[{"idx": 0, "offset": 0, "length": 4, "message_id": 9}],
+        size=4,
+    )
+    parts = await load_parts(_FakeDB([]), file_row)
+    assert [part["message_id"] for part in parts] == [9]

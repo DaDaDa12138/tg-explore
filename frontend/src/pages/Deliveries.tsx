@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   ArrowDownToLine,
@@ -101,6 +101,7 @@ export default function DeliveriesPage() {
   const [origin, setOrigin] = useUrlState("origin");
   const [search, setSearch] = useUrlState("q");
   const [reason, setReason] = useUrlState("reason");
+  const [deliveryParam, setDeliveryParam] = useUrlState("delivery");
   const clearFilters = useClearUrlState(["status", "destination", "origin", "q", "reason"]);
   const [selected, setSelected] = useState<number[]>([]);
   const [detail, setDetail] = useState<Delivery | null>(null);
@@ -126,6 +127,35 @@ export default function DeliveriesPage() {
     () => deliveries.data?.pages.flatMap((page) => page.items) ?? [],
     [deliveries.data]
   );
+
+  // A health event links straight to its delivery. Fetch it only when the row is
+  // not in the current page; the API enforces the selected account's scope.
+  useEffect(() => {
+    if (!deliveryParam) return;
+    const id = Number(deliveryParam);
+    if (!Number.isInteger(id) || id <= 0) return;
+    const visible = rows.find((row) => row.id === id);
+    if (visible) {
+      setDetail(visible);
+      return;
+    }
+    let cancelled = false;
+    api<Delivery>(`/api/deliveries/${id}`, { query: { account_id: selectedId } })
+      .then((row) => {
+        if (!cancelled) setDetail(row);
+      })
+      .catch((err) => {
+        if (!cancelled) toast.error("无法打开这条投递", { description: errorMessage(err) });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [deliveryParam, rows, selectedId]);
+
+  function closeDetail() {
+    setDetail(null);
+    if (deliveryParam) setDeliveryParam("");
+  }
 
   const activeFilters = Boolean(status || destinationId || origin || search.trim() || reason);
 
@@ -479,13 +509,13 @@ export default function DeliveriesPage() {
 
       <Drawer
         open={Boolean(detail)}
-        onClose={() => setDetail(null)}
+        onClose={closeDetail}
         title={detail ? `投递 #${detail.id}` : ""}
         description={detail ? `${detail.source_title} → ${detail.destination_title}` : undefined}
         footer={
           detail ? (
             <div className="flex justify-end gap-2">
-              <Button variant="ghost" onClick={() => setDetail(null)}>
+              <Button variant="ghost" onClick={closeDetail}>
                 关闭
               </Button>
               {detail.status !== "sent" && detail.status !== "skipped" ? (

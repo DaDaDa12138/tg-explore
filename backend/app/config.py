@@ -230,6 +230,10 @@ class Settings(BaseSettings):
     # How long a GET may wait for a free stream slot before the server answers
     # 503 + Retry-After instead of sending headers and stalling the body.
     library_stream_slot_timeout: float = 10.0
+    # A buffered response (<= 8 MiB) releases its stream slot before the slow
+    # ASGI send. Cap how many complete buffers may be in flight at once so a
+    # slow client cannot pin an unbounded number of payloads in memory.
+    library_stream_buffer_concurrency: int = 4
     # Minimum seconds between two `send_file` calls on one account. The delivery
     # pipeline has its own pacer; this one keeps a large import from starving it.
     library_send_interval: float = 3.0
@@ -255,6 +259,22 @@ class Settings(BaseSettings):
     # before returning a stable 503.
     restore_preview_cpu_concurrency: int = 2
     restore_preview_cpu_timeout: float = 30.0
+    # Extra queued CPU work allowed beyond the worker threads. The pool itself
+    # is owned by restore_preview and releases a slot only when the real
+    # thread returns, not when an HTTP awaiter is cancelled.
+    restore_preview_cpu_waiters: int = 8
+    # Whole-request admission is taken before the manifest payload is loaded.
+    # Waiters are bounded, bytes are reserved conservatively per active
+    # request, and the queue wait has a total deadline.
+    restore_preview_admission_concurrency: int = 2
+    restore_preview_admission_waiters: int = 8
+    restore_preview_admission_max_bytes: int = 32 * 1024 * 1024
+    restore_preview_admission_reserve_bytes: int = 8 * 1024 * 1024
+    restore_preview_admission_timeout: float = 10.0
+    # One overall deadline covers admission, CPU queue waits and report
+    # assembly. A running worker thread is never abandoned; the request may
+    # stop waiting and return preview_busy while the owned slot drains.
+    restore_preview_total_timeout: float = 60.0
     # 0 hashes every file before upload. A positive value skips the pre-hash for
     # files above it and relies on the post-upload size/sample verification.
     library_hash_max_bytes: int = 0
@@ -384,7 +404,7 @@ class Settings(BaseSettings):
             raise ValueError("RESTORE_PREVIEW_CPU_CONCURRENCY must be between 1 and 16")
         return parsed
 
-    @field_validator("restore_preview_cpu_timeout", mode="before")
+    @field_validator("restore_preview_cpu_timeout", "restore_preview_total_timeout", mode="before")
     @classmethod
     def _parse_preview_timeout(cls, value: object) -> object:
         try:
