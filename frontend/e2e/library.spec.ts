@@ -38,19 +38,25 @@ type MockState = {
   authenticated: boolean;
   jobsRequests: URLSearchParams[];
   verifyRequests: URLSearchParams[];
+  deliveryRequests: URLSearchParams[];
+  deliveryListRequests: URLSearchParams[];
   failed24h: number;
   accountStatus: string;
   accountHealthMode: boolean;
   runtimeMode: "fresh" | "blocked" | "stale" | "invalid" | "unavailable" | "error";
   reviewMode: "fresh" | "zero" | "partial";
-  diagnosticsMode: "empty" | "data" | "error" | "mismatch";
+  diagnosticsMode: "empty" | "data" | "overflowP95" | "overflowBoth" | "boundary60000" | "error" | "mismatch";
   diagnosticsRequests: URLSearchParams[];
+  inventoryMode: "data" | "empty" | "error" | "stale";
+  inventoryRequests: URLSearchParams[];
   entry3Storage: Record<string, unknown> | null;
 };
 const state: MockState = {
   authenticated: true,
   jobsRequests: [],
   verifyRequests: [],
+  deliveryRequests: [],
+  deliveryListRequests: [],
   failed24h: 0,
   accountStatus: "online",
   accountHealthMode: false,
@@ -58,6 +64,8 @@ const state: MockState = {
   reviewMode: "fresh",
   diagnosticsMode: "empty",
   diagnosticsRequests: [],
+  inventoryMode: "data",
+  inventoryRequests: [],
   entry3Storage: null,
 };
 
@@ -642,6 +650,87 @@ async function json(route: Route, body: unknown, status = 200) {
   });
 }
 
+type InventoryFixtureRow = {
+  file_id: number;
+  name: string;
+  category: "complete" | "insufficient" | "conflict" | "legacy" | "not_applicable";
+  reason: string;
+  parts: number;
+  expected_parts: number;
+  other_version_parts: number;
+};
+
+const INVENTORY_FIXTURE: InventoryFixtureRow[] = [
+  { file_id: 1, name: "100%_done.mkv", category: "complete", reason: "complete_identity_evidence", parts: 2, expected_parts: 2, other_version_parts: 0 },
+  { file_id: 3, name: "第01集.ass", category: "legacy", reason: "legacy_material", parts: 1, expected_parts: 1, other_version_parts: 0 },
+  { file_id: 2, name: "100X_done.mp4", category: "insufficient", reason: "failed_candidate", parts: 0, expected_parts: 0, other_version_parts: 0 },
+  ...Array.from({ length: 21 }, (_, index): InventoryFixtureRow => ({
+    file_id: 100 + index,
+    name: "conflict-" + index + ".bin",
+    category: "conflict",
+    reason: index % 2 ? "layout_invalid" : "document_size_mismatch",
+    parts: 1,
+    expected_parts: 1,
+    other_version_parts: 0,
+  })),
+  { file_id: 130, name: "empty.bin", category: "not_applicable", reason: "zero_byte_file", parts: 0, expected_parts: 0, other_version_parts: 0 },
+];
+
+function inventorySummary(rows: InventoryFixtureRow[]) {
+  const categories = { complete: 0, insufficient: 0, conflict: 0, legacy: 0, not_applicable: 0 };
+  const reasons = new Map<string, { reason: string; category: string; count: number }>();
+  for (const row of rows) {
+    categories[row.category] += 1;
+    const current = reasons.get(row.reason);
+    if (current) current.count += 1;
+    else reasons.set(row.reason, { reason: row.reason, category: row.category, count: 1 });
+  }
+  const docKnown = categories.complete + categories.legacy;
+  const unknownDoc = rows.length - docKnown;
+  return {
+    total: rows.length,
+    categories,
+    reasons: [...reasons.values()],
+    strong_evidence: categories.complete,
+    identity: {
+      confirmed: categories.complete,
+      legacy_unknown: categories.legacy,
+      unknown: categories.insufficient + categories.conflict,
+      conflict: categories.conflict,
+      insufficient: categories.insufficient,
+      not_applicable: categories.not_applicable,
+    },
+    document_id: { known: docKnown, unknown: unknownDoc, not_applicable: 0 },
+    document_size: { known: docKnown, unknown: unknownDoc, not_applicable: 0 },
+    material: {
+      current: categories.complete + categories.conflict + categories.insufficient,
+      legacy: categories.legacy,
+      unknown: 0,
+      not_applicable: categories.not_applicable,
+    },
+  };
+}
+
+function inventoryItem(row: InventoryFixtureRow) {
+  return {
+    ...row,
+    identity_state:
+      row.category === "complete"
+        ? "confirmed"
+        : row.category === "legacy"
+          ? "legacy_unknown"
+          : row.category === "not_applicable"
+            ? "not_applicable"
+            : "unknown",
+    document_id: row.category === "complete" || row.category === "legacy" ? "known" : "unknown",
+    document_size: row.category === "complete" || row.category === "legacy" ? "known" : "unknown",
+    material:
+      row.category === "legacy" ? "legacy" : row.category === "not_applicable" ? "not_applicable" : "current",
+    strong_evidence: row.category === "complete",
+    verified_at: row.category === "complete" ? "2026-12-22T11:00:00Z" : null,
+  };
+}
+
 const DELIVERY = {
   id: 77,
   route_id: 7,
@@ -671,6 +760,17 @@ const DELIVERY = {
   first_claim_at: null,
   started_at: null,
   busy_ms: 0,
+};
+
+const DELIVERY_B = {
+  ...DELIVERY,
+  id: 202,
+  account_id: 2,
+  preview: "B 账号投递",
+  status: "pending",
+  attempts: 2,
+  error: "NETWORK: 连接超时",
+  next_attempt_at: "2026-12-23T10:00:10Z",
 };
 
 const ROUTE_DETAIL = {
@@ -704,6 +804,140 @@ const ROUTE_DETAIL = {
   recent: [],
   errors: [],
   threads: { pending: 0, sending: 0 },
+};
+
+// Account health fixture for iteration 066: current service and historical
+// failures are separate axes, events carry categories, and flood observations
+// are not conflated with a current cooldown.
+const HEALTH_A = {
+  state: "retrying",
+  label: "存在等待重试的投递",
+  delivery: {
+    pending: 1,
+    sending: 0,
+    retrying: 1,
+    failed: 1,
+    exhausted: 1,
+    next_retry_at: "2026-12-23T10:00:10Z",
+    max_attempts: 8,
+    affected_pending: 1,
+    recent_successes: [],
+    due: 0,
+    waiting: 1,
+    cooldown: 0,
+    unscheduled: 0,
+    ready_since: null,
+    next_retry_state: "scheduled",
+    permanent: 0,
+    history_failed: 0,
+    skipped_filtered: 0,
+    skipped_protected: 0,
+    skipped_source_gone: 0,
+    skipped_manual: 0,
+    skipped_unknown: 1,
+  },
+  history: {
+    failed: 1,
+    exhausted: 1,
+    permanent: 0,
+    history_failed: 0,
+    skipped_filtered: 0,
+    skipped_protected: 0,
+    skipped_source_gone: 0,
+    skipped_manual: 0,
+    skipped_unknown: 1,
+    actionable: 1,
+    label: "有 1 条历史失败待处理",
+  },
+  flood: {
+    active: true,
+    remaining_seconds: 5,
+    until: "2026-12-23T10:00:05Z",
+    last_observed_at: "2026-12-23T10:00:00Z",
+    last_observed_seconds: 5,
+    label: "当前限流冷却中",
+    source: "runtime",
+  },
+  catchup: {
+    unreadable_sources: 1,
+    sources_with_errors: 1,
+    last_failure_at: "2026-12-23T10:00:00Z",
+    code: "channel_unavailable",
+    label: "频道不可访问",
+    source: "database",
+  },
+  recent: [
+    { at: "2026-12-23T10:00:00Z", delivery_id: 101, kind: "rate_limit", label: "Telegram 限流", category: "failed_exhausted", status: "failed", attempts: 8, next_retry_at: null, flood_seconds: 5 },
+    { at: "2026-12-23T09:59:00Z", delivery_id: 102, kind: "permission", label: "发帖权限不足", category: "retry_waiting", status: "pending", attempts: 2, next_retry_at: "2026-12-23T10:00:10Z", flood_seconds: null },
+    { at: "2026-12-23T09:58:00Z", delivery_id: 103, kind: "skipped_unknown", label: "原因未知的跳过", category: "skipped_unknown", status: "skipped", attempts: 0, next_retry_at: null, flood_seconds: null },
+    { at: "2026-12-23T09:57:00Z", delivery_id: 104, kind: "network", label: "网络错误", category: "failed_history", status: "failed", attempts: 1, next_retry_at: null, flood_seconds: null },
+  ],
+  process_local: false,
+  generated_at: "2026-12-23T10:00:01Z",
+};
+
+const HEALTH_B = {
+  state: "retrying",
+  label: "存在等待重试的投递",
+  delivery: {
+    pending: 1,
+    sending: 0,
+    retrying: 1,
+    failed: 0,
+    exhausted: 0,
+    next_retry_at: "2026-12-23T10:00:10Z",
+    max_attempts: 8,
+    affected_pending: 1,
+    recent_successes: [],
+    due: 0,
+    waiting: 1,
+    cooldown: 0,
+    unscheduled: 0,
+    ready_since: null,
+    next_retry_state: "scheduled",
+    permanent: 0,
+    history_failed: 0,
+    skipped_filtered: 0,
+    skipped_protected: 0,
+    skipped_source_gone: 0,
+    skipped_manual: 0,
+    skipped_unknown: 0,
+  },
+  history: {
+    failed: 0,
+    exhausted: 0,
+    permanent: 0,
+    history_failed: 0,
+    skipped_filtered: 0,
+    skipped_protected: 0,
+    skipped_source_gone: 0,
+    skipped_manual: 0,
+    skipped_unknown: 0,
+    actionable: 0,
+    label: "无历史失败",
+  },
+  flood: {
+    active: null,
+    remaining_seconds: null,
+    until: null,
+    last_observed_at: null,
+    last_observed_seconds: null,
+    label: "未观察到限流",
+    source: "none",
+  },
+  catchup: {
+    unreadable_sources: 0,
+    sources_with_errors: 0,
+    last_failure_at: null,
+    code: null,
+    label: "",
+    source: "database",
+  },
+  recent: [
+    { at: "2026-12-23T09:59:30Z", delivery_id: 202, kind: "network", label: "网络错误", category: "retry_waiting", status: "pending", attempts: 2, next_retry_at: "2026-12-23T10:00:10Z", flood_seconds: null },
+  ],
+  process_local: false,
+  generated_at: "2026-12-23T10:00:01Z",
 };
 
 function lifecyclePayload(jobId: number) {
@@ -782,57 +1016,30 @@ async function installApi(page: Page) {
       return json(route, { detail: "unauthorized" }, 401);
     }
     if (path === "/api/accounts") {
-      return json(route, [
+      const accounts: Record<string, unknown>[] = [
         {
           ...ACCOUNT,
           status: state.accountStatus,
           paused: false,
           last_error: "SECRET: raw exception with channel 100 and message 200",
           unreadable_sources: 0,
-          health: state.accountHealthMode
-            ? {
-                state: "degraded",
-                label: "存在已失败投递",
-                delivery: {
-                  pending: 1,
-                  sending: 0,
-                  retrying: 1,
-                  failed: 1,
-                  exhausted: 1,
-                  next_retry_at: "2026-12-23T10:00:05Z",
-                  max_attempts: 8,
-                  affected_pending: 1,
-                  recent_successes: [],
-                },
-                flood: {
-                  active: true,
-                  remaining_seconds: 5,
-                  until: "2026-12-23T10:00:05Z",
-                  last_observed_at: "2026-12-23T10:00:00Z",
-                  last_observed_seconds: 5,
-                  label: "当前限流冷却中",
-                  source: "runtime",
-                },
-                catchup: {
-                  unreadable_sources: 1,
-                  sources_with_errors: 1,
-                  last_failure_at: "2026-12-23T10:00:00Z",
-                  code: "channel_unavailable",
-                  label: "频道不可访问",
-                  source: "database",
-                },
-                recent: [
-                  { at: "2026-12-23T10:00:00Z", delivery_id: 101, kind: "rate_limit", label: "Telegram 限流", status: "failed", attempts: 8, next_retry_at: null, flood_seconds: 5 },
-                  { at: "2026-12-23T09:59:00Z", delivery_id: 102, kind: "permission", label: "发帖权限不足", status: "pending", attempts: 2, next_retry_at: "2026-12-23T10:00:10Z", flood_seconds: null },
-                  { at: "2026-12-23T09:58:00Z", delivery_id: 103, kind: "channel_unavailable", label: "频道不可访问", status: "skipped", attempts: 0, next_retry_at: null, flood_seconds: null },
-                  { at: "2026-12-23T09:57:00Z", delivery_id: 104, kind: "network", label: "网络错误", status: "failed", attempts: 1, next_retry_at: null, flood_seconds: null },
-                ],
-                process_local: true,
-                generated_at: "2026-12-23T10:00:01Z",
-              }
-            : null,
+          health: state.accountHealthMode ? HEALTH_A : null,
         },
-      ]);
+      ];
+      if (state.accountHealthMode) {
+        accounts.push({
+          ...ACCOUNT,
+          id: 2,
+          display_name: "合成账号 B",
+          phone: "+10000000002",
+          status: state.accountStatus,
+          paused: false,
+          last_error: null,
+          unreadable_sources: 0,
+          health: HEALTH_B,
+        });
+      }
+      return json(route, accounts);
     }
     if (path === "/api/stats") {
       return json(route, {
@@ -859,26 +1066,35 @@ async function installApi(page: Page) {
     }
     if (path === "/api/library/libraries/1/watch-sources") return json(route, { items: [] });
     if (path === "/api/library/libraries/1/identity-inventory") {
+      state.inventoryRequests.push(url.searchParams);
+      if (state.inventoryMode === "error") {
+        return json(route, { detail: "fixture inventory failure" }, 503);
+      }
+      const rows = state.inventoryMode === "empty" ? [] : INVENTORY_FIXTURE;
+      const category = url.searchParams.get("category") ?? "";
+      const reason = url.searchParams.get("reason") ?? "";
+      const limit = Number(url.searchParams.get("limit") ?? "50");
+      const offset = Number(url.searchParams.get("offset") ?? "0");
+      const matched = rows.filter(
+        (row) => (!category || row.category === category) && (!reason || row.reason === reason),
+      );
+      const items = matched.slice(offset, offset + limit).map(inventoryItem);
       return json(route, {
         library_id: 1,
         account_id: 1,
         read_only: true,
         remote_probe: false,
-        total: 5,
-        returned: 2,
-        limit: 5,
-        offset: 0,
-        summary: {
-          strong_evidence: 1,
-          identity: { confirmed: 1, legacy_unknown: 2, unknown: 1, not_applicable: 1 },
-          document_id: { known: 2, unknown: 2, not_applicable: 1 },
-          document_size: { known: 1, unknown: 3, not_applicable: 1 },
-          material: { current: 2, legacy: 1, unknown: 1, not_applicable: 1 },
-        },
-        items: [
-          { file_id: 1, name: "a.bin", identity_state: "confirmed", document_id: "known", document_size: "known", material: "current", strong_evidence: true, parts: 1, reason: "confirmed_remote_identity" },
-          { file_id: 2, name: "b.bin", identity_state: "legacy_unknown", document_id: "unknown", document_size: "unknown", material: "current", strong_evidence: false, parts: 1, reason: "incomplete_remote_identity" },
-        ],
+        rules_version: "identity-inventory-066",
+        generated_at: "2026-12-22T12:00:00Z",
+        stale: state.inventoryMode === "stale",
+        total: rows.length,
+        matched: matched.length,
+        returned: items.length,
+        limit,
+        offset,
+        filters: { category: category || null, reason: reason || null },
+        summary: inventorySummary(rows),
+        items,
       });
     }
     if (path === "/api/library/libraries/1/read-diagnostics") {
@@ -891,21 +1107,40 @@ async function installApi(page: Page) {
           ? { library_id: 1, account_id: 2 }
           : { library_id: 1, account_id: 1 };
       const now = "2026-12-22T12:00:00Z";
-      const empty = state.diagnosticsMode === "empty";
+      const mode = state.diagnosticsMode;
+      const empty = mode === "empty";
+      // Histogram-consistent fixtures shared with backend
+      // test_library_read_diagnostics_066.py (same compositions and numbers):
+      // - overflowP95: 94 samples in the 50 ms bucket + 6 overflow, n=100
+      // - overflowBoth: 40 samples in the 200 ms bucket + 60 overflow, n=100
+      // - boundary60000: 20 samples in the 60000 ms bucket, n=20
+      const histogramOverflow = mode === "overflowP95" || mode === "overflowBoth";
       return json(route, {
         scope,
         process_local: true,
         shared_across_workers: false,
-        coverage: empty ? "full" : "partial",
+        coverage: empty || histogramOverflow || mode === "boundary60000" ? "full" : "partial",
+        coverage_reason: mode === "data" ? "scope_evicted_in_window" : null,
         tracked: true,
-        evicted_scopes: empty ? 0 : 1,
-        untracked_requests: 0,
+        evicted_scopes: mode === "data" ? 1 : 0,
+        untracked_requests: mode === "overflowP95" ? 2 : 0,
+        scope_evicted_in_window: mode === "data" ? 1 : 0,
+        scope_untracked_in_window: 0,
+        process_history: {
+          evicted_scopes: mode === "data" ? 1 : 0,
+          untracked_requests: mode === "overflowP95" ? 2 : 0,
+          loss_records_dropped: 0,
+          since: now,
+        },
         observed_since: now,
         updated_at: now,
         window_seconds: 86400,
         summary: empty
           ? {
               media_requests: 0,
+              started_in_window: 0,
+              settled_in_window: 0,
+              settled_from_outside_window: 0,
               active: 0,
               completed: 0,
               cancelled: 0,
@@ -932,8 +1167,107 @@ async function installApi(page: Page) {
               last_metadata_at: null,
               last_error: null,
             }
-          : {
+          : mode === "overflowP95"
+            ? {
+                media_requests: 100,
+                started_in_window: 100,
+                settled_in_window: 100,
+                settled_from_outside_window: 0,
+                active: 0,
+                completed: 100,
+                cancelled: 0,
+                failed: 0,
+                rejected_requests: 0,
+                metadata_only_requests: 0,
+                webdav_metadata_requests: 0,
+                bytes_sent: 102400,
+                bytes_expected: 102400,
+                reader_bytes: 102400,
+                upstream_media_bytes: 102400,
+                metadata_calls: 0,
+                telegram_metadata_calls: 0,
+                touched_parts: 100,
+                legacy_touched_parts: 0,
+                identity_lock_calls: 0,
+                cache: { hits: 0, misses: 0, coalesced: 0, bypasses: 0 },
+                cache_hits_with_identity_rpc: 0,
+                cache_hits_without_identity_rpc: 0,
+                first_byte_ms: { samples: 100, p50: 50, p95: 60001, method: "fixed-histogram-overflow", p50_overflow: false, p95_overflow: true, overflow_samples: 6 },
+                server_first_body_ms: { samples: 100, p50: 50, p95: 60001, method: "fixed-histogram-overflow", p50_overflow: false, p95_overflow: true, overflow_samples: 6 },
+                reader_first_chunk_ms: { samples: 100, p50: 50, p95: 60001, method: "fixed-histogram-overflow", p50_overflow: false, p95_overflow: true, overflow_samples: 6 },
+                last_media_at: now,
+                last_metadata_at: null,
+                last_error: null,
+              }
+            : mode === "overflowBoth"
+              ? {
+                  media_requests: 100,
+                  started_in_window: 100,
+                  settled_in_window: 100,
+                  settled_from_outside_window: 0,
+                  active: 0,
+                  completed: 100,
+                  cancelled: 0,
+                  failed: 0,
+                  rejected_requests: 0,
+                  metadata_only_requests: 0,
+                  webdav_metadata_requests: 0,
+                  bytes_sent: 102400,
+                  bytes_expected: 102400,
+                  reader_bytes: 102400,
+                  upstream_media_bytes: 102400,
+                  metadata_calls: 0,
+                  telegram_metadata_calls: 0,
+                  touched_parts: 100,
+                  legacy_touched_parts: 0,
+                  identity_lock_calls: 0,
+                  cache: { hits: 0, misses: 0, coalesced: 0, bypasses: 0 },
+                  cache_hits_with_identity_rpc: 0,
+                  cache_hits_without_identity_rpc: 0,
+                  first_byte_ms: { samples: 100, p50: 60001, p95: 60001, method: "fixed-histogram-overflow", p50_overflow: true, p95_overflow: true, overflow_samples: 60 },
+                  server_first_body_ms: { samples: 100, p50: 60001, p95: 60001, method: "fixed-histogram-overflow", p50_overflow: true, p95_overflow: true, overflow_samples: 60 },
+                  reader_first_chunk_ms: { samples: 100, p50: 60001, p95: 60001, method: "fixed-histogram-overflow", p50_overflow: true, p95_overflow: true, overflow_samples: 60 },
+                  last_media_at: now,
+                  last_metadata_at: null,
+                  last_error: null,
+                }
+              : mode === "boundary60000"
+                ? {
+                    media_requests: 20,
+                    started_in_window: 20,
+                    settled_in_window: 20,
+                    settled_from_outside_window: 0,
+                    active: 0,
+                    completed: 20,
+                    cancelled: 0,
+                    failed: 0,
+                    rejected_requests: 0,
+                    metadata_only_requests: 0,
+                    webdav_metadata_requests: 0,
+                    bytes_sent: 20480,
+                    bytes_expected: 20480,
+                    reader_bytes: 20480,
+                    upstream_media_bytes: 20480,
+                    metadata_calls: 0,
+                    telegram_metadata_calls: 0,
+                    touched_parts: 20,
+                    legacy_touched_parts: 0,
+                    identity_lock_calls: 0,
+                    cache: { hits: 0, misses: 0, coalesced: 0, bypasses: 0 },
+                    cache_hits_with_identity_rpc: 0,
+                    cache_hits_without_identity_rpc: 0,
+                    first_byte_ms: { samples: 20, p50: 60000, p95: 60000, method: "fixed-histogram-upper-bound", p50_overflow: false, p95_overflow: false, overflow_samples: 0 },
+                    server_first_body_ms: { samples: 20, p50: 60000, p95: 60000, method: "fixed-histogram-upper-bound", p50_overflow: false, p95_overflow: false, overflow_samples: 0 },
+                    reader_first_chunk_ms: { samples: 20, p50: 60000, p95: 60000, method: "fixed-histogram-upper-bound", p50_overflow: false, p95_overflow: false, overflow_samples: 0 },
+                    last_media_at: now,
+                    last_metadata_at: null,
+                    last_error: null,
+                  }
+                : {
               media_requests: 7,
+              started_in_window: 7,
+              settled_in_window: 7,
+              settled_from_outside_window: 0,
               active: 0,
               completed: 6,
               cancelled: 1,
@@ -953,9 +1287,9 @@ async function installApi(page: Page) {
               cache: { hits: 2, misses: 1, coalesced: 1, bypasses: 0 },
               cache_hits_with_identity_rpc: 1,
               cache_hits_without_identity_rpc: 1,
-              first_byte_ms: { samples: 3, p50: 20, p95: 35, method: "fixed-histogram-upper-bound", p50_overflow: false, p95_overflow: false, overflow_samples: 0 },
-              server_first_body_ms: { samples: 3, p50: 20, p95: 35, method: "fixed-histogram-upper-bound", p50_overflow: false, p95_overflow: false, overflow_samples: 0 },
-              reader_first_chunk_ms: { samples: 3, p50: 10, p95: 20, method: "fixed-histogram-upper-bound", p50_overflow: false, p95_overflow: false, overflow_samples: 0 },
+              first_byte_ms: { samples: 3, p50: null, p95: null, method: "fixed-histogram-upper-bound", p50_overflow: false, p95_overflow: false, overflow_samples: 0 },
+              server_first_body_ms: { samples: 3, p50: null, p95: null, method: "fixed-histogram-upper-bound", p50_overflow: false, p95_overflow: false, overflow_samples: 0 },
+              reader_first_chunk_ms: { samples: 3, p50: null, p95: null, method: "fixed-histogram-upper-bound", p50_overflow: false, p95_overflow: false, overflow_samples: 0 },
               last_media_at: now,
               last_metadata_at: now,
               last_error: "invalid_range",
@@ -1069,6 +1403,7 @@ async function installApi(page: Page) {
           max_age_seconds: 86400,
           bucket_seconds: 300,
           buckets: 288,
+          max_loss_scopes: 128,
         },
       });
     }
@@ -1174,11 +1509,25 @@ async function installApi(page: Page) {
       });
     }
 
-    if (path === "/api/deliveries/101") {
-      return json(route, { ...DELIVERY, id: 101, status: "failed", attempts: 8, error: "FLOOD_WAIT: 需等待 5s", preview: "测试投递" });
-    }
     if (path === "/api/deliveries") {
-      return json(route, { items: [DELIVERY], has_more: false });
+      state.deliveryListRequests.push(url.searchParams);
+      const accountId = url.searchParams.get("account_id");
+      return json(route, { items: accountId === "2" ? [DELIVERY_B] : [DELIVERY], has_more: false });
+    }
+    const deliveryMatch = path.match(/^\/api\/deliveries\/(\d+)$/);
+    if (deliveryMatch) {
+      state.deliveryRequests.push(url.searchParams);
+      const id = Number(deliveryMatch[1]);
+      const accountId = url.searchParams.get("account_id");
+      if (id === 101) {
+        if (accountId !== "1") return json(route, { detail: "投递不属于当前账号" }, 403);
+        return json(route, { ...DELIVERY, id: 101, status: "failed", attempts: 8, error: "FLOOD_WAIT: 需等待 5s", preview: "测试投递" });
+      }
+      if (id === 202) {
+        if (accountId !== "2") return json(route, { detail: "投递不属于当前账号" }, 403);
+        return json(route, DELIVERY_B);
+      }
+      return json(route, { detail: "投递不存在" }, 404);
     }
     if (path === "/api/deliveries/reasons") {
       return json(route, { days: 7, total: 0, items: [] });
@@ -1244,6 +1593,8 @@ test.beforeEach(async ({ page }) => {
   state.authenticated = true;
   state.jobsRequests = [];
   state.verifyRequests = [];
+  state.deliveryRequests = [];
+  state.deliveryListRequests = [];
   state.entry3Storage = null;
   state.failed24h = 0;
   state.accountStatus = "online";
@@ -1252,6 +1603,8 @@ test.beforeEach(async ({ page }) => {
   state.reviewMode = "fresh";
   state.diagnosticsMode = "empty";
   state.diagnosticsRequests = [];
+  state.inventoryMode = "data";
+  state.inventoryRequests = [];
   await installApi(page);
 });
 
@@ -1711,27 +2064,127 @@ test("account health explains limits without leaking raw errors and links to a s
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto("/accounts");
   const card = page.getByTestId("account-card").first();
-  await expect(card).toContainText("健康 · 存在已失败投递");
-  await expect(card).toContainText("待发 1 · 重试 1");
-  await expect(card).toContainText("失败 1 · 耗尽 1");
+  await expect(card).toContainText("当前服务 · 存在等待重试的投递");
+  await expect(card).toContainText("待发 1 · 重试 1 · 冷却 0");
+  await expect(card).toContainText("已到期 0 · 等待 1 · 时间未知 0");
+  await expect(card).toContainText("历史失败 · 有 1 条历史失败待处理");
+  await expect(card).toContainText("失败 1（耗尽 1 · 永久 0 · 可重试 0）· 历史项不会自动清除");
+  await expect(card).toContainText("跳过 1（规则 0 · 保护 0 · 来源失效 0 · 手动 0 · 原因未知 1）");
   await expect(card).toContainText("当前限流冷却中");
-  await expect(card).toContainText("最近一次 5s");
+  await expect(card).toContainText("当时报 5s");
   await expect(card).toContainText("读取异常 1 个源");
+  await expect(card).toContainText("重试耗尽");
+  await expect(card).toContainText("原因未知的跳过");
   await expect(card).not.toContainText("SECRET");
   await expect(card).not.toContainText("channel 100");
   await card.getByText("Telegram 限流").first().click();
   await expect(page).toHaveURL(/\/deliveries\?delivery=101$/);
   await expect(page.getByText("测试投递").first()).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(0);
   await page.screenshot({ path: testInfo.outputPath("account-health-1440.png"), fullPage: true });
   await page.setViewportSize({ width: 390, height: 900 });
   await page.goto("/accounts");
   const mobileCard = page.getByTestId("account-card").first();
-  await expect(mobileCard).toContainText("健康 · 存在已失败投递");
+  await expect(mobileCard).toContainText("当前服务 · 存在等待重试的投递");
   await expect(mobileCard).toContainText("当前限流冷却中");
   expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
   await page.screenshot({ path: testInfo.outputPath("account-health-390.png"), fullPage: true });
   await page.setViewportSize({ width: 320, height: 760 });
   expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
+});
+
+test("account health deep link switches to the linked account and loads that account's delivery", async ({ page }) => {
+  state.accountHealthMode = true;
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/accounts");
+  const cards = page.getByTestId("account-card");
+  await expect(cards).toHaveCount(2);
+  // Account A is selected; the event belongs to account B, so the link must
+  // carry B and the page must switch before fetching the detail.
+  await cards.nth(1).getByText("网络错误").first().click();
+  await expect(page).toHaveURL(/\/deliveries\?delivery=202$/);
+  await expect(page.getByText("已切换到账号 合成账号 B 查看这条投递").first()).toBeVisible();
+  await expect(page.getByText("B 账号投递").first()).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  expect(await page.evaluate(() => localStorage.getItem("tgcopy.account"))).toBe("2");
+  expect(state.deliveryListRequests.length).toBeGreaterThan(0);
+  expect(state.deliveryListRequests.every((q) => q.get("account_id") === "2")).toBe(true);
+  expect(state.deliveryRequests.every((q) => q.get("account_id") === "2")).toBe(true);
+  expect(state.deliveryRequests.some((q) => q.get("account_id") === "1")).toBe(false);
+
+  // Reverse direction: B is now selected; account A's event must switch back
+  // and load A's delivery under A's scope.
+  state.deliveryListRequests = [];
+  state.deliveryRequests = [];
+  await page.goto("/accounts");
+  await page.getByTestId("account-card").first().getByText("Telegram 限流").first().click();
+  await expect(page).toHaveURL(/\/deliveries\?delivery=101$/);
+  await expect(page.getByText("已切换到账号 合成账号 查看这条投递").first()).toBeVisible();
+  await expect(page.getByText("测试投递").first()).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  expect(await page.evaluate(() => localStorage.getItem("tgcopy.account"))).toBe("1");
+  expect(state.deliveryListRequests.every((q) => q.get("account_id") === "1")).toBe(true);
+  expect(state.deliveryRequests.every((q) => q.get("account_id") === "1")).toBe(true);
+});
+
+test("delivery deep link with account context survives refresh and stays scoped", async ({ page }) => {
+  state.accountHealthMode = true;
+  await page.goto("/deliveries?delivery=202&account=2");
+  await expect(page.getByText("B 账号投递").first()).toBeVisible();
+  await expect(page).toHaveURL(/\/deliveries\?delivery=202$/);
+  expect(await page.evaluate(() => localStorage.getItem("tgcopy.account"))).toBe("2");
+  expect(state.deliveryListRequests.every((q) => q.get("account_id") === "2")).toBe(true);
+  expect(state.deliveryRequests.every((q) => q.get("account_id") === "2")).toBe(true);
+  await page.reload();
+  await expect(page.getByText("B 账号投递").first()).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  expect(state.deliveryListRequests.every((q) => q.get("account_id") === "2")).toBe(true);
+  expect(state.deliveryRequests.every((q) => q.get("account_id") === "2")).toBe(true);
+});
+
+test("switching accounts closes the open delivery detail and loads the newly linked one", async ({ page }) => {
+  state.accountHealthMode = true;
+  await page.goto("/deliveries?delivery=101&account=1");
+  await expect(page.getByText("测试投递").first()).toBeVisible();
+  // While account A's detail is open, follow a link that names account B
+  // (same-route SPA navigation, no reload). The old detail must be dropped,
+  // the old fetch cancelled, and the new delivery loaded under account B.
+  state.deliveryRequests = [];
+  await page.evaluate(() => {
+    window.history.pushState({}, "", "/deliveries?delivery=202&account=2");
+    window.dispatchEvent(new PopStateEvent("popstate"));
+  });
+  await expect(page.getByText("B 账号投递").first()).toBeVisible();
+  await expect(page.getByText("测试投递")).toHaveCount(0);
+  await expect(page.getByText("FLOOD_WAIT: 需等待 5s")).toHaveCount(0);
+  expect(await page.evaluate(() => localStorage.getItem("tgcopy.account"))).toBe("2");
+  await expect(page).toHaveURL(/\/deliveries\?delivery=202$/);
+  expect(state.deliveryRequests.length).toBeGreaterThan(0);
+  expect(state.deliveryRequests.every((q) => q.get("account_id") === "2")).toBe(true);
+  // Closing the drawer shows the header switcher on account B and drops the link.
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("button", { name: "当前账号 合成账号 B" })).toBeVisible();
+  await expect(page).not.toHaveURL(/delivery=/);
+});
+
+test("delivery deep link shows readable scope, stale and invalid-account messages", async ({ page }) => {
+  state.accountHealthMode = true;
+  // 403: the link names account B but delivery 101 belongs to account A.
+  await page.goto("/deliveries?delivery=101&account=2");
+  await expect(page.getByRole("alert")).toContainText("这条投递不属于当前账号，可能链接来自其他账号；请切换到对应账号后再试。");
+  await expect(page.getByRole("button", { name: "当前账号 合成账号 B" })).toBeVisible();
+
+  // 404: stale delivery id.
+  await page.goto("/deliveries?delivery=999&account=1");
+  await expect(page.getByRole("alert")).toContainText("投递不存在或已被删除，链接可能已过时。");
+
+  // Unknown account in the link must not trigger a request under that id.
+  state.deliveryListRequests = [];
+  state.deliveryRequests = [];
+  await page.goto("/deliveries?delivery=101&account=999");
+  await expect(page.getByRole("alert")).toContainText("链接中的账号不存在或不可访问，无法打开这条投递。");
+  expect(state.deliveryListRequests.every((q) => q.get("account_id") !== "999")).toBe(true);
+  expect(state.deliveryRequests.every((q) => q.get("account_id") !== "999")).toBe(true);
 });
 
 test("delivery detail opens its rule and returns with filters", async ({ page }, testInfo) => {
@@ -1845,6 +2298,20 @@ test("a legacy row without trusted hash or source cannot be promoted to a remote
 });
 
 test("read diagnostics shows empty, populated and failure states within the current scope", async ({ page }, testInfo) => {
+  await page.addInitScript(() => {
+    const store: string[] = [];
+    (window as unknown as { __copiedDiagnostics: string[] }).__copiedDiagnostics = store;
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: (text: string) => {
+          store.push(text);
+          return Promise.resolve();
+        },
+      },
+    });
+  });
+  state.diagnosticsMode = "empty";
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto("/library?lib=1");
   await page.getByRole("tab", { name: /接入/ }).click();
@@ -1860,9 +2327,20 @@ test("read diagnostics shows empty, populated and failure states within the curr
   await expect(card).toContainText("范围或分片映射无效");
   await expect(card).toContainText("检查文件范围与分片索引");
   await expect(card).toContainText("完成 6");
+  await expect(card).toContainText("样本不足");
   await expect(card).toContainText("服务端首个响应块 p95");
   expect(state.diagnosticsRequests.length).toBeGreaterThan(before);
   expect(state.diagnosticsRequests.at(-1)?.get("account_id")).toBe("1");
+  await card.getByRole("button", { name: "复制摘要" }).click();
+  const readCopied = () =>
+    page.evaluate(
+      () => (window as unknown as { __copiedDiagnostics?: string[] }).__copiedDiagnostics?.at(-1) ?? ""
+    );
+  await expect.poll(readCopied).toContain("窗口内开始 7（media_requests 同值）");
+  const dataCopy = await readCopied();
+  expect(dataCopy).toContain("p95 样本不足（p50 样本不足，样本 3");
+  expect(dataCopy).toContain("覆盖：当前范围窗口内 已淘汰 scope 1 / 未跟踪请求 0");
+  expect(dataCopy).toContain("进程历史累计");
   await expect(page.getByTestId("read-diagnostics-table")).toBeVisible();
   await expect(card).toContainText("覆盖不完整");
   await expect(card.getByRole("button", { name: /展开全部 6 条/ })).toBeVisible();
@@ -1893,21 +2371,168 @@ test("read diagnostics shows empty, populated and failure states within the curr
   await expect(card.getByRole("button", { name: "复制摘要" })).toBeDisabled();
 });
 
-
-test("identity inventory is read-only, bounded and explains incomplete evidence", async ({ page }) => {
+test("read diagnostics formats overflow percentiles consistently in UI and copy", async ({ page }, testInfo) => {
+  await page.addInitScript(() => {
+    const store: string[] = [];
+    (window as unknown as { __copiedDiagnostics: string[] }).__copiedDiagnostics = store;
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: (text: string) => {
+          store.push(text);
+          return Promise.resolve();
+        },
+      },
+    });
+  });
+  state.diagnosticsMode = "empty";
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto("/library?lib=1");
   await page.getByRole("tab", { name: /接入/ }).click();
+  const card = page.getByTestId("read-diagnostics-card");
+  await expect(card).toBeVisible();
+  const copied = () =>
+    page.evaluate(
+      () => (window as unknown as { __copiedDiagnostics?: string[] }).__copiedDiagnostics?.at(-1) ?? ""
+    );
+  const copyCount = () =>
+    page.evaluate(
+      () => (window as unknown as { __copiedDiagnostics?: string[] }).__copiedDiagnostics?.length ?? 0
+    );
+  const copyNow = async () => {
+    const before = await copyCount();
+    await card.getByRole("button", { name: "复制摘要" }).click();
+    await expect.poll(copyCount).toBeGreaterThan(before);
+    return copied();
+  };
+
+  // No samples: copy says 无样本, never 60.00 s.
+  await expect(card).toContainText("尚未观察到媒体读取");
+  const emptyCopy = await copyNow();
+  expect(emptyCopy).toContain("p95 无样本（p50 无样本，样本 0");
+  expect(emptyCopy).not.toContain("60.00 s");
+
+  // P95-only overflow: 94×50ms + 6 overflow, n=100 (mirrors backend 066 fixture).
+  state.diagnosticsMode = "overflowP95";
+  await card.getByRole("button", { name: "刷新" }).click();
+  await expect(card).toContainText(">60 s");
+  await expect(card).toContainText("p50 ≤50 ms");
+  await expect(card).toContainText(">60s 6 条");
+  await expect(card).toContainText("窗口内结束 100");
+  await expect(card).not.toContainText("覆盖不完整");
+  await expect(page.getByTestId("read-diagnostics-process-history")).toContainText("不代表当前范围失真");
+  await expect(page.getByTestId("read-diagnostics-process-history")).toContainText("未跟踪 2 次请求");
+  const p95Copy = await copyNow();
+  expect(p95Copy).toContain("p95 >60 s（p50 ≤50 ms，样本 100，overflow 6 条");
+  expect(p95Copy).toContain("窗口内开始 100（media_requests 同值） · 窗口内结束 100（完成 100，取消 0，失败 0） · 进行中 0（当前 gauge）");
+  expect(p95Copy).toContain("覆盖：当前范围窗口内 已淘汰 scope 0 / 未跟踪请求 0");
+  expect(p95Copy).toContain("进程历史累计");
+  expect(p95Copy).not.toContain("p95 60.00 s");
+  expect(p95Copy).not.toContain("p95 ≤60.00 s");
+  await page.screenshot({ path: testInfo.outputPath("read-diagnostics-overflow-p95.png"), fullPage: true });
+
+  // Both P50 and P95 overflow: 40×200ms + 60 overflow, n=100.
+  state.diagnosticsMode = "overflowBoth";
+  await card.getByRole("button", { name: "刷新" }).click();
+  await expect(card).toContainText("p50 >60 s");
+  const bothCopy = await copyNow();
+  expect(bothCopy).toContain("p95 >60 s（p50 >60 s，样本 100，overflow 60 条");
+  expect(bothCopy).not.toContain("60.00 s");
+
+  // 60000 ms boundary stays finite (≤ 60.00 s); 60001 ms is overflow.
+  state.diagnosticsMode = "boundary60000";
+  await card.getByRole("button", { name: "刷新" }).click();
+  await expect(card).toContainText("≤60.00 s");
+  await expect(card).toContainText("p50 ≤60.00 s");
+  const boundaryCopy = await copyNow();
+  expect(boundaryCopy).toContain("p95 ≤60.00 s（p50 ≤60.00 s，样本 20");
+  expect(boundaryCopy).not.toContain(">60 s");
+});
+
+test("identity inventory is read-only, bounded and drills down to file detail", async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/library?lib=1&invcat=conflict");
   const card = page.getByTestId("identity-inventory-card");
   await expect(card).toBeVisible();
   await expect(card).toContainText("不访问 Telegram");
-  await expect(card).toContainText("强证据 1");
-  await expect(card).toContainText("旧版/证据不足");
-  await expect(card).toContainText("这不代表远端文件不可用");
-  await card.getByText("查看分项与样本").click();
-  await expect(card).toContainText("a.bin");
-  await expect(card).toContainText("当前版本");
-  await expect(card).not.toContainText("777001");
+  await expect(card).toContainText("共 25 个文件");
+  await expect(card).toContainText("identity-inventory-066");
+  await expect(card).toContainText("统计时点");
+  await expect(card).toContainText("只读 · 未访问远端");
+  await expect(card).toContainText("不代表远端文件刚被验证");
+  const drill = card.getByTestId("identity-inventory-drilldown");
+  await expect(drill).toContainText("命中 21 / 共 25");
+  await expect(drill).toContainText("第 1 / 2 页");
+  await expect(drill).toContainText("conflict-0.bin");
+  const first = state.inventoryRequests[0];
+  expect(first.get("account_id")).toBe("1");
+  expect(first.get("limit")).toBe("20");
+  expect(first.get("category")).toBe("conflict");
+  expect(first.get("offset")).toBe("0");
+  expect(first.get("refresh")).toBeNull();
+  await page.screenshot({ path: testInfo.outputPath("identity-inventory-drilldown-1440.png"), fullPage: true });
+
+  await drill.getByRole("button", { name: "下一页" }).click();
+  await expect(drill).toContainText("第 2 / 2 页");
+  await expect(drill).toContainText("conflict-20.bin");
+  await expect(drill).not.toContainText("conflict-0.bin");
+  expect(state.inventoryRequests.at(-1)?.get("offset")).toBe("20");
+
+  await drill.getByRole("button", { name: "返回汇总" }).click();
+  await expect(card.getByTestId("identity-inventory-drilldown")).toHaveCount(0);
+  await expect(card.getByTestId("inventory-category-conflict")).toContainText("21");
+  await expect(card.getByTestId("inventory-category-complete")).toContainText("1");
+  await expect.poll(() => state.inventoryRequests.at(-1)?.get("category")).toBeNull();
+
+  await card.getByTestId("inventory-category-complete").click();
+  await expect(drill).toContainText("命中 1 / 共 25");
+  await expect(drill).toContainText("100%_done.mkv");
+  await drill.getByRole("button", { name: /100%_done\.mkv/ }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("文件详情");
+  await expect(dialog).toContainText("100%_done.mkv");
+  await expect(page).toHaveURL(/file=1/);
+  await dialog.getByRole("button", { name: "关闭" }).click();
+  await expect(page).not.toHaveURL(/file=1/);
+  await expect(card.getByTestId("identity-inventory-drilldown")).toBeVisible();
+
+  await card.getByTestId("inventory-category-conflict").click();
+  await card.getByTestId("inventory-reason-layout_invalid").click();
+  await expect(drill).toContainText("命中 10 / 共 25");
+  await expect(drill).toContainText("原因筛选：布局缺口/重叠");
+  await expect(drill).toContainText("conflict-1.bin");
+  await expect(card.getByTestId("inventory-reason-layout_invalid")).toHaveAttribute("aria-pressed", "true");
+  expect(state.inventoryRequests.at(-1)?.get("reason")).toBe("layout_invalid");
+
+  const before = state.inventoryRequests.length;
+  await card.getByTestId("inventory-refresh").click();
+  await expect.poll(() => state.inventoryRequests.length).toBeGreaterThan(before);
+  expect(state.inventoryRequests.at(-1)?.get("refresh")).toBe("true");
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
+  await page.screenshot({ path: testInfo.outputPath("identity-inventory-390.png"), fullPage: true });
   await page.setViewportSize({ width: 320, height: 760 });
   expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
+  await page.screenshot({ path: testInfo.outputPath("identity-inventory-320.png"), fullPage: true });
+});
+
+test("identity inventory keeps empty, stale and failed states distinct", async ({ page }) => {
+  state.inventoryMode = "empty";
+  await page.goto("/library?lib=1&invcat=complete");
+  const card = page.getByTestId("identity-inventory-card");
+  await expect(card).toBeVisible();
+  await expect(card).toContainText("暂无证据可分类");
+  await expect(card.getByTestId("identity-inventory-categories")).toHaveCount(0);
+
+  state.inventoryMode = "stale";
+  await page.goto("/library?lib=1");
+  await page.getByRole("tab", { name: /接入/ }).click();
+  await expect(card).toContainText("缓存结果，可能已过期");
+
+  state.inventoryMode = "error";
+  await page.goto("/library?lib=1");
+  await page.getByRole("tab", { name: /接入/ }).click();
+  await expect(card).toContainText("fixture inventory failure");
+  await expect(card.getByTestId("identity-inventory-categories")).toHaveCount(0);
 });

@@ -4,10 +4,11 @@ from __future__ import annotations
 import logging
 import shutil
 from datetime import timedelta
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import and_, case, func, or_, select
 
 from app.api.deps import current_user, get_app_config, get_box, get_db, get_login, get_runtimes
 from app.api.schemas import (
@@ -99,6 +100,80 @@ async def _persist(db: Database, box: SecretBox, payload: dict) -> Account:
         return account
 
 
+# Delivery categories are ranked in SQL so the bounded window can never be filled
+# by a backlog of skipped rows.  Lower priority number = shown first.
+CATEGORY_PRIORITY: dict[str, int] = {
+    "retry_due": 0,
+    "retry_cooldown": 1,
+    "retry_waiting": 2,
+    "retry_unknown": 3,
+    "failed_exhausted": 4,
+    "failed_permanent": 5,
+    "failed_history": 6,
+    # A skip with no recorded reason is less explainable than a known rule or
+    # protection skip, so it ranks ahead of them within the bounded window.
+    "skipped_unknown": 7,
+    "skipped_filtered": 8,
+    "skipped_protected": 9,
+    "skipped_source_gone": 10,
+    "skipped_manual": 11,
+    "other": 12,
+}
+CATEGORY_BY_PRIORITY = {priority: name for name, priority in CATEGORY_PRIORITY.items()}
+_RETRY_CATEGORIES = ("retry_due", "retry_cooldown", "retry_waiting", "retry_unknown")
+
+
+def _delivery_category_expr(now_dt, max_attempts: int):
+    """Classify one delivery in SQL; the value is the display priority.
+
+    The classification uses only persisted status/attempts/error/next_attempt_at.
+    It deliberately separates a current retry from an old failed row and a rule
+    skip from a skip whose reason was never recorded.
+    """
+    error = func.coalesce(Delivery.error, "")
+    retrying = and_(Delivery.status == "pending", Delivery.attempts > 0)
+    rate_or_slow = or_(
+        error.like("FLOOD%"),
+        error.like("SLOW_MODE%"),
+        error.like("%限流%"),
+        error.like("%慢速模式%"),
+    )
+    permanent = or_(
+        error.like("SESSION_%"),
+        error.like("CHANNEL_PRIVATE%"),
+        error.like("CHANNEL_INVALID%"),
+        error.like("CHAT_WRITE_FORBIDDEN%"),
+        error.like("CHAT_ADMIN_REQUIRED%"),
+        error.like("%登录状态已失效%"),
+        error.like("%重新登录%"),
+    )
+    skipped = Delivery.status == "skipped"
+    return case(
+        (and_(retrying, Delivery.next_attempt_at.is_(None)), 3),
+        (and_(retrying, Delivery.next_attempt_at <= now_dt), 0),
+        (and_(retrying, rate_or_slow), 1),
+        (retrying, 2),
+        (and_(Delivery.status == "failed", Delivery.attempts >= max_attempts), 4),
+        (and_(Delivery.status == "failed", permanent), 5),
+        (Delivery.status == "failed", 6),
+        (and_(skipped, or_(error.like("AD:%"), error.like("FILTERED:%"))), 8),
+        (and_(skipped, error.like("PROTECTED:%")), 9),
+        (
+            and_(
+                skipped,
+                or_(
+                    error.like("%source message no longer exists%"),
+                    error.like("%source post and comments no longer exist%"),
+                ),
+            ),
+            10,
+        ),
+        (and_(skipped, error.like("SKIPPED:%")), 11),
+        (skipped, 7),
+        else_=12,
+    )
+
+
 @router.get("", response_model=list[AccountOut])
 async def list_accounts(
     db: Database = Depends(get_db),
@@ -106,157 +181,297 @@ async def list_accounts(
     settings: Settings = Depends(get_app_config),
     _user=Depends(current_user),
 ):
+    now_dt = now()
+    category = _delivery_category_expr(now_dt, settings.max_attempts)
     async with db.read() as session:
         accounts = (await session.scalars(select(Account).order_by(Account.id))).all()
-        counts = {}
-        health_by_account = {}
-        for account in accounts:
-            sources = await session.scalar(select(func.count(Source.id)).where(Source.account_id == account.id))
-            routes = await session.scalar(select(func.count(Route.id)).where(Route.account_id == account.id))
-            pending = await session.scalar(
-                select(func.count(Delivery.id))
-                .join(Route, Route.id == Delivery.route_id)
-                .where(Route.account_id == account.id, Delivery.status == "pending")
-            )
-            # Only the ones still switched on: hiding a dead channel should make the
-            # warning go away, and a hidden channel is not polled anyway.
-            unreadable = await session.scalar(
-                select(func.count(Source.id)).where(
-                    Source.account_id == account.id,
-                    Source.unreadable.is_(True),
-                    Source.enabled.is_(True),
-                )
-            )
-            status_rows = (
+
+        # One grouped query per dimension instead of ~12 queries per account: this
+        # endpoint is consumed by the dashboard and navigation, so the cost must not
+        # multiply by the number of logged-in accounts.
+        source_agg = {
+            int(row[0]): (int(row[1] or 0), int(row[2] or 0), int(row[3] or 0))
+            for row in (
                 await session.execute(
-                    select(Delivery.status, func.count(Delivery.id), func.max(Delivery.attempts))
-                    .join(Route, Route.id == Delivery.route_id)
-                    .where(Route.account_id == account.id)
-                    .group_by(Delivery.status)
+                    select(
+                        Source.account_id,
+                        func.count(Source.id),
+                        func.sum(
+                            case(
+                                (and_(Source.unreadable.is_(True), Source.enabled.is_(True)), 1),
+                                else_=0,
+                            )
+                        ),
+                        func.sum(
+                            case(
+                                (and_(Source.enabled.is_(True), Source.last_error.is_not(None)), 1),
+                                else_=0,
+                            )
+                        ),
+                    ).group_by(Source.account_id)
                 )
             ).all()
-            status_counts = {str(row[0]): int(row[1] or 0) for row in status_rows}
-            pending_next = await session.scalar(
-                select(func.min(Delivery.next_attempt_at))
-                .join(Route, Route.id == Delivery.route_id)
-                .where(Route.account_id == account.id, Delivery.status == "pending")
-            )
-            retrying = await session.scalar(
-                select(func.count(Delivery.id))
-                .join(Route, Route.id == Delivery.route_id)
-                .where(
-                    Route.account_id == account.id,
-                    Delivery.status == "pending",
-                    Delivery.attempts > 0,
+        }
+        route_agg = {
+            int(row[0]): int(row[1] or 0)
+            for row in (
+                await session.execute(
+                    select(Route.account_id, func.count(Route.id)).group_by(Route.account_id)
                 )
-            )
-            failed = status_counts.get("failed", 0)
-            exhausted = await session.scalar(
-                select(func.count(Delivery.id))
+            ).all()
+        }
+        delivery_agg: dict[int, dict[str, Any]] = {}
+        for account_id, status, priority, count, max_attempts_seen, min_next in (
+            await session.execute(
+                select(
+                    Route.account_id,
+                    Delivery.status,
+                    category.label("category"),
+                    func.count(Delivery.id),
+                    func.max(Delivery.attempts),
+                    func.min(Delivery.next_attempt_at),
+                )
                 .join(Route, Route.id == Delivery.route_id)
-                .where(
-                    Route.account_id == account.id,
+                .group_by(Route.account_id, Delivery.status, category)
+            )
+        ).all():
+            bucket = delivery_agg.setdefault(
+                int(account_id),
+                {"status": {}, "category": {}, "min_next": {}, "max_attempts": 0},
+            )
+            status_name = str(status or "")
+            bucket["status"][status_name] = bucket["status"].get(status_name, 0) + int(count or 0)
+            category_name = CATEGORY_BY_PRIORITY.get(int(priority or 0), "other")
+            bucket["category"][category_name] = bucket["category"].get(category_name, 0) + int(
+                count or 0
+            )
+            bucket["max_attempts"] = max(bucket["max_attempts"], int(max_attempts_seen or 0))
+            if min_next is not None:
+                previous = bucket["min_next"].get(category_name)
+                if previous is None or min_next < previous:
+                    bucket["min_next"][category_name] = min_next
+
+        # Bounded anomaly-first window per account: ORDER BY happens in SQL (category
+        # priority, then newest event), so a 12k skipped backlog can never evict a
+        # failed or retrying delivery from the 20-row window.
+        recent_ranked = (
+            select(
+                Delivery.id.label("delivery_id"),
+                Route.account_id.label("account_id"),
+                category.label("category"),
+                func.row_number()
+                .over(
+                    partition_by=Route.account_id,
+                    order_by=(category.asc(), Delivery.updated_at.desc(), Delivery.id.desc()),
+                )
+                .label("rn"),
+            )
+            .join(Route, Route.id == Delivery.route_id)
+            .where(
+                or_(
+                    and_(Delivery.status == "pending", Delivery.attempts > 0),
                     Delivery.status == "failed",
-                    Delivery.attempts >= settings.max_attempts,
+                    Delivery.status == "skipped",
                 )
             )
-            recent_rows = (
-                await session.scalars(
-                    select(Delivery)
-                    .join(Route, Route.id == Delivery.route_id)
-                    .where(
-                        Route.account_id == account.id,
-                        Delivery.status.in_(("pending", "failed", "skipped")),
-                        Delivery.error.is_not(None),
-                    )
-                    .order_by(Delivery.updated_at.desc(), Delivery.id.desc())
-                    .limit(20)
-                )
-            ).all()
-            now_dt = now()
-            recent_events = [
-                event
-                for event in (delivery_event(row, now=now_dt) for row in recent_rows)
-                if event is not None
-            ]
-            recent_events.sort(
-                key=lambda item: (
-                    {"failed": 0, "pending": 1, "skipped": 2}.get(item["status"], 3),
-                    -(int(item["delivery_id"] or 0)),
+            .subquery()
+        )
+        recent_rows = (
+            await session.execute(
+                select(Delivery, recent_ranked.c.account_id, recent_ranked.c.category)
+                .join(recent_ranked, recent_ranked.c.delivery_id == Delivery.id)
+                .where(recent_ranked.c.rn <= 20)
+                .order_by(
+                    recent_ranked.c.account_id,
+                    recent_ranked.c.category,
+                    Delivery.updated_at.desc(),
+                    Delivery.id.desc(),
                 )
             )
-            success_rows = (
-                await session.scalars(
-                    select(Delivery)
-                    .join(Route, Route.id == Delivery.route_id)
-                    .where(Route.account_id == account.id, Delivery.status == "sent")
-                    .order_by(Delivery.sent_at.desc(), Delivery.id.desc())
-                    .limit(3)
+        ).all()
+
+        success_ranked = (
+            select(
+                Delivery.id.label("delivery_id"),
+                Route.account_id.label("account_id"),
+                func.row_number()
+                .over(
+                    partition_by=Route.account_id,
+                    order_by=(Delivery.sent_at.desc(), Delivery.id.desc()),
                 )
-            ).all()
-            latest_flood = max(
-                (
-                    item
-                    for item in recent_events
-                    if item["kind"] in {"rate_limit", "slow_mode"}
-                ),
-                key=lambda item: item["at"] or "",
-                default=None,
+                .label("rn"),
             )
-            source_error_count = await session.scalar(
-                select(func.count(Source.id)).where(
-                    Source.account_id == account.id,
-                    Source.enabled.is_(True),
-                    Source.last_error.is_not(None),
+            .join(Route, Route.id == Delivery.route_id)
+            .where(Delivery.status == "sent")
+            .subquery()
+        )
+        success_rows = (
+            await session.execute(
+                select(Delivery, success_ranked.c.account_id)
+                .join(success_ranked, success_ranked.c.delivery_id == Delivery.id)
+                .where(success_ranked.c.rn <= 3)
+                .order_by(success_ranked.c.account_id, Delivery.sent_at.desc(), Delivery.id.desc())
+            )
+        ).all()
+
+        # The latest rate-limit observation gets its own lookup: the newest 20 events
+        # may be filled by newer skips, and slow mode is a destination-level wait, not
+        # an account-wide FloodWait.  No row means unknown, never zero.
+        flood_ranked = (
+            select(
+                Delivery.id.label("delivery_id"),
+                Route.account_id.label("account_id"),
+                func.row_number()
+                .over(
+                    partition_by=Route.account_id,
+                    order_by=(Delivery.updated_at.desc(), Delivery.id.desc()),
                 )
+                .label("rn"),
             )
-            latest_source = await session.scalar(
+            .join(Route, Route.id == Delivery.route_id)
+            .where(
+                Delivery.status.in_(("pending", "failed", "skipped")),
+                Delivery.error.is_not(None),
+                or_(Delivery.error.like("FLOOD%"), Delivery.error.like("%限流%")),
+            )
+            .subquery()
+        )
+        flood_rows = (
+            await session.execute(
+                select(Delivery, flood_ranked.c.account_id)
+                .join(flood_ranked, flood_ranked.c.delivery_id == Delivery.id)
+                .where(flood_ranked.c.rn <= 1)
+            )
+        ).all()
+
+        source_ranked = (
+            select(
+                Source.id.label("source_id"),
+                Source.account_id.label("account_id"),
+                func.row_number()
+                .over(
+                    partition_by=Source.account_id,
+                    order_by=(Source.updated_at.desc(), Source.id.desc()),
+                )
+                .label("rn"),
+            )
+            .where(Source.enabled.is_(True), Source.last_error.is_not(None))
+            .subquery()
+        )
+        latest_sources = (
+            await session.scalars(
                 select(Source)
-                .where(
-                    Source.account_id == account.id,
-                    Source.enabled.is_(True),
-                    Source.last_error.is_not(None),
-                )
-                .order_by(Source.updated_at.desc(), Source.id.desc())
-                .limit(1)
+                .join(source_ranked, source_ranked.c.source_id == Source.id)
+                .where(source_ranked.c.rn <= 1)
             )
-            catchup_kind, catchup_label = (
-                source_issue(latest_source.last_error)
-                if latest_source is not None
-                else ("none", "未观察到读取失败")
+        ).all()
+
+        recent_events: dict[int, list[dict[str, Any]]] = {}
+        for row, account_id, priority in recent_rows:
+            event = delivery_event(
+                row,
+                now=now_dt,
+                category=CATEGORY_BY_PRIORITY.get(int(priority or 0), "other"),
             )
+            if event is not None:
+                recent_events.setdefault(int(account_id), []).append(event)
+        success_events: dict[int, list[dict[str, Any]]] = {}
+        for row, account_id in success_rows:
+            success_events.setdefault(int(account_id), []).append(success_event(row))
+        flood_events: dict[int, dict[str, Any]] = {}
+        for row, account_id in flood_rows:
+            event = delivery_event(row, now=now_dt)
+            if event is not None:
+                flood_events[int(account_id)] = event
+        latest_source_by_account = {int(row.account_id): row for row in latest_sources}
+
+        counts: dict[int, dict[str, int]] = {}
+        health_by_account: dict[int, dict[str, Any]] = {}
+        for account in accounts:
+            source_count, unreadable_count, source_error_count = source_agg.get(
+                account.id, (0, 0, 0)
+            )
+            routes = route_agg.get(account.id, 0)
+            bucket = delivery_agg.get(
+                account.id, {"status": {}, "category": {}, "min_next": {}, "max_attempts": 0}
+            )
+            status_counts = bucket["status"]
+            category_counts = bucket["category"]
+            min_next = bucket["min_next"]
+            pending = status_counts.get("pending", 0)
+            sending = status_counts.get("sending", 0)
+            failed = status_counts.get("failed", 0)
+            retrying = sum(category_counts.get(name, 0) for name in _RETRY_CATEGORIES)
+            due = category_counts.get("retry_due", 0)
+            waiting = category_counts.get("retry_waiting", 0)
+            cooldown = category_counts.get("retry_cooldown", 0)
+            unscheduled = category_counts.get("retry_unknown", 0)
+            exhausted = category_counts.get("failed_exhausted", 0)
+            permanent = category_counts.get("failed_permanent", 0)
+            history_failed = category_counts.get("failed_history", 0)
+            skipped_filtered = category_counts.get("skipped_filtered", 0)
+            skipped_protected = category_counts.get("skipped_protected", 0)
+            skipped_source_gone = category_counts.get("skipped_source_gone", 0)
+            skipped_manual = category_counts.get("skipped_manual", 0)
+            skipped_unknown = category_counts.get("skipped_unknown", 0)
+
+            ready_since = min_next.get("retry_due")
+            future_candidates = [
+                value
+                for key in ("retry_waiting", "retry_cooldown")
+                if (value := min_next.get(key)) is not None and value > now_dt
+            ]
+            next_retry = min(future_candidates) if future_candidates else None
+            if due:
+                next_retry_state = "ready"
+            elif waiting:
+                next_retry_state = "scheduled"
+            elif cooldown:
+                next_retry_state = "cooldown"
+            elif unscheduled:
+                next_retry_state = "unknown"
+            else:
+                next_retry_state = "none"
+
             runtime = runtimes.get(account.id)
-            runtime_remaining = runtime.throttled_for() if runtime is not None else 0.0
-            db_remaining = 0.0
-            if account.flood_until is not None:
-                db_remaining = max(0.0, (account.flood_until - now_dt).total_seconds())
-            remaining = max(0.0, runtime_remaining or 0.0, db_remaining)
-            flood_active: bool | None
-            if remaining > 0:
+            runtime_until = getattr(runtime, "flood_until", None) if runtime is not None else None
+            runtime_remaining = (
+                max(0.0, float(runtime.throttled_for() or 0.0)) if runtime is not None else 0.0
+            )
+            db_until = account.flood_until
+            db_remaining = (
+                max(0.0, (db_until - now_dt).total_seconds()) if db_until is not None else 0.0
+            )
+            if runtime_remaining > 0 and runtime_remaining >= db_remaining:
+                flood_active: bool | None = True
+                flood_source = "runtime"
+                flood_until = runtime_until
+                remaining = runtime_remaining
+            elif db_remaining > 0:
                 flood_active = True
-            elif runtime is not None or account.flood_until is not None:
+                flood_source = "database"
+                flood_until = db_until
+                remaining = db_remaining
+            elif runtime is not None or runtime_until is not None or db_until is not None:
                 flood_active = False
+                flood_source = "none"
+                flood_until = None
+                remaining = 0.0
             else:
                 flood_active = None
-            flood_until = None
-            if flood_active:
-                candidate = getattr(runtime, "flood_until", None) if runtime is not None else None
-                if candidate is not None and candidate > now_dt:
-                    flood_until = candidate
-                else:
-                    flood_until = now_dt + timedelta(seconds=int(remaining))
+                flood_source = "none"
+                flood_until = None
+                remaining = 0.0
+            if flood_active and flood_until is None:
+                flood_until = now_dt + timedelta(seconds=int(remaining))
+
+            latest_flood = flood_events.get(account.id)
             if latest_flood is not None:
-                flood_source = "delivery_history"
                 last_observed_at = latest_flood["at"]
                 last_observed_seconds = latest_flood["flood_seconds"]
             else:
-                flood_source = "none"
                 last_observed_at = None
                 last_observed_seconds = None
-            if runtime_remaining and runtime_remaining > 0:
-                flood_source = "runtime"
-            elif db_remaining > 0:
-                flood_source = "database"
             if flood_active:
                 flood_label = "当前限流冷却中"
             elif flood_active is None:
@@ -265,36 +480,74 @@ async def list_accounts(
                 flood_label = "最近观察到限流，当前无冷却记录"
             else:
                 flood_label = "未观察到限流"
-            next_retry_at = None
-            if pending_next is not None and pending_next > now_dt:
-                next_retry_at = utc_iso(pending_next)
+
             if account.paused:
                 health_state, health_label = "paused", "账号已暂停，队列不会投递"
             elif account.status in {"need_login", "banned"}:
                 health_state, health_label = "blocked", "账号需要处理后才能恢复投递"
             elif flood_active:
                 health_state, health_label = "cooldown", "限流冷却中，等待重试"
-            elif failed:
-                health_state, health_label = "degraded", "存在已失败投递"
             elif retrying:
-                health_state, health_label = "retrying", "存在等待重试的投递"
-            elif (unreadable or 0) or (source_error_count or 0):
+                health_state = "retrying"
+                if due:
+                    health_label = "存在已到期待重试的投递"
+                elif cooldown:
+                    health_label = "存在限流冷却中的投递"
+                else:
+                    health_label = "存在等待重试的投递"
+            elif (unreadable_count or 0) or (source_error_count or 0):
                 health_state, health_label = "degraded", "存在读取异常"
             else:
-                health_state, health_label = "ok", "投递正常"
+                health_state, health_label = "ok", "当前投递正常"
+
+            latest_source = latest_source_by_account.get(account.id)
+            catchup_kind, catchup_label = (
+                source_issue(latest_source.last_error)
+                if latest_source is not None
+                else ("none", "未观察到读取失败")
+            )
+            history_label = (
+                f"有 {failed} 条历史失败待处理" if failed else "无历史失败"
+            )
             health_by_account[account.id] = {
                 "state": health_state,
                 "label": health_label,
                 "delivery": {
-                    "pending": status_counts.get("pending", 0),
-                    "sending": status_counts.get("sending", 0),
-                    "retrying": int(retrying or 0),
+                    "pending": pending,
+                    "sending": sending,
+                    "retrying": retrying,
                     "failed": failed,
-                    "exhausted": int(exhausted or 0),
-                    "next_retry_at": next_retry_at,
+                    "exhausted": exhausted,
+                    "permanent": permanent,
+                    "history_failed": history_failed,
+                    "due": due,
+                    "waiting": waiting,
+                    "cooldown": cooldown,
+                    "unscheduled": unscheduled,
+                    "ready_since": utc_iso(ready_since) if ready_since is not None else None,
+                    "next_retry_at": utc_iso(next_retry) if next_retry is not None else None,
+                    "next_retry_state": next_retry_state,
                     "max_attempts": settings.max_attempts,
-                    "affected_pending": int(retrying or 0),
-                    "recent_successes": [success_event(row) for row in success_rows],
+                    "affected_pending": retrying,
+                    "recent_successes": success_events.get(account.id, []),
+                    "skipped_filtered": skipped_filtered,
+                    "skipped_protected": skipped_protected,
+                    "skipped_source_gone": skipped_source_gone,
+                    "skipped_manual": skipped_manual,
+                    "skipped_unknown": skipped_unknown,
+                },
+                "history": {
+                    "failed": failed,
+                    "exhausted": exhausted,
+                    "permanent": permanent,
+                    "history_failed": history_failed,
+                    "skipped_filtered": skipped_filtered,
+                    "skipped_protected": skipped_protected,
+                    "skipped_source_gone": skipped_source_gone,
+                    "skipped_manual": skipped_manual,
+                    "skipped_unknown": skipped_unknown,
+                    "actionable": failed,
+                    "label": history_label,
                 },
                 "flood": {
                     "active": flood_active,
@@ -306,8 +559,8 @@ async def list_accounts(
                     "source": flood_source,
                 },
                 "catchup": {
-                    "unreadable_sources": int(unreadable or 0),
-                    "sources_with_errors": int(source_error_count or 0),
+                    "unreadable_sources": unreadable_count,
+                    "sources_with_errors": source_error_count,
                     "last_failure_at": (
                         utc_iso(latest_source.updated_at) if latest_source is not None else None
                     ),
@@ -315,24 +568,22 @@ async def list_accounts(
                     "label": catchup_label,
                     "source": "database",
                 },
-                "recent": recent_events[:20],
-                "process_local": True,
+                "recent": recent_events.get(account.id, [])[:20],
+                # Persisted rows plus the live in-memory window; do not label the
+                # long-lived failed stock as process-local.
+                "process_local": False,
                 "generated_at": utc_iso(now_dt),
             }
             counts[account.id] = {
-                "sources": sources or 0,
-                "routes": routes or 0,
-                "pending": pending or 0,
-                "unreadable_sources": unreadable or 0,
+                "sources": source_count,
+                "routes": routes,
+                "pending": pending,
+                "unreadable_sources": unreadable_count,
             }
         payload = []
         for account in accounts:
             runtime = runtimes.get(account.id)
-            # Prefer the in-memory window: the database row is only written when the
-            # flood starts, so the remaining seconds have to be computed live.
-            remaining = runtime.throttled_for() if runtime is not None else 0.0
-            if remaining <= 0 and account.flood_until is not None:
-                remaining = max(0.0, (account.flood_until - now()).total_seconds())
+            health = health_by_account[account.id]
             payload.append(
                 {
                     "id": account.id,
@@ -349,10 +600,8 @@ async def list_accounts(
                     "status": account.status,
                     "paused": bool(account.paused),
                     "flood_until": utc_iso(account.flood_until),
-                    "flood_remaining": int(remaining),
-                    "last_error": (
-                        health_by_account[account.id]["label"] if account.last_error else None
-                    ),
+                    "flood_remaining": int(health["flood"]["remaining_seconds"] or 0),
+                    "last_error": health["label"] if account.last_error else None,
                     "last_event_at": utc_iso(runtime.last_event_at if runtime is not None else None),
                     "last_heartbeat_at": utc_iso(runtime.last_heartbeat_at if runtime is not None else None),
                     "connected": bool(runtime and runtime._started),
@@ -381,7 +630,7 @@ async def list_accounts(
                         else None
                     ),
                     **counts.get(account.id, {}),
-                    "health": health_by_account.get(account.id),
+                    "health": health,
                 }
             )
         return payload

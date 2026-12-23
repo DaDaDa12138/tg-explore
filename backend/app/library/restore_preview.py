@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextvars
 import hashlib
 import json
 import re
@@ -19,14 +20,26 @@ import threading
 import weakref
 from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import asynccontextmanager, nullcontext
-from dataclasses import dataclass
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Any
 
-from sqlalchemy import and_, case, exists, func, literal, null, or_, select
+from sqlalchemy import (
+    LargeBinary,
+    and_,
+    case,
+    cast,
+    exists,
+    func,
+    literal,
+    null,
+    or_,
+    select,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
 from app.config import get_settings
 from app.db.models import (
@@ -56,6 +69,14 @@ from app.utils import now, utc_iso
 MAX_MANIFEST_BYTES = 8 * 1024 * 1024
 MAX_MANIFEST_FILES = 10_000
 MAX_MANIFEST_PARTS = 50_000
+# The configured admission reserve covers the raw manifest plus a bounded
+# amount of parsing/report scratch.  Once the actual payload size is known we
+# top the reservation up to this conservative retained-memory estimate (see
+# the RSS measurements documented in the Iteration 066 report).
+_PREVIEW_RETAINED_MULTIPLIER = 16
+_PREVIEW_RETAINED_OVERHEAD_BYTES = 4 * 1024 * 1024
+_PREVIEW_RETAINED_ESTIMATE_CAP = 160 * 1024 * 1024
+_PREVIEW_RETAINED_TOPUP_THRESHOLD = 2 * 1024 * 1024
 MAX_ERRORS_RETURNED = 100
 MAX_ERROR_CHARS = 400
 MAX_EXISTING_CHUNK = 400
@@ -136,6 +157,7 @@ class Material:
     preview_ready: bool
     receipt: Mapping[str, Any]
     payload: str | None = None
+    payload_bytes: int | None = None
 
     def __post_init__(self) -> None:
         # Frozen only protects attribute assignment; freeze the nested receipt
@@ -162,6 +184,7 @@ class _PreviewPool:
     lock: threading.Lock
     pending: int = 0
     active: int = 0
+    closing: bool = False
 
 
 _PREVIEW_POOLS: dict[int, _PreviewPool] = {}
@@ -189,6 +212,13 @@ def _submit_preview_cpu(
 ) -> Future:
     pool = _preview_pool(workers)
     with pool.lock:
+        if pool.closing:
+            raise RestorePreviewError(
+                503,
+                "preview_busy",
+                "预演计算资源繁忙，请稍后重试。",
+                retry_after=5,
+            )
         if pool.pending + pool.active >= workers + max(0, waiters):
             raise RestorePreviewError(
                 503,
@@ -217,6 +247,14 @@ def _submit_preview_cpu(
     except BaseException:
         with pool.lock:
             pool.pending -= 1
+            closing = pool.closing
+        if closing:
+            raise RestorePreviewError(
+                503,
+                "preview_busy",
+                "预演计算资源繁忙，请稍后重试。",
+                retry_after=5,
+            ) from None
         raise
 
     def done(completed: Future) -> None:
@@ -232,53 +270,76 @@ def _submit_preview_cpu(
     return future
 
 
-async def _run_preview_cpu(function, *args):
+async def _run_preview_cpu(function, *args, lease=None):
     """Run one CPU phase on an owned, bounded thread pool.
 
-    The admission permit is tied to the real worker thread: a cancelled HTTP
-    awaiter may stop waiting, but the pool slot stays occupied until the
-    function actually returns. This is deliberately independent of AnyIO's
-    cancellation behaviour.
+    The admission lease is owned jointly by the request and the real future:
+    a cancelled HTTP awaiter may stop waiting, but the lease keeps its worker
+    token until the future is actually done. This is deliberately independent
+    of AnyIO's cancellation behaviour.
     """
     settings = get_settings()
     workers = int(getattr(settings, "restore_preview_cpu_concurrency", 1) or 1)
     waiters = int(getattr(settings, "restore_preview_cpu_waiters", 8) or 0)
     timeout = float(getattr(settings, "restore_preview_cpu_timeout", 0) or 0)
     loop = asyncio.get_running_loop()
-    started = asyncio.Event()
-    done = asyncio.Event()
+    signal = asyncio.Event()
+    status = {"started": False, "done": False}
 
     def mark_started() -> None:
-        try:
-            loop.call_soon_threadsafe(started.set)
-        except RuntimeError:
-            pass
+        status["started"] = True
+        signal.set()
 
-    future = _submit_preview_cpu(
-        function,
-        *args,
-        workers=workers,
-        waiters=waiters,
-        on_start=mark_started,
-    )
+    def mark_done(_completed: Future) -> None:
+        status["done"] = True
+        signal.set()
+        if lease is not None:
+            lease.worker_finished()
 
-    def wake(_completed: Future) -> None:
-        try:
-            loop.call_soon_threadsafe(done.set)
-        except RuntimeError:
-            # The waiting task/loop is gone; the worker still releases its
-            # own pool slot when it returns.
-            pass
+    if lease is not None:
+        lease.attach_worker()
+    try:
+        future = _submit_preview_cpu(
+            function,
+            *args,
+            workers=workers,
+            waiters=waiters,
+            on_start=lambda: _call_soon_threadsafe(loop, mark_started),
+        )
+    except BaseException:
+        if lease is not None:
+            lease.detach_worker()
+        raise
+
+    def wake(completed: Future) -> None:
+        _call_soon_threadsafe(loop, mark_done, completed)
 
     future.add_done_callback(wake)
+    deadline = loop.time() + timeout if timeout > 0 else None
     try:
         # Timeout applies to queue admission only. Once the real thread starts
         # it may run to completion; cancelling the awaiter does not free its
-        # pool slot.
-        if timeout > 0:
-            await asyncio.wait_for(started.wait(), timeout)
-        else:
-            await started.wait()
+        # pool slot or lease token.
+        while not status["started"]:
+            if status["done"]:
+                raise RestorePreviewError(
+                    503,
+                    "preview_busy",
+                    "预演计算资源繁忙，请稍后重试。",
+                    retry_after=5,
+                )
+            signal.clear()
+            if status["started"]:
+                break
+            if status["done"]:
+                continue
+            if deadline is not None:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise TimeoutError
+                await asyncio.wait_for(signal.wait(), remaining)
+            else:
+                await signal.wait()
     except TimeoutError as exc:
         future.cancel()
         raise RestorePreviewError(
@@ -291,11 +352,25 @@ async def _run_preview_cpu(function, *args):
         future.cancel()
         raise
     try:
-        await done.wait()
+        while not status["done"]:
+            signal.clear()
+            if status["done"]:
+                break
+            await signal.wait()
     except asyncio.CancelledError:
         future.cancel()
         raise
     return future.result()
+
+
+def _call_soon_threadsafe(loop: asyncio.AbstractEventLoop, callback, *args) -> None:
+    try:
+        loop.call_soon_threadsafe(callback, *args)
+    except RuntimeError:
+        # The waiting task/loop is gone. The worker still releases its own pool
+        # slot in its finally block; an admission state is owned by that loop
+        # and is no longer observable once the loop is closed.
+        pass
 
 
 def shutdown_preview_workers() -> None:
@@ -304,30 +379,239 @@ def shutdown_preview_workers() -> None:
         pools = list(_PREVIEW_POOLS.values())
         _PREVIEW_POOLS.clear()
     for pool in pools:
+        with pool.lock:
+            pool.closing = True
         pool.executor.shutdown(wait=False, cancel_futures=True)
 
 
 @dataclass
 class _PreviewAdmissionState:
-    condition: asyncio.Condition
     active: int = 0
     waiters: int = 0
     reserved: int = 0
+    events: set[asyncio.Event] = field(default_factory=set)
 
 
 _ADMISSION_STATES: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _PreviewAdmissionState]" = (
     weakref.WeakKeyDictionary()
 )
 _ADMISSION_LOCK = threading.Lock()
+_CURRENT_PREVIEW_LEASE: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "restore_preview_lease", default=None
+)
+_RESPONSE_LEASE: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "restore_preview_response_lease", default=None
+)
+
+
+def bind_response_lease(report: Any) -> None:
+    """Expose the report lease to the Response constructed for this request.
+
+    FastAPI validates the endpoint return value against the response_model and
+    only then instantiates the concrete response class. The endpoint calls
+    this helper right before returning the report so the response class can
+    hold the admission lease for the whole ASGI send.
+    """
+    _RESPONSE_LEASE.set(getattr(report, "_preview_lease", None))
+
+
+def take_response_lease() -> Any:
+    """Consume the lease bound by bind_response_lease (one response only)."""
+    lease = _RESPONSE_LEASE.get()
+    if lease is not None:
+        _RESPONSE_LEASE.set(None)
+    return lease
 
 
 def _admission_state(loop: asyncio.AbstractEventLoop) -> _PreviewAdmissionState:
     with _ADMISSION_LOCK:
         state = _ADMISSION_STATES.get(loop)
         if state is None:
-            state = _PreviewAdmissionState(condition=asyncio.Condition())
+            state = _PreviewAdmissionState()
             _ADMISSION_STATES[loop] = state
         return state
+
+
+def _notify_admission_state(state: _PreviewAdmissionState) -> None:
+    for event in tuple(state.events):
+        event.set()
+
+
+async def _wait_for_admission(
+    state: _PreviewAdmissionState, predicate, timeout: float
+) -> None:
+    loop = asyncio.get_running_loop()
+    if timeout <= 0:
+        if not predicate():
+            raise TimeoutError
+        return
+    deadline = loop.time() + timeout
+    while not predicate():
+        event = asyncio.Event()
+        state.events.add(event)
+        try:
+            if predicate():
+                break
+            if deadline is not None:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise TimeoutError
+                await asyncio.wait_for(event.wait(), remaining)
+            else:
+                await event.wait()
+        finally:
+            state.events.discard(event)
+
+
+class _PreviewLease:
+    """Joint request/future ownership of one admission slot and its bytes.
+
+    The request releases its claim when the ASGI handler context exits.  Every
+    real CPU future holds a worker token until its done callback runs, and any
+    result/response buffer holds a token until the buffer is freed.  Only when
+    all three counts are zero is the slot returned to the admission state.
+    """
+
+    def __init__(
+        self,
+        *,
+        state: _PreviewAdmissionState,
+        loop: asyncio.AbstractEventLoop,
+        configured_reserve: int,
+        max_bytes: int,
+        max_waiters: int,
+        timeout: float,
+    ) -> None:
+        self.state = state
+        self.loop = loop
+        self.configured_reserve = configured_reserve
+        self.reserved = configured_reserve
+        self.max_bytes = max_bytes
+        self.max_waiters = max_waiters
+        self.timeout = timeout
+        self.request_released = False
+        self.workers = 0
+        self.holds = 0
+        self.released = False
+
+    def attach_worker(self) -> None:
+        if self.released:
+            return
+        self.workers += 1
+
+    def detach_worker(self) -> None:
+        if self.workers > 0:
+            self.workers -= 1
+        self._maybe_release()
+
+    def worker_finished(self) -> None:
+        self.detach_worker()
+
+    def add_hold(self) -> None:
+        if self.released:
+            return
+        self.holds += 1
+
+    def release_hold_from_any_thread(self) -> None:
+        _call_soon_threadsafe(self.loop, self.release_hold)
+
+    def release_hold(self) -> None:
+        if self.holds > 0:
+            self.holds -= 1
+        self._maybe_release()
+
+    def release_request(self) -> None:
+        if self.request_released:
+            return
+        self.request_released = True
+        self._maybe_release()
+
+    def _maybe_release(self) -> None:
+        if self.released:
+            return
+        if not (self.request_released and self.workers == 0 and self.holds == 0):
+            return
+        self.released = True
+        state = self.state
+        state.active = max(0, state.active - 1)
+        state.reserved = max(0, state.reserved - self.reserved)
+        _notify_admission_state(state)
+
+    async def ensure_reservation(self, required: int) -> None:
+        required = max(int(required), self.configured_reserve)
+        if required <= self.reserved:
+            return
+        if required > self.max_bytes:
+            raise RestorePreviewError(
+                503,
+                "preview_busy",
+                "预演计算资源繁忙，请稍后重试。",
+                retry_after=5,
+            )
+        state = self.state
+        delta = required - self.reserved
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.timeout
+        while state.reserved + delta > self.max_bytes:
+            if self.timeout <= 0 or state.waiters >= self.max_waiters:
+                raise RestorePreviewError(
+                    503,
+                    "preview_busy",
+                    "预演计算资源繁忙，请稍后重试。",
+                    retry_after=5,
+                )
+            event = asyncio.Event()
+            state.events.add(event)
+            state.waiters += 1
+            try:
+                if state.reserved + delta <= self.max_bytes:
+                    break
+                if deadline is not None:
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        raise TimeoutError
+                    await asyncio.wait_for(event.wait(), remaining)
+                else:
+                    await event.wait()
+            except TimeoutError as exc:
+                raise RestorePreviewError(
+                    503,
+                    "preview_busy",
+                    "预演计算资源繁忙，请稍后重试。",
+                    retry_after=5,
+                ) from exc
+            finally:
+                state.waiters -= 1
+                state.events.discard(event)
+        self.reserved = required
+        state.reserved += delta
+        _notify_admission_state(state)
+
+
+def _preview_retained_estimate(payload_bytes: int, configured_reserve: int) -> int:
+    """Conservative in-flight bytes for one preview admission lease.
+
+    The configured 8 MiB reservation only covers the raw manifest text.  The
+    worker additionally retains the parsed tree, existing-file/part rows, the
+    report dict, and the serialized JSON response.  Measured on a 7.8 MiB
+    manifest (10k files / 35k parts): verify peak +108 MiB, report/JSON +13 MiB,
+    roughly 121 MiB total.  The 16x + 4 MiB estimate is capped at 160 MiB; it
+    is intentionally conservative and is charged before the payload is loaded.
+    The reservation applies per event loop and per process.  With the default
+    two admission slots, a process needs at least ~2 * 132 MiB = 264 MiB of
+    admission budget for two maximum-size manifests; deployment totals multiply
+    that by the number of app processes.  Operators must raise
+    restore_preview_admission_max_bytes (32 MiB is only enough for small
+    manifests) and size the host accordingly.
+    """
+    payload_bytes = max(0, int(payload_bytes or 0))
+    if payload_bytes <= _PREVIEW_RETAINED_TOPUP_THRESHOLD:
+        return configured_reserve
+    estimate = (
+        payload_bytes * _PREVIEW_RETAINED_MULTIPLIER
+        + _PREVIEW_RETAINED_OVERHEAD_BYTES
+    )
+    return max(configured_reserve, min(_PREVIEW_RETAINED_ESTIMATE_CAP, estimate))
 
 
 @asynccontextmanager
@@ -377,50 +661,108 @@ async def _preview_admission():
     )
     loop = asyncio.get_running_loop()
     state = _admission_state(loop)
-    async with state.condition:
-        can_admit = lambda: (
-            state.active < max_active
-            and state.reserved + reserve <= max_bytes
-        )
-        if not can_admit():
-            if state.waiters >= max_waiters:
-                raise RestorePreviewError(
-                    503,
-                    "preview_busy",
-                    "预演计算资源繁忙，请稍后重试。",
-                    retry_after=5,
-                )
-            state.waiters += 1
-            try:
-                if timeout > 0:
-                    await asyncio.wait_for(
-                        state.condition.wait_for(can_admit), timeout
-                    )
-                else:
-                    await state.condition.wait_for(can_admit)
-            except TimeoutError as exc:
-                raise RestorePreviewError(
-                    503,
-                    "preview_busy",
-                    "预演计算资源繁忙，请稍后重试。",
-                    retry_after=5,
-                ) from exc
-            finally:
-                state.waiters -= 1
-        state.active += 1
-        state.reserved += reserve
+    can_admit = lambda: (
+        state.active < max_active and state.reserved + reserve <= max_bytes
+    )
+    if not can_admit():
+        if state.waiters >= max_waiters:
+            raise RestorePreviewError(
+                503,
+                "preview_busy",
+                "预演计算资源繁忙，请稍后重试。",
+                retry_after=5,
+            )
+        state.waiters += 1
+        try:
+            await _wait_for_admission(state, can_admit, timeout)
+        except TimeoutError as exc:
+            raise RestorePreviewError(
+                503,
+                "preview_busy",
+                "预演计算资源繁忙，请稍后重试。",
+                retry_after=5,
+            ) from exc
+        finally:
+            state.waiters -= 1
+    state.active += 1
+    state.reserved += reserve
+    lease = _PreviewLease(
+        state=state,
+        loop=loop,
+        configured_reserve=reserve,
+        max_bytes=max_bytes,
+        max_waiters=max_waiters,
+        timeout=timeout,
+    )
+    token = _CURRENT_PREVIEW_LEASE.set(lease)
     try:
-        yield
+        yield lease
     finally:
-        async with state.condition:
-            state.active -= 1
-            state.reserved -= reserve
-            state.condition.notify_all()
+        _CURRENT_PREVIEW_LEASE.reset(token)
+        lease.release_request()
+
+
+def _safe_filename_values(
+    source: Any, uuid: Any, job_id: Any, generation: Any, suffix: str
+) -> str:
+    token = re.sub(r"[^A-Za-z0-9_-]", "", str(uuid or ""))[:12] or "unknown"
+    return f"library-{source}-job-{job_id}-gen-{generation}-{token}-{suffix}.json"
 
 
 def _safe_filename(material: Material, suffix: str = "manifest") -> str:
-    token = re.sub(r"[^A-Za-z0-9_-]", "", str(material.uuid or ""))[:12] or "unknown"
-    return f"library-{material.source}-job-{material.job_id}-gen-{material.generation}-{token}-{suffix}.json"
+    return _safe_filename_values(
+        material.source,
+        material.uuid,
+        material.job_id,
+        material.generation,
+        suffix,
+    )
+
+
+def _report_filename(report: Mapping[str, Any]) -> str:
+    material = report.get("material") or {}
+    return _safe_filename_values(
+        material.get("source", ""),
+        material.get("uuid", ""),
+        material.get("job_id", 0),
+        material.get("generation", 0),
+        "restore-report",
+    )
+
+
+class _LeaseBoundBytes(bytes):
+    """Bytes that keep an admission lease alive until the buffer is freed."""
+
+    def __new__(cls, value: bytes, lease: Any):
+        obj = super().__new__(cls, value)
+        lease.add_hold()
+        obj._preview_lease = lease
+        return obj
+
+    def __del__(self):
+        lease = getattr(self, "_preview_lease", None)
+        if lease is not None:
+            try:
+                lease.release_hold_from_any_thread()
+            except Exception:
+                pass
+
+
+class _LeaseBoundDict(dict):
+    """Dict that keeps an admission lease alive through response encoding."""
+
+    def __init__(self, value: Mapping[str, Any], lease: Any) -> None:
+        super().__init__(value)
+        lease.add_hold()
+        self._preview_lease = lease
+
+    def __del__(self):
+        lease = getattr(self, "_preview_lease", None)
+        if lease is not None:
+            try:
+                lease.release_hold_from_any_thread()
+            except Exception:
+                pass
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -480,13 +822,26 @@ def _receipt(gen: LibraryManifestGeneration | None, job: LibraryJob, *, pointer:
     }
 
 
-def _ledger_material(gen: LibraryManifestGeneration, job: LibraryJob) -> Material:
-    payload = str(gen.payload or "")
+def _ledger_material(
+    gen: LibraryManifestGeneration,
+    job: LibraryJob,
+    *,
+    payload_bytes: int | None = None,
+    payload: str | None = None,
+    payload_loaded: bool = False,
+) -> Material:
+    payload_text = str(payload or "") if payload_loaded else None
+    if payload_loaded:
+        has_payload = bool(payload_text)
+        payload_bytes_value = int(payload_bytes or 0)
+    else:
+        has_payload = bool(int(payload_bytes or 0))
+        payload_bytes_value = int(payload_bytes or 0)
     sha256 = str(gen.sha256 or "")
     size = int(gen.size or 0)
     uuid = str(gen.uuid or "")
     generation = int(gen.generation or 0)
-    preview_ready = bool(payload and sha256 and size > 0 and uuid and generation > 0)
+    preview_ready = bool(has_payload and sha256 and size > 0 and uuid and generation > 0)
     return Material(
         source="ledger",
         generation_id=int(gen.id),
@@ -502,24 +857,37 @@ def _ledger_material(gen: LibraryManifestGeneration, job: LibraryJob) -> Materia
         job_created_at=job.created_at,
         job_status=str(job.status or ""),
         job_kind=str(job.kind or ""),
-        has_payload=bool(payload),
+        has_payload=has_payload,
         receipt_complete=bool(_receipt(gen, job, pointer=False)["complete"]),
         is_current_pointer=bool(
             int(job.manifest_generation or 0) == generation and str(job.manifest_uuid or "") == uuid
         ),
         preview_ready=preview_ready,
         receipt=_receipt(gen, job, pointer=False),
-        payload=payload,
+        payload=payload_text,
+        payload_bytes=payload_bytes_value,
     )
 
 
-def _pointer_material(job: LibraryJob) -> Material:
-    payload = str(job.manifest_payload or "")
+def _pointer_material(
+    job: LibraryJob,
+    *,
+    payload_bytes: int | None = None,
+    payload: str | None = None,
+    payload_loaded: bool = False,
+) -> Material:
+    payload_text = str(payload or "") if payload_loaded else None
+    if payload_loaded:
+        has_payload = bool(payload_text)
+        payload_bytes_value = int(payload_bytes or 0)
+    else:
+        has_payload = bool(int(payload_bytes or 0))
+        payload_bytes_value = int(payload_bytes or 0)
     sha256 = str(job.manifest_sha256 or "")
     size = int(job.manifest_size or 0)
     uuid = str(job.manifest_uuid or "")
     generation = int(job.manifest_generation or 0)
-    preview_ready = bool(payload and sha256 and size > 0 and uuid and generation > 0)
+    preview_ready = bool(has_payload and sha256 and size > 0 and uuid and generation > 0)
     return Material(
         source="job_pointer",
         generation_id=None,
@@ -535,12 +903,13 @@ def _pointer_material(job: LibraryJob) -> Material:
         job_created_at=job.created_at,
         job_status=str(job.status or ""),
         job_kind=str(job.kind or ""),
-        has_payload=bool(payload),
+        has_payload=has_payload,
         receipt_complete=False,
         is_current_pointer=True,
         preview_ready=preview_ready,
         receipt=_receipt(None, job, pointer=True),
-        payload=payload,
+        payload=payload_text,
+        payload_bytes=payload_bytes_value,
     )
 
 
@@ -801,6 +1170,7 @@ def _item_from_row(row: Any, library_id: int) -> dict[str, Any]:
         receipt_complete=receipt_complete,
         is_current_pointer=bool(row.is_current_pointer),
         preview_ready=preview_ready,
+        payload_bytes=payload_len,
         receipt={
             "state": "pointer_only" if source == "job_pointer" else state,
             "complete": receipt_complete,
@@ -859,17 +1229,17 @@ def _diff_part_maps(
         hard.add("part_count")
         return sorted(hard), sorted(missing)
     for manifest_part, local_part in zip(manifest_map, local_map, strict=True):
-        for index, field in enumerate(PART_FIELDS):
+        for index, part_field in enumerate(PART_FIELDS):
             left = int(manifest_part[index] or 0)
             right = int(local_part[index] or 0)
             if left == right:
                 continue
-            if field in {"channel_id", "document_dc_id", "remote_account_id", "document_size"} and (
+            if part_field in {"channel_id", "document_dc_id", "remote_account_id", "document_size"} and (
                 left == 0 or right == 0
             ):
-                missing.add(field)
+                missing.add(part_field)
             else:
-                hard.add(field)
+                hard.add(part_field)
     return sorted(hard), sorted(missing)
 
 
@@ -1211,19 +1581,28 @@ async def _resolve_ledger(
 ) -> tuple[Material, Library, LibraryJob]:
     if identity.generation_id is None or identity.generation_id <= 0:
         raise RestorePreviewError(422, "generation_required", "账本来源必须指定 generation_id。")
+    payload_len = _payload_byte_length_expr(session, LibraryManifestGeneration.payload)
     row = (
         await session.execute(
-            select(LibraryManifestGeneration, LibraryJob)
+            select(
+                LibraryManifestGeneration,
+                LibraryJob,
+                payload_len.label("payload_bytes"),
+            )
             .join(LibraryJob, LibraryJob.id == LibraryManifestGeneration.job_id)
             .where(
                 LibraryManifestGeneration.id == identity.generation_id,
                 LibraryJob.library_id == library_id,
             )
+            .options(
+                defer(LibraryManifestGeneration.payload),
+                defer(LibraryJob.manifest_payload),
+            )
         )
     ).first()
     if row is None:
         raise RestorePreviewError(404, "material_not_found", "该媒体库中找不到指定的 Manifest generation。")
-    gen, job = row
+    gen, job, payload_bytes = row
     if identity.job_id is not None and identity.job_id != gen.job_id:
         raise RestorePreviewError(409, "material_scope_mismatch", "任务 ID 与该 generation 不匹配。")
     if identity.generation is not None and identity.generation != gen.generation:
@@ -1235,7 +1614,7 @@ async def _resolve_ledger(
     library = await session.get(Library, library_id)
     if library is None:
         raise RestorePreviewError(404, "library_not_found", "媒体库不存在。")
-    return _ledger_material(gen, job), library, job
+    return _ledger_material(gen, job, payload_bytes=int(payload_bytes or 0)), library, job
 
 
 async def _resolve_pointer(
@@ -1243,7 +1622,16 @@ async def _resolve_pointer(
 ) -> tuple[Material, Library, LibraryJob]:
     if identity.job_id is None or identity.job_id <= 0 or identity.generation is None or identity.generation <= 0:
         raise RestorePreviewError(422, "job_required", "历史任务指针来源必须指定 job_id 与 generation。")
-    job = await session.get(LibraryJob, identity.job_id)
+    payload_len = _payload_byte_length_expr(session, LibraryJob.manifest_payload)
+    row = (
+        await session.execute(
+            select(LibraryJob, payload_len.label("payload_bytes"))
+            .where(LibraryJob.id == identity.job_id)
+            .options(defer(LibraryJob.manifest_payload))
+        )
+    ).first()
+    job = row[0] if row is not None else None
+    payload_bytes = int(row[1] or 0) if row is not None else 0
     if job is None or int(job.library_id) != library_id:
         raise RestorePreviewError(404, "material_not_found", "该媒体库中找不到指定的任务。")
     # A durable ledger row always wins over a mutable task pointer, even if
@@ -1268,7 +1656,119 @@ async def _resolve_pointer(
     library = await session.get(Library, library_id)
     if library is None:
         raise RestorePreviewError(404, "library_not_found", "媒体库不存在。")
-    return _pointer_material(job), library, job
+    return _pointer_material(job, payload_bytes=payload_bytes), library, job
+
+
+def _payload_byte_length_expr(session: AsyncSession, column: Any) -> Any:
+    """SQL expression for the payload's UTF-8 byte length, without loading it.
+
+    SQLite stores TEXT in the database encoding; casting to BLOB gives its
+    byte length.  PostgreSQL TEXT needs octet_length (character length would
+    undercount non-ASCII manifests).
+    """
+    bind = session.get_bind()
+    dialect = getattr(getattr(bind, "dialect", None), "name", "")
+    if dialect == "postgresql":
+        return func.coalesce(func.octet_length(column), 0)
+    return func.coalesce(func.length(cast(column, LargeBinary)), 0)
+
+
+def _envelope_expected(
+    material: Material, library: Any, job: Any
+) -> EnvelopeExpected:
+    return EnvelopeExpected(
+        library_id=int(library.id),
+        job_id=int(job.id),
+        generation=int(material.generation),
+        manifest_uuid=str(material.uuid or ""),
+        created_at=_parse_datetime(material.manifest_created_at),
+        account_id=int(library.account_id or 0),
+        channel_id=int(library.channel_id or 0),
+        size=int(material.size or 0),
+        sha256=str(material.sha256 or ""),
+    )
+
+
+def _raise_manifest_too_large(material: Material, library: Any, job: Any) -> None:
+    expected = _envelope_expected(material, library, job)
+    raise RestorePreviewError(
+        413,
+        "manifest_too_large",
+        f"原始 Manifest 超过 {MAX_MANIFEST_BYTES // (1024 * 1024)} MiB 上限。",
+        verification=base_verification(None, expected),
+    )
+
+
+async def _load_ledger_payload(
+    session: AsyncSession,
+    library_id: int,
+    library: Library,
+    job: LibraryJob,
+    material: Material,
+) -> str:
+    payload_len = _payload_byte_length_expr(session, LibraryManifestGeneration.payload)
+    payload = (
+        await session.execute(
+            select(LibraryManifestGeneration.payload).where(
+                LibraryManifestGeneration.id == material.generation_id,
+                LibraryManifestGeneration.job_id == material.job_id,
+                LibraryManifestGeneration.generation == material.generation,
+                LibraryManifestGeneration.uuid == material.uuid,
+                LibraryManifestGeneration.sha256 == material.sha256,
+                payload_len <= MAX_MANIFEST_BYTES,
+            )
+        )
+    ).scalar_one_or_none()
+    if payload is not None:
+        return str(payload)
+    meta = (
+        await session.execute(
+            select(payload_len.label("payload_bytes")).where(
+                LibraryManifestGeneration.id == material.generation_id
+            )
+        )
+    ).first()
+    if meta is None:
+        raise RestorePreviewError(404, "material_not_found", "该媒体库中找不到指定的 Manifest generation。")
+    if int(meta.payload_bytes or 0) > MAX_MANIFEST_BYTES:
+        _raise_manifest_too_large(material, library, job)
+    raise RestorePreviewError(409, "material_changed", "Manifest 原文已变化，请重新加载。")
+
+
+async def _load_pointer_payload(
+    session: AsyncSession,
+    library_id: int,
+    library: Library,
+    job: LibraryJob,
+    material: Material,
+) -> str:
+    payload_len = _payload_byte_length_expr(session, LibraryJob.manifest_payload)
+    payload = (
+        await session.execute(
+            select(LibraryJob.manifest_payload).where(
+                LibraryJob.id == material.job_id,
+                LibraryJob.library_id == library_id,
+                LibraryJob.manifest_generation == material.generation,
+                LibraryJob.manifest_uuid == material.uuid,
+                LibraryJob.manifest_sha256 == material.sha256,
+                payload_len <= MAX_MANIFEST_BYTES,
+            )
+        )
+    ).scalar_one_or_none()
+    if payload is not None:
+        return str(payload)
+    meta = (
+        await session.execute(
+            select(payload_len.label("payload_bytes"), LibraryJob.library_id).where(
+                LibraryJob.id == material.job_id
+            )
+        )
+    ).first()
+    if meta is None or int(meta.library_id or 0) != library_id:
+        raise RestorePreviewError(404, "material_not_found", "该媒体库中找不到指定的任务。")
+    if int(meta.payload_bytes or 0) > MAX_MANIFEST_BYTES:
+        _raise_manifest_too_large(material, library, job)
+    raise RestorePreviewError(409, "material_changed", "Manifest 原文已变化，请重新加载。")
 
 
 async def load_material(
@@ -1290,6 +1790,31 @@ async def load_material(
         )
     if int(library.account_id or 0) <= 0 or int(library.channel_id or 0) <= 0:
         raise RestorePreviewError(422, "scope_incomplete", "媒体库缺少账号或频道绑定，无法校验清单范围。")
+    # Size is checked from scoped metadata before any payload is loaded.  A
+    # row whose stored payload is already over the contract limit never gets
+    # pulled into Python memory just to discover it is too large.
+    if (
+        material.size > MAX_MANIFEST_BYTES
+        or int(material.payload_bytes or 0) > MAX_MANIFEST_BYTES
+    ):
+        _raise_manifest_too_large(material, library, job)
+    lease = _CURRENT_PREVIEW_LEASE.get()
+    if lease is not None:
+        payload_bytes = int(material.payload_bytes or 0)
+        if not payload_bytes and material.payload:
+            payload_bytes = len(material.payload.encode("utf-8", errors="surrogatepass"))
+        await lease.ensure_reservation(
+            _preview_retained_estimate(payload_bytes, lease.configured_reserve)
+        )
+    if material.source == "ledger":
+        payload = await _load_ledger_payload(
+            session, library_id, library, job, material
+        )
+    else:
+        payload = await _load_pointer_payload(
+            session, library_id, library, job, material
+        )
+    material = replace(material, payload=payload)
     return material, library, job
 
 
@@ -1366,9 +1891,9 @@ def _audit_native_result(
         "recorded_sha256": expected.sha256,
         "encoding": "utf-8",
     }
-    for field, wanted in expected_fields.items():
-        if not _same_field(verification, field, wanted):
-            problems.append(field)
+    for expected_key, wanted in expected_fields.items():
+        if not _same_field(verification, expected_key, wanted):
+            problems.append(expected_key)
     if not _same_field(verification, "format", data.get("format")):
         problems.append("format")
     for verification_key, data_key in (
@@ -1433,15 +1958,15 @@ def _audit_native_result(
             problems.append("raw_entries")
         if not _same_field(verification, "raw_parts", raw_parts):
             problems.append("raw_parts")
-    for field in (
+    for zero_field in (
         "parsed_files",
         "tombstones",
         "duplicate_entries",
         "invalid_entries",
         "parser_errors_total",
     ):
-        if not _same_field(verification, field, 0):
-            problems.append(field)
+        if not _same_field(verification, zero_field, 0):
+            problems.append(zero_field)
     if verification.get("counts_consistent") is not False:
         problems.append("counts_consistent")
     if reference is None:
@@ -1466,9 +1991,9 @@ def _audit_native_result(
         return problems
     if set(reference_verification) != set(verification):
         problems.append("verification.keys")
-    for field in sorted(set(reference_verification) & set(verification)):
-        if not strict_json_equal(reference_verification[field], verification[field]):
-            problems.append(field)
+    for shared_key in sorted(set(reference_verification) & set(verification)):
+        if not strict_json_equal(reference_verification[shared_key], verification[shared_key]):
+            problems.append(shared_key)
     if not strict_json_equal(reference_data, data):
         problems.append("data")
     return problems
@@ -1506,27 +2031,17 @@ def _verify_manifest_bytes(
     job: _PreviewJob,
 ) -> tuple[bytes, dict[str, Any], dict[str, Any], importer.ParsedImport | None]:
     payload = str(material.payload or "")
-    expected = EnvelopeExpected(
-        library_id=int(library.id),
-        job_id=int(job.id),
-        generation=int(material.generation),
-        manifest_uuid=str(material.uuid or ""),
-        created_at=_parse_datetime(material.manifest_created_at),
-        account_id=int(library.account_id or 0),
-        channel_id=int(library.channel_id or 0),
-        size=int(material.size or 0),
-        sha256=str(material.sha256 or ""),
-    )
+    expected = _envelope_expected(material, library, job)
     # Reject obviously oversized material before encoding or hashing it.  The
     # length in characters is always <= the UTF-8 byte length, so this is a
-    # sound early guard as well as a cheap one.
-    if material.size > MAX_MANIFEST_BYTES or len(payload) > MAX_MANIFEST_BYTES:
-        raise RestorePreviewError(
-            413,
-            "manifest_too_large",
-            f"原始 Manifest 超过 {MAX_MANIFEST_BYTES // (1024 * 1024)} MiB 上限。",
-            verification=base_verification(None, expected),
-        )
+    # sound early guard as well as a cheap one.  The recorded DB byte length
+    # (when present) is also checked before the payload was ever loaded.
+    if (
+        material.size > MAX_MANIFEST_BYTES
+        or int(material.payload_bytes or 0) > MAX_MANIFEST_BYTES
+        or len(payload) > MAX_MANIFEST_BYTES
+    ):
+        _raise_manifest_too_large(material, library, job)
     try:
         raw = payload.encode("utf-8")
     except UnicodeEncodeError as exc:
@@ -1924,36 +2439,66 @@ def _build_preview_report(
     return report
 
 
+@asynccontextmanager
+async def _restore_deadline():
+    """Overall request deadline shared by preview, raw download, and report.
+
+    Only expiry of this context's own timeout maps to the stable 503 busy
+    response.  A TimeoutError raised by an inner component is re-raised so a
+    real internal failure is never mislabeled as capacity pressure.
+    """
+    settings = get_settings()
+    total_timeout = float(
+        getattr(settings, "restore_preview_total_timeout", 60.0) or 60.0
+    )
+    if total_timeout <= 0:
+        yield
+        return
+    timeout_cm = asyncio.timeout(total_timeout)
+    try:
+        async with timeout_cm:
+            yield
+    except TimeoutError:
+        if timeout_cm.expired():
+            raise RestorePreviewError(
+                503,
+                "preview_busy",
+                "预演计算资源繁忙，请稍后重试。",
+                retry_after=5,
+            ) from None
+        raise
+
+
+def _serialize_preview_report(report: Mapping[str, Any]) -> bytes:
+    return json.dumps(
+        report, ensure_ascii=False, indent=2, sort_keys=True
+    ).encode("utf-8")
+
+
 async def preview_manifest(
     session: AsyncSession,
     library_id: int,
     identity: MaterialIdentity,
 ) -> dict[str, Any]:
-    settings = get_settings()
-    total_timeout = float(
-        getattr(settings, "restore_preview_total_timeout", 60.0) or 60.0
-    )
-    deadline = asyncio.timeout(total_timeout) if total_timeout > 0 else nullcontext()
-    try:
-        async with deadline:
-            async with _preview_admission():
-                return await _preview_manifest_admitted(session, library_id, identity)
-    except TimeoutError as exc:
-        # The owned worker keeps its active slot until its real thread exits.
-        # Only this request stops waiting and reports the bounded deadline.
-        raise RestorePreviewError(
-            503,
-            "preview_busy",
-            "预演计算资源繁忙，请稍后重试。",
-            retry_after=5,
-        ) from exc
+    async with _restore_deadline():
+        async with _preview_admission() as lease:
+            report = await _preview_manifest_admitted(
+                session, library_id, identity, lease=lease
+            )
+            # The lease stays attached through FastAPI response_model
+            # validation and JSON encoding; see _LeaseBoundDict.
+            return _LeaseBoundDict(report, lease)
 
 
 async def _preview_manifest_admitted(
     session: AsyncSession,
     library_id: int,
     identity: MaterialIdentity,
+    *,
+    lease: Any = None,
 ) -> dict[str, Any]:
+    if lease is None:
+        lease = _CURRENT_PREVIEW_LEASE.get()
     material, library, job = await load_material(session, library_id, identity)
     library_snapshot = _PreviewLibrary(
         id=int(library.id),
@@ -1965,8 +2510,13 @@ async def _preview_manifest_admitted(
     # The material dataclass is immutable and contains no session/ORM state;
     # the snapshots below are the only library/job values the worker sees.
     _raw, verification, _parsed_meta, parsed = await _run_preview_cpu(
-        _verify_manifest_bytes, material, library_snapshot, job_snapshot
+        _verify_manifest_bytes,
+        material,
+        library_snapshot,
+        job_snapshot,
+        lease=lease,
     )
+    del _raw, _parsed_meta
     assert parsed is not None
     settings = get_settings()
     if isinstance(verification, dict):
@@ -1976,7 +2526,7 @@ async def _preview_manifest_admitted(
             "admission_timeout_seconds": float(settings.restore_preview_cpu_timeout or 0),
             "python_audit": verification.get("engine") in {"rust", "shadow"},
         }
-    all_paths = await _run_preview_cpu(_preview_paths, parsed)
+    all_paths = await _run_preview_cpu(_preview_paths, parsed, lease=lease)
     existing = await _load_existing(session, library_id, all_paths)
     file_ids_by_path: dict[str, int] = {}
     for row in existing:
@@ -1999,6 +2549,7 @@ async def _preview_manifest_admitted(
         parsed,
         existing,
         file_ids_by_path,
+        lease=lease,
     )
 
 
@@ -2123,10 +2674,29 @@ async def download_manifest(
     library_id: int,
     identity: MaterialIdentity,
 ) -> tuple[bytes, str]:
-    material, library, job = await load_material(session, library_id, identity)
-    raw, verification, parsed_meta, _parsed = _verify_manifest_bytes(material, library, job)
-    filename = _safe_filename(material)
-    return raw, filename
+    async with _restore_deadline():
+        async with _preview_admission() as lease:
+            material, library, job = await load_material(session, library_id, identity)
+            library_snapshot = _PreviewLibrary(
+                id=int(library.id),
+                name=str(library.name or ""),
+                account_id=int(library.account_id or 0),
+                channel_id=int(library.channel_id or 0),
+            )
+            job_snapshot = _PreviewJob(id=int(job.id))
+            raw, _verification, _parsed_meta, _parsed = await _run_preview_cpu(
+                _verify_manifest_bytes,
+                material,
+                library_snapshot,
+                job_snapshot,
+                lease=lease,
+            )
+            del _verification, _parsed_meta, _parsed
+            filename = _safe_filename(material)
+            # Raw bytes are returned exactly as stored/encoded by the
+            # verifier; the lease remains attached until Response.body is
+            # freed after the send completes.
+            return _LeaseBoundBytes(raw, lease), filename
 
 
 async def preview_report(
@@ -2134,29 +2704,13 @@ async def preview_report(
     library_id: int,
     identity: MaterialIdentity,
 ) -> tuple[bytes, str]:
-    report = await preview_manifest(session, library_id, identity)
-    filename = _safe_filename(
-        Material(
-            source=report["material"]["source"],
-            generation_id=report["material"]["generation_id"],
-            job_id=report["material"]["job_id"],
-            generation=report["material"]["generation"],
-            uuid=report["material"]["uuid"],
-            sha256=report["material"]["sha256"],
-            size=report["material"]["size"],
-            state=report["material"]["state"],
-            source_hash=report["material"]["source_hash"],
-            manifest_created_at=None,
-            created_at=None,
-            job_created_at=None,
-            job_status="",
-            job_kind="",
-            has_payload=True,
-            receipt_complete=False,
-            is_current_pointer=False,
-            preview_ready=True,
-            receipt={},
-        ),
-        suffix="restore-report",
-    )
-    return json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8"), filename
+    async with _restore_deadline():
+        async with _preview_admission() as lease:
+            report = await _preview_manifest_admitted(
+                session, library_id, identity, lease=lease
+            )
+            filename = _report_filename(report)
+            raw = await _run_preview_cpu(
+                _serialize_preview_report, report, lease=lease
+            )
+            return _LeaseBoundBytes(raw, lease), filename

@@ -19,19 +19,33 @@ interface Percentile {
   overflow_samples?: number;
 }
 
+interface ProcessHistory {
+  evicted_scopes: number;
+  untracked_requests: number;
+  loss_records_dropped: number;
+  since: string;
+}
+
 interface DiagnosticsResponse {
   scope: { library_id: number; account_id: number };
   process_local: boolean;
   shared_across_workers: boolean;
   coverage: "full" | "partial" | "untracked" | string;
+  coverage_reason?: string | null;
   tracked: boolean;
   evicted_scopes: number;
   untracked_requests: number;
+  scope_evicted_in_window?: number;
+  scope_untracked_in_window?: number;
+  process_history?: ProcessHistory;
   observed_since: string;
   updated_at: string | null;
   window_seconds: number;
   summary: {
     media_requests: number;
+    started_in_window?: number;
+    settled_in_window?: number;
+    settled_from_outside_window?: number;
     active: number;
     completed: number;
     cancelled: number;
@@ -95,6 +109,7 @@ interface DiagnosticsResponse {
     max_age_seconds: number;
     bucket_seconds: number;
     buckets: number;
+    max_loss_scopes?: number;
   };
 }
 
@@ -139,6 +154,25 @@ function fmtMs(value: number | null): string {
   if (value === null || value === undefined) return "—";
   return value >= 1000 ? `${(value / 1000).toFixed(2)} s` : `${value.toFixed(0)} ms`;
 }
+
+// Percentiles come from a fixed histogram: finite values are bucket upper
+// bounds (≤), values in the overflow bucket are strictly > 60 s, and missing
+// values mean "no samples" or "not enough samples" — never 60 s.
+function fmtPercentile(
+  value: number | null,
+  overflow: boolean | undefined,
+  samples: number
+): string {
+  if (overflow) return ">60 s";
+  if (value === null || value === undefined) return samples === 0 ? "无样本" : "样本不足";
+  return `≤${fmtMs(value)}`;
+}
+
+const COVERAGE_REASON_LABEL: Record<string, string> = {
+  active_untracked_requests: "当前范围有进行中的请求未被跟踪（同时访问范围已满）",
+  scope_evicted_in_window: "当前范围在窗口内因范围表容量被淘汰",
+  scope_untracked_in_window: "当前范围在窗口内曾因容量未被跟踪",
+};
 
 function Metric({
   label,
@@ -197,18 +231,34 @@ export function ReadDiagnosticsCard({
       })
     : [];
   const recent = showAll ? orderedRecent : orderedRecent.slice(0, 4);
+  const started = data ? (data.summary.started_in_window ?? data.summary.media_requests) : 0;
+  const settled = data
+    ? (data.summary.settled_in_window ??
+      data.summary.completed + data.summary.cancelled + data.summary.failed)
+    : 0;
+  const outsideWindow = data ? (data.summary.settled_from_outside_window ?? 0) : 0;
+  const scopeEvicted = data ? (data.scope_evicted_in_window ?? 0) : 0;
+  const scopeUntracked = data ? (data.scope_untracked_in_window ?? 0) : 0;
+  const history = data?.process_history;
 
   function copySummary() {
     if (!data) return;
     const summary = data.summary;
+    const server = summary.server_first_body_ms;
+    const coverageLabel = data.coverage_reason
+      ? (COVERAGE_REASON_LABEL[data.coverage_reason] ?? data.coverage_reason)
+      : data.tracked
+        ? "当前范围覆盖完整"
+        : "当前范围未跟踪";
     const lines = [
       `读取诊断 · 媒体库 #${data.scope.library_id} · 账号 #${data.scope.account_id}`,
-      `当前进程近 24 小时（窗口 ${fmtDuration(data.window_seconds)}，5 分钟桶） · 覆盖 ${data.coverage}${data.tracked ? "" : "（当前范围未跟踪）"} · 媒体读取 ${summary.media_requests}（完成 ${summary.completed}，中断 ${summary.cancelled + summary.failed}，进行中 ${summary.active}）`,
-      `服务端首个响应块 p95 ${fmtMs(summary.server_first_body_ms.p95)}（p50 ${fmtMs(summary.server_first_body_ms.p50)}，样本 ${summary.server_first_body_ms.samples}，ASGI 首帧不含客户端 RTT）`,
+      `当前进程近 24 小时（窗口 ${fmtDuration(data.window_seconds)}，5 分钟桶） · 覆盖 ${data.coverage}（${coverageLabel}）`,
+      `窗口内开始 ${started}（media_requests 同值） · 窗口内结束 ${settled}（完成 ${summary.completed}，取消 ${summary.cancelled}，失败 ${summary.failed}） · 进行中 ${summary.active}（当前 gauge） · 窗口外开始、窗口内结束 ${outsideWindow}（不跨桶补记开始计数）`,
+      `服务端首个响应块 p95 ${fmtPercentile(server.p95, server.p95_overflow, server.samples)}（p50 ${fmtPercentile(server.p50, server.p50_overflow, server.samples)}，样本 ${server.samples}${server.overflow_samples ? `，overflow ${server.overflow_samples} 条` : ""}，ASGI 首帧不含客户端 RTT；≤ 为直方图桶上界，超出上界记入 overflow 桶）`,
       `发送/预期 ${fmtBytes(summary.bytes_sent)}/${fmtBytes(summary.bytes_expected)} · reader ${fmtBytes(summary.reader_bytes)} · 上游媒体 ${fmtBytes(summary.upstream_media_bytes)}`,
       `缓存 命中 ${summary.cache.hits}（含身份 RPC ${summary.cache_hits_with_identity_rpc} / 无 ${summary.cache_hits_without_identity_rpc}）/ 未命中 ${summary.cache.misses} / 合并 ${summary.cache.coalesced} / 绕过 ${summary.cache.bypasses}`,
       `WebDAV 元数据 ${summary.webdav_metadata_requests} · Telegram 元数据 RPC ${summary.telegram_metadata_calls} · 身份锁定 ${summary.identity_lock_calls}（touched ${summary.touched_parts} / legacy ${summary.legacy_touched_parts}）`,
-      `覆盖：已淘汰 scope ${data.evicted_scopes}，未跟踪请求 ${data.untracked_requests}；未跟踪不等于零流量`,
+      `覆盖：当前范围窗口内 已淘汰 scope ${scopeEvicted} / 未跟踪请求 ${scopeUntracked}${history ? ` · 进程历史累计（自 ${fmtShortDate(history.since)}）已淘汰 ${history.evicted_scopes} / 未跟踪 ${history.untracked_requests} / 丢弃失真记录 ${history.loss_records_dropped}` : ""}；未跟踪不等于零流量`,
       `缓存命中是 chunk 命中，不等于整次请求命中；发送字节是 ASGI 成功接受字节，不等于客户端已收到`,
       `最近错误 ${summary.last_error ? (ERROR_LABEL[summary.last_error] ?? summary.last_error) : "无"}`,
       `下一步 ${summary.last_error ? (ERROR_NEXT_STEP[summary.last_error] ?? "查看服务日志") : "无需处理"}`,
@@ -278,13 +328,50 @@ export function ReadDiagnosticsCard({
                 data-testid="read-diagnostics-coverage"
                 className="rounded-control border border-warn/30 bg-warn/10 px-3 py-2 text-[11px] text-warn"
               >
-                覆盖不完整：{data.tracked ? "部分范围已被淘汰" : "当前范围未跟踪"}。
-                已淘汰 {fmtNumber(data.evicted_scopes)} 个范围，未跟踪 {fmtNumber(data.untracked_requests)} 次请求。
-                未跟踪请求不计入下面的数字，不能把这里当作“零流量”的确认；重启进程或降低同时访问的库/账号数可恢复完整覆盖。
+                <p>
+                  覆盖不完整：
+                  {data.coverage_reason
+                    ? (COVERAGE_REASON_LABEL[data.coverage_reason] ?? data.coverage_reason)
+                    : data.tracked
+                      ? "当前范围在窗口内有失真记录"
+                      : "当前范围未跟踪"}
+                  。
+                </p>
+                <p className="mt-1">
+                  当前范围窗口内：已淘汰 {fmtNumber(scopeEvicted)} 个范围，未跟踪 {fmtNumber(scopeUntracked)} 次请求。
+                  未跟踪请求不计入下面的数字，不能把这里当作“零流量”的确认。
+                  当前范围失真记录在 24 小时无更新后自动过期；重启进程或降低同时访问的库/账号数可恢复完整覆盖。
+                </p>
+                {history &&
+                (history.evicted_scopes > 0 ||
+                  history.untracked_requests > 0 ||
+                  history.loss_records_dropped > 0) ? (
+                  <p className="mt-1">
+                    进程历史累计（自 {fmtShortDate(history.since)}）：已淘汰 {fmtNumber(history.evicted_scopes)} 个范围、未跟踪 {fmtNumber(history.untracked_requests)} 次请求
+                    {history.loss_records_dropped > 0
+                      ? `、丢弃 ${fmtNumber(history.loss_records_dropped)} 条失真记录`
+                      : ""}
+                    ；仅为进程历史警告，不代表当前范围失真。
+                  </p>
+                ) : null}
+              </div>
+            ) : history &&
+              (history.evicted_scopes > 0 ||
+                history.untracked_requests > 0 ||
+                history.loss_records_dropped > 0) ? (
+              <div
+                data-testid="read-diagnostics-process-history"
+                className="rounded-control border border-line bg-surface-2/50 px-3 py-2 text-[11px] text-fg-subtle"
+              >
+                当前范围覆盖完整。进程历史累计（自 {fmtShortDate(history.since)}）：已淘汰 {fmtNumber(history.evicted_scopes)} 个范围、未跟踪 {fmtNumber(history.untracked_requests)} 次请求
+                {history.loss_records_dropped > 0
+                  ? `、丢弃 ${fmtNumber(history.loss_records_dropped)} 条失真记录`
+                  : ""}
+                ；仅为进程历史警告，不代表当前范围失真；当前范围失真记录在 24 小时无更新后过期。
               </div>
             ) : null}
 
-            {data.summary.media_requests === 0 && data.summary.rejected_requests === 0 && data.summary.active === 0 ? (
+            {started === 0 && settled === 0 && outsideWindow === 0 && data.summary.rejected_requests === 0 && data.summary.active === 0 ? (
               <EmptyState
                 compact
                 icon={Activity}
@@ -304,28 +391,34 @@ export function ReadDiagnosticsCard({
                 <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
                   <Metric
                     label="媒体读取"
-                    value={fmtNumber(data.summary.media_requests)}
-                    hint={`完成 ${fmtNumber(data.summary.completed)} · 中断 ${fmtNumber(data.summary.cancelled + data.summary.failed)} · 进行中 ${fmtNumber(data.summary.active)}`}
+                    value={fmtNumber(started)}
+                    title="窗口内开始的媒体 GET-Range 数（media_requests 同值）；结束按结束所在桶计入，不跨桶补记开始计数；进行中为当前 gauge。"
+                    hint={`窗口内结束 ${fmtNumber(settled)}（完成 ${fmtNumber(data.summary.completed)} · 取消 ${fmtNumber(data.summary.cancelled)} · 失败 ${fmtNumber(data.summary.failed)}） · 进行中 ${fmtNumber(data.summary.active)}${
+                      outsideWindow ? ` · 跨窗结束 ${fmtNumber(outsideWindow)}` : ""
+                    }`}
                   />
                   <Metric
                     label="服务端首个响应块 p95"
-                    value={
-                      data.summary.server_first_body_ms.p95_overflow
-                        ? ">60 s"
-                        : fmtMs(data.summary.server_first_body_ms.p95)
-                    }
-                    title="ASGI 成功接受首个非空响应 body frame 的时间；不含客户端 RTT"
-                    hint={
-                      data.summary.server_first_body_ms.p95 === null
-                        ? `样本 ${fmtNumber(data.summary.server_first_body_ms.samples)}（需 20 条才显示 p95）`
-                        : `p50 ${fmtMs(data.summary.server_first_body_ms.p50)}${
-                            data.summary.server_first_body_ms.p50_overflow ? "（overflow）" : ""
-                          } · 样本 ${fmtNumber(data.summary.server_first_body_ms.samples)} · 不含客户端 RTT${
-                            data.summary.server_first_body_ms.overflow_samples
-                              ? ` · >60s ${fmtNumber(data.summary.server_first_body_ms.overflow_samples)} 条`
-                              : ""
-                          }`
-                    }
+                    value={fmtPercentile(
+                      data.summary.server_first_body_ms.p95,
+                      data.summary.server_first_body_ms.p95_overflow,
+                      data.summary.server_first_body_ms.samples
+                    )}
+                    title="ASGI 成功接受首个非空响应 body frame 的时间；不含客户端 RTT。≤ 为固定直方图桶上界，>60 s 为 overflow 桶（真实值大于 60 s）。"
+                    hint={`p50 ${fmtPercentile(
+                      data.summary.server_first_body_ms.p50,
+                      data.summary.server_first_body_ms.p50_overflow,
+                      data.summary.server_first_body_ms.samples
+                    )}${
+                      data.summary.server_first_body_ms.p95 === null &&
+                      data.summary.server_first_body_ms.samples > 0
+                        ? "（需 20 条才显示 p95）"
+                        : ""
+                    } · 样本 ${fmtNumber(data.summary.server_first_body_ms.samples)} · 不含客户端 RTT${
+                      data.summary.server_first_body_ms.overflow_samples
+                        ? ` · >60s ${fmtNumber(data.summary.server_first_body_ms.overflow_samples)} 条`
+                        : ""
+                    }`}
                   />
                   <Metric
                     label="ASGI 接受 / 读取字节"
@@ -342,6 +435,9 @@ export function ReadDiagnosticsCard({
                   <span>完成 {fmtNumber(data.summary.completed)}</span>
                   <span>取消 {fmtNumber(data.summary.cancelled)}</span>
                   <span className={data.summary.failed ? "text-danger" : ""}>失败 {fmtNumber(data.summary.failed)}</span>
+                  {outsideWindow ? (
+                    <span>窗口外开始、窗口内结束 {fmtNumber(outsideWindow)}</span>
+                  ) : null}
                   <span>预检拒绝 {fmtNumber(data.summary.rejected_requests)}</span>
                   <span>仅 WebDAV 元数据 {fmtNumber(data.summary.webdav_metadata_requests)}</span>
                   <span>缓存命中含身份 RPC {fmtNumber(data.summary.cache_hits_with_identity_rpc)} / 无 {fmtNumber(data.summary.cache_hits_without_identity_rpc)}</span>
@@ -562,15 +658,15 @@ export function ReadDiagnosticsCard({
                 <div>
                   <dt className="text-fg-subtle">滚动窗口</dt>
                   <dd className="text-fg">
-                    近 {fmtDuration(data.window_seconds)}，{data.limits.buckets} 个 {data.limits.bucket_seconds}s 桶；最多 {data.limits.max_scopes} 个库/账号范围、{data.limits.max_recent} 条最近请求
+                    近 {fmtDuration(data.window_seconds)}，{data.limits.buckets} 个 {data.limits.bucket_seconds}s 桶；最多 {data.limits.max_scopes} 个库/账号范围、{data.limits.max_recent} 条最近请求、{data.limits.max_loss_scopes ?? "—"} 条范围失真记录（24 小时无更新后过期）
                   </dd>
                 </div>
               </dl>
               <p className="mt-2 text-[11px] leading-relaxed text-fg-subtle">
-                计数仅来自真实 WebDAV 读路径与缓存/元数据调用；不包含额外探测 I/O。服务端首个响应块以 ASGI 成功接受首个非空 body frame 为准，不含客户端 RTT；buffered 读取要等完整 buffer 后才计。发送字节是 ASGI 成功接受的字节，不等于客户端已收到；缓存命中是 chunk 命中，不等于整次请求命中。p50/p95 基于固定桶直方图，超过 60s 的样本进入 overflow 桶，方法标记为 fixed-histogram-overflow，不会把超过 60s 的延迟写成 60s 上界；样本不足时保持为空。
+                计数仅来自真实 WebDAV 读路径与缓存/元数据调用；不包含额外探测 I/O。服务端首个响应块以 ASGI 成功接受首个非空 body frame 为准，不含客户端 RTT；buffered 读取要等完整 buffer 后才计。发送字节是 ASGI 成功接受的字节，不等于客户端已收到；缓存命中是 chunk 命中，不等于整次请求命中。p50/p95 基于固定桶直方图：有限值以 ≤ 标出，表示桶上界；超过 60s 的样本进入 overflow 桶并显示为 &gt;60 s（下界），方法标记为 fixed-histogram-overflow；样本不足（p50 需 5 条、p95 需 20 条）显示为“样本不足”，无样本显示为“无样本”，不会把缺失值写成 60 s 上界。
               </p>
               <p className="mt-2 text-[11px] leading-relaxed text-fg-subtle">
-                时间窗口为近 24 小时、5 分钟桶；observed_since 是当前进程实际可观察起点，不早于滚动窗口起点。覆盖不完整时（有范围被淘汰或请求未跟踪），未跟踪请求不计入统计，不能当作零流量；覆盖信息按进程本地统计。
+                时间窗口为近 24 小时、5 分钟桶。窗口内开始（started_in_window，media_requests 同值）按开始所在桶计数；窗口内结束（settled_in_window = 完成 + 取消 + 失败）与结束相关的字节、缓存、元数据与直方图记在结束所在桶；开始桶先过期时，结束只计入“窗口外开始、窗口内结束”，不跨桶补记开始计数。进行中（active）是当前 gauge。observed_since 是当前进程实际可观察起点，不早于滚动窗口起点。覆盖（coverage）只反映当前范围在当前窗口内的失真：当前范围窗口内被淘汰或未跟踪的计数，以及是否有进行中请求未被跟踪；进程历史累计（evicted_scopes/untracked_requests/loss_records_dropped，自进程启动）只是历史警告，不代表当前范围失真。当前范围失真记录在 24 小时无更新后过期，进程历史需重启进程归零；未跟踪请求不计入统计，不能当作零流量。
               </p>
             </details>
           </>

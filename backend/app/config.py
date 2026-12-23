@@ -268,7 +268,10 @@ class Settings(BaseSettings):
     # request, and the queue wait has a total deadline.
     restore_preview_admission_concurrency: int = 2
     restore_preview_admission_waiters: int = 8
-    restore_preview_admission_max_bytes: int = 32 * 1024 * 1024
+    # Two admission slots x the 160 MiB retained-memory estimate cap for a
+    # maximum-size manifest. The old 32 MiB budget could not admit even one
+    # 8 MiB manifest once the lease was topped up to the real estimate.
+    restore_preview_admission_max_bytes: int = 320 * 1024 * 1024
     restore_preview_admission_reserve_bytes: int = 8 * 1024 * 1024
     restore_preview_admission_timeout: float = 10.0
     # One overall deadline covers admission, CPU queue waits and report

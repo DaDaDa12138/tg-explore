@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "TG Copy",
-    "version": "0.1.50"
+    "version": "0.1.51"
   },
   "paths": {
     "/healthz": {
@@ -4055,7 +4055,7 @@
           "library"
         ],
         "summary": "Identity Inventory",
-        "description": "Read-only aggregate of legacy/current remote identity evidence.\n\nThis never contacts Telegram and never returns a document, message or\nchannel identifier.  Only bounded, server-side aggregates are exposed.",
+        "description": "Read-only classification of local identity evidence for one library.\n\nEvery count and every item come from one classification pass over the\ncurrent version of each file, so the summary and the filtered list cannot\ndisagree.  Nothing here contacts Telegram and no message, document,\nchannel, account or version identifier is returned.  \"complete\" describes\nlocally consistent metadata; it is not a fresh remote verification and it\nis never a permission to read, delete or re-send.",
         "operationId": "identity_inventory_api_library_libraries__library_id__identity_inventory_get",
         "parameters": [
           {
@@ -4085,6 +4085,46 @@
             }
           },
           {
+            "name": "category",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "complete",
+                    "insufficient",
+                    "conflict",
+                    "legacy",
+                    "not_applicable"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Category"
+            }
+          },
+          {
+            "name": "reason",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 64
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Reason"
+            }
+          },
+          {
             "name": "limit",
             "in": "query",
             "required": false,
@@ -4105,6 +4145,16 @@
               "minimum": 0,
               "default": 0,
               "title": "Offset"
+            }
+          },
+          {
+            "name": "refresh",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Refresh"
             }
           }
         ],
@@ -8378,6 +8428,47 @@
             "type": "integer",
             "title": "Exhausted"
           },
+          "permanent": {
+            "type": "integer",
+            "title": "Permanent",
+            "default": 0
+          },
+          "history_failed": {
+            "type": "integer",
+            "title": "History Failed",
+            "default": 0
+          },
+          "due": {
+            "type": "integer",
+            "title": "Due",
+            "default": 0
+          },
+          "waiting": {
+            "type": "integer",
+            "title": "Waiting",
+            "default": 0
+          },
+          "cooldown": {
+            "type": "integer",
+            "title": "Cooldown",
+            "default": 0
+          },
+          "unscheduled": {
+            "type": "integer",
+            "title": "Unscheduled",
+            "default": 0
+          },
+          "ready_since": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ready Since"
+          },
           "next_retry_at": {
             "anyOf": [
               {
@@ -8388,6 +8479,11 @@
               }
             ],
             "title": "Next Retry At"
+          },
+          "next_retry_state": {
+            "type": "string",
+            "title": "Next Retry State",
+            "default": "none"
           },
           "max_attempts": {
             "type": "integer",
@@ -8403,6 +8499,31 @@
             },
             "type": "array",
             "title": "Recent Successes"
+          },
+          "skipped_filtered": {
+            "type": "integer",
+            "title": "Skipped Filtered",
+            "default": 0
+          },
+          "skipped_protected": {
+            "type": "integer",
+            "title": "Skipped Protected",
+            "default": 0
+          },
+          "skipped_source_gone": {
+            "type": "integer",
+            "title": "Skipped Source Gone",
+            "default": 0
+          },
+          "skipped_manual": {
+            "type": "integer",
+            "title": "Skipped Manual",
+            "default": 0
+          },
+          "skipped_unknown": {
+            "type": "integer",
+            "title": "Skipped Unknown",
+            "default": 0
           }
         },
         "type": "object",
@@ -8522,6 +8643,17 @@
             "type": "string",
             "title": "Label"
           },
+          "category": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Category"
+          },
           "status": {
             "type": "string",
             "title": "Status"
@@ -8579,6 +8711,9 @@
           "delivery": {
             "$ref": "#/components/schemas/AccountDeliveryHealthOut"
           },
+          "history": {
+            "$ref": "#/components/schemas/AccountHistoryHealthOut"
+          },
           "flood": {
             "$ref": "#/components/schemas/AccountFloodHealthOut"
           },
@@ -8606,6 +8741,7 @@
           "state",
           "label",
           "delivery",
+          "history",
           "flood",
           "catchup",
           "recent",
@@ -8613,6 +8749,70 @@
           "generated_at"
         ],
         "title": "AccountHealthOut"
+      },
+      "AccountHistoryHealthOut": {
+        "properties": {
+          "failed": {
+            "type": "integer",
+            "title": "Failed"
+          },
+          "exhausted": {
+            "type": "integer",
+            "title": "Exhausted"
+          },
+          "permanent": {
+            "type": "integer",
+            "title": "Permanent"
+          },
+          "history_failed": {
+            "type": "integer",
+            "title": "History Failed"
+          },
+          "skipped_filtered": {
+            "type": "integer",
+            "title": "Skipped Filtered"
+          },
+          "skipped_protected": {
+            "type": "integer",
+            "title": "Skipped Protected"
+          },
+          "skipped_source_gone": {
+            "type": "integer",
+            "title": "Skipped Source Gone"
+          },
+          "skipped_manual": {
+            "type": "integer",
+            "title": "Skipped Manual"
+          },
+          "skipped_unknown": {
+            "type": "integer",
+            "title": "Skipped Unknown"
+          },
+          "actionable": {
+            "type": "integer",
+            "title": "Actionable"
+          },
+          "label": {
+            "type": "string",
+            "title": "Label"
+          }
+        },
+        "type": "object",
+        "required": [
+          "failed",
+          "exhausted",
+          "permanent",
+          "history_failed",
+          "skipped_filtered",
+          "skipped_protected",
+          "skipped_source_gone",
+          "skipped_manual",
+          "skipped_unknown",
+          "actionable",
+          "label"
+        ],
+        "title": "AccountHistoryHealthOut",
+        "description": "Historical failed stock: actionable backlog, not current service state."
       },
       "AccountOut": {
         "properties": {
@@ -8852,6 +9052,16 @@
           "delivery_id": {
             "type": "integer",
             "title": "Delivery Id"
+          },
+          "kind": {
+            "type": "string",
+            "title": "Kind",
+            "default": "success"
+          },
+          "category": {
+            "type": "string",
+            "title": "Category",
+            "default": "success"
           },
           "status": {
             "type": "string",
@@ -13353,6 +13563,21 @@
             "type": "integer",
             "title": "Media Requests"
           },
+          "started_in_window": {
+            "type": "integer",
+            "title": "Started In Window",
+            "default": 0
+          },
+          "settled_in_window": {
+            "type": "integer",
+            "title": "Settled In Window",
+            "default": 0
+          },
+          "settled_from_outside_window": {
+            "type": "integer",
+            "title": "Settled From Outside Window",
+            "default": 0
+          },
           "active": {
             "type": "integer",
             "title": "Active"
@@ -13524,6 +13749,11 @@
           "buckets": {
             "type": "integer",
             "title": "Buckets"
+          },
+          "max_loss_scopes": {
+            "type": "integer",
+            "title": "Max Loss Scopes",
+            "default": 0
           }
         },
         "additionalProperties": false,
@@ -13536,6 +13766,35 @@
           "buckets"
         ],
         "title": "ReadDiagnosticsLimits"
+      },
+      "ReadDiagnosticsProcessHistory": {
+        "properties": {
+          "evicted_scopes": {
+            "type": "integer",
+            "title": "Evicted Scopes",
+            "default": 0
+          },
+          "untracked_requests": {
+            "type": "integer",
+            "title": "Untracked Requests",
+            "default": 0
+          },
+          "loss_records_dropped": {
+            "type": "integer",
+            "title": "Loss Records Dropped",
+            "default": 0
+          },
+          "since": {
+            "type": "string",
+            "title": "Since"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "since"
+        ],
+        "title": "ReadDiagnosticsProcessHistory"
       },
       "ReadDiagnosticsResponse": {
         "properties": {
@@ -13555,6 +13814,17 @@
             "title": "Coverage",
             "default": "full"
           },
+          "coverage_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Coverage Reason"
+          },
           "tracked": {
             "type": "boolean",
             "title": "Tracked",
@@ -13569,6 +13839,19 @@
             "type": "integer",
             "title": "Untracked Requests",
             "default": 0
+          },
+          "scope_evicted_in_window": {
+            "type": "integer",
+            "title": "Scope Evicted In Window",
+            "default": 0
+          },
+          "scope_untracked_in_window": {
+            "type": "integer",
+            "title": "Scope Untracked In Window",
+            "default": 0
+          },
+          "process_history": {
+            "$ref": "#/components/schemas/ReadDiagnosticsProcessHistory"
           },
           "observed_since": {
             "type": "string",
@@ -13616,6 +13899,7 @@
           "scope",
           "process_local",
           "shared_across_workers",
+          "process_history",
           "observed_since",
           "updated_at",
           "window_seconds",

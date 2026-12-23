@@ -27,7 +27,12 @@ def test_rolling_window_prunes_old_buckets_while_scope_is_active():
     active.mark_server_first_body()
     active.finish("complete", sent_bytes=10, expected_bytes=10)
     snapshot = diagnostics.snapshot(1, 2)
-    assert snapshot["summary"]["media_requests"] == 1
+    # The start bucket is already outside the window: the outcome is counted
+    # where it settled, without cross-bucket backfill of the start counter.
+    assert snapshot["summary"]["started_in_window"] == 0
+    assert snapshot["summary"]["settled_in_window"] == 1
+    assert snapshot["summary"]["settled_from_outside_window"] == 1
+    assert snapshot["summary"]["media_requests"] == 0
     assert snapshot["summary"]["completed"] == 1
     assert snapshot["summary"]["active"] == 0
 
@@ -40,7 +45,11 @@ def test_active_scope_is_not_evicted_when_max_scopes_is_full():
     one = diagnostics.snapshot(1, 2)
     assert one["summary"]["media_requests"] == 1
     assert one["summary"]["active"] == 1
-    assert one["coverage"] == "partial"
+    # The pinned scope's own window is intact; another scope's loss is a
+    # process-history warning, not a defect of this scope.
+    assert one["coverage"] == "full"
+    assert one["scope_untracked_in_window"] == 0
+    assert one["process_history"]["untracked_requests"] == 1
 
     # The second scope cannot displace an active scope. Its counters remain
     # process-local but are deliberately not exposed as another bounded scope.
@@ -305,12 +314,15 @@ def test_full_scope_table_evicts_the_oldest_inactive_scope_at_capacity_64():
     assert diagnostics.evicted_scopes == 1
 
     newest = diagnostics.snapshot(65, 1)
-    assert newest["coverage"] == "partial"
+    assert newest["coverage"] == "full"
     assert newest["tracked"] is True
     assert newest["summary"]["media_requests"] == 1
+    assert newest["process_history"]["evicted_scopes"] == 1
 
     evicted = diagnostics.snapshot(1, 1)
     assert evicted["coverage"] == "partial"
+    assert evicted["coverage_reason"] == "scope_evicted_in_window"
+    assert evicted["scope_evicted_in_window"] == 1
     assert evicted["summary"]["media_requests"] == 0
 
 

@@ -98,20 +98,28 @@ def test_account_health_explains_limits_without_raw_errors(client):
     body = client.get("/api/accounts").json()
     assert len(body) == 1
     health = body[0]["health"]
-    assert health["state"] == "degraded"
+    # A current retry outranks the historical failed row; the failed stock is
+    # reported on the separate history axis instead of degrading current state.
+    assert health["state"] == "retrying"
     assert health["delivery"]["pending"] == 1
     assert health["delivery"]["retrying"] == 1
     assert health["delivery"]["failed"] == 1
     assert health["delivery"]["exhausted"] == 1
+    assert health["delivery"]["cooldown"] == 1
+    assert health["delivery"]["next_retry_state"] == "cooldown"
     assert health["delivery"]["next_retry_at"] is not None
+    assert health["history"]["failed"] == 1
+    assert health["history"]["actionable"] == 1
     assert health["delivery"]["recent_successes"][0]["delivery_id"] == 3
     assert health["flood"]["active"] is None
     assert health["flood"]["last_observed_seconds"] == 5
     assert health["flood"]["label"] == "当前限流状态未知"
     assert health["catchup"]["code"] == "channel_unavailable"
     assert health["catchup"]["unreadable_sources"] == 1
-    assert health["recent"][0]["delivery_id"] == 2
-    assert health["recent"][1]["delivery_id"] == 1
+    assert health["recent"][0]["delivery_id"] == 1
+    assert health["recent"][0]["category"] == "retry_cooldown"
+    assert health["recent"][1]["delivery_id"] == 2
+    assert health["recent"][1]["category"] == "failed_exhausted"
     rendered = str(health)
     assert "upstream detail" not in rendered
     assert "private-source-title" not in rendered

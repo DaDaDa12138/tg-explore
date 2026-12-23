@@ -221,6 +221,11 @@ class AccountHealthEventOut(BaseModel):
     delivery_id: int
     kind: str
     label: str
+    # retry_due / retry_cooldown / retry_waiting / retry_unknown /
+    # failed_exhausted / failed_permanent / failed_history /
+    # skipped_filtered / skipped_protected / skipped_source_gone /
+    # skipped_manual / skipped_unknown
+    category: str | None = None
     status: str
     attempts: int
     next_retry_at: str | None
@@ -230,6 +235,8 @@ class AccountHealthEventOut(BaseModel):
 class AccountSuccessOut(BaseModel):
     at: str | None
     delivery_id: int
+    kind: str = "success"
+    category: str = "success"
     status: str
     attempts: int
 
@@ -240,10 +247,42 @@ class AccountDeliveryHealthOut(BaseModel):
     retrying: int
     failed: int
     exhausted: int
+    # The retry axis, split by what the persisted row actually says.
+    permanent: int = 0
+    history_failed: int = 0
+    due: int = 0
+    waiting: int = 0
+    cooldown: int = 0
+    unscheduled: int = 0
+    ready_since: str | None = None
     next_retry_at: str | None
+    next_retry_state: str = "none"
     max_attempts: int
     affected_pending: int
     recent_successes: list[AccountSuccessOut]
+    # Skipped is not one bucket: rule/protection skips differ from a row whose
+    # reason was never recorded.
+    skipped_filtered: int = 0
+    skipped_protected: int = 0
+    skipped_source_gone: int = 0
+    skipped_manual: int = 0
+    skipped_unknown: int = 0
+
+
+class AccountHistoryHealthOut(BaseModel):
+    """Historical failed stock: actionable backlog, not current service state."""
+
+    failed: int
+    exhausted: int
+    permanent: int
+    history_failed: int
+    skipped_filtered: int
+    skipped_protected: int
+    skipped_source_gone: int
+    skipped_manual: int
+    skipped_unknown: int
+    actionable: int
+    label: str
 
 
 class AccountFloodHealthOut(BaseModel):
@@ -269,6 +308,7 @@ class AccountHealthOut(BaseModel):
     state: str
     label: str
     delivery: AccountDeliveryHealthOut
+    history: AccountHistoryHealthOut
     flood: AccountFloodHealthOut
     catchup: AccountCatchupHealthOut
     recent: list[AccountHealthEventOut]

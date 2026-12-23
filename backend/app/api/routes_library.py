@@ -22,9 +22,10 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Lock
-from typing import Literal
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import and_, case, delete, func, or_, select
 from sqlalchemy.exc import IntegrityError
@@ -66,6 +67,13 @@ from app.db.models import (
 from app.db.session import Database
 from app.library import exceptions as library_exceptions
 from app.library import importer, remote_probe, restore_preview, restore_schemas, scanner, uploader, verification
+from app.library.identity_inventory import (
+    INVENTORY_RULES_VERSION,
+    REASON_CATEGORY,
+    filter_rows,
+    load_inventory,
+    summarize,
+)
 from app.library.origin import normalize_amane_origin, normalize_origin_payload
 from app.library.read_diagnostics import ReadDiagnosticsResponse
 from app.library.runtime import AccountMismatch, library_runtime
@@ -726,248 +734,59 @@ async def _current_parts(session, row: LibraryFile) -> list[LibraryPart]:
     return parts
 
 
-def _inventory_row(row) -> dict:
-    """Classify one inventory row without exposing remote identifiers."""
-    parts = int(row["parts"] or 0)
-    expected = int(row["part_count"] or 0)
-    doc_known = int(row["doc_known"] or 0)
-    size_known = int(row["size_known"] or 0)
-    random_known = int(row["random_known"] or 0)
-    version_present = bool(row["version_uuid"])
-    if parts == 0:
-        if expected > 0:
-            return {
-                "file_id": int(row["file_id"]),
-                "name": str(row["name"] or ""),
-                "identity_state": "unknown",
-                "document_id": "unknown",
-                "document_size": "unknown",
-                "material": "unknown",
-                "strong_evidence": False,
-                "parts": 0,
-                "reason": "current_version_parts_missing",
-            }
-        return {
-            "file_id": int(row["file_id"]),
-            "name": str(row["name"] or ""),
-            "identity_state": "not_applicable",
-            "document_id": "not_applicable",
-            "document_size": "not_applicable",
-            "material": "not_applicable",
-            "strong_evidence": False,
-            "parts": 0,
-            "reason": "no_uploaded_parts",
-        }
-    strong = bool(version_present and doc_known == parts and random_known == parts)
-    return {
-        "file_id": int(row["file_id"]),
-        "name": str(row["name"] or ""),
-        "identity_state": "confirmed" if strong else "legacy_unknown",
-        "document_id": "known" if doc_known == parts else "unknown",
-        "document_size": "known" if size_known == parts else "unknown",
-        "material": "current" if version_present else "legacy",
-        "strong_evidence": strong,
-        "parts": parts,
-        "reason": (
-            "confirmed_remote_identity"
-            if strong
-            else ("legacy_material" if not version_present else "incomplete_remote_identity")
-        ),
-    }
-
-
 @router.get("/libraries/{library_id}/identity-inventory")
 async def identity_inventory(
     library_id: int,
     account_id: int | None = Query(None, ge=1),
+    category: Literal["complete", "insufficient", "conflict", "legacy", "not_applicable"] | None = Query(None),
+    reason: str | None = Query(None, max_length=64),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
+    refresh: bool = Query(False),
     db: Database = Depends(get_db),
     _user=Depends(current_user),
 ):
-    """Read-only aggregate of legacy/current remote identity evidence.
+    """Read-only classification of local identity evidence for one library.
 
-    This never contacts Telegram and never returns a document, message or
-    channel identifier.  Only bounded, server-side aggregates are exposed.
+    Every count and every item come from one classification pass over the
+    current version of each file, so the summary and the filtered list cannot
+    disagree.  Nothing here contacts Telegram and no message, document,
+    channel, account or version identifier is returned.  "complete" describes
+    locally consistent metadata; it is not a fresh remote verification and it
+    is never a permission to read, delete or re-send.
     """
     library = await _get_library(db, library_id)
     if account_id is not None and int(library.account_id) != account_id:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "library belongs to another account")
+    if reason is not None and reason not in REASON_CATEGORY:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "unknown reason")
     async with db.read() as session:
-        part_agg = (
-            select(
-                LibraryFile.id.label("file_id"),
-                LibraryFile.name.label("name"),
-                LibraryFile.size.label("size"),
-                LibraryFile.part_count.label("part_count"),
-                LibraryFile.version_uuid.label("version_uuid"),
-                func.count(LibraryPart.id).label("parts"),
-                func.coalesce(
-                    func.sum(case((LibraryPart.document_id > 0, 1), else_=0)), 0
-                ).label("doc_known"),
-                func.coalesce(
-                    func.sum(case((LibraryPart.document_size > 0, 1), else_=0)), 0
-                ).label("size_known"),
-                func.coalesce(
-                    func.sum(case((LibraryPart.send_random_id > 0, 1), else_=0)), 0
-                ).label("random_known"),
-            )
-            .select_from(LibraryFile)
-            .outerjoin(
-                LibraryPart,
-                and_(
-                    LibraryPart.file_id == LibraryFile.id,
-                    LibraryPart.version_uuid == LibraryFile.version_uuid,
-                ),
-            )
-            .where(
-                LibraryFile.library_id == library_id,
-                LibraryFile.deleted_at.is_(None),
-            )
-            .group_by(
-                LibraryFile.id,
-                LibraryFile.name,
-                LibraryFile.size,
-                LibraryFile.part_count,
-                LibraryFile.version_uuid,
-            )
-            .subquery()
+        rows, generated_at, stale = await load_inventory(
+            session,
+            library_id=int(library.id),
+            account_id=int(library.account_id or 0),
+            library_channel=int(library.channel_id or 0),
+            library_account=int(library.account_id or 0),
+            refresh=refresh,
         )
-        summary = (
-            await session.execute(
-                select(
-                    func.count().label("total"),
-                    func.sum(
-                        case(
-                            (
-                                and_(
-                                    part_agg.c.parts == 0,
-                                    part_agg.c.part_count > 0,
-                                ),
-                                1,
-                            ),
-                            else_=0,
-                        )
-                    ).label("unknown_material"),
-                    func.sum(case((part_agg.c.parts == 0, 1), else_=0)).label(
-                        "not_applicable"
-                    ),
-                    func.sum(
-                        case(
-                            (
-                                and_(
-                                    part_agg.c.parts > 0,
-                                    part_agg.c.version_uuid != "",
-                                    part_agg.c.doc_known == part_agg.c.parts,
-                                    part_agg.c.random_known == part_agg.c.parts,
-                                ),
-                                1,
-                            ),
-                            else_=0,
-                        )
-                    ).label("strong_evidence"),
-                    func.sum(
-                        case(
-                            (
-                                and_(
-                                    part_agg.c.parts > 0,
-                                    part_agg.c.version_uuid != "",
-                                ),
-                                1,
-                            ),
-                            else_=0,
-                        )
-                    ).label("material_current"),
-                    func.sum(
-                        case(
-                            (
-                                and_(
-                                    part_agg.c.parts > 0,
-                                    part_agg.c.version_uuid == "",
-                                ),
-                                1,
-                            ),
-                            else_=0,
-                        )
-                    ).label("material_legacy"),
-                    func.sum(
-                        case(
-                            (
-                                and_(
-                                    part_agg.c.parts > 0,
-                                    part_agg.c.doc_known == part_agg.c.parts,
-                                ),
-                                1,
-                            ),
-                            else_=0,
-                        )
-                    ).label("doc_known"),
-                    func.sum(
-                        case(
-                            (
-                                and_(
-                                    part_agg.c.parts > 0,
-                                    part_agg.c.size_known == part_agg.c.parts,
-                                ),
-                                1,
-                            ),
-                            else_=0,
-                        )
-                    ).label("size_known"),
-                ).select_from(part_agg)
-            )
-        ).one()
-        rows = (
-            await session.execute(
-                select(part_agg)
-                .order_by(part_agg.c.file_id)
-                .offset(offset)
-                .limit(limit)
-            )
-        ).mappings().all()
-    total = int(summary.total or 0)
-    unknown = int(summary.unknown_material or 0)
-    not_applicable = int(summary.not_applicable or 0) - unknown
-    with_parts = total - not_applicable - unknown
-    strong = int(summary.strong_evidence or 0)
-    legacy_unknown = max(0, with_parts - strong)
-    doc_known = int(summary.doc_known or 0)
-    size_known = int(summary.size_known or 0)
+    matched = filter_rows(rows, category, reason)
+    page = matched[offset : offset + limit]
     return {
-        "library_id": int(library_id),
-        "account_id": int(library.account_id),
+        "library_id": int(library.id),
+        "account_id": int(library.account_id or 0),
         "read_only": True,
         "remote_probe": False,
-        "total": total,
-        "returned": len(rows),
+        "rules_version": INVENTORY_RULES_VERSION,
+        "generated_at": generated_at,
+        "stale": stale,
+        "total": len(rows),
+        "matched": len(matched),
+        "returned": len(page),
         "limit": limit,
         "offset": offset,
-        "summary": {
-            "strong_evidence": strong,
-            "identity": {
-                "confirmed": strong,
-                "legacy_unknown": legacy_unknown,
-                "unknown": unknown,
-                "not_applicable": not_applicable,
-            },
-            "document_id": {
-                "known": doc_known,
-                "unknown": max(0, with_parts + unknown - doc_known),
-                "not_applicable": not_applicable,
-            },
-            "document_size": {
-                "known": size_known,
-                "unknown": max(0, with_parts + unknown - size_known),
-                "not_applicable": not_applicable,
-            },
-            "material": {
-                "current": int(summary.material_current or 0),
-                "legacy": int(summary.material_legacy or 0),
-                "unknown": unknown,
-                "not_applicable": not_applicable,
-            },
-        },
-        "items": [_inventory_row(row) for row in rows],
+        "filters": {"category": category, "reason": reason},
+        "summary": summarize(rows),
+        "items": [row.as_item() for row in page],
     }
 
 
@@ -5411,6 +5230,48 @@ def _restore_identity(
     )
 
 
+class _PreviewReportResponse(JSONResponse):
+    """JSON response that keeps the preview admission lease until send ends."""
+
+    def __init__(
+        self,
+        content: Any,
+        status_code: int = 200,
+        headers: dict[str, str] | None = None,
+        media_type: str | None = None,
+        background: Any = None,
+    ) -> None:
+        lease = restore_preview.take_response_lease()
+        self._preview_lease = lease
+        if lease is not None:
+            lease.add_hold()
+        super().__init__(
+            content,
+            status_code=status_code,
+            headers=headers,
+            media_type=media_type,
+            background=background,
+        )
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            lease = self._preview_lease
+            self._preview_lease = None
+            if lease is not None:
+                lease.release_hold_from_any_thread()
+
+    def __del__(self) -> None:
+        lease = getattr(self, "_preview_lease", None)
+        if lease is not None:
+            self._preview_lease = None
+            try:
+                lease.release_hold_from_any_thread()
+            except Exception:
+                pass
+
+
 def _restore_download_response(raw: bytes, filename: str) -> Response:
     return Response(
         content=raw,
@@ -5468,6 +5329,7 @@ async def list_restore_manifests(
     "/libraries/{library_id}/restore-preview",
     response_model=restore_schemas.RestorePreviewReport,
     responses=_RESTORE_ERROR_RESPONSES,
+    response_class=_PreviewReportResponse,
 )
 async def preview_restore_manifest(
     library_id: int,
@@ -5486,7 +5348,7 @@ async def preview_restore_manifest(
     )
     async with db.read() as session:
         try:
-            return await restore_preview.preview_manifest(session, library_id, identity)
+            report = await restore_preview.preview_manifest(session, library_id, identity)
         except restore_preview.RestorePreviewError as exc:
             headers = (
                 {"Retry-After": str(exc.retry_after)}
@@ -5496,6 +5358,8 @@ async def preview_restore_manifest(
             raise HTTPException(
                 status_code=exc.status_code, detail=exc.detail, headers=headers
             ) from exc
+    restore_preview.bind_response_lease(report)
+    return report
 
 
 @router.get(
@@ -5527,7 +5391,14 @@ async def download_restore_manifest(
         try:
             raw, filename = await restore_preview.download_manifest(session, library_id, identity)
         except restore_preview.RestorePreviewError as exc:
-            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+            headers = (
+                {"Retry-After": str(exc.retry_after)}
+                if getattr(exc, "retry_after", None)
+                else None
+            )
+            raise HTTPException(
+                status_code=exc.status_code, detail=exc.detail, headers=headers
+            ) from exc
     return _restore_download_response(raw, filename)
 
 
@@ -5560,7 +5431,14 @@ async def download_restore_preview_report(
         try:
             raw, filename = await restore_preview.preview_report(session, library_id, identity)
         except restore_preview.RestorePreviewError as exc:
-            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+            headers = (
+                {"Retry-After": str(exc.retry_after)}
+                if getattr(exc, "retry_after", None)
+                else None
+            )
+            raise HTTPException(
+                status_code=exc.status_code, detail=exc.detail, headers=headers
+            ) from exc
     return _restore_download_response(raw, filename)
 
 

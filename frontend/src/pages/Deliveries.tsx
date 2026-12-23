@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   ArrowDownToLine,
@@ -15,7 +15,7 @@ import {
   X,
   type LucideIcon,
 } from "lucide-react";
-import { api, errorMessage } from "../api";
+import { api, ApiError, errorMessage } from "../api";
 import { fmtDate, fmtShortDate } from "../lib/format";
 import { useAccount } from "../providers/account-provider";
 import { useDeliveries, useDeliveryReasons, useDestinations, type DeliveryFilters } from "../data/queries";
@@ -92,8 +92,18 @@ function statusHint(row: Delivery): string | undefined {
   return `${when} 自动重试`;
 }
 
+/** Readable deep-link failures; 401/403/404 are expected when a link crosses scope. */
+function describeDetailError(err: unknown): string {
+  if (err instanceof ApiError) {
+    if (err.status === 401) return "登录状态已失效，请重新登录后再打开这条投递。";
+    if (err.status === 403) return "这条投递不属于当前账号，可能链接来自其他账号；请切换到对应账号后再试。";
+    if (err.status === 404) return "投递不存在或已被删除，链接可能已过时。";
+  }
+  return "无法打开这条投递：" + errorMessage(err);
+}
+
 export default function DeliveriesPage() {
-  const { selectedId } = useAccount();
+  const { selectedId, accounts, select, loading: accountsLoading } = useAccount();
   const queryClient = useQueryClient();
   // Filters live in the URL: a reload or a shared link shows the same view.
   const [status, setStatus] = useUrlState("status");
@@ -102,13 +112,27 @@ export default function DeliveriesPage() {
   const [search, setSearch] = useUrlState("q");
   const [reason, setReason] = useUrlState("reason");
   const [deliveryParam, setDeliveryParam] = useUrlState("delivery");
+  const [accountParam, setAccountParam] = useUrlState("account");
   const clearFilters = useClearUrlState(["status", "destination", "origin", "q", "reason"]);
   const [selected, setSelected] = useState<number[]>([]);
   const [detail, setDetail] = useState<Delivery | null>(null);
+  const [detailAccountId, setDetailAccountId] = useState<number | undefined>(undefined);
+  const [detailError, setDetailError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const destinations = useDestinations(selectedId);
-  const reasons = useDeliveryReasons(7, selectedId ?? undefined);
+  // A deep link can name the account it came from (?account=ID). The very first
+  // list/detail request already uses that account, then the provider selection is
+  // synced below, so nothing is fetched under the previously selected account.
+  const accountParamId = accountParam ? Number(accountParam) : undefined;
+  const deepAccountExists =
+    accountParamId !== undefined && accounts.some((item) => item.id === accountParamId);
+  const deepAccountInvalid =
+    accountParamId !== undefined && !accountsLoading && accounts.length > 0 && !deepAccountExists;
+  const targetAccountId =
+    accountParamId !== undefined && !deepAccountInvalid ? accountParamId : selectedId;
+
+  const destinations = useDestinations(targetAccountId);
+  const reasons = useDeliveryReasons(7, targetAccountId ?? undefined);
 
   const filters = useMemo<DeliveryFilters>(
     () => ({
@@ -117,9 +141,9 @@ export default function DeliveriesPage() {
       origin: origin || undefined,
       q: search.trim() || undefined,
       reason: reason || undefined,
-      account_id: selectedId ?? undefined,
+      account_id: targetAccountId ?? undefined,
     }),
-    [status, destinationId, origin, search, reason, selectedId]
+    [status, destinationId, origin, search, reason, targetAccountId]
   );
 
   const deliveries = useDeliveries(filters);
@@ -128,33 +152,113 @@ export default function DeliveriesPage() {
     [deliveries.data]
   );
 
-  // A health event links straight to its delivery. Fetch it only when the row is
-  // not in the current page; the API enforces the selected account's scope.
+  // Sync the provider to the account named by a deep link, then drop the param so
+  // a later manual switch is not pulled back to the link's account.
   useEffect(() => {
-    if (!deliveryParam) return;
+    if (!accountParam || accountsLoading || !accounts.length) return;
+    if (accountParamId === undefined || !Number.isInteger(accountParamId) || !deepAccountExists) return;
+    if (accountParamId !== selectedId) {
+      const target = accounts.find((item) => item.id === accountParamId);
+      select(accountParamId);
+      toast.success(`已切换到账号 ${target?.display_name || target?.phone || accountParamId} 查看这条投递`);
+    }
+    setAccountParam("");
+  }, [
+    accountParam,
+    accounts,
+    accountsLoading,
+    accountParamId,
+    deepAccountExists,
+    selectedId,
+    select,
+    setAccountParam,
+  ]);
+
+  // Switching accounts drops the old detail and the old deep-link id; the old
+  // fetch is aborted by the detail effect cleanup, so stale rows cannot land.
+  // A new link that names its own account (?delivery=..&account=..) keeps its
+  // delivery id: only an account-less id belongs to the account we just left.
+  const lastAccountRef = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    const previous = lastAccountRef.current;
+    if (previous !== undefined && previous !== targetAccountId) {
+      setDetail(null);
+      setDetailAccountId(undefined);
+      setDetailError(null);
+      if (deliveryParam && !accountParam) setDeliveryParam("");
+    }
+    lastAccountRef.current = targetAccountId;
+  }, [targetAccountId, deliveryParam, accountParam, setDeliveryParam]);
+
+  // A health event links straight to its delivery, scoped to the account in the
+  // link. The API still enforces scope; a mismatch becomes a readable message.
+  // Remember whether the open detail came from a link so that dropping the
+  // link's ?delivery= never closes a detail opened from a list row.
+  const lastLinkParamRef = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!deliveryParam) {
+      if (lastLinkParamRef.current) {
+        setDetail(null);
+        setDetailAccountId(undefined);
+        setDetailError(null);
+      }
+      lastLinkParamRef.current = undefined;
+      return;
+    }
+    lastLinkParamRef.current = deliveryParam;
     const id = Number(deliveryParam);
-    if (!Number.isInteger(id) || id <= 0) return;
+    if (!Number.isInteger(id) || id <= 0) {
+      setDetail(null);
+      setDetailError("链接中的投递编号无效。");
+      return;
+    }
+    if (accountsLoading) return;
+    if (deepAccountInvalid) {
+      setDetail(null);
+      setDetailError("链接中的账号不存在或不可访问，无法打开这条投递。");
+      return;
+    }
+    if (targetAccountId === undefined) return;
     const visible = rows.find((row) => row.id === id);
     if (visible) {
       setDetail(visible);
+      setDetailAccountId(targetAccountId);
+      setDetailError(null);
       return;
     }
-    let cancelled = false;
-    api<Delivery>(`/api/deliveries/${id}`, { query: { account_id: selectedId } })
+    const controller = new AbortController();
+    setDetailError(null);
+    api<Delivery>(`/api/deliveries/${id}`, {
+      query: { account_id: targetAccountId },
+      signal: controller.signal,
+    })
       .then((row) => {
-        if (!cancelled) setDetail(row);
+        if (controller.signal.aborted) return;
+        setDetail(row);
+        setDetailAccountId(targetAccountId);
+        setDetailError(null);
       })
       .catch((err) => {
-        if (!cancelled) toast.error("无法打开这条投递", { description: errorMessage(err) });
+        if (controller.signal.aborted) return;
+        setDetail(null);
+        setDetailAccountId(undefined);
+        setDetailError(describeDetailError(err));
       });
-    return () => {
-      cancelled = true;
-    };
-  }, [deliveryParam, rows, selectedId]);
+    return () => controller.abort();
+  }, [deliveryParam, rows, targetAccountId, accountsLoading, deepAccountInvalid]);
 
   function closeDetail() {
     setDetail(null);
+    setDetailAccountId(undefined);
+    setDetailError(null);
     if (deliveryParam) setDeliveryParam("");
+  }
+
+  /** A row opened from the list belongs to the account the list was fetched for. */
+  function openRow(row: Delivery) {
+    setDetail(row);
+    setDetailAccountId(targetAccountId);
+    setDetailError(null);
   }
 
   const activeFilters = Boolean(status || destinationId || origin || search.trim() || reason);
@@ -168,10 +272,10 @@ export default function DeliveriesPage() {
     if (origin) params.set("origin", origin);
     if (search.trim()) params.set("q", search.trim());
     if (reason) params.set("reason", reason);
-    if (selectedId) params.set("account_id", String(selectedId));
+    if (targetAccountId) params.set("account_id", String(targetAccountId));
     const query = params.toString();
     return `/api/deliveries.csv${query ? `?${query}` : ""}`;
-  }, [status, destinationId, origin, search, reason, selectedId]);
+  }, [status, destinationId, origin, search, reason, targetAccountId]);
 
   function toggle(id: number) {
     setSelected((current) =>
@@ -188,7 +292,7 @@ export default function DeliveriesPage() {
     try {
       const result = await api<RetryResult>("/api/deliveries/retry", {
         method: "POST",
-        json: ids ? { ids } : { account_id: selectedId ?? undefined },
+        json: ids ? { ids } : { account_id: targetAccountId ?? undefined },
       });
       toast.success(`已重新排队 ${result.retried} 条`);
       setSelected([]);
@@ -247,6 +351,20 @@ export default function DeliveriesPage() {
           </div>
         }
       />
+
+      {detailError ? (
+        <div
+          role="alert"
+          className="flex items-start justify-between gap-3 rounded-control border border-danger/30 bg-danger/10 px-3 py-2 text-xs text-danger"
+        >
+          <span>{detailError}</span>
+          {deliveryParam ? (
+            <button type="button" className="shrink-0 underline" onClick={closeDetail}>
+              关闭
+            </button>
+          ) : null}
+        </div>
+      ) : null}
 
       <div className="flex flex-col gap-3">
         <Tabs items={QUICK} value={status} onChange={setStatus} variant="segmented" />
@@ -373,7 +491,7 @@ export default function DeliveriesPage() {
                       onChange={() => toggle(row.id)}
                       aria-label={`选择记录 ${row.id}`}
                     />
-                    <button type="button" className="min-w-0 flex-1 text-left" onClick={() => setDetail(row)}>
+                    <button type="button" className="min-w-0 flex-1 text-left" onClick={() => openRow(row)}>
                       <div className="flex items-center gap-2">
                         <span className="min-w-0 flex-1 truncate text-sm font-medium text-fg">
                           {row.source_title || "—"}
@@ -424,7 +542,7 @@ export default function DeliveriesPage() {
                       <Tr
                         key={row.id}
                         className={cn("cursor-pointer", selected.includes(row.id) && "bg-primary-soft/30")}
-                        onClick={() => setDetail(row)}
+                        onClick={() => openRow(row)}
                       >
                         <Td onClick={(event) => event.stopPropagation()}>
                           <input
@@ -508,7 +626,7 @@ export default function DeliveriesPage() {
       </Card>
 
       <Drawer
-        open={Boolean(detail)}
+        open={Boolean(detail) && detailAccountId === targetAccountId}
         onClose={closeDetail}
         title={detail ? `投递 #${detail.id}` : ""}
         description={detail ? `${detail.source_title} → ${detail.destination_title}` : undefined}

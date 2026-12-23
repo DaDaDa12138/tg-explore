@@ -1,5 +1,5 @@
 import { EyeOff, LogIn, RefreshCw, ShieldCheck, Trash2 } from "lucide-react";
-import { fmtAgo, fmtBytes, fmtDuration } from "../../lib/format";
+import { fmtAgo, fmtBytes, fmtDate, fmtDuration } from "../../lib/format";
 import { Avatar } from "../../components/ui/avatar";
 import { Badge, StatusDot, type Tone } from "../../components/ui/badge";
 import { Button } from "../../components/ui/button";
@@ -23,6 +23,62 @@ const STATUS: Record<string, { tone: Tone; label: string }> = {
   flood: { tone: "warn", label: "限流冷却中" },
   banned: { tone: "danger", label: "账号受限" },
 };
+
+// Newer fields until types.gen.ts is regenerated from the updated OpenAPI schema.
+type HealthBase = NonNullable<Account["health"]>;
+type HealthDelivery = HealthBase["delivery"] & {
+  permanent?: number;
+  history_failed?: number;
+  due?: number;
+  waiting?: number;
+  cooldown?: number;
+  unscheduled?: number;
+  ready_since?: string | null;
+  next_retry_state?: string;
+  skipped_filtered?: number;
+  skipped_protected?: number;
+  skipped_source_gone?: number;
+  skipped_manual?: number;
+  skipped_unknown?: number;
+};
+type HealthEvent = HealthBase["recent"][number] & { category?: string | null };
+type HealthHistory = {
+  failed: number;
+  exhausted: number;
+  permanent: number;
+  history_failed: number;
+  actionable: number;
+  label: string;
+};
+type HealthView = Omit<HealthBase, "delivery" | "recent"> & {
+  delivery: HealthDelivery;
+  history?: HealthHistory;
+  recent: HealthEvent[];
+};
+
+const EVENT_STATUS: Record<string, string> = {
+  retry_due: "已到期待重试",
+  retry_cooldown: "限流冷却中",
+  retry_waiting: "等待重试",
+  retry_unknown: "重试时间未知",
+  failed_exhausted: "重试耗尽",
+  failed_permanent: "永久失败",
+  failed_history: "历史失败",
+  skipped_filtered: "规则过滤",
+  skipped_protected: "保护跳过",
+  skipped_source_gone: "来源已失效",
+  skipped_manual: "手动跳过",
+  skipped_unknown: "原因未知的跳过",
+};
+
+function eventStatusLabel(event: HealthEvent): string {
+  const byCategory = EVENT_STATUS[event.category ?? ""];
+  if (byCategory) return byCategory;
+  if (event.status === "pending") return "等待重试";
+  if (event.status === "failed") return "已失败";
+  if (event.status === "skipped") return "已跳过";
+  return event.status;
+}
 
 /** One account: identity, transport budget, unreadable-channel warning and actions. */
 export function AccountCard({
@@ -52,6 +108,17 @@ export function AccountCard({
   // A dead session cannot be revived by reconnecting: Telegram wants a new login,
   // so send the operator straight to the login drawer instead of a dead end.
   const needsLogin = account.status === "need_login";
+  const health = account.health as HealthView | null;
+  const delivery = health?.delivery;
+  const history = health?.history;
+  const skippedTotal = delivery
+    ? (delivery.skipped_filtered ?? 0) +
+      (delivery.skipped_protected ?? 0) +
+      (delivery.skipped_source_gone ?? 0) +
+      (delivery.skipped_manual ?? 0) +
+      (delivery.skipped_unknown ?? 0)
+    : 0;
+  const detailHref = (deliveryId: number) => `/deliveries?delivery=${deliveryId}&account=${account.id}`;
   return (
     <Card data-testid="account-card" className={active ? "min-w-0 border-primary/40 ring-1 ring-primary/20" : "min-w-0"}>
       <CardBody className="space-y-3">
@@ -129,83 +196,108 @@ export function AccountCard({
           ))}
         </div>
 
-        {account.health ? (
+        {health && delivery ? (
           <div className="space-y-2 rounded-control border border-line bg-surface-2/40 px-2.5 py-2">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-medium text-fg">健康 · {account.health.label}</span>
+              <span className="text-xs font-medium text-fg">当前服务 · {health.label}</span>
               <Badge
                 tone={
-                  account.health.state === "ok"
+                  health.state === "ok"
                     ? "success"
-                    : account.health.state === "cooldown" || account.health.state === "retrying"
+                    : health.state === "cooldown" || health.state === "retrying"
                       ? "warn"
-                      : account.health.state === "paused"
+                      : health.state === "paused"
                         ? "neutral"
                         : "danger"
                 }
                 dot
               >
-                {HEALTH_LABEL[account.health.state] ?? account.health.state}
+                {HEALTH_LABEL[health.state] ?? health.state}
               </Badge>
             </div>
             <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-[11px] text-fg-muted">
               <span>
-                待发 {account.health.delivery.pending} · 重试 {account.health.delivery.retrying}
+                待发 {delivery.pending} · 重试 {delivery.retrying} · 冷却 {delivery.cooldown ?? 0}
               </span>
               <span>
-                失败 {account.health.delivery.failed} · 耗尽 {account.health.delivery.exhausted}
+                已到期 {delivery.due ?? 0} · 等待 {delivery.waiting ?? 0} · 时间未知 {delivery.unscheduled ?? 0}
               </span>
               <span className="col-span-2">
-                {account.health.flood.label}
-                {account.health.flood.remaining_seconds
-                  ? ` · 约 ${fmtDuration(account.health.flood.remaining_seconds)}`
+                下次重试：
+                {delivery.next_retry_state === "ready"
+                  ? `已到期待重试${delivery.ready_since ? `（${fmtAgo(delivery.ready_since)}到期，${fmtDate(delivery.ready_since)}）` : ""}`
+                  : delivery.next_retry_at
+                    ? `${fmtAgo(delivery.next_retry_at)}（${fmtDate(delivery.next_retry_at)}）`
+                    : delivery.next_retry_state === "unknown"
+                      ? "重试时间未知"
+                      : "当前没有排定的重试"}
+              </span>
+              <span className="col-span-2">
+                {health.flood.label}
+                {health.flood.remaining_seconds
+                  ? ` · 约 ${fmtDuration(health.flood.remaining_seconds)}`
                   : ""}
-                {account.health.flood.last_observed_seconds
-                  ? ` · 最近一次 ${account.health.flood.last_observed_seconds}s`
+                {health.flood.last_observed_at
+                  ? ` · 最近观测 ${fmtAgo(health.flood.last_observed_at)}（${fmtDate(health.flood.last_observed_at)}）`
+                  : " · 没有可靠观测记录"}
+                {health.flood.last_observed_seconds
+                  ? ` · 当时报 ${health.flood.last_observed_seconds}s`
                   : ""}
               </span>
               <span className="col-span-2">
-                读取异常 {account.health.catchup.sources_with_errors} 个源
-                {account.health.catchup.unreadable_sources
-                  ? `（其中 ${account.health.catchup.unreadable_sources} 个不可读）`
+                读取异常 {health.catchup.sources_with_errors} 个源
+                {health.catchup.unreadable_sources
+                  ? `（其中 ${health.catchup.unreadable_sources} 个不可读）`
                   : ""}
-                {account.health.catchup.label ? ` · ${account.health.catchup.label}` : ""}
-                {account.health.delivery.next_retry_at
-                  ? ` · 下次重试 ${fmtAgo(account.health.delivery.next_retry_at)}`
-                  : ""}
+                {health.catchup.label ? ` · ${health.catchup.label}` : ""}
               </span>
             </div>
-            {account.health.recent.length ? (
+            {history ? (
+              <div className="rounded-control border border-line bg-surface px-2 py-1.5 text-[11px] text-fg-muted">
+                <p className="font-medium text-fg">历史失败 · {history.label}</p>
+                <p className="mt-0.5">
+                  失败 {history.failed}（耗尽 {history.exhausted} · 永久 {history.permanent} · 可重试 {history.history_failed}）· 历史项不会自动清除
+                </p>
+                <p className="mt-0.5">
+                  跳过 {skippedTotal}（规则 {delivery.skipped_filtered ?? 0} · 保护 {delivery.skipped_protected ?? 0} · 来源失效 {delivery.skipped_source_gone ?? 0} · 手动 {delivery.skipped_manual ?? 0} · 原因未知 {delivery.skipped_unknown ?? 0}）
+                </p>
+              </div>
+            ) : null}
+            {health.recent.length ? (
               <div className="space-y-1">
-                {account.health.recent.slice(0, 3).map((event) => (
+                {health.recent.slice(0, 3).map((event) => (
                   <a
                     key={event.delivery_id}
-                    href={`/deliveries?delivery=${event.delivery_id}`}
+                    href={detailHref(event.delivery_id)}
                     className="flex items-center justify-between gap-2 rounded-control border border-line bg-surface px-2 py-1 text-[11px] text-fg-muted hover:text-fg"
                   >
                     <span className="min-w-0 truncate">
                       {event.label} · 第 {event.attempts} 次
                     </span>
                     <span className="shrink-0 text-fg-subtle">
-                      {event.status === "pending" ? "等待重试" : event.status === "failed" ? "已失败" : "已跳过"}
-                      {event.next_retry_at ? ` · ${fmtAgo(event.next_retry_at)}` : ""}
+                      {eventStatusLabel(event)}
+                      {event.at ? ` · ${fmtAgo(event.at)}` : ""}
+                      {event.next_retry_at ? ` · 下次 ${fmtAgo(event.next_retry_at)}` : ""}
                     </span>
                   </a>
                 ))}
-                {account.health.recent.length > 3 ? (
+                {health.recent.length > 3 ? (
                   <details className="text-[11px] text-fg-subtle">
-                    <summary className="cursor-pointer select-none">展开全部 {account.health.recent.length} 条</summary>
+                    <summary className="cursor-pointer select-none">展开全部 {health.recent.length} 条</summary>
                     <div className="mt-1 space-y-1">
-                      {account.health.recent.slice(3).map((event) => (
+                      {health.recent.slice(3).map((event) => (
                         <a
                           key={event.delivery_id}
-                          href={`/deliveries?delivery=${event.delivery_id}`}
+                          href={detailHref(event.delivery_id)}
                           className="flex items-center justify-between gap-2 rounded-control border border-line bg-surface px-2 py-1 text-fg-muted hover:text-fg"
                         >
                           <span className="min-w-0 truncate">
                             {event.label} · 第 {event.attempts} 次
                           </span>
-                          <span className="shrink-0 text-fg-subtle">{event.status}</span>
+                          <span className="shrink-0 text-fg-subtle">
+                            {eventStatusLabel(event)}
+                            {event.at ? ` · ${fmtAgo(event.at)}` : ""}
+                          </span>
                         </a>
                       ))}
                     </div>
@@ -213,18 +305,18 @@ export function AccountCard({
                 ) : null}
               </div>
             ) : (
-              <p className="text-[11px] text-fg-subtle">最近没有失败或重试记录。</p>
+              <p className="text-[11px] text-fg-subtle">最近没有失败、重试或跳过记录。</p>
             )}
-            {account.health.delivery.recent_successes.length ? (
+            {delivery.recent_successes.length ? (
               <details className="text-[11px] text-fg-subtle">
                 <summary className="cursor-pointer select-none">
-                  最近成功 {account.health.delivery.recent_successes.length} 条
+                  最近成功 {delivery.recent_successes.length} 条
                 </summary>
                 <div className="mt-1 space-y-1">
-                  {account.health.delivery.recent_successes.map((item) => (
+                  {delivery.recent_successes.map((item) => (
                     <a
                       key={item.delivery_id}
-                      href={`/deliveries?delivery=${item.delivery_id}`}
+                      href={detailHref(item.delivery_id)}
                       className="flex items-center justify-between gap-2 rounded-control border border-line bg-surface px-2 py-1 text-fg-muted hover:text-fg"
                     >
                       <span>已发送 · 第 {item.attempts} 次</span>
@@ -235,7 +327,7 @@ export function AccountCard({
               </details>
             ) : null}
             <p className="text-[10px] text-fg-subtle">
-              健康摘要只统计当前进程能看到的持久记录；最近 {account.health.recent.length} 条仅展示异常事件。
+              当前服务与历史失败分开展示；历史失败不会自动清除。最近 {health.recent.length} 条按异常优先排序（窗口 20 条）。
             </p>
           </div>
         ) : account.flood_remaining && account.flood_remaining > 0 ? (

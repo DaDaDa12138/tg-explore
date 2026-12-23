@@ -1562,10 +1562,14 @@ export interface paths {
         };
         /**
          * Identity Inventory
-         * @description Read-only aggregate of legacy/current remote identity evidence.
+         * @description Read-only classification of local identity evidence for one library.
          *
-         *     This never contacts Telegram and never returns a document, message or
-         *     channel identifier.  Only bounded, server-side aggregates are exposed.
+         *     Every count and every item come from one classification pass over the
+         *     current version of each file, so the summary and the filtered list cannot
+         *     disagree.  Nothing here contacts Telegram and no message, document,
+         *     channel, account or version identifier is returned.  "complete" describes
+         *     locally consistent metadata; it is not a fresh remote verification and it
+         *     is never a permission to read, delete or re-send.
          */
         get: operations["identity_inventory_api_library_libraries__library_id__identity_inventory_get"];
         put?: never;
@@ -2732,14 +2736,76 @@ export interface components {
             failed: number;
             /** Exhausted */
             exhausted: number;
+            /**
+             * Permanent
+             * @default 0
+             */
+            permanent: number;
+            /**
+             * History Failed
+             * @default 0
+             */
+            history_failed: number;
+            /**
+             * Due
+             * @default 0
+             */
+            due: number;
+            /**
+             * Waiting
+             * @default 0
+             */
+            waiting: number;
+            /**
+             * Cooldown
+             * @default 0
+             */
+            cooldown: number;
+            /**
+             * Unscheduled
+             * @default 0
+             */
+            unscheduled: number;
+            /** Ready Since */
+            ready_since?: string | null;
             /** Next Retry At */
             next_retry_at: string | null;
+            /**
+             * Next Retry State
+             * @default none
+             */
+            next_retry_state: string;
             /** Max Attempts */
             max_attempts: number;
             /** Affected Pending */
             affected_pending: number;
             /** Recent Successes */
             recent_successes: components["schemas"]["AccountSuccessOut"][];
+            /**
+             * Skipped Filtered
+             * @default 0
+             */
+            skipped_filtered: number;
+            /**
+             * Skipped Protected
+             * @default 0
+             */
+            skipped_protected: number;
+            /**
+             * Skipped Source Gone
+             * @default 0
+             */
+            skipped_source_gone: number;
+            /**
+             * Skipped Manual
+             * @default 0
+             */
+            skipped_manual: number;
+            /**
+             * Skipped Unknown
+             * @default 0
+             */
+            skipped_unknown: number;
         };
         /** AccountFloodHealthOut */
         AccountFloodHealthOut: {
@@ -2768,6 +2834,8 @@ export interface components {
             kind: string;
             /** Label */
             label: string;
+            /** Category */
+            category?: string | null;
             /** Status */
             status: string;
             /** Attempts */
@@ -2784,6 +2852,7 @@ export interface components {
             /** Label */
             label: string;
             delivery: components["schemas"]["AccountDeliveryHealthOut"];
+            history: components["schemas"]["AccountHistoryHealthOut"];
             flood: components["schemas"]["AccountFloodHealthOut"];
             catchup: components["schemas"]["AccountCatchupHealthOut"];
             /** Recent */
@@ -2792,6 +2861,34 @@ export interface components {
             process_local: boolean;
             /** Generated At */
             generated_at: string;
+        };
+        /**
+         * AccountHistoryHealthOut
+         * @description Historical failed stock: actionable backlog, not current service state.
+         */
+        AccountHistoryHealthOut: {
+            /** Failed */
+            failed: number;
+            /** Exhausted */
+            exhausted: number;
+            /** Permanent */
+            permanent: number;
+            /** History Failed */
+            history_failed: number;
+            /** Skipped Filtered */
+            skipped_filtered: number;
+            /** Skipped Protected */
+            skipped_protected: number;
+            /** Skipped Source Gone */
+            skipped_source_gone: number;
+            /** Skipped Manual */
+            skipped_manual: number;
+            /** Skipped Unknown */
+            skipped_unknown: number;
+            /** Actionable */
+            actionable: number;
+            /** Label */
+            label: string;
         };
         /**
          * AccountOut
@@ -2861,6 +2958,16 @@ export interface components {
             at: string | null;
             /** Delivery Id */
             delivery_id: number;
+            /**
+             * Kind
+             * @default success
+             */
+            kind: string;
+            /**
+             * Category
+             * @default success
+             */
+            category: string;
             /** Status */
             status: string;
             /** Attempts */
@@ -4578,6 +4685,21 @@ export interface components {
         ReadDiagnosticSummary: {
             /** Media Requests */
             media_requests: number;
+            /**
+             * Started In Window
+             * @default 0
+             */
+            started_in_window: number;
+            /**
+             * Settled In Window
+             * @default 0
+             */
+            settled_in_window: number;
+            /**
+             * Settled From Outside Window
+             * @default 0
+             */
+            settled_from_outside_window: number;
             /** Active */
             active: number;
             /** Completed */
@@ -4637,6 +4759,31 @@ export interface components {
             bucket_seconds: number;
             /** Buckets */
             buckets: number;
+            /**
+             * Max Loss Scopes
+             * @default 0
+             */
+            max_loss_scopes: number;
+        };
+        /** ReadDiagnosticsProcessHistory */
+        ReadDiagnosticsProcessHistory: {
+            /**
+             * Evicted Scopes
+             * @default 0
+             */
+            evicted_scopes: number;
+            /**
+             * Untracked Requests
+             * @default 0
+             */
+            untracked_requests: number;
+            /**
+             * Loss Records Dropped
+             * @default 0
+             */
+            loss_records_dropped: number;
+            /** Since */
+            since: string;
         };
         /** ReadDiagnosticsResponse */
         ReadDiagnosticsResponse: {
@@ -4650,6 +4797,8 @@ export interface components {
              * @default full
              */
             coverage: string;
+            /** Coverage Reason */
+            coverage_reason?: string | null;
             /**
              * Tracked
              * @default true
@@ -4665,6 +4814,17 @@ export interface components {
              * @default 0
              */
             untracked_requests: number;
+            /**
+             * Scope Evicted In Window
+             * @default 0
+             */
+            scope_evicted_in_window: number;
+            /**
+             * Scope Untracked In Window
+             * @default 0
+             */
+            scope_untracked_in_window: number;
+            process_history: components["schemas"]["ReadDiagnosticsProcessHistory"];
             /** Observed Since */
             observed_since: string;
             /** Updated At */
@@ -9582,8 +9742,11 @@ export interface operations {
         parameters: {
             query?: {
                 account_id?: number | null;
+                category?: ("complete" | "insufficient" | "conflict" | "legacy" | "not_applicable") | null;
+                reason?: string | null;
                 limit?: number;
                 offset?: number;
+                refresh?: boolean;
             };
             header?: never;
             path: {
