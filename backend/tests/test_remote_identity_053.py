@@ -242,6 +242,7 @@ def _seed_remote_full(client, tmp_path):
             job.options_json = {"verify_mode": "full", "file_id": row.id}
             part = LibraryPart(
                 file_id=row.id,
+                version_uuid=row.version_uuid,
                 idx=0,
                 offset=0,
                 length=10,
