@@ -416,6 +416,7 @@ export default function LibraryPage() {
   const [restoreParam, setRestoreParam] = useUrlState("xrestore");
   const clearJobFilters = useClearUrlState(["status", "kind"]);
   const clearContentParams = useClearUrlState(["cq", "cstatus", "ckind", "csort"]);
+  const clearInventoryParams = useClearUrlState(["invcat", "invreason", "invpage"]);
   const clearExceptionParams = useClearUrlState([
     "xgroup", "xkind", "xscope", "xreview", "xq", "xjob", "xsort",
     "xcand", "xmanifest", "xfile", "xver", "xqueue", "xrestore",
@@ -459,6 +460,8 @@ export default function LibraryPage() {
       setTab("exceptions");
     } else if (["cq", "cstatus", "ckind", "csort", "file"].some((key) => params.get(key))) {
       setTab("content");
+    } else if (["invcat", "invreason", "invpage"].some((key) => params.get(key))) {
+      setTab("access");
     }
   }, [location.search, jobParam]);
 
@@ -513,7 +516,8 @@ export default function LibraryPage() {
     setJobAnchor(0);
     setFileParam("");
     setLibParam("");
-  }, [selectedId, setFileParam, setLibParam]);
+    clearInventoryParams();
+  }, [selectedId, setFileParam, setLibParam, clearInventoryParams]);
 
   useEffect(() => {
     setJobOffset(0);
@@ -696,6 +700,7 @@ export default function LibraryPage() {
     setTab(next);
     if (next !== "exceptions") clearExceptionParams();
     if (next !== "content") clearContentParams();
+    if (next !== "access") clearInventoryParams();
     if (next === "content") {
       setJobParam("");
     } else if (next === "jobs") {
@@ -724,6 +729,7 @@ export default function LibraryPage() {
                 setLibParam("");
                 clearExceptionParams();
                 clearContentParams();
+                clearInventoryParams();
                 setLibraryId(next);
               }}
               onCreate={() => setCreateOpen(true)}
@@ -838,6 +844,7 @@ export default function LibraryPage() {
               }}
               restoreOpen={restoreParam === "1"}
               onRestoreOpenChange={(open) => setRestoreParam(open ? "1" : "")}
+              onOpenFile={(fileId) => setFileParam(String(fileId))}
             />
           ) : tab === "exceptions" ? (
             <ArchiveExceptionsWorkbench
@@ -2437,6 +2444,7 @@ function AccessTab({
   onDelete,
   restoreOpen,
   onRestoreOpenChange,
+  onOpenFile,
 }: {
   library: LibraryRow | null;
   accountName: string;
@@ -2448,6 +2456,7 @@ function AccessTab({
   onDelete: () => void;
   restoreOpen: boolean;
   onRestoreOpenChange: (open: boolean) => void;
+  onOpenFile: (fileId: number) => void;
 }) {
   const global = useQuery({
     queryKey: ["library-dav"],
@@ -2700,6 +2709,7 @@ function AccessTab({
           libraryId={library.id}
           accountId={library.account_id}
           accountName={accountName}
+          onOpenFile={onOpenFile}
         />
 
         <Card>

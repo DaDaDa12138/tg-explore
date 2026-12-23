@@ -28,7 +28,9 @@ _FLOOD_SECONDS = re.compile(r"(?:需等待|wait)\s*(\d+)\s*s", re.IGNORECASE)
 _CODE_PREFIX = re.compile(r"^([A-Z][A-Z0-9_]{0,40}):\s*")
 
 _TEXT_ISSUES: tuple[tuple[tuple[str, ...], str, str], ...] = (
-    (("限流", "需等待", "慢速模式"), "rate_limit", "Telegram 限流"),
+    # Slow mode is a destination-level wait, not an account-wide FloodWait.
+    (("慢速模式",), "slow_mode", "目标频道慢速模式"),
+    (("限流", "需等待"), "rate_limit", "Telegram 限流"),
     (("频道不可访问", "已退出或被封"), "channel_unavailable", "频道不可访问"),
     (("没有该频道的发帖权限", "需要管理员权限", "权限不足"), "permission", "发帖权限不足"),
     (("登录状态", "会话在另一台主机", "重新登录"), "session", "登录状态失效"),
@@ -55,9 +57,34 @@ def _text_issue(error: str | None) -> tuple[str, str] | None:
     return None
 
 
-def classify_delivery_error(error: str | None) -> tuple[str, str]:
-    """Return (stable kind, Chinese label) for a persisted delivery error."""
+def classify_delivery_error(error: str | None, *, status: str | None = None) -> tuple[str, str]:
+    """Return (stable kind, Chinese label) for a persisted delivery error.
+
+    A skipped row is a deliberate/administrative outcome, not a failed delivery.
+    Without a recorded reason the honest label is "原因未知的跳过" rather than
+    pretending it was filtered, protected, or a failure.
+    """
     code = error_code(error)
+    text = (error or "").strip()
+    if status == "skipped":
+        if code == "AD":
+            return "ad_filtered", "广告规则拦截"
+        if code == "FILTERED":
+            return "filtered", "规则过滤"
+        if code == "PROTECTED":
+            return "protected", "频道禁止转发"
+        if code == "SKIPPED":
+            return "manual_skip", "手动跳过"
+        if "source message no longer exists" in text or "source post and comments no longer exist" in text:
+            return "source_gone", "来源消息已不存在"
+        if not text:
+            return "skipped_unknown", "原因未知的跳过"
+        if code in _ISSUE_BY_CODE:
+            return _ISSUE_BY_CODE[code]
+        text_issue = _text_issue(text)
+        if text_issue is not None:
+            return text_issue
+        return "skipped_unknown", "原因未知的跳过"
     if code in _ISSUE_BY_CODE:
         return _ISSUE_BY_CODE[code]
     text_issue = _text_issue(error)
@@ -84,14 +111,33 @@ def flood_seconds(error: str | None) -> int | None:
     return seconds if seconds >= 0 else None
 
 
-def delivery_event(row: Any, *, now: datetime) -> dict[str, Any] | None:
+def delivery_event(
+    row: Any, *, now: datetime, category: str | None = None
+) -> dict[str, Any] | None:
     """One compact, safe recent-event record.  No channel/message ids."""
     error = getattr(row, "error", None)
-    if not error:
-        return None
-    kind, label = classify_delivery_error(error)
     status = str(getattr(row, "status", "") or "")
+    attempts = int(getattr(row, "attempts", 0) or 0)
     next_attempt = getattr(row, "next_attempt_at", None)
+    if not error:
+        if status == "skipped":
+            # A skip without a recorded reason: neither normal nor a failure.
+            kind, label = "skipped_unknown", "原因未知的跳过"
+            if category is None:
+                category = "skipped_unknown"
+        elif status == "pending" and attempts > 0:
+            if next_attempt is None:
+                kind, label = "retry_unknown", "重试时间未知"
+            elif next_attempt > now:
+                kind, label = "retry_waiting", "等待重试"
+            else:
+                kind, label = "retry_due", "已到期待重试"
+            if category is None:
+                category = kind
+        else:
+            return None
+    else:
+        kind, label = classify_delivery_error(error, status=status)
     next_retry = None
     if status == "pending" and next_attempt is not None and next_attempt > now:
         next_retry = utc_iso(next_attempt)
@@ -100,8 +146,9 @@ def delivery_event(row: Any, *, now: datetime) -> dict[str, Any] | None:
         "delivery_id": int(row.id),
         "kind": kind,
         "label": label,
+        "category": category,
         "status": status,
-        "attempts": int(getattr(row, "attempts", 0) or 0),
+        "attempts": attempts,
         "next_retry_at": next_retry,
         "flood_seconds": flood_seconds(error) if kind in {"rate_limit", "slow_mode"} else None,
     }
@@ -125,6 +172,8 @@ def success_event(row: Any) -> dict[str, Any]:
     return {
         "at": utc_iso(getattr(row, "sent_at", None) or getattr(row, "updated_at", None)),
         "delivery_id": int(row.id),
+        "kind": "success",
+        "category": "success",
         "status": str(getattr(row, "status", "") or ""),
         "attempts": int(getattr(row, "attempts", 0) or 0),
     }

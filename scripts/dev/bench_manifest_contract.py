@@ -8,6 +8,7 @@ route backed by an in-memory SQLite fixture.  Timings are process-local and
 include only the measured call; database creation and fixture construction are
 outside the timed sections.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -23,7 +24,7 @@ import statistics
 import sys
 import tempfile
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -59,6 +60,33 @@ LIMITS = {"max_bytes": 8 * 1024 * 1024, "max_files": 10_000, "max_parts": 50_000
 CREATED_AT = datetime(2026, 12, 21, 1, 2, 3)
 MANIFEST_UUID = "60000000-0000-4000-8000-000000000001"
 SHA256 = "a" * 64
+ROUTE_ENDPOINTS = ("preview", "report", "raw")
+
+
+def _git_commit() -> str:
+    env = os.environ.get("GITHUB_SHA") or os.environ.get("GIT_COMMIT") or ""
+    if env.strip():
+        return env.strip()
+    import subprocess
+
+    try:
+        return subprocess.check_output(
+            ["git", "-C", str(ROOT), "rev-parse", "HEAD"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+    except Exception:
+        return ""
+
+
+def _cpu_model() -> str:
+    try:
+        for line in Path("/proc/cpuinfo").read_text(encoding="utf-8").splitlines():
+            if line.startswith("model name"):
+                return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return platform.processor() or ""
 
 
 def _expected_for(raw: bytes) -> EnvelopeExpected:
@@ -254,16 +282,110 @@ def _seed_route_database(db: Database, raw: bytes, expected: EnvelopeExpected) -
     asyncio.run(seed())
 
 
-async def _route_once(db: Database, expected: EnvelopeExpected) -> dict:
-    identity = restore_preview.MaterialIdentity(
+def _route_identity(expected: EnvelopeExpected) -> restore_preview.MaterialIdentity:
+    return restore_preview.MaterialIdentity(
         source="job_pointer",
         job_id=42,
         generation=1,
         expected_uuid=expected.manifest_uuid,
         expected_sha256=expected.sha256,
     )
-    async with db.session_factory() as session:
-        return await restore_preview.preview_manifest(session, 4, identity)
+
+
+def _bench_app(db: Database):
+    from app.api import deps, routes_library
+    from fastapi import FastAPI
+
+    app = FastAPI()
+    app.include_router(routes_library.router)
+
+    @app.get("/healthz")
+    async def healthz():
+        return {"ok": True}
+
+    app.dependency_overrides[deps.get_db] = lambda: db
+    app.dependency_overrides[deps.current_user] = lambda: SimpleNamespace(id=1, username="benchmark")
+    return app
+
+
+async def _start_server(app):
+    import uvicorn
+
+    config = uvicorn.Config(
+        app,
+        host="127.0.0.1",
+        port=0,
+        log_level="warning",
+        access_log=False,
+        lifespan="off",
+    )
+    server = uvicorn.Server(config)
+    task = asyncio.create_task(server.serve())
+    while not server.started:
+        if task.done():
+            task.result()
+        await asyncio.sleep(0.01)
+    port = server.servers[0].sockets[0].getsockname()[1]
+    return server, task, port
+
+
+async def _stop_server(server, task) -> None:
+    server.should_exit = True
+    await task
+
+
+async def _route_once(client, expected: EnvelopeExpected, endpoint: str = "preview") -> bytes:
+    if endpoint == "preview":
+        response = await client.post(
+            "/api/library/libraries/4/restore-preview",
+            json={
+                "source": "job_pointer",
+                "job_id": 42,
+                "generation": 1,
+                "expected_uuid": expected.manifest_uuid,
+                "expected_sha256": expected.sha256,
+            },
+        )
+    else:
+        path = (
+            "/api/library/libraries/4/restore-manifests/download"
+            if endpoint == "raw"
+            else "/api/library/libraries/4/restore-preview/report"
+        )
+        response = await client.get(
+            path,
+            params={
+                "source": "job_pointer",
+                "job_id": 42,
+                "generation": 1,
+                "expected_uuid": expected.manifest_uuid,
+                "expected_sha256": expected.sha256,
+            },
+        )
+    if response.status_code != 200:
+        raise AssertionError(f"{endpoint} route returned {response.status_code}: {response.text[:200]}")
+    return response.content
+
+
+def _assert_route_payload(endpoint: str, value, expected: EnvelopeExpected) -> None:
+    if endpoint in {"preview", "report"}:
+        if not isinstance(value, bytes) or not value.startswith(b"{"):
+            raise AssertionError(f"{endpoint} response is not JSON bytes")
+        parsed = json.loads(value.decode("utf-8"))
+        if parsed.get("report_version") != 1:
+            raise AssertionError(f"{endpoint} response has an unexpected version")
+        if endpoint == "preview" and parsed.get("result") not in {"clean", "review"}:
+            raise AssertionError("preview response has an unexpected result")
+    elif endpoint == "raw":
+        if not isinstance(value, bytes) or len(value) != expected.size:
+            raise AssertionError(
+                "raw response is not byte-preserving: "
+                f"size {len(value) if isinstance(value, bytes) else -1} != {expected.size}"
+            )
+        if hashlib.sha256(value).hexdigest() != expected.sha256:
+            raise AssertionError("raw response sha256 does not match the manifest")
+    else:
+        raise ValueError(f"unknown route endpoint: {endpoint}")
 
 
 async def _measure_route(
@@ -272,6 +394,7 @@ async def _measure_route(
     iterations: int,
     *,
     concurrent: int = 1,
+    endpoint: str = "preview",
 ) -> dict:
     import httpx
 
@@ -286,17 +409,8 @@ async def _measure_route(
             await asyncio.sleep(0.001)
             lag_samples.append(max(0.0, (time.perf_counter() - started - 0.001) * 1000))
 
-    async def health_app(scope, receive, send):
-        if scope["type"] != "http":
-            return
-        await send(
-            {
-                "type": "http.response.start",
-                "status": 200,
-                "headers": [(b"content-type", b"application/json")],
-            }
-        )
-        await send({"type": "http.response.body", "body": b'{"status":"ok"}'})
+    app = _bench_app(db)
+    server, server_task, port = await _start_server(app)
 
     with tempfile.TemporaryDirectory(prefix="tgcopy-bench-probe-") as probe_dir:
         cache = ChunkCache(
@@ -398,8 +512,7 @@ async def _measure_route(
             "asgi": {"spec_version": "2.4"},
         }
 
-        transport = httpx.ASGITransport(app=health_app)
-        client = httpx.AsyncClient(transport=transport, base_url="http://bench")
+        client = httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=120.0)
 
         async def health_probe() -> None:
             while not stop.is_set():
@@ -429,28 +542,46 @@ async def _measure_route(
             asyncio.create_task(health_probe()),
             asyncio.create_task(cache_range_probe()),
         ]
-        samples: list[float] = []
+        per_call: list[float] = []
+        batch_samples: list[float] = []
         cpu_started = time.process_time()
         try:
             await asyncio.sleep(0)
             for _ in range(iterations):
                 started = time.perf_counter_ns()
+
+                async def timed_call():
+                    call_started = time.perf_counter_ns()
+                    value = await _route_once(client, expected, endpoint)
+                    per_call.append((time.perf_counter_ns() - call_started) / 1_000_000)
+                    return value
+
                 if concurrent > 1:
-                    await asyncio.gather(*(_route_once(db, expected) for _ in range(concurrent)))
+                    values = await asyncio.gather(*(timed_call() for _ in range(concurrent)))
                 else:
-                    await _route_once(db, expected)
-                samples.append((time.perf_counter_ns() - started) / 1_000_000)
+                    values = [await timed_call()]
+                batch_samples.append((time.perf_counter_ns() - started) / 1_000_000)
+                for value in values:
+                    _assert_route_payload(endpoint, value, expected)
+                del values
         finally:
             stop.set()
             await asyncio.gather(*tasks)
             await client.aclose()
+            await _stop_server(server, server_task)
     cpu = time.process_time() - cpu_started
-    route = _latency_stats(samples)
+    route = _latency_stats(per_call)
     route.update(
         {
+            "endpoint": endpoint,
             "iterations": iterations,
+            "requests": len(per_call),
             "concurrency": concurrent,
             "cpu_seconds": round(cpu, 4),
+            "batch_ms": _latency_stats(batch_samples),
+            "sample_unit": "per-request wall clock ms",
+            "method": "nearest-rank",
+            "transport": "http-over-tcp-127.0.0.1",
         }
     )
     route["event_loop"] = {
@@ -461,6 +592,110 @@ async def _measure_route(
     route["healthz_probe"] = _latency_stats(health_samples)
     route["webdav_cache_hit_range_probe"] = _latency_stats(cache_samples)
     return route
+
+
+def _route_plan(target_bytes: int, endpoint: str, concurrent: int, iterations: int) -> int:
+    """Bounded sample plan: >=20 samples wherever p95 is reported, fewer for 8 MiB."""
+    large = target_bytes > 2 * 1024 * 1024
+    if endpoint == "preview":
+        if concurrent > 1:
+            return 10 if large else max(20, 2)
+        return 20 if large else max(20, iterations)
+    if large:
+        return 3 if concurrent > 1 else 5
+    return 10 if concurrent > 1 else max(20, iterations)
+
+
+def _run_route_matrix(db: Database, expected: EnvelopeExpected, target: int, iterations: int, engine: str) -> dict:
+    timings: dict = {}
+    for endpoint in ROUTE_ENDPOINTS:
+        for concurrency in (1, 2):
+            count = _route_plan(target, endpoint, concurrency, iterations)
+            suffix = "" if endpoint == "preview" else f"_{endpoint}"
+            if concurrency > 1:
+                suffix += "_concurrent_2"
+            timings[f"route_{engine}{suffix}"] = asyncio.run(
+                _measure_route(db, expected, count, concurrent=concurrency, endpoint=endpoint)
+            )
+    return timings
+
+
+async def _measure_admission_cases(db: Database, expected: EnvelopeExpected) -> dict:
+    """Deterministic cancel and overload cases; not a load test."""
+    settings = get_settings()
+    identity = _route_identity(expected)
+    cases: dict = {}
+
+    async def _cancel_once() -> tuple[bool, float, int, int]:
+        async with db.session_factory() as session:
+            task = asyncio.create_task(restore_preview.preview_manifest(session, 4, identity))
+            state = restore_preview._admission_state(asyncio.get_running_loop())
+            wait_started = time.perf_counter()
+            while state.active == 0 and time.perf_counter() - wait_started < 10:
+                await asyncio.sleep(0.005)
+            active_at_cancel = state.active
+            reserved_at_cancel = state.reserved
+            started = time.perf_counter_ns()
+            task.cancel()
+            cancelled = False
+            try:
+                await task
+            except asyncio.CancelledError:
+                cancelled = True
+            return (
+                cancelled,
+                (time.perf_counter_ns() - started) / 1_000_000,
+                active_at_cancel,
+                reserved_at_cancel,
+            )
+
+    cancelled, cancel_ms, active_at_cancel, reserved_at_cancel = await _cancel_once()
+    state = restore_preview._admission_state(asyncio.get_running_loop())
+    drain_started = time.perf_counter()
+    while state.active > 0 and time.perf_counter() - drain_started < 30:
+        await asyncio.sleep(0.01)
+    cases["cancel"] = {
+        "cancelled": cancelled,
+        "phase": "awaiter cancelled after the admission slot was taken",
+        "active_at_cancel": active_at_cancel,
+        "reserved_at_cancel": reserved_at_cancel,
+        "cancel_to_exit_ms": round(cancel_ms, 4),
+        "worker_drain_ms": round((time.perf_counter() - drain_started) * 1000, 4),
+        "active_after_drain": state.active,
+        "reserved_after_drain": state.reserved,
+        "note": "awaiter cancels; the owned worker keeps the admission lease until it exits",
+    }
+
+    previous = {
+        "restore_preview_admission_concurrency": settings.restore_preview_admission_concurrency,
+        "restore_preview_admission_waiters": settings.restore_preview_admission_waiters,
+        "restore_preview_admission_timeout": settings.restore_preview_admission_timeout,
+    }
+    try:
+        settings.restore_preview_admission_concurrency = 1
+        settings.restore_preview_admission_waiters = 0
+        settings.restore_preview_admission_timeout = 0.05
+        async with restore_preview._preview_admission():
+            started = time.perf_counter_ns()
+            error = None
+            try:
+                async with db.session_factory() as session:
+                    await restore_preview.preview_manifest(session, 4, identity)
+            except restore_preview.RestorePreviewError as exc:
+                error = exc
+            overload_ms = (time.perf_counter_ns() - started) / 1_000_000
+        cases["overload"] = {
+            "status_code": getattr(error, "status_code", None),
+            "code": (getattr(error, "detail", None) or {}).get("code") if error else None,
+            "retry_after": getattr(error, "retry_after", None),
+            "latency_ms": round(overload_ms, 4),
+            "note": "one admission slot held by a synthetic holder; a second preview must fail fast with 503 preview_busy",
+        }
+    finally:
+        for key, value in previous.items():
+            setattr(settings, key, value)
+    return cases
+
 
 def _current_rss_kib() -> int:
     try:
@@ -507,7 +742,22 @@ def main() -> int:
         print("native wheel is required but unavailable", file=sys.stderr)
         return 2
 
+    from app import __version__ as app_version
+
     results: dict = {
+        "artifact": "bench-manifest-066",
+        "generated_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+        "commit": _git_commit(),
+        "app_version": app_version,
+        "cpu_model": _cpu_model(),
+        "env": {
+            "GITHUB_ACTIONS": os.environ.get("GITHUB_ACTIONS", ""),
+            "GITHUB_RUN_ID": os.environ.get("GITHUB_RUN_ID", ""),
+            "GITHUB_WORKFLOW": os.environ.get("GITHUB_WORKFLOW", ""),
+            "ImageOS": os.environ.get("ImageOS", ""),
+            "RUNNER_OS": os.environ.get("RUNNER_OS", ""),
+            "RUNNER_ARCH": os.environ.get("RUNNER_ARCH", ""),
+        },
         "fixture": "synthetic_manifest_sizes",
         "contract_version": CONTRACT_VERSION,
         "python": platform.python_version(),
@@ -524,7 +774,20 @@ def main() -> int:
             "Route timings include the read-only preview service, SQLite fixture queries and report construction.",
             "Rust pure core is measured through the PyO3 binding; the binding itself does not run the Python audit.",
             "Native timings are omitted when the optional wheel is unavailable.",
+            "Route timings are measured over a real HTTP socket (uvicorn on 127.0.0.1, httpx client) and cover preview, raw manifest download and report endpoints.",
+            "Per-request wall clock and batch wall clock are recorded separately; concurrency N means N overlapping requests per batch, each with its own connection.",
+            "p50 is reported only with >=5 samples and p95 only with >=20 samples (nearest-rank); warmup runs are excluded; no sample is ever discarded.",
+            "8 MiB uses a reduced sample plan (20 preview samples at concurrency 1, 10 batches at concurrency 2, 5/3 for raw and report) to stay inside the CI budget.",
+            "The admission cancel/overload cases are deterministic service-level probes, not a load test.",
         ],
+        "method": {
+            "percentile": "nearest-rank",
+            "min_samples": {"p50": 5, "p95": 20},
+            "warmup": "excluded",
+            "clock": "perf_counter_ns",
+            "route_transport": "http-over-tcp-127.0.0.1",
+            "heavy_bench": "CI only; never run on the production VPS",
+        },
     }
 
     for target in targets:
@@ -544,9 +807,15 @@ def main() -> int:
             "parts": parts,
             "iterations": iterations,
             "timings": {
-                "python_reference": _timed(lambda raw=raw, expected=expected: validate_envelope(raw, expected, **LIMITS), iterations),
-                "importer_parse_manifest": _timed(lambda raw=raw: importer.parse_manifest(raw), max(1, iterations // 2)),
-                "preview_core_python": _timed(lambda raw=raw, expected=expected: _preview_core(raw, expected), iterations),
+                "python_reference": _timed(
+                    lambda raw=raw, expected=expected: validate_envelope(raw, expected, **LIMITS), iterations
+                ),
+                "importer_parse_manifest": _timed(
+                    lambda raw=raw: importer.parse_manifest(raw), max(1, iterations // 2)
+                ),
+                "preview_core_python": _timed(
+                    lambda raw=raw, expected=expected: _preview_core(raw, expected), iterations
+                ),
             },
             "native": {"available": native_available},
         }
@@ -594,13 +863,9 @@ def main() -> int:
                     db = Database(f"sqlite+aiosqlite:///{Path(directory) / 'route.db'}")
                     try:
                         _seed_route_database(db, raw, expected)
-                        size_result["timings"]["route_rust"] = asyncio.run(
-                            _measure_route(db, expected, max(20, iterations))
-                        )
-                        if target <= 1024 * 1024:
-                            size_result["timings"]["route_rust_concurrent_2"] = asyncio.run(
-                                _measure_route(db, expected, max(20, 2), concurrent=2)
-                            )
+                        size_result["timings"].update(_run_route_matrix(db, expected, target, iterations, "rust"))
+                        if target <= 1024 * 1024 and "admission_cases" not in results:
+                            results["admission_cases"] = asyncio.run(_measure_admission_cases(db, expected))
                     finally:
                         asyncio.run(db.close())
         else:
@@ -612,9 +877,9 @@ def main() -> int:
                 db = Database(f"sqlite+aiosqlite:///{Path(directory) / 'route.db'}")
                 try:
                     _seed_route_database(db, raw, expected)
-                    size_result["timings"]["route_python"] = asyncio.run(
-                        _measure_route(db, expected, max(20, iterations))
-                    )
+                    size_result["timings"].update(_run_route_matrix(db, expected, target, iterations, "python"))
+                    if target <= 1024 * 1024 and "admission_cases" not in results:
+                        results["admission_cases"] = asyncio.run(_measure_admission_cases(db, expected))
                 finally:
                     asyncio.run(db.close())
 

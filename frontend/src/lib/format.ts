@@ -63,18 +63,21 @@ export function fmtShortDate(value?: string | null): string {
 }
 
 /**
- * Relative time. A timestamp in the future (clock skew between hosts, a retry
- * scheduled ahead) must never render as "-2 小时前", so anything at or past
- * "now" collapses to 刚刚.
+ * Relative time. A timestamp in the future is a real scheduled/observed time
+ * (retry at, flood expiry, last server observation) and must read as "还有 N
+ * 秒/分钟", never as "刚刚" or "-2 小时前".
  */
 export function fmtAgo(value?: string | null): string {
   const date = toDate(value);
   if (!date) return "—";
   const diff = (Date.now() - date.getTime()) / 1000;
-  if (diff < 1) return "刚刚";
-  if (diff < 60) return Math.max(1, Math.round(diff)) + " 秒前";
-  if (diff < 3600) return Math.round(diff / 60) + " 分钟前";
-  if (diff < 86400) return Math.round(diff / 3600) + " 小时前";
-  if (diff < 86400 * 30) return Math.round(diff / 86400) + " 天前";
+  const ahead = diff < 0;
+  const abs = Math.abs(diff);
+  const wrap = (text: string) => (ahead ? "还有 " + text : text + "前");
+  if (abs < 1) return "刚刚";
+  if (abs < 60) return wrap(Math.max(1, Math.round(abs)) + " 秒");
+  if (abs < 3600) return wrap(Math.round(abs / 60) + " 分钟");
+  if (abs < 86400) return wrap(Math.round(abs / 3600) + " 小时");
+  if (abs < 86400 * 30) return wrap(Math.round(abs / 86400) + " 天");
   return date.toLocaleDateString("zh-CN");
 }
