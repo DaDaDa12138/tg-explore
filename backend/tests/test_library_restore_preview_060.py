@@ -341,7 +341,7 @@ def test_restore_manifest_list_preview_download_and_report(client, admin):
     assert report["verification"]["tombstones"] == 1
     assert report["verification"]["duplicate_entries"] == 1
     assert report["verification"]["invalid_entries"] == 1
-    assert report["verification"]["cpu_worker"]["mode"] == "anyio.to_thread"
+    assert report["verification"]["cpu_worker"]["mode"] == "owned_thread_pool"
     assert report["verification"]["cpu_worker"]["concurrency"] >= 1
     assert report["verification"]["cpu_worker"]["python_audit"] is False
     summary = report["summary"]

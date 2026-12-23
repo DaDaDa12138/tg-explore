@@ -26,6 +26,8 @@ MAX_AGE_SECONDS = 24 * 60 * 60
 BUCKET_SECONDS = 5 * 60
 BUCKET_COUNT = MAX_AGE_SECONDS // BUCKET_SECONDS
 HIST_BUCKETS_MS = (1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 30000, 60000)
+HIST_OVERFLOW_VALUE_MS = 60001.0
+HISTOGRAM_BUCKETS = len(HIST_BUCKETS_MS) + 1
 MIN_P50_SAMPLES = 5
 MIN_P95_SAMPLES = 20
 TECHNICAL_INFO = {
@@ -59,6 +61,9 @@ class ReadDiagnosticPercentile(BaseModel):
     p50: float | None
     p95: float | None
     method: str = "fixed-histogram-upper-bound"
+    p50_overflow: bool = False
+    p95_overflow: bool = False
+    overflow_samples: int = 0
 
 
 class ReadDiagnosticSummary(BaseModel):
@@ -137,6 +142,10 @@ class ReadDiagnosticsResponse(BaseModel):
     scope: ReadDiagnosticScope
     process_local: bool
     shared_across_workers: bool
+    coverage: str = "full"
+    tracked: bool = True
+    evicted_scopes: int = 0
+    untracked_requests: int = 0
     observed_since: str
     updated_at: str | None
     window_seconds: int
@@ -202,10 +211,12 @@ def classify_read_error(exc: BaseException) -> str:
 
 
 def _hist_bucket(value_ms: float) -> int:
+    if value_ms > HIST_BUCKETS_MS[-1]:
+        return HISTOGRAM_BUCKETS - 1
     for index, upper in enumerate(HIST_BUCKETS_MS):
         if value_ms <= upper:
             return index
-    return len(HIST_BUCKETS_MS) - 1
+    return HISTOGRAM_BUCKETS - 1
 
 
 @dataclass
@@ -230,9 +241,9 @@ class _Bucket:
     cache_bypasses: int = 0
     cache_hits_with_identity_rpc: int = 0
     cache_hits_without_identity_rpc: int = 0
-    server_histogram: list[int] = field(default_factory=lambda: [0] * len(HIST_BUCKETS_MS))
+    server_histogram: list[int] = field(default_factory=lambda: [0] * HISTOGRAM_BUCKETS)
     server_samples: int = 0
-    reader_histogram: list[int] = field(default_factory=lambda: [0] * len(HIST_BUCKETS_MS))
+    reader_histogram: list[int] = field(default_factory=lambda: [0] * HISTOGRAM_BUCKETS)
     reader_samples: int = 0
 
 
@@ -419,6 +430,9 @@ class ReadDiagnostics:
         self._clock = clock or time.time
         self._monotonic = monotonic or time.monotonic
         self._scopes: OrderedDict[tuple[int, int], _Scope] = OrderedDict()
+        self._untracked: dict[tuple[int, int], int] = {}
+        self.evicted_scopes = 0
+        self.untracked_requests = 0
         self._sequence = 0
         self.started_at = self._now()
 
@@ -478,6 +492,7 @@ class ReadDiagnostics:
             if not candidates:
                 break
             self._scopes.pop(candidates[0], None)
+            self.evicted_scopes += 1
 
     def _scope(self, library_id: int, account_id: int) -> _Scope:
         self._prune()
@@ -489,10 +504,19 @@ class ReadDiagnostics:
             scope.last_seen_monotonic = self._monotonic()
             return scope
         if len(self._scopes) >= self.max_scopes:
-            # Active scopes are pinned. If every slot is active we do not
-            # evict one; the new request is still served, but its process-local
-            # counters are detached and therefore not exposed as another scope.
-            return self._new_scope(key[0], key[1], tracked=False)
+            # Active scopes are pinned. Prefer the least-recently-used idle
+            # scope; only when every slot is active does the new request run
+            # untracked, which is reported as partial/untracked coverage.
+            victim = next(
+                (candidate for candidate, item in self._scopes.items() if item.active == 0),
+                None,
+            )
+            if victim is not None:
+                self._scopes.pop(victim, None)
+                self.evicted_scopes += 1
+            else:
+                self.untracked_requests += 1
+                return self._new_scope(key[0], key[1], tracked=False)
         scope = self._new_scope(key[0], key[1])
         self._scopes[key] = scope
         return scope
@@ -554,6 +578,10 @@ class ReadDiagnostics:
         scope.recent.append(record)
         bucket.media_requests += 1
         scope.active += 1
+        if not scope.tracked:
+            self._untracked[(int(library_id), int(account_id))] = (
+                self._untracked.get((int(library_id), int(account_id)), 0) + 1
+            )
         scope.last_media_at = now_dt
         scope.updated_at = now_dt
         scope.last_seen_monotonic = self._monotonic()
@@ -609,6 +637,13 @@ class ReadDiagnostics:
             scope.last_error_at = now_dt
         scope.updated_at = now_dt
         scope.last_seen_monotonic = self._monotonic()
+        if not scope.tracked:
+            key = (scope.library_id, scope.account_id)
+            remaining = self._untracked.get(key, 0) - 1
+            if remaining > 0:
+                self._untracked[key] = remaining
+            else:
+                self._untracked.pop(key, None)
         observation.record.update(
             {
                 "finished_at": utc_iso(now_dt),
@@ -726,29 +761,44 @@ class ReadDiagnostics:
         )
 
     @staticmethod
-    def _percentile(histogram: list[int], samples: int, fraction: float) -> float | None:
+    def _percentile(histogram: list[int], samples: int, fraction: float) -> tuple[float | None, bool]:
         minimum = MIN_P50_SAMPLES if fraction <= 0.50 else MIN_P95_SAMPLES
         if samples < minimum:
-            return None
+            return None, False
         target = min(samples, max(1, int(math.ceil(fraction * samples))))
         cumulative = 0
         for index, count in enumerate(histogram):
             cumulative += count
             if cumulative >= target:
-                return float(HIST_BUCKETS_MS[index])
-        return float(HIST_BUCKETS_MS[-1])
+                if index >= len(HIST_BUCKETS_MS):
+                    return HIST_OVERFLOW_VALUE_MS, True
+                return float(HIST_BUCKETS_MS[index]), False
+        return HIST_OVERFLOW_VALUE_MS, True
 
-    def _empty_snapshot(self, key: tuple[int, int]) -> dict[str, Any]:
+    def _empty_snapshot(
+        self,
+        key: tuple[int, int],
+        *,
+        coverage: str = "full",
+        tracked: bool = True,
+        active: int = 0,
+    ) -> dict[str, Any]:
         return {
             "scope": {"library_id": key[0], "account_id": key[1]},
             "process_local": True,
             "shared_across_workers": False,
-            "observed_since": utc_iso(self.started_at),
+            "coverage": coverage,
+            "tracked": tracked,
+            "evicted_scopes": self.evicted_scopes,
+            "untracked_requests": self.untracked_requests,
+            "observed_since": utc_iso(
+                self._now() if not tracked else self.started_at
+            ),
             "updated_at": None,
             "window_seconds": self.max_age_seconds,
             "summary": self._summary(
                 media_requests=0,
-                active=0,
+                active=active,
                 completed=0,
                 cancelled=0,
                 failed=0,
@@ -768,9 +818,9 @@ class ReadDiagnostics:
                 cache_bypasses=0,
                 cache_hits_with_identity_rpc=0,
                 cache_hits_without_identity_rpc=0,
-                server_histogram=[0] * len(HIST_BUCKETS_MS),
+                server_histogram=[0] * HISTOGRAM_BUCKETS,
                 server_samples=0,
-                reader_histogram=[0] * len(HIST_BUCKETS_MS),
+                reader_histogram=[0] * HISTOGRAM_BUCKETS,
                 reader_samples=0,
                 last_media_at=None,
                 last_metadata_at=None,
@@ -822,14 +872,18 @@ class ReadDiagnostics:
         last_metadata_at: datetime | None,
         last_error: str | None,
     ) -> dict[str, Any]:
-        server_p50 = self._percentile(server_histogram, server_samples, 0.50)
-        server_p95 = self._percentile(server_histogram, server_samples, 0.95)
+        server_p50, server_p50_over = self._percentile(server_histogram, server_samples, 0.50)
+        server_p95, server_p95_over = self._percentile(server_histogram, server_samples, 0.95)
         if server_p50 is not None and server_p95 is not None and server_p95 < server_p50:
             server_p95 = server_p50
-        reader_p50 = self._percentile(reader_histogram, reader_samples, 0.50)
-        reader_p95 = self._percentile(reader_histogram, reader_samples, 0.95)
+            server_p95_over = server_p50_over
+        reader_p50, reader_p50_over = self._percentile(reader_histogram, reader_samples, 0.50)
+        reader_p95, reader_p95_over = self._percentile(reader_histogram, reader_samples, 0.95)
         if reader_p50 is not None and reader_p95 is not None and reader_p95 < reader_p50:
             reader_p95 = reader_p50
+            reader_p95_over = reader_p50_over
+        server_overflow = server_histogram[-1] if len(server_histogram) >= HISTOGRAM_BUCKETS else 0
+        reader_overflow = reader_histogram[-1] if len(reader_histogram) >= HISTOGRAM_BUCKETS else 0
         return {
             "media_requests": media_requests,
             "active": active,
@@ -860,19 +914,28 @@ class ReadDiagnostics:
                 "samples": server_samples,
                 "p50": server_p50,
                 "p95": server_p95,
-                "method": "fixed-histogram-upper-bound",
+                "method": "fixed-histogram-overflow" if server_overflow else "fixed-histogram-upper-bound",
+                "p50_overflow": server_p50_over,
+                "p95_overflow": server_p95_over,
+                "overflow_samples": server_overflow,
             },
             "server_first_body_ms": {
                 "samples": server_samples,
                 "p50": server_p50,
                 "p95": server_p95,
-                "method": "fixed-histogram-upper-bound",
+                "method": "fixed-histogram-overflow" if server_overflow else "fixed-histogram-upper-bound",
+                "p50_overflow": server_p50_over,
+                "p95_overflow": server_p95_over,
+                "overflow_samples": server_overflow,
             },
             "reader_first_chunk_ms": {
                 "samples": reader_samples,
                 "p50": reader_p50,
                 "p95": reader_p95,
-                "method": "fixed-histogram-upper-bound",
+                "method": "fixed-histogram-overflow" if reader_overflow else "fixed-histogram-upper-bound",
+                "p50_overflow": reader_p50_over,
+                "p95_overflow": reader_p95_over,
+                "overflow_samples": reader_overflow,
             },
             "last_media_at": utc_iso(last_media_at),
             "last_metadata_at": utc_iso(last_metadata_at),
@@ -884,7 +947,18 @@ class ReadDiagnostics:
         key = (int(library_id), int(account_id))
         scope = self._scopes.get(key)
         if scope is None:
-            return self._empty_snapshot(key)
+            active_untracked = self._untracked.get(key, 0)
+            if active_untracked:
+                return self._empty_snapshot(
+                    key,
+                    coverage="untracked",
+                    tracked=False,
+                    active=active_untracked,
+                )
+            return self._empty_snapshot(
+                key,
+                coverage="partial" if (self.evicted_scopes or self.untracked_requests) else "full",
+            )
         now_ts = self._clock()
         self._prune_scope(scope, now_ts)
         totals = _Bucket()
@@ -918,7 +992,14 @@ class ReadDiagnostics:
                 totals.server_histogram[index] += count
             for index, count in enumerate(bucket.reader_histogram):
                 totals.reader_histogram[index] += count
-        window_start = max(self.started_at, self._now() - timedelta(seconds=self.max_age_seconds))
+        now_dt = self._now()
+        window_start = max(self.started_at, now_dt - timedelta(seconds=self.max_age_seconds))
+        if scope.buckets:
+            oldest_bucket = datetime.fromtimestamp(
+                min(scope.buckets) * self.bucket_seconds, tz=timezone.utc
+            ).replace(tzinfo=None)
+            window_start = max(window_start, oldest_bucket)
+        window_start = max(window_start, scope.created_at)
         recent = [
             {k: v for k, v in item.items() if not k.startswith("_")}
             for item in list(scope.recent)[-self.max_recent :]
@@ -927,6 +1008,12 @@ class ReadDiagnostics:
             "scope": {"library_id": scope.library_id, "account_id": scope.account_id},
             "process_local": True,
             "shared_across_workers": False,
+            "coverage": (
+                "partial" if (self.evicted_scopes or self.untracked_requests) else "full"
+            ),
+            "tracked": True,
+            "evicted_scopes": self.evicted_scopes,
+            "untracked_requests": self.untracked_requests,
             "observed_since": utc_iso(window_start),
             "updated_at": utc_iso(scope.updated_at),
             "window_seconds": self.max_age_seconds,

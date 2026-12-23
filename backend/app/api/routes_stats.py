@@ -16,6 +16,7 @@ from telethon import errors
 from app.api.deps import current_user, get_db, get_runtimes
 from app.api.schemas import (
     DeliveryActionOut,
+    DeliveryOut,
     DeliveryPageOut,
     DeliveryReasonsOut,
     LogRecordOut,
@@ -521,6 +522,26 @@ async def delivery_reasons(
             for item in items
         ],
     }
+
+
+@router.get("/deliveries/{delivery_id}", response_model=DeliveryOut)
+async def get_delivery(
+    delivery_id: int,
+    account_id: int | None = None,
+    db: Database = Depends(get_db),
+    _user=Depends(current_user),
+):
+    """One delivery for a scoped deep link; never reveals another account's row."""
+    async with db.read() as session:
+        row = await session.get(Delivery, delivery_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="投递不存在")
+        if account_id is not None:
+            route_account = await session.scalar(select(Route.account_id).where(Route.id == row.route_id))
+            if route_account != account_id:
+                raise HTTPException(status_code=403, detail="投递不属于当前账号")
+        source_titles, destinations, route_account_map = await _channel_maps(session, account_id)
+        return _serialise_delivery(row, source_titles, destinations, route_account_map)
 
 
 @router.post("/deliveries/{delivery_id}/retry", response_model=DeliveryActionOut)

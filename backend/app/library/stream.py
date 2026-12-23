@@ -249,35 +249,47 @@ async def load_parts(db, file_row: LibraryFile) -> list[dict]:
                 .order_by(LibraryPart.idx)
             )
         ).scalars().all()
-        if not parts and version_uuid:
-            parts = (
-                await session.execute(
-                    select(LibraryPart)
-                    .where(
-                        LibraryPart.file_id == file_row.id,
-                        LibraryPart.version_uuid == "",
-                    )
-                    .order_by(LibraryPart.idx)
-                )
-            ).scalars().all()
+        # A concrete version is an identity boundary.  Never borrow child
+        # rows from the pre-version empty UUID (or the JSON projection) when
+        # that exact generation has no rows: that would mix two documents.
+        # Empty UUID remains the valid legacy/synthetic fallback.
     if not parts:
+        if version_uuid:
+            raise MissingPart(
+                "file version has no part rows; refusing an empty-UUID or parts_json fallback"
+            )
         return parts_of(file_row)
     out = []
     for part in parts:
+        idx = getattr(part, "idx", None)
+        if type(idx) is not int:
+            raise MissingPart("part row idx must be an integer")
         if not part.message_id:
-            raise MissingPart(f"part {part.idx} has no message_id")
-        out.append(
-            {
-                "idx": int(part.idx),
-                "offset": int(part.offset),
-                "length": int(part.length),
-                "message_id": int(part.message_id or 0),
-                "channel_id": int(part.channel_id or 0),
-                "document_id": int(getattr(part, "document_id", 0) or 0),
-                "document_size": int(getattr(part, "document_size", 0) or 0),
-                "remote_account_id": int(getattr(part, "remote_account_id", 0) or 0),
-            }
-        )
+            raise MissingPart(f"part {idx} has no message_id")
+        optional = {
+            "channel_id": getattr(part, "channel_id", None),
+            "document_id": getattr(part, "document_id", None),
+            "document_size": getattr(part, "document_size", None),
+            "remote_account_id": getattr(part, "remote_account_id", None),
+        }
+        raw = {
+            "idx": idx,
+            "offset": getattr(part, "offset", None),
+            "length": getattr(part, "length", None),
+            "message_id": part.message_id,
+            **{key: (0 if value is None else value) for key, value in optional.items()},
+        }
+        parsed = {
+            "idx": _strict_part_int(raw, "idx", idx),
+            "offset": _strict_part_int(raw, "offset", idx),
+            "length": _strict_part_int(raw, "length", idx, minimum=1),
+            "message_id": _strict_part_int(raw, "message_id", idx, minimum=1),
+            "channel_id": _optional_part_int(raw, "channel_id", idx, minimum=I64_MIN),
+            "document_id": _optional_part_int(raw, "document_id", idx),
+            "document_size": _optional_part_int(raw, "document_size", idx),
+            "remote_account_id": _optional_part_int(raw, "remote_account_id", idx),
+        }
+        out.append(parsed)
     _validate_part_map(out)
     return out
 

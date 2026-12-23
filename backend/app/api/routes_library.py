@@ -721,20 +721,254 @@ async def _current_parts(session, row: LibraryFile) -> list[LibraryPart]:
             )
         ).scalars().all()
     )
-    if not parts and version_uuid:
-        parts = list(
-            (
-                await session.execute(
-                    select(LibraryPart)
-                    .where(
-                        LibraryPart.file_id == row.id,
-                        LibraryPart.version_uuid == "",
-                    )
-                    .order_by(LibraryPart.idx)
-                )
-            ).scalars().all()
-        )
+    # A concrete version may never borrow the pre-version empty-UUID rows.
+    # Only a legacy row whose own version is empty can read that projection.
     return parts
+
+
+def _inventory_row(row) -> dict:
+    """Classify one inventory row without exposing remote identifiers."""
+    parts = int(row["parts"] or 0)
+    expected = int(row["part_count"] or 0)
+    doc_known = int(row["doc_known"] or 0)
+    size_known = int(row["size_known"] or 0)
+    random_known = int(row["random_known"] or 0)
+    version_present = bool(row["version_uuid"])
+    if parts == 0:
+        if expected > 0:
+            return {
+                "file_id": int(row["file_id"]),
+                "name": str(row["name"] or ""),
+                "identity_state": "unknown",
+                "document_id": "unknown",
+                "document_size": "unknown",
+                "material": "unknown",
+                "strong_evidence": False,
+                "parts": 0,
+                "reason": "current_version_parts_missing",
+            }
+        return {
+            "file_id": int(row["file_id"]),
+            "name": str(row["name"] or ""),
+            "identity_state": "not_applicable",
+            "document_id": "not_applicable",
+            "document_size": "not_applicable",
+            "material": "not_applicable",
+            "strong_evidence": False,
+            "parts": 0,
+            "reason": "no_uploaded_parts",
+        }
+    strong = bool(version_present and doc_known == parts and random_known == parts)
+    return {
+        "file_id": int(row["file_id"]),
+        "name": str(row["name"] or ""),
+        "identity_state": "confirmed" if strong else "legacy_unknown",
+        "document_id": "known" if doc_known == parts else "unknown",
+        "document_size": "known" if size_known == parts else "unknown",
+        "material": "current" if version_present else "legacy",
+        "strong_evidence": strong,
+        "parts": parts,
+        "reason": (
+            "confirmed_remote_identity"
+            if strong
+            else ("legacy_material" if not version_present else "incomplete_remote_identity")
+        ),
+    }
+
+
+@router.get("/libraries/{library_id}/identity-inventory")
+async def identity_inventory(
+    library_id: int,
+    account_id: int | None = Query(None, ge=1),
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    db: Database = Depends(get_db),
+    _user=Depends(current_user),
+):
+    """Read-only aggregate of legacy/current remote identity evidence.
+
+    This never contacts Telegram and never returns a document, message or
+    channel identifier.  Only bounded, server-side aggregates are exposed.
+    """
+    library = await _get_library(db, library_id)
+    if account_id is not None and int(library.account_id) != account_id:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "library belongs to another account")
+    async with db.read() as session:
+        part_agg = (
+            select(
+                LibraryFile.id.label("file_id"),
+                LibraryFile.name.label("name"),
+                LibraryFile.size.label("size"),
+                LibraryFile.part_count.label("part_count"),
+                LibraryFile.version_uuid.label("version_uuid"),
+                func.count(LibraryPart.id).label("parts"),
+                func.coalesce(
+                    func.sum(case((LibraryPart.document_id > 0, 1), else_=0)), 0
+                ).label("doc_known"),
+                func.coalesce(
+                    func.sum(case((LibraryPart.document_size > 0, 1), else_=0)), 0
+                ).label("size_known"),
+                func.coalesce(
+                    func.sum(case((LibraryPart.send_random_id > 0, 1), else_=0)), 0
+                ).label("random_known"),
+            )
+            .select_from(LibraryFile)
+            .outerjoin(
+                LibraryPart,
+                and_(
+                    LibraryPart.file_id == LibraryFile.id,
+                    LibraryPart.version_uuid == LibraryFile.version_uuid,
+                ),
+            )
+            .where(
+                LibraryFile.library_id == library_id,
+                LibraryFile.deleted_at.is_(None),
+            )
+            .group_by(
+                LibraryFile.id,
+                LibraryFile.name,
+                LibraryFile.size,
+                LibraryFile.part_count,
+                LibraryFile.version_uuid,
+            )
+            .subquery()
+        )
+        summary = (
+            await session.execute(
+                select(
+                    func.count().label("total"),
+                    func.sum(
+                        case(
+                            (
+                                and_(
+                                    part_agg.c.parts == 0,
+                                    part_agg.c.part_count > 0,
+                                ),
+                                1,
+                            ),
+                            else_=0,
+                        )
+                    ).label("unknown_material"),
+                    func.sum(case((part_agg.c.parts == 0, 1), else_=0)).label(
+                        "not_applicable"
+                    ),
+                    func.sum(
+                        case(
+                            (
+                                and_(
+                                    part_agg.c.parts > 0,
+                                    part_agg.c.version_uuid != "",
+                                    part_agg.c.doc_known == part_agg.c.parts,
+                                    part_agg.c.random_known == part_agg.c.parts,
+                                ),
+                                1,
+                            ),
+                            else_=0,
+                        )
+                    ).label("strong_evidence"),
+                    func.sum(
+                        case(
+                            (
+                                and_(
+                                    part_agg.c.parts > 0,
+                                    part_agg.c.version_uuid != "",
+                                ),
+                                1,
+                            ),
+                            else_=0,
+                        )
+                    ).label("material_current"),
+                    func.sum(
+                        case(
+                            (
+                                and_(
+                                    part_agg.c.parts > 0,
+                                    part_agg.c.version_uuid == "",
+                                ),
+                                1,
+                            ),
+                            else_=0,
+                        )
+                    ).label("material_legacy"),
+                    func.sum(
+                        case(
+                            (
+                                and_(
+                                    part_agg.c.parts > 0,
+                                    part_agg.c.doc_known == part_agg.c.parts,
+                                ),
+                                1,
+                            ),
+                            else_=0,
+                        )
+                    ).label("doc_known"),
+                    func.sum(
+                        case(
+                            (
+                                and_(
+                                    part_agg.c.parts > 0,
+                                    part_agg.c.size_known == part_agg.c.parts,
+                                ),
+                                1,
+                            ),
+                            else_=0,
+                        )
+                    ).label("size_known"),
+                ).select_from(part_agg)
+            )
+        ).one()
+        rows = (
+            await session.execute(
+                select(part_agg)
+                .order_by(part_agg.c.file_id)
+                .offset(offset)
+                .limit(limit)
+            )
+        ).mappings().all()
+    total = int(summary.total or 0)
+    unknown = int(summary.unknown_material or 0)
+    not_applicable = int(summary.not_applicable or 0) - unknown
+    with_parts = total - not_applicable - unknown
+    strong = int(summary.strong_evidence or 0)
+    legacy_unknown = max(0, with_parts - strong)
+    doc_known = int(summary.doc_known or 0)
+    size_known = int(summary.size_known or 0)
+    return {
+        "library_id": int(library_id),
+        "account_id": int(library.account_id),
+        "read_only": True,
+        "remote_probe": False,
+        "total": total,
+        "returned": len(rows),
+        "limit": limit,
+        "offset": offset,
+        "summary": {
+            "strong_evidence": strong,
+            "identity": {
+                "confirmed": strong,
+                "legacy_unknown": legacy_unknown,
+                "unknown": unknown,
+                "not_applicable": not_applicable,
+            },
+            "document_id": {
+                "known": doc_known,
+                "unknown": max(0, with_parts + unknown - doc_known),
+                "not_applicable": not_applicable,
+            },
+            "document_size": {
+                "known": size_known,
+                "unknown": max(0, with_parts + unknown - size_known),
+                "not_applicable": not_applicable,
+            },
+            "material": {
+                "current": int(summary.material_current or 0),
+                "legacy": int(summary.material_legacy or 0),
+                "unknown": unknown,
+                "not_applicable": not_applicable,
+            },
+        },
+        "items": [_inventory_row(row) for row in rows],
+    }
 
 
 async def _entry_storage(session, row: LibraryFile, settings: Settings) -> dict:
@@ -5254,7 +5488,14 @@ async def preview_restore_manifest(
         try:
             return await restore_preview.preview_manifest(session, library_id, identity)
         except restore_preview.RestorePreviewError as exc:
-            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+            headers = (
+                {"Retry-After": str(exc.retry_after)}
+                if getattr(exc, "retry_after", None)
+                else None
+            )
+            raise HTTPException(
+                status_code=exc.status_code, detail=exc.detail, headers=headers
+            ) from exc
 
 
 @router.get(

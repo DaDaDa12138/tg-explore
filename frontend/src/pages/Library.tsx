@@ -40,6 +40,7 @@ import { ArchiveExceptionsWorkbench } from "../components/archive-exceptions-wor
 import { ArchiveReceiptsCard } from "../components/archive-receipts-card";
 import { RemoteMetadataProbe } from "../components/remote-metadata-probe";
 import { ReadDiagnosticsCard } from "../components/read-diagnostics-card";
+import { IdentityInventoryCard } from "../components/identity-inventory-card";
 import { RestorePreviewWorkbench } from "../components/restore-preview-workbench";
 import { ReviewMediaCard } from "../components/review-media-card";
 import { JobLifecycleTimeline } from "../components/job-lifecycle";
@@ -2690,6 +2691,12 @@ function AccessTab({
         </Card>
 
         <ReadDiagnosticsCard
+          libraryId={library.id}
+          accountId={library.account_id}
+          accountName={accountName}
+        />
+
+        <IdentityInventoryCard
           libraryId={library.id}
           accountId={library.account_id}
           accountName={accountName}
