@@ -19750,29 +19750,51 @@
             "title": "Total Bytes"
           },
           "driver": {
-            "type": "string",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Driver"
           },
           "max_size": {
-            "type": "string",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Max Size"
           },
           "max_file": {
-            "type": "string",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Max File"
           },
           "compliant": {
-            "type": "boolean",
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Compliant"
           }
         },
         "type": "object",
-        "required": [
-          "driver",
-          "max_size",
-          "max_file",
-          "compliant"
-        ],
         "title": "StorageLogsOut"
       },
       "StorageManagedOut": {

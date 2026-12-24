@@ -6779,13 +6779,13 @@ export interface components {
             /** Total Bytes */
             total_bytes?: number | null;
             /** Driver */
-            driver: string;
+            driver?: string | null;
             /** Max Size */
-            max_size: string;
+            max_size?: string | null;
             /** Max File */
-            max_file: string;
+            max_file?: string | null;
             /** Compliant */
-            compliant: boolean;
+            compliant?: boolean | null;
         };
         /** StorageManagedOut */
         StorageManagedOut: {
