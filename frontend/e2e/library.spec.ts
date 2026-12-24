@@ -2875,8 +2875,15 @@ test("storage policy card shows normal, warn and blocked snapshots without overf
   await expect(card).toContainText("以下项目未能完整读取");
   await expect(card).toContainText("缓存占用无法确认");
   await page.screenshot({ path: testInfo.outputPath("storage-policy-warn-1440.png"), fullPage: true });
+  await page.setViewportSize({ width: 390, height: 900 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
+  await page.screenshot({ path: testInfo.outputPath("storage-policy-warn-390.png"), fullPage: true });
+  await page.setViewportSize({ width: 320, height: 760 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
+  await page.screenshot({ path: testInfo.outputPath("storage-policy-warn-320.png"), fullPage: true });
 
   state.storageMode = "blocked";
+  await page.setViewportSize({ width: 1440, height: 900 });
   await page.reload();
   await expect(card).toContainText("已阻断");
   await expect(card).toContainText("主机可用空间低于硬门限");
@@ -2884,6 +2891,12 @@ test("storage policy card shows normal, warn and blocked snapshots without overf
   await expect(card).toContainText("已验证 1 组");
   await expect(card.getByRole("button", { name: /删除/ })).toHaveCount(0);
   await page.screenshot({ path: testInfo.outputPath("storage-policy-blocked-1440.png"), fullPage: true });
+  await page.setViewportSize({ width: 390, height: 900 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
+  await page.screenshot({ path: testInfo.outputPath("storage-policy-blocked-390.png"), fullPage: true });
+  await page.setViewportSize({ width: 320, height: 760 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
+  await page.screenshot({ path: testInfo.outputPath("storage-policy-blocked-320.png"), fullPage: true });
 });
 
 test("storage policy card keeps stale, no-report, permission and invalid states explicit", async ({ page }, testInfo) => {
@@ -2904,14 +2917,17 @@ test("storage policy card keeps stale, no-report, permission and invalid states 
   await expect(card).toContainText("尚无报告");
   await expect(card).toContainText("尚无存储维护快照");
   await expect(card).not.toContainText("文件系统可用");
+  await page.screenshot({ path: testInfo.outputPath("storage-policy-no-report-1440.png"), fullPage: true });
 
   state.storageMode = "permission";
   await page.reload();
   await expect(card).toContainText("无权限");
   await expect(card).toContainText("当前进程无权读取存储状态快照");
+  await page.screenshot({ path: testInfo.outputPath("storage-policy-permission-1440.png"), fullPage: true });
 
   state.storageMode = "invalid";
   await page.reload();
   await expect(card).toContainText("快照无效");
   await expect(card).toContainText("存储状态快照内容不符合约定格式");
+  await page.screenshot({ path: testInfo.outputPath("storage-policy-invalid-1440.png"), fullPage: true });
 });
