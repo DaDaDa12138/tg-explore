@@ -229,7 +229,7 @@ export function StoragePolicyCard({ policy, loading }: { policy?: StoragePolicy;
                       {images.available ? (images.count ?? "未知") + " 个 / 目标 " + images.target + " 个" : "状态不可用"}
                     </dd>
                     <dd className="mt-0.5 break-words font-mono text-[10px] text-fg-subtle">
-                      受保护 {images.protected_count} · 身份未知 {images.unknown_identity_count} · 独占 {fmtBytes(images.unique_bytes)} · 虚拟 {fmtBytes(images.virtual_bytes)}
+                      受保护 {images.protected_count ?? "未知"} · 身份未知 {images.unknown_identity_count} · 独占 {fmtBytes(images.unique_bytes)} · 虚拟 {fmtBytes(images.virtual_bytes)}
                     </dd>
                   </div>
 
@@ -265,10 +265,10 @@ export function StoragePolicyCard({ policy, loading }: { policy?: StoragePolicy;
                       {cache.managed_by_app ? "（应用托管）" : ""}
                     </dd>
                     <dd className="mt-0.5 break-words font-mono text-[10px] text-fg-subtle">
-                      日志 {fmtBytes(logs.total_bytes)} · {logs.driver || "未知驱动"} {logs.max_size || "—"} × {logs.max_file ?? "—"} · {logs.compliant ? "轮转合规" : "轮转不合规"}
+                      日志 {fmtBytes(logs.total_bytes)} · {logs.driver || "未知驱动"} {logs.max_size || "—"} × {logs.max_file ?? "—"} · {logs.compliant === null || logs.compliant === undefined ? "轮转状态未知" : logs.compliant ? "轮转合规" : "轮转不合规"}
                     </dd>
                     <dd className="mt-0.5 break-words font-mono text-[10px] text-fg-subtle">
-                      暂存 {fmtBytes(managed.staging.bytes)}（{managed.staging.files} 个文件，可清理 {fmtBytes(managed.staging.removable_bytes ?? 0)}） · 审计 {fmtBytes(managed.audit.bytes)}
+                      暂存 {fmtBytes(managed.staging.bytes)}（{managed.staging.files} 个文件，可清理 {fmtBytes(managed.staging.removable_bytes)}） · 审计 {fmtBytes(managed.audit.bytes)}
                     </dd>
                   </div>
                 </dl>
@@ -277,7 +277,7 @@ export function StoragePolicyCard({ policy, loading }: { policy?: StoragePolicy;
                   <p className="break-words">
                     上次维护：
                     {lastRun
-                      ? fmtAgo(lastRun.at) + "（" + fmtDate(lastRun.at) + "） · " + (MODE_LABELS[lastRun.mode] ?? lastRun.mode) + (lastRun.applied ? " · 已执行" : " · 仅计划") + " · " + (lastRun.outcome ? (OUTCOME_LABELS[lastRun.outcome] ?? lastRun.outcome) : "结果未知") + " · 回收 " + fmtBytes(lastRun.reclaimed_bytes)
+                      ? fmtAgo(lastRun.at) + "（" + fmtDate(lastRun.at) + "） · " + (MODE_LABELS[lastRun.mode] ?? lastRun.mode) + (lastRun.applied ? " · 已执行" : " · 仅计划") + " · " + (lastRun.outcome ? (OUTCOME_LABELS[lastRun.outcome] ?? lastRun.outcome) : "结果未知") + " · 回收（文件实际+镜像估算） " + fmtBytes(lastRun.reclaimed_bytes)
                       : "尚无维护记录"}
                   </p>
                   {lastRun ? (

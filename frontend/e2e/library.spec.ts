@@ -58,7 +58,18 @@ type MockState = {
   inventoryMode: "data" | "empty" | "error" | "stale";
   inventoryRequests: URLSearchParams[];
   entry3Storage: Record<string, unknown> | null;
-  storageMode: "normal" | "warn" | "blocked" | "stale" | "no_report" | "permission" | "invalid";
+  storageMode:
+    | "normal"
+    | "warn"
+    | "blocked"
+    | "stale"
+    | "no_report"
+    | "permission"
+    | "invalid"
+    | "partial"
+    | "unknown"
+    | "failed"
+    | "protected";
 };
 const state: MockState = {
   authenticated: true,
@@ -1004,23 +1015,116 @@ function lifecyclePayload(jobId: number) {
 }
 
 
-function storageSnapshot(mode: "normal" | "warn" | "blocked") {
+function storageSnapshot(
+  mode: "normal" | "warn" | "blocked" | "partial" | "unknown" | "failed" | "protected",
+) {
   const now = new Date();
   const total = 64 * 1024 ** 3;
-  const free = mode === "blocked" ? 4 * 1024 ** 3 : mode === "warn" ? 13 * 1024 ** 3 : 20 * 1024 ** 3;
+  const base =
+    mode === "warn" || mode === "partial" || mode === "unknown"
+      ? "warn"
+      : mode === "blocked" || mode === "failed"
+        ? "blocked"
+        : "normal";
+  const free = base === "blocked" ? 4 * 1024 ** 3 : base === "warn" ? 13 * 1024 ** 3 : 20 * 1024 ** 3;
   const reasons =
     mode === "warn"
       ? ["managed_overhead_over_budget", "cache_over_budget"]
       : mode === "blocked"
         ? ["host_free_below_hard", "backup_sets_below_minimum"]
-        : [];
+        : mode === "partial"
+          ? ["maintenance_incomplete"]
+          : mode === "failed"
+            ? ["backup_sets_below_minimum", "maintenance_incomplete"]
+            : mode === "unknown"
+              ? ["incomplete_inventory"]
+              : [];
+  const complete = !(mode === "warn" || mode === "partial" || mode === "unknown");
+  const partialReasons =
+    mode === "warn"
+      ? ["cache_invalid"]
+      : mode === "partial"
+        ? ["app_backup_scan_incomplete"]
+        : mode === "unknown"
+          ? ["cache_invalid", "app_backup_scan_incomplete"]
+          : [];
+  const protectedBackups =
+    mode === "protected"
+      ? [
+          {
+            name: "tgcopy-pre-deploy-20261224-000000.db",
+            bytes: 97 * 1024 ** 2,
+            complete: true,
+            source: "deployment",
+            reasons: ["latest_successful_deployment", "rollback_compatible"],
+          },
+          {
+            name: "tgcopy-pinned-20261220-000000.db",
+            bytes: 96 * 1024 ** 2,
+            complete: true,
+            source: "manual",
+            reasons: ["pinned"],
+          },
+        ]
+      : [
+          {
+            name: "tgcopy-pre-deploy-20261224-000000.db",
+            bytes: 97 * 1024 ** 2,
+            complete: true,
+            source: "deployment",
+            reasons: ["latest_successful_deployment", "rollback_compatible"],
+          },
+        ];
+  const lastRun =
+    mode === "unknown"
+      ? {
+          at: new Date(now.getTime() - 3 * 3600 * 1000).toISOString(),
+          action_id: null,
+          mode: "daily",
+          applied: true,
+          outcome: null,
+          status: "warn",
+          reclaimed_bytes: 0,
+          reclaimed_file_bytes: null,
+          reclaimed_image_bytes_estimate: null,
+          fs_free_delta_bytes: null,
+          removed_images: 0,
+          removed_backup_sets: 0,
+          created_backup_sets: 0,
+          removed_temp_files: 0,
+          error_count: null,
+        }
+      : {
+          at: new Date(now.getTime() - 3 * 3600 * 1000).toISOString(),
+          action_id: "act-068-0001",
+          mode: "daily",
+          applied: true,
+          outcome:
+            mode === "blocked"
+              ? "blocked"
+              : mode === "partial"
+                ? "partial"
+                : mode === "failed"
+                  ? "failed"
+                  : "completed",
+          status: base,
+          reclaimed_bytes: 120 * 1024 ** 2,
+          reclaimed_file_bytes: mode === "partial" ? 20 * 1024 ** 2 : 120 * 1024 ** 2,
+          reclaimed_image_bytes_estimate: mode === "partial" ? 100 * 1024 ** 2 : 0,
+          fs_free_delta_bytes: 90 * 1024 ** 2,
+          removed_images: 1,
+          removed_backup_sets: 1,
+          created_backup_sets: 0,
+          removed_temp_files: 2,
+          error_count: mode === "partial" ? 2 : mode === "failed" ? 3 : 0,
+        };
   return {
     schema: "tgcopy-storage-status-1",
     policy_version: "storage-policy-067",
     generated_at: now.toISOString(),
-    status: mode,
-    complete: mode !== "warn",
-    partial_reasons: mode === "warn" ? ["cache_invalid"] : [],
+    status: base,
+    complete,
+    partial_reasons: partialReasons,
     reasons,
     thresholds: {
       host_free_warn_bytes: 12 * 1024 ** 3,
@@ -1041,7 +1145,7 @@ function storageSnapshot(mode: "normal" | "warn" | "blocked") {
       inodes_free: 3_600_000,
     },
     managed: {
-      total_bytes: mode === "warn" ? 6 * 1024 ** 3 : 4 * 1024 ** 3,
+      total_bytes: mode === "warn" || mode === "partial" ? 6 * 1024 ** 3 : 4 * 1024 ** 3,
       images: {
         available: true,
         count: 2,
@@ -1053,8 +1157,10 @@ function storageSnapshot(mode: "normal" | "warn" | "blocked") {
         containers: 1,
       },
       backups: {
-        verified_sets: mode === "blocked" ? 1 : 3,
-        deployment_sets: mode === "blocked" ? 1 : 2,
+        verified_sets: mode === "blocked" || mode === "failed" ? 1 : 3,
+        db_verified_sets: mode === "unknown" ? null : mode === "blocked" || mode === "failed" ? 1 : 3,
+        complete_restore_sets: mode === "unknown" ? null : mode === "blocked" || mode === "failed" ? 1 : 3,
+        deployment_sets: mode === "blocked" || mode === "failed" ? 1 : 2,
         pending_sets: 0,
         failed_sets: 0,
         invalid_sets: 0,
@@ -1065,18 +1171,34 @@ function storageSnapshot(mode: "normal" | "warn" | "blocked") {
         budget_bytes: 1024 ** 3,
         keep: 3,
         min_restore_sets: 2,
+        external: {
+          verified_sets: 3,
+          legacy_sets: 1,
+          legacy_bytes: 97 * 1024 ** 2,
+          total_bytes: 290 * 1024 ** 2,
+          scan_complete: mode !== "unknown",
+        },
+        managed_dir: { verified_sets: 3, total_bytes: 290 * 1024 ** 2 },
+        protected: protectedBackups,
+        protected_count: protectedBackups.length,
       },
       cache: { bytes: 1.9 * 1024 ** 3, budget_bytes: 2 * 1024 ** 3, managed_by_app: true },
-      logs: {
-        container_bytes: 7 * 1024 ** 2,
-        app_bytes: 28 * 1024 ** 2,
-        total_bytes: 35 * 1024 ** 2,
-        driver: "json-file",
-        max_size: "10m",
-        max_file: "3",
-        compliant: true,
-      },
-      staging: { bytes: 0, files: 0 },
+      logs:
+        mode === "unknown"
+          ? { container_bytes: null, app_bytes: null, total_bytes: null, driver: null, max_size: null, max_file: null, compliant: null }
+          : {
+              container_bytes: 7 * 1024 ** 2,
+              app_bytes: 28 * 1024 ** 2,
+              total_bytes: 35 * 1024 ** 2,
+              driver: "json-file",
+              max_size: "10m",
+              max_file: "3",
+              compliant: true,
+            },
+      staging:
+        mode === "unknown"
+          ? { bytes: 0, files: 0, removable_bytes: null, removable_files: null }
+          : { bytes: 0, files: 0, removable_bytes: 0, removable_files: 0 },
       audit: { bytes: 2048 },
     },
     persistent: {
@@ -1093,17 +1215,7 @@ function storageSnapshot(mode: "normal" | "warn" | "blocked") {
       legacy_backup_bytes: 97 * 1024 ** 2,
       reason: "旧格式备份缺少 manifest，受保护不自动删除",
     },
-    last_run: {
-      at: new Date(now.getTime() - 3 * 3600 * 1000).toISOString(),
-      mode: "daily",
-      applied: true,
-      status: mode,
-      reclaimed_bytes: 120 * 1024 ** 2,
-      removed_images: 1,
-      removed_backup_sets: 1,
-      created_backup_sets: 0,
-      removed_temp_files: 2,
-    },
+    last_run: lastRun,
   };
 }
 
@@ -1162,9 +1274,15 @@ function storagePayload(mode: MockState["storageMode"]) {
     normal: "存储占用在预算内",
     warn: "存储占用需要关注",
     blocked: "存储门禁已阻断新的维护操作",
+    partial: "存储占用需要关注",
+    unknown: "存储占用需要关注",
+    failed: "存储门禁已阻断新的维护操作",
+    protected: "存储占用在预算内",
   };
+  const state =
+    mode === "partial" || mode === "unknown" ? "warn" : mode === "failed" ? "blocked" : mode === "protected" ? "normal" : mode;
   return {
-    state: mode,
+    state,
     message: messages[mode],
     generated_at: snapshot.generated_at,
     age_seconds: 30,
@@ -2843,7 +2961,9 @@ test("storage policy card shows normal, warn and blocked snapshots without overf
   await expect(card).toContainText("正常");
   await expect(card).toContainText("存储占用在预算内");
   await expect(card).toContainText("2 个 / 目标 2 个");
-  await expect(card).toContainText("已验证 3 组 / 保留 3 组 · 至少 2 组可恢复");
+  await expect(card).toContainText("数据库已验证 3 组 · 完整可恢复 3 组 / 保留 3 组 · 至少 2 组");
+  await expect(card).toContainText("应用自动备份 3 组已验证");
+  await expect(card).toContainText("受保护 1 组");
   await expect(card).toContainText("旧格式备份 1 份");
   await expect(card).toContainText("轮转合规");
   await expect(card).toContainText("已执行");
@@ -2857,7 +2977,7 @@ test("storage policy card shows normal, warn and blocked snapshots without overf
     );
   await expect.poll(copied).toContain("存储与保留策略：正常");
   expect(await copied()).toContain("镜像：2 / 目标 2");
-  expect(await copied()).toContain("备份集合：已验证 3，保留 3，至少 2");
+  expect(await copied()).toContain("备份集合：数据库已验证 3，完整可恢复 3，保留 3，至少 2");
   await page.screenshot({ path: testInfo.outputPath("storage-policy-normal-1440.png"), fullPage: true });
 
   await page.setViewportSize({ width: 390, height: 900 });
@@ -2888,7 +3008,7 @@ test("storage policy card shows normal, warn and blocked snapshots without overf
   await expect(card).toContainText("已阻断");
   await expect(card).toContainText("主机可用空间低于硬门限");
   await expect(card).toContainText("可恢复备份集合不足");
-  await expect(card).toContainText("已验证 1 组");
+  await expect(card).toContainText("数据库已验证 1 组");
   await expect(card.getByRole("button", { name: /删除/ })).toHaveCount(0);
   await page.screenshot({ path: testInfo.outputPath("storage-policy-blocked-1440.png"), fullPage: true });
   await page.setViewportSize({ width: 390, height: 900 });
@@ -2930,4 +3050,49 @@ test("storage policy card keeps stale, no-report, permission and invalid states 
   await expect(card).toContainText("快照无效");
   await expect(card).toContainText("存储状态快照内容不符合约定格式");
   await page.screenshot({ path: testInfo.outputPath("storage-policy-invalid-1440.png"), fullPage: true });
+});
+
+test("storage governance shows partial, unknown, failed and protected states honestly", async ({ page }, testInfo) => {
+  const card = page.getByTestId("storage-policy-card");
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  state.storageMode = "partial";
+  await page.goto("/settings");
+  await expect(card).toContainText("需关注");
+  await expect(card).toContainText("部分完成");
+  await expect(card).toContainText("实际文件");
+  await expect(card).toContainText("镜像估算");
+  await expect(card).toContainText("文件系统净变");
+  await expect(card).toContainText("错误 2");
+  await expect(card).toContainText("应用自动备份扫描不完整");
+  await page.screenshot({ path: testInfo.outputPath("storage-policy-partial-1440.png"), fullPage: true });
+  await page.setViewportSize({ width: 320, height: 760 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
+  await page.screenshot({ path: testInfo.outputPath("storage-policy-partial-320.png"), fullPage: true });
+
+  state.storageMode = "unknown";
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.reload();
+  await expect(card).toContainText("完整可恢复 未知 组");
+  await expect(card).toContainText("轮转状态未知");
+  await expect(card).toContainText("结果未知");
+  await expect(card).not.toContainText("轮转不合规");
+  await expect(card).not.toContainText("轮转合规");
+  await page.screenshot({ path: testInfo.outputPath("storage-policy-unknown-1440.png"), fullPage: true });
+
+  state.storageMode = "failed";
+  await page.reload();
+  await expect(card).toContainText("已阻断");
+  await expect(card).toContainText("失败");
+  await expect(card).toContainText("错误 3");
+  await page.screenshot({ path: testInfo.outputPath("storage-policy-failed-1440.png"), fullPage: true });
+
+  state.storageMode = "protected";
+  await page.reload();
+  await expect(card).toContainText("正常");
+  await expect(card).toContainText("受保护 2 组");
+  await expect(card).toContainText("最近一次成功部署");
+  await expect(card).toContainText("已固定保留");
+  await expect(card.getByRole("button", { name: /删除/ })).toHaveCount(0);
+  await page.screenshot({ path: testInfo.outputPath("storage-policy-protected-1440.png"), fullPage: true });
 });
