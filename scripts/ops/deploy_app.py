@@ -50,6 +50,32 @@ def _run(command: list[str], *, dry_run: bool = False) -> subprocess.CompletedPr
     return subprocess.run(command, check=True, text=True, capture_output=True)
 
 
+def _inspect_image(image: str, service: str, *, dry_run: bool) -> dict[str, str]:
+    """Return the local immutable image identity and OCI labels for a candidate."""
+    if dry_run:
+        return {"id": "", "ref": image, "version": "", "revision": "", "title": service}
+    proc = _run(["docker", "image", "inspect", image])
+    try:
+        payload = json.loads(proc.stdout or "[]")
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"docker image inspect returned invalid JSON: {exc}") from exc
+    if not isinstance(payload, list) or len(payload) != 1:
+        raise RuntimeError("docker image inspect must resolve exactly one image")
+    entry = payload[0]
+    image_id = str(entry.get("Id") or "")
+    if not image_id.startswith("sha256:"):
+        raise RuntimeError(f"candidate image has no immutable id: {image_id!r}")
+    labels = ((entry.get("Config") or {}).get("Labels")) or {}
+    title = str(labels.get("org.opencontainers.image.title") or "")
+    version = str(labels.get("org.opencontainers.image.version") or "")
+    revision = str(labels.get("org.opencontainers.image.revision") or "")
+    if title != service:
+        raise RuntimeError(f"candidate image title={title!r}, expected {service!r}")
+    if not version or not revision:
+        raise RuntimeError("candidate image is missing version/revision labels")
+    return {"id": image_id, "ref": image, "version": version, "revision": revision, "title": title}
+
+
 def _compose_images(compose: Path, *, dry_run: bool) -> list[str]:
     result = _run(
         ["docker", "compose", "-f", str(compose), "config", "--images"],
@@ -124,6 +150,7 @@ def deploy(
     image: str,
     service: str,
     expected_revision: str | None = None,
+    expected_image_id: str | None = None,
     allow_active_jobs: bool = False,
     health_timeout: float = 60.0,
     dry_run: bool = False,
@@ -147,7 +174,11 @@ def deploy(
             storage_maintenance._ensure_state_dir(backup_dir, gid=app_gid)
         except storage_maintenance.StorageError:
             raise
-        _run(["docker", "image", "inspect", image], dry_run=dry_run)
+        candidate = _inspect_image(image, service, dry_run=dry_run)
+        if expected_image_id and not dry_run and candidate["id"] != expected_image_id:
+            raise RuntimeError(
+                f"candidate image id={candidate['id']!r}, expected {expected_image_id!r}"
+            )
         images = _compose_images(compose, dry_run=dry_run)
         if not dry_run and image not in images:
             raise RuntimeError(
@@ -197,6 +228,7 @@ def deploy(
                 data_dir=db.parent,
                 previous=previous,
                 compose=compose,
+                service=service,
             )
         else:
             result = {"destination": str(destination), "dry_run": True}
@@ -274,6 +306,7 @@ def deploy(
             "maintenance": maintenance,
             "dry_run": dry_run,
             "state_dir": str(state_dir),
+            "candidate_image": candidate,
         }
     finally:
         storage_maintenance.release_state_lock(lock_fd)
@@ -287,6 +320,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--image", required=True)
     parser.add_argument("--service", default="tg-copy")
     parser.add_argument("--expected-revision")
+    parser.add_argument("--expected-image-id", help="require the candidate image to resolve to this sha256 id")
     parser.add_argument("--allow-active-jobs", action="store_true")
     parser.add_argument("--health-timeout", type=float, default=60.0)
     parser.add_argument("--dry-run", action="store_true")
@@ -306,6 +340,7 @@ def main(argv: list[str] | None = None) -> int:
             image=args.image,
             service=args.service,
             expected_revision=args.expected_revision,
+            expected_image_id=args.expected_image_id,
             allow_active_jobs=args.allow_active_jobs,
             health_timeout=args.health_timeout,
             dry_run=args.dry_run,

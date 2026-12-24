@@ -19443,6 +19443,99 @@
             ],
             "title": "Complete Restore Sets"
           },
+          "material_verified_sets": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Material Verified Sets"
+          },
+          "material_unverified_sets": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Material Unverified Sets"
+          },
+          "restore_drill_verified_sets": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Restore Drill Verified Sets"
+          },
+          "restore_sets_target": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Restore Sets Target"
+          },
+          "latest_recoverable_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Latest Recoverable At"
+          },
+          "latest_recoverable_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Latest Recoverable Version"
+          },
+          "rpo_age_seconds": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rpo Age Seconds"
+          },
+          "rpo_exceeded": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rpo Exceeded"
+          },
           "deployment_sets": {
             "type": "integer",
             "minimum": 0.0,
@@ -19577,6 +19670,215 @@
           "managed_by_app": {
             "type": "boolean",
             "title": "Managed By App"
+          },
+          "mode": {
+            "type": "string",
+            "title": "Mode",
+            "default": "unknown"
+          },
+          "action": {
+            "type": "string",
+            "title": "Action",
+            "default": "unknown"
+          },
+          "governance_available": {
+            "type": "boolean",
+            "title": "Governance Available",
+            "default": false
+          },
+          "generated_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Generated At"
+          },
+          "stale": {
+            "type": "boolean",
+            "title": "Stale",
+            "default": true
+          },
+          "high_watermark_bytes": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "High Watermark Bytes"
+          },
+          "low_watermark_bytes": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Low Watermark Bytes"
+          },
+          "active_leases": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Active Leases"
+          },
+          "pinned_bytes": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pinned Bytes"
+          },
+          "temp_bytes": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Temp Bytes"
+          },
+          "chunks": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Chunks"
+          },
+          "ttl_seconds": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ttl Seconds"
+          },
+          "expired_chunks": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expired Chunks"
+          },
+          "evictions": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evictions"
+          },
+          "evictions_bytes": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evictions Bytes"
+          },
+          "bypasses": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bypasses"
+          },
+          "bypass_reasons": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object",
+            "title": "Bypass Reasons"
+          },
+          "last_action": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Action"
+          },
+          "last_action_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Action At"
+          },
+          "last_action_bytes": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Action Bytes"
+          },
+          "skip_reason": {
+            "type": "string",
+            "title": "Skip Reason",
+            "default": ""
           }
         },
         "type": "object",
@@ -19592,6 +19894,18 @@
             "type": "integer",
             "minimum": 0.0,
             "title": "Verified Sets"
+          },
+          "complete_restore_sets": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Complete Restore Sets"
           },
           "legacy_sets": {
             "type": "integer",
@@ -19611,6 +19925,17 @@
           "scan_complete": {
             "type": "boolean",
             "title": "Scan Complete"
+          },
+          "latest_verified_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Latest Verified At"
           }
         },
         "type": "object",
@@ -19743,6 +20068,18 @@
               }
             ],
             "title": "Containers"
+          },
+          "restore_source_protected": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Restore Source Protected"
           }
         },
         "type": "object",
@@ -19752,6 +20089,53 @@
           "unknown_identity_count"
         ],
         "title": "StorageImagesOut"
+      },
+      "StorageInventoryClassOut": {
+        "properties": {
+          "files": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Files",
+            "default": 0
+          },
+          "logical_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Logical Bytes",
+            "default": 0
+          },
+          "allocated_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Allocated Bytes",
+            "default": 0
+          }
+        },
+        "type": "object",
+        "title": "StorageInventoryClassOut"
+      },
+      "StorageInventoryOut": {
+        "properties": {
+          "complete": {
+            "type": "boolean",
+            "title": "Complete",
+            "default": true
+          },
+          "read_only": {
+            "type": "boolean",
+            "title": "Read Only",
+            "default": true
+          },
+          "summary": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/StorageInventoryClassOut"
+            },
+            "type": "object",
+            "title": "Summary"
+          }
+        },
+        "type": "object",
+        "title": "StorageInventoryOut"
       },
       "StorageLastRunOut": {
         "properties": {
@@ -19773,6 +20157,17 @@
           "mode": {
             "type": "string",
             "title": "Mode"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source"
           },
           "applied": {
             "type": "boolean",
@@ -19880,6 +20275,180 @@
         ],
         "title": "StorageLastRunOut"
       },
+      "StorageLedgerGroupOut": {
+        "properties": {
+          "logical_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Logical Bytes",
+            "default": 0
+          },
+          "allocated_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Allocated Bytes",
+            "default": 0
+          },
+          "files": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Files",
+            "default": 0
+          },
+          "complete": {
+            "type": "boolean",
+            "title": "Complete",
+            "default": true
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/StorageLedgerItemOut"
+            },
+            "type": "array",
+            "title": "Items"
+          }
+        },
+        "type": "object",
+        "title": "StorageLedgerGroupOut"
+      },
+      "StorageLedgerItemOut": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "state": {
+            "type": "string",
+            "title": "State",
+            "default": ""
+          },
+          "logical_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Logical Bytes",
+            "default": 0
+          },
+          "allocated_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Allocated Bytes",
+            "default": 0
+          },
+          "files": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Files",
+            "default": 0
+          },
+          "complete": {
+            "type": "boolean",
+            "title": "Complete",
+            "default": true
+          }
+        },
+        "type": "object",
+        "required": [
+          "id"
+        ],
+        "title": "StorageLedgerItemOut"
+      },
+      "StorageLedgerOut": {
+        "properties": {
+          "schema": {
+            "type": "string",
+            "title": "Schema",
+            "default": ""
+          },
+          "generated_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Generated At"
+          },
+          "budget_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Budget Bytes",
+            "default": 0
+          },
+          "known_total_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Known Total Bytes",
+            "default": 0
+          },
+          "over_budget": {
+            "type": "boolean",
+            "title": "Over Budget",
+            "default": false
+          },
+          "managed_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Managed Bytes",
+            "default": 0
+          },
+          "managed_allocated_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Managed Allocated Bytes",
+            "default": 0
+          },
+          "protected_legacy_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Protected Legacy Bytes",
+            "default": 0
+          },
+          "protected_legacy_allocated_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Protected Legacy Allocated Bytes",
+            "default": 0
+          },
+          "unknown_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Unknown Bytes",
+            "default": 0
+          },
+          "complete": {
+            "type": "boolean",
+            "title": "Complete",
+            "default": true
+          },
+          "reclaimable_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reclaimable Bytes"
+          },
+          "groups": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/StorageLedgerGroupOut"
+            },
+            "type": "object",
+            "title": "Groups"
+          },
+          "business_media": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Business Media"
+          }
+        },
+        "type": "object",
+        "title": "StorageLedgerOut"
+      },
       "StorageLogsOut": {
         "properties": {
           "container_bytes": {
@@ -19973,6 +20542,18 @@
             "minimum": 0.0,
             "title": "Verified Sets"
           },
+          "complete_restore_sets": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Complete Restore Sets"
+          },
           "total_bytes": {
             "type": "integer",
             "minimum": 0.0,
@@ -19999,6 +20580,40 @@
               }
             ],
             "title": "Total Bytes"
+          },
+          "known_total_bytes": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Known Total Bytes"
+          },
+          "budget_bytes": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Budget Bytes"
+          },
+          "ledger": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StorageLedgerOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "images": {
             "$ref": "#/components/schemas/StorageImagesOut"
@@ -20045,6 +20660,16 @@
           "reason": {
             "type": "string",
             "title": "Reason"
+          },
+          "inventory": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StorageInventoryOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -20291,6 +20916,17 @@
           "complete": {
             "type": "boolean",
             "title": "Complete"
+          },
+          "material_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Material Status"
           },
           "source": {
             "type": "string",

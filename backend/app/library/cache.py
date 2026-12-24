@@ -12,12 +12,16 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import os
 import re
 import shutil
+import threading
 import time
 from collections import OrderedDict
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 
 from telethon import errors
@@ -32,6 +36,14 @@ MIN_FREE_BYTES = 1024 * 1024 * 1024
 # busy library pay a directory walk several times per second; keep the
 # amortised check bounded while still enforcing the cap shortly after growth.
 EVICT_INTERVAL = 256
+# Active cache governance (iteration 069).  The cache is owned by this process:
+# InstanceLock refuses a second instance on the same data directory, so the
+# in-memory index, leases and status file describe the only writer.
+CACHE_MODES = ("off", "report_only", "enforce")
+CACHE_STATUS_SCHEMA = "tgcopy-cache-governance-1"
+DEFAULT_CACHE_TTL_SECONDS = 14 * 24 * 3600
+INODE_FLOOR = 2048
+STATUS_INTERVAL_SECONDS = 15.0
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _CHUNK_RE = re.compile(r"^\d+\.bin$")
 _NAMESPACE_RE = re.compile(r"^[0-9a-f]{32}$")
@@ -50,6 +62,12 @@ class ChunkCache:
         chunk_bytes: int,
         min_free_bytes: int = MIN_FREE_BYTES,
         guard_reserve_bytes: int = 0,
+        mode: str = "off",
+        high_watermark_bytes: int | None = None,
+        low_watermark_bytes: int | None = None,
+        ttl_seconds: int = 0,
+        status_path: Path | None = None,
+        status_interval_seconds: float = STATUS_INTERVAL_SECONDS,
     ) -> None:
         self.root = root
         self.max_bytes = max(0, int(max_bytes))
@@ -63,10 +81,33 @@ class ChunkCache:
             if self.max_bytes > 0
             else 0
         )
+        # Governance is opt-in: "off" keeps the legacy behaviour, "report_only"
+        # records what enforce would do without changing eviction, "enforce"
+        # applies the high/low watermark and TTL.
+        self.mode = mode if mode in CACHE_MODES else "off"
+        high = int(high_watermark_bytes or 0)
+        if high <= 0:
+            high = self.max_bytes
+        if self.max_bytes > 0:
+            high = min(high, self.max_bytes)
+        else:
+            high = 0
+        low = int(low_watermark_bytes or 0)
+        if low <= 0:
+            low = high * 4 // 5
+        self.high_watermark_bytes = max(0, high)
+        self.low_watermark_bytes = max(0, min(low, self.high_watermark_bytes))
+        self.ttl_seconds = max(0, int(ttl_seconds))
+        self.status_path = Path(status_path) if status_path is not None else None
+        self.status_interval_seconds = max(0.0, float(status_interval_seconds))
         self.hits = 0
         self.misses = 0
         self.evictions = 0
+        self.evictions_bytes = 0
         self.bypasses = 0
+        self._bypass_reasons: dict[str, int] = {}
+        self._leases: dict[Path, int] = {}
+        self._leases_lock = threading.Lock()
         self._inflight: dict[str, asyncio.Future[bytes]] = {}
         self._lock = asyncio.Lock()
         self._budget_lock = asyncio.Lock()
@@ -74,6 +115,12 @@ class ChunkCache:
         self._usage_bytes: int | None = None
         self._index: dict[Path, tuple[int, int]] | None = None
         self._root_ready = False
+        self._would_evict_bytes = 0
+        self._last_action = "none"
+        self._last_action_at: str | None = None
+        self._last_action_bytes = 0
+        self._skip_reason = ""
+        self._last_status_at = 0.0
 
     def path_for(
         self,
@@ -152,7 +199,7 @@ class ChunkCache:
         observer=None,
     ) -> bytes:
         if self.max_bytes <= 0:
-            self.bypasses += 1
+            self._note_bypass("disabled")
             if observer is not None:
                 observer.cache_bypass()
             return self._checked(await loader(), expected)
@@ -202,7 +249,7 @@ class ChunkCache:
             # disposable chunks first; a read from Telegram is slower, not fatal.
             async with self._budget_lock:
                 await asyncio.to_thread(self.evict_until_free)
-            self.bypasses += 1
+            self._note_bypass("disk_low")
             if observer is not None:
                 observer.cache_bypass()
             return self._checked(await loader(), expected)
@@ -246,7 +293,7 @@ class ChunkCache:
             try:
                 async with self._budget_lock:
                     if not await asyncio.to_thread(self._install_budget, len(data)):
-                        self.bypasses += 1
+                        # _install_budget records the specific bypass reason.
                         if observer is not None:
                             observer.cache_bypass()
                         future.set_result(data)
@@ -272,8 +319,9 @@ class ChunkCache:
             except OSError as exc:
                 # A full/read-only cache is disposable: serve this read from
                 # memory and let the next request retry the cache.
-                self.bypasses += 1
+                self._note_bypass("write_failed")
                 log.warning("library cache write failed for %s: %s", path, exc)
+            self._maybe_write_status()
             future.set_result(data)
             return data
         except asyncio.CancelledError:
@@ -282,10 +330,201 @@ class ChunkCache:
         except BaseException as exc:
             if not future.done():
                 future.set_exception(exc)
+                # Mark the exception retrieved: with no coalesced waiter the
+                # owner's re-raise is the only consumer and asyncio would log
+                # "Future exception was never retrieved" at loop shutdown.
+                future.exception()
             raise
         finally:
             async with self._lock:
                 self._inflight.pop(key, None)
+
+    # ------------------------------------------------------------------
+    # Active cache governance (iteration 069)
+    # ------------------------------------------------------------------
+
+    def _now_iso(self) -> str:
+        return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def _note_bypass(self, reason: str) -> None:
+        self.bypasses += 1
+        self._bypass_reasons[reason] = self._bypass_reasons.get(reason, 0) + 1
+
+    def _lease_acquire(self, path: Path) -> None:
+        with self._leases_lock:
+            self._leases[path] = self._leases.get(path, 0) + 1
+
+    def _lease_release(self, path: Path) -> None:
+        with self._leases_lock:
+            count = self._leases.get(path, 0)
+            if count <= 1:
+                self._leases.pop(path, None)
+            else:
+                self._leases[path] = count - 1
+
+    def _is_leased(self, path: Path) -> bool:
+        with self._leases_lock:
+            return self._leases.get(path, 0) > 0
+
+    def lease_counts(self) -> tuple[int, int]:
+        """Return (active leases, bytes pinned by active leases)."""
+        with self._leases_lock:
+            items = list(self._leases.items())
+        active = sum(count for _path, count in items)
+        pinned = 0
+        for path, _count in items:
+            try:
+                stat = path.lstat()
+            except OSError:
+                continue
+            pinned += int(stat.st_size)
+        return active, pinned
+
+    @asynccontextmanager
+    async def lease_path(self, path: Path):
+        """Pin one committed chunk while an ASGI response is yielding it.
+
+        Eviction skips leased paths, so a slow client cannot have the file
+        unlinked underneath the egress loop. The lease is always released in
+        finally; cancellation and shutdown unwind it the same way.
+        """
+        self._lease_acquire(path)
+        try:
+            yield path
+        finally:
+            self._lease_release(path)
+
+    def _inodes_ok(self) -> bool:
+        try:
+            usage = os.statvfs(self.root)
+        except OSError:
+            return False
+        if usage.f_files <= 0:
+            return True
+        return usage.f_favail >= INODE_FLOOR
+
+    def _all_evictable_leased(self) -> bool:
+        if self._index is None:
+            self._rebuild_index()
+        assert self._index is not None
+        if not self._index:
+            return False
+        with self._leases_lock:
+            for path in self._index:
+                if self._leases.get(path, 0) <= 0:
+                    return False
+        return True
+
+    def _expired_count(self, now: float | None = None) -> int:
+        if self.ttl_seconds <= 0:
+            return 0
+        now = time.time() if now is None else now
+        cutoff_ns = int((now - self.ttl_seconds) * 1_000_000_000)
+        return sum(
+            1 for mtime, _size, _path in self._valid_files() if mtime < cutoff_ns
+        )
+
+    def _evict_expired(self, now: float | None = None) -> int:
+        if self.ttl_seconds <= 0:
+            return 0
+        now = time.time() if now is None else now
+        cutoff_ns = int((now - self.ttl_seconds) * 1_000_000_000)
+        if self._index is None:
+            self._rebuild_index()
+        assert self._index is not None
+        removed = 0
+        removed_bytes = 0
+        for path, (mtime, size) in list(self._index.items()):
+            if mtime >= cutoff_ns:
+                continue
+            if self._is_leased(path):
+                continue
+            try:
+                path.unlink()
+            except OSError:
+                continue
+            self._index.pop(path, None)
+            removed += 1
+            removed_bytes += size
+        if removed:
+            self._usage_bytes = max(0, (self._usage_bytes or 0) - removed_bytes)
+            self.evictions += removed
+            self.evictions_bytes += removed_bytes
+            self._last_action = "evict_expired"
+            self._last_action_at = self._now_iso()
+            self._last_action_bytes = removed_bytes
+            log.info("library cache ttl evicted %d chunks (%d bytes)", removed, removed_bytes)
+        return removed
+
+    def _maybe_write_status(self) -> None:
+        if self.status_path is None:
+            return
+        now_mono = time.monotonic()
+        if now_mono - self._last_status_at < self.status_interval_seconds:
+            return
+        self._last_status_at = now_mono
+        try:
+            self.write_status()
+        except OSError:
+            pass
+
+    def write_status(self) -> None:
+        """Atomically publish the app-owned cache governance snapshot."""
+        if self.status_path is None:
+            return
+        payload = self._status_payload()
+        self.status_path.parent.mkdir(parents=True, exist_ok=True)
+        temp = self.status_path.with_name(
+            f".{self.status_path.name}.{os.getpid()}.{time.monotonic_ns()}.tmp"
+        )
+        try:
+            temp.write_text(json.dumps(payload, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+            os.chmod(temp, 0o640)
+            os.replace(temp, self.status_path)
+        finally:
+            try:
+                temp.unlink()
+            except OSError:
+                pass
+
+    def _status_payload(self) -> dict:
+        valid = self._valid_files()
+        all_files = self._files()
+        valid_paths = {path for _mtime, _size, path in valid}
+        temp = [
+            (mtime, size, path)
+            for mtime, size, path in all_files
+            if path not in valid_paths and path.name.startswith(".")
+        ]
+        active_leases, pinned_bytes = self.lease_counts()
+        return {
+            "schema": CACHE_STATUS_SCHEMA,
+            "generated_at": self._now_iso(),
+            "mode": self.mode,
+            "high_watermark_bytes": self.high_watermark_bytes,
+            "low_watermark_bytes": self.low_watermark_bytes,
+            "max_bytes": self.max_bytes,
+            "soft_bytes": self.soft_bytes,
+            "bytes": sum(size for _mtime, size, _path in valid),
+            "chunks": len(valid),
+            "temp_chunks": len(temp),
+            "temp_bytes": sum(size for _mtime, size, _path in temp),
+            "active_leases": active_leases,
+            "pinned_bytes": pinned_bytes,
+            "ttl_seconds": self.ttl_seconds,
+            "expired_chunks": self._expired_count(),
+            "hits": self.hits,
+            "misses": self.misses,
+            "evictions": self.evictions,
+            "evictions_bytes": self.evictions_bytes,
+            "bypasses": self.bypasses,
+            "bypass_reasons": dict(self._bypass_reasons),
+            "would_evict_bytes": self._would_evict_bytes,
+            "last_action": self._last_action,
+            "last_action_at": self._last_action_at,
+            "last_action_bytes": self._last_action_bytes,
+            "skip_reason": self._skip_reason,
+        }
 
     @staticmethod
     def _checked(data: bytes, expected: int | None) -> bytes:
@@ -404,13 +643,14 @@ class ChunkCache:
         self._usage_bytes = sum(size for _mtime, size in self._index.values())
 
     def _install_budget(self, incoming: int) -> bool:
-        """Reserve enough hard-cap and disk headroom before writing a chunk.
+        """Reserve hard-cap, governance and disk headroom before writing a chunk.
 
-        Called under the per-instance budget lock.  The hard cap is a strict
-        ceiling (incoming larger than the whole cache is bypassed); the soft
-        cap is the eviction target.  Different processes cannot share an exact
-        in-memory count, so a periodic scan and conservative statvfs check are
-        used instead of pretending the limit is global.
+        Called under the per-instance budget lock.  In "enforce" mode the high
+        watermark is the admission ceiling and the low watermark the eviction
+        target; chunks leased by an active egress or the TTL pass are never
+        evicted, and a cache where every chunk is pinned stops accepting writes
+        instead of growing past its budget.  "report_only" keeps legacy
+        eviction but records the bytes enforce would have reclaimed.
         """
         if self.max_bytes <= 0:
             return False
@@ -418,30 +658,54 @@ class ChunkCache:
             self.root.mkdir(parents=True, exist_ok=True)
             self._root_ready = True
         except OSError:
+            self._note_bypass("root_unavailable")
             return False
         if self._index is None or (self._writes and self._writes % EVICT_INTERVAL == 0):
             self._rebuild_index()
         assert self._usage_bytes is not None
         if incoming > self.max_bytes:
-            self.bypasses += 1
+            self._note_bypass("oversized")
             return False
         if self._disk_is_low(incoming):
             self.evict_until_free()
             if self._disk_is_low(incoming):
-                self.bypasses += 1
+                self._note_bypass("disk_low")
                 return False
+        if not self._inodes_ok():
+            self._note_bypass("inodes_low")
+            return False
+        if self.mode == "enforce" and self.high_watermark_bytes > 0:
+            if self.ttl_seconds > 0:
+                self._evict_expired()
+            if self._usage_bytes + incoming > self.high_watermark_bytes:
+                target = max(0, self.low_watermark_bytes - incoming)
+                self._evict_to(target)
+                if self._usage_bytes + incoming > self.high_watermark_bytes:
+                    reason = "all_pinned" if self._all_evictable_leased() else "budget_exceeded"
+                    self._skip_reason = reason
+                    self._note_bypass(reason)
+                    return False
+        elif self.mode == "report_only" and self.high_watermark_bytes > 0:
+            if self._usage_bytes + incoming > self.high_watermark_bytes:
+                projected = self._usage_bytes + incoming - self.low_watermark_bytes
+                self._would_evict_bytes = max(self._would_evict_bytes, projected)
         if self._usage_bytes + incoming > self.max_bytes:
             self._evict_to(max(0, self.max_bytes - incoming))
             if self._usage_bytes + incoming > self.max_bytes:
-                self.bypasses += 1
+                self._note_bypass("budget_exceeded")
                 return False
-        target = self.soft_bytes
+        target = self.low_watermark_bytes if self.mode == "enforce" else self.soft_bytes
         if self._usage_bytes + incoming > target:
             self._evict_to(max(0, target - incoming))
+            if self.mode == "enforce" and self._usage_bytes + incoming > self.high_watermark_bytes:
+                reason = "all_pinned" if self._all_evictable_leased() else "budget_exceeded"
+                self._skip_reason = reason
+                self._note_bypass(reason)
+                return False
         return True
 
     def _evict_to(self, target: int) -> int:
-        """Drop oldest valid chunks until tracked usage is at or below target."""
+        """Drop oldest unleased valid chunks until tracked usage is at or below target."""
         if target < 0:
             target = 0
         if self._index is None:
@@ -449,21 +713,29 @@ class ChunkCache:
         assert self._index is not None
         total = sum(size for _mtime, size in self._index.values())
         removed = 0
+        removed_bytes = 0
         for path, (_mtime, size) in sorted(
             self._index.items(), key=lambda item: item[1][0]
         ):
             if total <= target:
                 break
+            if self._is_leased(path):
+                continue
             try:
                 path.unlink()
                 self._index.pop(path, None)
                 total -= size
                 removed += 1
+                removed_bytes += size
             except OSError:
                 continue
         self._usage_bytes = total
         if removed:
             self.evictions += removed
+            self.evictions_bytes += removed_bytes
+            self._last_action = "evict"
+            self._last_action_at = self._now_iso()
+            self._last_action_bytes = removed_bytes
             log.info("library cache evicted %d chunks (%s bytes left)", removed, total)
         return removed
 
@@ -483,14 +755,18 @@ class ChunkCache:
         assert self._index is not None
         total = sum(size for _mtime, size in self._index.values())
         removed = 0
+        removed_bytes = 0
         for path, (_mtime, size) in sorted(
             list(self._index.items()), key=lambda item: item[1][0]
         ):
+            if self._is_leased(path):
+                continue
             try:
                 path.unlink()
                 self._index.pop(path, None)
                 total -= size
                 removed += 1
+                removed_bytes += size
             except OSError:
                 continue
             if removed % 32 == 0:
@@ -502,6 +778,10 @@ class ChunkCache:
         self._usage_bytes = total
         if removed:
             self.evictions += removed
+            self.evictions_bytes += removed_bytes
+            self._last_action = "evict_free"
+            self._last_action_at = self._now_iso()
+            self._last_action_bytes = removed_bytes
             log.info("library cache pressure evicted %d chunks", removed)
         return removed
 
@@ -520,18 +800,34 @@ class ChunkCache:
             for mtime, size, path in all_files
             if path not in valid_paths and path.name.startswith(".")
         ]
+        active_leases, pinned_bytes = self.lease_counts()
+        self._maybe_write_status()
         return {
             "chunk_bytes": self.chunk_bytes,
             "max_bytes": self.max_bytes,
             "soft_bytes": self.soft_bytes,
-            "bytes": sum(size for _mtime, size, _path in valid),
+            "bytes": sum(_size for _mtime, _size, _path in valid),
             "chunks": len(valid),
             "temp_chunks": len(temp),
-            "temp_bytes": sum(size for _mtime, size, _path in temp),
+            "temp_bytes": sum(_size for _mtime, _size, _path in temp),
             "hits": self.hits,
             "misses": self.misses,
             "evictions": self.evictions,
+            "evictions_bytes": self.evictions_bytes,
             "bypasses": self.bypasses,
+            "bypass_reasons": dict(self._bypass_reasons),
+            "mode": self.mode,
+            "high_watermark_bytes": self.high_watermark_bytes,
+            "low_watermark_bytes": self.low_watermark_bytes,
+            "ttl_seconds": self.ttl_seconds,
+            "expired_chunks": self._expired_count(),
+            "active_leases": active_leases,
+            "pinned_bytes": pinned_bytes,
+            "would_evict_bytes": self._would_evict_bytes,
+            "last_action": self._last_action,
+            "last_action_at": self._last_action_at,
+            "last_action_bytes": self._last_action_bytes,
+            "skip_reason": self._skip_reason,
         }
 
 

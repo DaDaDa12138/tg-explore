@@ -786,26 +786,31 @@ class StorageImagesOut(BaseModel):
     protected_count: int | None = Field(default=None, ge=0)
     unknown_identity_count: int = Field(ge=0)
     containers: int | None = Field(default=None, ge=0)
+    restore_source_protected: int | None = Field(default=None, ge=0)
 
 
 class StorageProtectedBackupOut(BaseModel):
     name: str
     bytes: int = Field(ge=0)
     complete: bool
+    material_status: str | None = None
     source: str
     reasons: list[str]
 
 
 class StorageExternalBackupsOut(BaseModel):
     verified_sets: int = Field(ge=0)
+    complete_restore_sets: int | None = Field(default=None, ge=0)
     legacy_sets: int = Field(ge=0)
     legacy_bytes: int = Field(ge=0)
     total_bytes: int = Field(ge=0)
     scan_complete: bool
+    latest_verified_at: str | None = None
 
 
 class StorageManagedDirBackupsOut(BaseModel):
     verified_sets: int = Field(ge=0)
+    complete_restore_sets: int | None = Field(default=None, ge=0)
     total_bytes: int = Field(ge=0)
 
 
@@ -813,6 +818,14 @@ class StorageBackupsOut(BaseModel):
     verified_sets: int = Field(ge=0)
     db_verified_sets: int | None = Field(default=None, ge=0)
     complete_restore_sets: int | None = Field(default=None, ge=0)
+    material_verified_sets: int | None = Field(default=None, ge=0)
+    material_unverified_sets: int | None = Field(default=None, ge=0)
+    restore_drill_verified_sets: int | None = Field(default=None, ge=0)
+    restore_sets_target: int | None = Field(default=None, ge=0)
+    latest_recoverable_at: str | None = None
+    latest_recoverable_version: str | None = None
+    rpo_age_seconds: int | None = Field(default=None, ge=0)
+    rpo_exceeded: bool | None = None
     deployment_sets: int = Field(ge=0)
     pending_sets: int = Field(ge=0)
     failed_sets: int = Field(ge=0)
@@ -834,6 +847,27 @@ class StorageCacheOut(BaseModel):
     bytes: int | None = Field(default=None, ge=0)
     budget_bytes: int = Field(ge=0)
     managed_by_app: bool
+    mode: str = "unknown"
+    action: str = "unknown"
+    governance_available: bool = False
+    generated_at: str | None = None
+    stale: bool = True
+    high_watermark_bytes: int | None = Field(default=None, ge=0)
+    low_watermark_bytes: int | None = Field(default=None, ge=0)
+    active_leases: int | None = Field(default=None, ge=0)
+    pinned_bytes: int | None = Field(default=None, ge=0)
+    temp_bytes: int | None = Field(default=None, ge=0)
+    chunks: int | None = Field(default=None, ge=0)
+    ttl_seconds: int | None = Field(default=None, ge=0)
+    expired_chunks: int | None = Field(default=None, ge=0)
+    evictions: int | None = Field(default=None, ge=0)
+    evictions_bytes: int | None = Field(default=None, ge=0)
+    bypasses: int | None = Field(default=None, ge=0)
+    bypass_reasons: dict[str, int] = Field(default_factory=dict)
+    last_action: str | None = None
+    last_action_at: str | None = None
+    last_action_bytes: int | None = Field(default=None, ge=0)
+    skip_reason: str = ""
 
 
 class StorageLogsOut(BaseModel):
@@ -866,8 +900,57 @@ class StorageAuditOut(BaseModel):
     bytes: int | None = Field(default=None, ge=0)
 
 
+class StorageLedgerItemOut(BaseModel):
+    id: str
+    state: str = ""
+    logical_bytes: int = Field(default=0, ge=0)
+    allocated_bytes: int = Field(default=0, ge=0)
+    files: int = Field(default=0, ge=0)
+    complete: bool = True
+
+
+class StorageLedgerGroupOut(BaseModel):
+    logical_bytes: int = Field(default=0, ge=0)
+    allocated_bytes: int = Field(default=0, ge=0)
+    files: int = Field(default=0, ge=0)
+    complete: bool = True
+    items: list[StorageLedgerItemOut] = Field(default_factory=list)
+
+
+class StorageLedgerOut(BaseModel):
+    schema_version: str = Field(default="", alias="schema")
+    generated_at: str | None = None
+    budget_bytes: int = Field(default=0, ge=0)
+    known_total_bytes: int = Field(default=0, ge=0)
+    over_budget: bool = False
+    managed_bytes: int = Field(default=0, ge=0)
+    managed_allocated_bytes: int = Field(default=0, ge=0)
+    protected_legacy_bytes: int = Field(default=0, ge=0)
+    protected_legacy_allocated_bytes: int = Field(default=0, ge=0)
+    unknown_bytes: int = Field(default=0, ge=0)
+    complete: bool = True
+    reclaimable_bytes: int | None = None
+    groups: dict[str, StorageLedgerGroupOut] = Field(default_factory=dict)
+    business_media: dict[str, Any] = Field(default_factory=dict)
+
+
+class StorageInventoryClassOut(BaseModel):
+    files: int = Field(default=0, ge=0)
+    logical_bytes: int = Field(default=0, ge=0)
+    allocated_bytes: int = Field(default=0, ge=0)
+
+
+class StorageInventoryOut(BaseModel):
+    complete: bool = True
+    read_only: bool = True
+    summary: dict[str, StorageInventoryClassOut] = Field(default_factory=dict)
+
+
 class StorageManagedOut(BaseModel):
     total_bytes: int | None = Field(default=None, ge=0)
+    known_total_bytes: int | None = Field(default=None, ge=0)
+    budget_bytes: int | None = Field(default=None, ge=0)
+    ledger: StorageLedgerOut | None = None
     images: StorageImagesOut
     backups: StorageBackupsOut
     cache: StorageCacheOut
@@ -890,12 +973,14 @@ class StoragePendingConfirmationOut(BaseModel):
     legacy_backup_sets: int = Field(ge=0)
     legacy_backup_bytes: int = Field(ge=0)
     reason: str
+    inventory: StorageInventoryOut | None = None
 
 
 class StorageLastRunOut(BaseModel):
     at: str
     action_id: str | None = None
     mode: str
+    source: str | None = None
     applied: bool
     outcome: str | None = None
     status: str

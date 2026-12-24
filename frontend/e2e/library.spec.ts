@@ -1055,6 +1055,7 @@ function storageSnapshot(
             name: "tgcopy-pre-deploy-20261224-000000.db",
             bytes: 97 * 1024 ** 2,
             complete: true,
+            material_status: "material_verified",
             source: "deployment",
             reasons: ["latest_successful_deployment", "rollback_compatible"],
           },
@@ -1062,6 +1063,7 @@ function storageSnapshot(
             name: "tgcopy-pinned-20261220-000000.db",
             bytes: 96 * 1024 ** 2,
             complete: true,
+            material_status: "material_verified",
             source: "manual",
             reasons: ["pinned"],
           },
@@ -1071,6 +1073,7 @@ function storageSnapshot(
             name: "tgcopy-pre-deploy-20261224-000000.db",
             bytes: 97 * 1024 ** 2,
             complete: true,
+            material_status: "material_verified",
             source: "deployment",
             reasons: ["latest_successful_deployment", "rollback_compatible"],
           },
@@ -1081,6 +1084,7 @@ function storageSnapshot(
           at: new Date(now.getTime() - 3 * 3600 * 1000).toISOString(),
           action_id: null,
           mode: "daily",
+          source: null,
           applied: true,
           outcome: null,
           status: "warn",
@@ -1096,8 +1100,9 @@ function storageSnapshot(
         }
       : {
           at: new Date(now.getTime() - 3 * 3600 * 1000).toISOString(),
-          action_id: "act-068-0001",
+          action_id: "act-069-0001",
           mode: "daily",
+          source: "daily",
           applied: true,
           outcome:
             mode === "blocked"
@@ -1118,9 +1123,66 @@ function storageSnapshot(
           removed_temp_files: 2,
           error_count: mode === "partial" ? 2 : mode === "failed" ? 3 : 0,
         };
+  const budget = 5 * 1024 ** 3;
+  const knownTotal = mode === "warn" || mode === "partial" ? 6 * 1024 ** 3 : 4 * 1024 ** 3;
+  const protectedLegacy = 2.5 * 1024 ** 3;
+  const managedBytes = knownTotal - protectedLegacy;
+  const unknownBytes = mode === "unknown" ? 512 * 1024 ** 2 : 0;
+  const known = mode === "unknown";
+  const completeSets = known ? null : mode === "blocked" || mode === "failed" ? 1 : 3;
+  const materialVerified = known ? null : mode === "blocked" || mode === "failed" ? 1 : 3;
+  const materialUnverified = known ? null : mode === "blocked" || mode === "failed" ? 2 : 0;
+  const restoreDrill = known ? null : 0;
+  const cacheGovernance = known
+    ? {
+        mode: "unknown",
+        action: "unknown",
+        governance_available: false,
+        generated_at: null,
+        stale: true,
+        high_watermark_bytes: null,
+        low_watermark_bytes: null,
+        active_leases: null,
+        pinned_bytes: null,
+        temp_bytes: null,
+        chunks: null,
+        ttl_seconds: null,
+        expired_chunks: null,
+        evictions: null,
+        evictions_bytes: null,
+        bypasses: null,
+        bypass_reasons: {},
+        last_action: null,
+        last_action_at: null,
+        last_action_bytes: null,
+        skip_reason: "",
+      }
+    : {
+        mode: "enforce",
+        action: mode === "warn" || mode === "partial" ? "evict" : mode === "protected" ? "protected" : "none",
+        governance_available: true,
+        generated_at: now.toISOString(),
+        stale: false,
+        high_watermark_bytes: 2 * 1024 ** 3,
+        low_watermark_bytes: 1.6 * 1024 ** 3,
+        active_leases: 2,
+        pinned_bytes: 4 * 1024 ** 2,
+        temp_bytes: 0,
+        chunks: 486,
+        ttl_seconds: 1209600,
+        expired_chunks: 0,
+        evictions: 4,
+        evictions_bytes: 64 * 1024 ** 2,
+        bypasses: mode === "protected" ? 3 : 0,
+        bypass_reasons: mode === "protected" ? { all_pinned: 3 } : {},
+        last_action: mode === "warn" || mode === "partial" ? "evict" : "none",
+        last_action_at: now.toISOString(),
+        last_action_bytes: mode === "warn" || mode === "partial" ? 64 * 1024 ** 2 : 0,
+        skip_reason: mode === "protected" ? "all_pinned" : "",
+      };
   return {
     schema: "tgcopy-storage-status-1",
-    policy_version: "storage-policy-067",
+    policy_version: "storage-policy-069",
     generated_at: now.toISOString(),
     status: base,
     complete,
@@ -1146,6 +1208,55 @@ function storageSnapshot(
     },
     managed: {
       total_bytes: mode === "warn" || mode === "partial" ? 6 * 1024 ** 3 : 4 * 1024 ** 3,
+      known_total_bytes: knownTotal,
+      budget_bytes: budget,
+      ledger: {
+        schema: "tgcopy-storage-ledger-1",
+        generated_at: now.toISOString(),
+        budget_bytes: budget,
+        known_total_bytes: knownTotal,
+        over_budget: knownTotal > budget,
+        managed_bytes: managedBytes,
+        managed_allocated_bytes: managedBytes,
+        protected_legacy_bytes: protectedLegacy,
+        protected_legacy_allocated_bytes: protectedLegacy,
+        unknown_bytes: unknownBytes,
+        complete: !known,
+        reclaimable_bytes: null,
+        groups: {
+          managed: {
+            logical_bytes: managedBytes,
+            allocated_bytes: managedBytes,
+            files: 12,
+            complete: true,
+            items: [
+              {
+                id: "managed.backups",
+                state: "complete",
+                logical_bytes: 300 * 1024 ** 2,
+                allocated_bytes: 300 * 1024 ** 2,
+                files: 4,
+                complete: true,
+              },
+            ],
+          },
+          protected_legacy: {
+            logical_bytes: protectedLegacy,
+            allocated_bytes: protectedLegacy,
+            files: 9,
+            complete: true,
+            items: [],
+          },
+          unknown: {
+            logical_bytes: unknownBytes,
+            allocated_bytes: unknownBytes,
+            files: known ? 2 : 0,
+            complete: !known,
+            items: [],
+          },
+        },
+        business_media: { measured: false },
+      },
       images: {
         available: true,
         count: 2,
@@ -1155,11 +1266,20 @@ function storageSnapshot(
         protected_count: 2,
         unknown_identity_count: 0,
         containers: 1,
+        restore_source_protected: 2,
       },
       backups: {
         verified_sets: mode === "blocked" || mode === "failed" ? 1 : 3,
         db_verified_sets: mode === "unknown" ? null : mode === "blocked" || mode === "failed" ? 1 : 3,
-        complete_restore_sets: mode === "unknown" ? null : mode === "blocked" || mode === "failed" ? 1 : 3,
+        complete_restore_sets: completeSets,
+        material_verified_sets: materialVerified,
+        material_unverified_sets: materialUnverified,
+        restore_drill_verified_sets: restoreDrill,
+        restore_sets_target: 3,
+        latest_recoverable_at: known ? null : new Date(now.getTime() - 3 * 3600 * 1000).toISOString(),
+        latest_recoverable_version: known ? null : "0.1.55",
+        rpo_age_seconds: known ? null : 3 * 3600,
+        rpo_exceeded: known ? null : false,
         deployment_sets: mode === "blocked" || mode === "failed" ? 1 : 2,
         pending_sets: 0,
         failed_sets: 0,
@@ -1173,16 +1293,18 @@ function storageSnapshot(
         min_restore_sets: 2,
         external: {
           verified_sets: 3,
+          complete_restore_sets: known ? null : 0,
           legacy_sets: 1,
           legacy_bytes: 97 * 1024 ** 2,
           total_bytes: 290 * 1024 ** 2,
-          scan_complete: mode !== "unknown",
+          scan_complete: !known,
+          latest_verified_at: known ? null : new Date(now.getTime() - 4 * 3600 * 1000).toISOString(),
         },
-        managed_dir: { verified_sets: 3, total_bytes: 290 * 1024 ** 2 },
+        managed_dir: { verified_sets: 3, complete_restore_sets: completeSets, total_bytes: 290 * 1024 ** 2 },
         protected: protectedBackups,
         protected_count: protectedBackups.length,
       },
-      cache: { bytes: 1.9 * 1024 ** 3, budget_bytes: 2 * 1024 ** 3, managed_by_app: true },
+      cache: { bytes: 1.9 * 1024 ** 3, budget_bytes: 2 * 1024 ** 3, managed_by_app: true, ...cacheGovernance },
       logs:
         mode === "unknown"
           ? { container_bytes: null, app_bytes: null, total_bytes: null, driver: null, max_size: null, max_file: null, compliant: null }
@@ -1214,6 +1336,18 @@ function storageSnapshot(
       legacy_backup_sets: 1,
       legacy_backup_bytes: 97 * 1024 ** 2,
       reason: "旧格式备份缺少 manifest，受保护不自动删除",
+      inventory: {
+        complete: !known,
+        read_only: true,
+        summary: known
+          ? {}
+          : {
+              safe_managed_disposable: { files: 4, logical_bytes: 1.2 * 1024 ** 3, allocated_bytes: 1.2 * 1024 ** 3 },
+              protected_required: { files: 2, logical_bytes: 200 * 1024 ** 2, allocated_bytes: 200 * 1024 ** 2 },
+              manual_pending: { files: 3, logical_bytes: 400 * 1024 ** 2, allocated_bytes: 400 * 1024 ** 2 },
+              unknown: { files: 0, logical_bytes: 0, allocated_bytes: 0 },
+            },
+      },
     },
     last_run: lastRun,
   };
@@ -2961,8 +3095,14 @@ test("storage policy card shows normal, warn and blocked snapshots without overf
   await expect(card).toContainText("正常");
   await expect(card).toContainText("存储占用在预算内");
   await expect(card).toContainText("2 个 / 目标 2 个");
-  await expect(card).toContainText("数据库已验证 3 组 · 完整可恢复 3 组 / 保留 3 组 · 至少 2 组");
-  await expect(card).toContainText("应用自动备份 3 组已验证");
+  await expect(card).toContainText("主机恢复集合 3 / 至少 2 组");
+  await expect(card).toContainText("材料已验证 3 组 · 材料未验证 0 组 · 演练已验证 0 组");
+  await expect(card).toContainText("项目已知占用 / 软预算");
+  await expect(card).toContainText("受保护旧数据 2.5 GiB");
+  await expect(card).toContainText("旧数据只读清单（完整）");
+  await expect(card).toContainText("可安全清理（需批准） 4 个");
+  await expect(card).toContainText("模式 执行治理");
+  await expect(card).toContainText("应用自动备份（仅数据库）3 组已验证");
   await expect(card).toContainText("受保护 1 组");
   await expect(card).toContainText("旧格式备份 1 份");
   await expect(card).toContainText("轮转合规");
@@ -2977,7 +3117,9 @@ test("storage policy card shows normal, warn and blocked snapshots without overf
     );
   await expect.poll(copied).toContain("存储与保留策略：正常");
   expect(await copied()).toContain("镜像：2 / 目标 2");
-  expect(await copied()).toContain("备份集合：数据库已验证 3，完整可恢复 3，保留 3，至少 2");
+  expect(await copied()).toContain("主机恢复集合：完整可恢复 3 组；材料已验证 3 组；材料未验证 0 组；演练已验证 0 组");
+  expect(await copied()).toContain("项目已知占用：4.0 GiB / 软预算 5.0 GiB");
+  expect(await copied()).toContain("受保护旧数据 2.5 GiB");
   await page.screenshot({ path: testInfo.outputPath("storage-policy-normal-1440.png"), fullPage: true });
 
   await page.setViewportSize({ width: 390, height: 900 });
@@ -2991,7 +3133,8 @@ test("storage policy card shows normal, warn and blocked snapshots without overf
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.reload();
   await expect(card).toContainText("需关注");
-  await expect(card).toContainText("项目可回收占用超过软预算");
+  await expect(card).toContainText("项目已知占用超过软预算");
+  await expect(card).toContainText("已知占用超过软预算（含受保护旧数据），不等于可回收");
   await expect(card).toContainText("以下项目未能完整读取");
   await expect(card).toContainText("缓存占用无法确认");
   await page.screenshot({ path: testInfo.outputPath("storage-policy-warn-1440.png"), fullPage: true });
@@ -3073,7 +3216,7 @@ test("storage governance shows partial, unknown, failed and protected states hon
   state.storageMode = "unknown";
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.reload();
-  await expect(card).toContainText("完整可恢复 未知 组");
+  await expect(card).toContainText("主机恢复集合 未知 / 至少 2 组");
   await expect(card).toContainText("轮转状态未知");
   await expect(card).toContainText("结果未知");
   await expect(card).not.toContainText("轮转不合规");
@@ -3093,6 +3236,8 @@ test("storage governance shows partial, unknown, failed and protected states hon
   await expect(card).toContainText("受保护 2 组");
   await expect(card).toContainText("最近一次成功部署");
   await expect(card).toContainText("已固定保留");
+  await expect(card).toContainText("跳过写入：全部被占用");
+  await expect(card).toContainText("旁路原因：全部被占用 3");
   await expect(card.getByRole("button", { name: /删除/ })).toHaveCount(0);
   await page.screenshot({ path: testInfo.outputPath("storage-policy-protected-1440.png"), fullPage: true });
 });

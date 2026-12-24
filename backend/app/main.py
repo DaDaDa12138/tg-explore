@@ -144,6 +144,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         chunk_bytes=settings.library_cache_chunk,
         min_free_bytes=settings.library_cache_min_free_bytes,
         guard_reserve_bytes=settings.library_cache_guard_reserve_bytes,
+        mode=settings.library_cache_mode,
+        high_watermark_bytes=settings.library_cache_high_bytes,
+        low_watermark_bytes=settings.library_cache_low_bytes or None,
+        ttl_seconds=settings.library_cache_ttl_seconds,
+        status_path=settings.library_cache_status_file,
     )
     read_diagnostics = ReadDiagnostics()
     library_streamer = LibraryStreamer(

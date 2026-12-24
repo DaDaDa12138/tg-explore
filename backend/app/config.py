@@ -222,6 +222,15 @@ class Settings(BaseSettings):
     # guard.  Set this equal to CAPACITY_RESERVE_BYTES when both share a
     # filesystem; zero preserves the standalone minimum above.
     library_cache_guard_reserve_bytes: int = 0
+    # Active cache governance (iteration 069): off keeps the legacy budget,
+    # report_only publishes what enforce would reclaim, enforce applies the
+    # high/low watermark and TTL. The cache is disposable; a full disk is not.
+    library_cache_mode: str = "off"
+    library_cache_high_bytes: int = 2 * 1024 * 1024 * 1024
+    # Zero derives 80% of the high watermark.
+    library_cache_low_bytes: int = 0
+    library_cache_ttl_seconds: int = 14 * 24 * 3600
+    library_cache_status_path: str = ""
     # One file at a time by default: a library upload competes with the delivery
     # workers for the same account flood budget.
     library_upload_concurrency: int = 1
@@ -551,6 +560,12 @@ class Settings(BaseSettings):
         if self.library_cache_dir:
             return Path(self.library_cache_dir).expanduser().resolve()
         return self.data_dir / "cache" / "library"
+
+    @property
+    def library_cache_status_file(self) -> Path:
+        if self.library_cache_status_path:
+            return Path(self.library_cache_status_path).expanduser()
+        return self.data_dir / "runtime" / "library-cache-status.json"
 
     @property
     def library_manifest_dir(self) -> Path:
