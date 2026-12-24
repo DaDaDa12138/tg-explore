@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
 import sqlite3
@@ -13,6 +15,13 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts" / "ops"))
 import storage_maintenance as sm
 
+SECRET = "0123456789abcdef" * 6  # test-only example key: 96 hex chars, same format as data/secret.key
+IMG_CUR = "sha256:" + "c" * 64
+IMG_RB = "sha256:" + "b" * 64
+IMG_OLD1 = "sha256:" + "1" * 64
+IMG_OLD2 = "sha256:" + "2" * 64
+IMG_OLD3 = "sha256:" + "3" * 64
+
 
 def _seed(path: Path, *, revision: str = "0019") -> None:
     db = sqlite3.connect(path)
@@ -24,11 +33,29 @@ def _seed(path: Path, *, revision: str = "0019") -> None:
         create table library_parts(id integer primary key);
         insert into library_parts values (1);
         create table library_jobs(id integer primary key, status text);
+        create table accounts(id integer primary key, session_enc text);
         """
     )
     db.execute("insert into alembic_version values (?)", (revision,))
     db.commit()
     db.close()
+
+
+def _token(secret: str) -> str:
+    from cryptography.fernet import Fernet
+
+    key = base64.urlsafe_b64encode(hashlib.sha256(secret.encode()).digest())
+    return Fernet(key).encrypt(b"session").decode()
+
+
+def _write_secret(data_dir: Path, db: Path, secret: str = SECRET, mode: int = 0o600) -> None:
+    (data_dir / "secret.key").write_text(secret)
+    os.chmod(data_dir / "secret.key", mode)
+    conn = sqlite3.connect(db)
+    conn.execute("delete from accounts")
+    conn.execute("insert into accounts(session_enc) values (?)", (_token(secret),))
+    conn.commit()
+    conn.close()
 
 
 def _labels(version: str = "0.1.52", revision: str = "abc123") -> dict[str, str]:
@@ -207,6 +234,7 @@ def _base(tmp_path: Path):
     backup_dir.mkdir(parents=True)
     db = data_dir / "tgcopy.db"
     _seed(db)
+    _write_secret(data_dir, db)
     compose = tmp_path / "docker-compose.yml"
     compose.write_text("services:\n  tg-copy:\n    image: tg-copy:new\n")
     return db, data_dir, backup_dir, runtime, compose
@@ -225,22 +253,27 @@ def _write_backup(
     migration: bool = False,
     sha_override: str | None = None,
     bytes_override: int | None = None,
-    image_id: str = "",
+    image_id: str = IMG_CUR,
     write_manifest: bool = True,
     source: str = "maintenance",
     complete: bool = False,
+    secret: str = SECRET,
+    drill: bool = False,
 ):
     destination = backup_dir / name
     result = sm.backup_sqlite.backup(db, destination)
     if not write_manifest:
         return destination, None
+    sha = sha_override or result["sha256"]
     manifest = {
         "schema": sm.MANIFEST_SCHEMA,
+        "restore_set_id": "rs-" + hashlib.sha256(f"{sha}:{image_id}".encode()).hexdigest()[:20],
+        "policy_version": sm.POLICY_VERSION,
         "backup_file": name,
         "created_at": created,
         "verified_at": created,
         "bytes": bytes_override if bytes_override is not None else result["bytes"],
-        "sha256": sha_override or result["sha256"],
+        "sha256": sha,
         "integrity": "ok",
         "revision": revision,
         "files": result["files"],
@@ -250,39 +283,122 @@ def _write_backup(
         "source": source,
         "deployment_status": status,
         "deployed_at": None,
+        "source_deployment": {
+            "image_id": image_id,
+            "image_ref": "tg-copy:cur",
+            "version": "0.1.52",
+            "revision": "abc123",
+            "title": "tg-copy",
+        },
+        "target_rollback": {
+            "image_id": IMG_RB,
+            "image_ref": "tg-copy:rb",
+            "version": "0.1.52",
+            "revision": "abc123",
+            "title": "tg-copy",
+        },
         "source_image_id": image_id,
-        "source_image_ref": "",
-        "source_version": "",
-        "rollback_image_id": "",
-        "rollback_image_ref": "",
-        "rollback_compose_ref": "",
+        "source_image_ref": "tg-copy:cur",
+        "source_version": "0.1.52",
+        "rollback_image_id": IMG_RB,
+        "rollback_image_ref": "tg-copy:rb",
+        "rollback_compose_ref": "tg-copy:rb",
+        "compose_binding": {
+            "service": "tg-copy",
+            "image_id": image_id,
+            "compose_sha256": "",
+            "image_pinned": False,
+        },
+        "image_availability": {"mode": "local_immutable_id", "image_id": image_id},
+        "restore_drill": {
+            "status": "not_drilled",
+            "at": None,
+            "producer": "",
+            "policy_version": sm.POLICY_VERSION,
+        },
         "secret_key_present": False,
         "secret_key_mode": None,
         "migration_checkpoint": migration,
         "pinned": pinned,
         "manual": manual,
+        "restore_copy_schema": "tgcopy-restore-copy-2",
     }
+    if drill:
+        manifest["restore_drill"] = {
+            "status": "drilled",
+            "at": created,
+            "producer": "pytest",
+            "policy_version": sm.POLICY_VERSION,
+        }
     if complete:
         secret_copy = destination.with_name(destination.name + ".secret.key")
         compose_copy = destination.with_name(destination.name + ".compose.yml")
-        secret_copy.write_bytes(b"test-secret-copy")
-        compose_copy.write_bytes(b"services: {}\n")
+        secret_copy.write_text(secret)
+        compose_copy.write_text(f'services:\n  tg-copy:\n    image: "{image_id}"\n')
         os.chmod(secret_copy, 0o600)
         os.chmod(compose_copy, 0o600)
+        compose_sha = sm._sha256(compose_copy)
         manifest.update(
             {
-                "restore_copy_schema": "tgcopy-restore-copy-1",
                 "secret_copy_file": secret_copy.name,
                 "secret_copy_bytes": secret_copy.stat().st_size,
                 "secret_copy_sha256": sm._sha256(secret_copy),
                 "compose_copy_file": compose_copy.name,
                 "compose_copy_bytes": compose_copy.stat().st_size,
-                "compose_copy_sha256": sm._sha256(compose_copy),
-                "rollback_image_id": "rb",
+                "compose_copy_sha256": compose_sha,
             }
         )
+        manifest["compose_binding"]["compose_sha256"] = compose_sha
+        manifest["compose_binding"]["image_pinned"] = True
     sm.write_manifest(destination, manifest)
     return destination, manifest
+
+
+def _state_doc(current: str = IMG_CUR, rollback: str = IMG_RB) -> dict:
+    return {
+        "schema": sm.STATE_SCHEMA,
+        "current": {
+            "image_id": current,
+            "image_ref": "tg-copy:cur",
+            "version": "0.1.52",
+            "revision": "abc123",
+            "title": "tg-copy",
+        },
+        "rollback": {
+            "image_id": rollback,
+            "image_ref": "tg-copy:rb",
+            "version": "0.1.52",
+            "revision": "abc123",
+            "title": "tg-copy",
+        },
+    }
+
+
+def _write_material_state(compose: Path, **kw) -> None:
+    sm._write_state(compose.parent / "state" / "storage-state.json", _state_doc(**kw))
+
+
+def _material_docker(*, extra=None, current: str = IMG_CUR, refuse_remove=()):
+    images = {
+        IMG_CUR: _image(["tg-copy:cur"], created="2026-12-24T00:00:00Z"),
+        IMG_RB: _image(["tg-copy:rb"], created="2026-12-23T00:00:00Z"),
+    }
+    if extra:
+        images.update(extra)
+    return FakeDocker(
+        images=images,
+        containers=[{"id": "c1", "image_id": current, "image_ref": "tg-copy:cur"}],
+        current="c1",
+        compose_images=["tg-copy:cur"],
+        refuse_remove=refuse_remove,
+    )
+
+
+def _material_env(tmp_path: Path, *, extra_images=None, refuse_remove=()):
+    db, data_dir, backup_dir, runtime, compose = _base(tmp_path)
+    _write_material_state(compose)
+    docker = _material_docker(extra=extra_images, refuse_remove=refuse_remove)
+    return db, data_dir, backup_dir, runtime, compose, docker
 
 
 def _run(docker, db, data_dir, backup_dir, compose, *, apply=False, policy=None, mode="manual"):
@@ -362,6 +478,8 @@ def test_classify_images_protects_current_rollback_pinned_and_removes_oldest(tmp
 
 
 def test_image_identity_foreign_tags_and_unverified_rollback_are_protected(tmp_path):
+    compose = tmp_path / "docker-compose.yml"
+    compose.write_text("services:\n  tg-copy:\n    image: tg-copy:cur\n")
     bad_labels = {"org.opencontainers.image.title": "other"}
     images = {
         "cur": _image(["tg-copy:cur"], created="2026-12-24T00:00:00Z"),
@@ -374,13 +492,28 @@ def test_image_identity_foreign_tags_and_unverified_rollback_are_protected(tmp_p
         images=images,
         containers=[{"id": "c1", "image_id": "cur", "image_ref": "tg-copy:cur"}],
         current="c1",
+        compose_images=["tg-copy:cur"],
     )
-    inv = sm.inspect_docker(docker, None, "tg-copy")
-    plan = sm.classify_images(inv, {}, _policy(images_keep=2))
-    assert plan["remove"] == ["old"]
+    inv = sm.inspect_docker(docker, compose, "tg-copy")
+    # Empty ledger: fail closed, nothing may be removed.
+    empty = sm.classify_images(inv, {}, _policy(images_keep=2))
+    assert empty["remove"] == []
+    assert empty["delete_allowed"] is False
+    assert "ledger_missing" in empty["ledger_issues"]
+    assert "unknown_identity" in empty["protected"]["bad"]
+    assert "foreign_tag" in empty["protected"]["foreign"]
+    assert "unverified_rollback" in empty["protected"]["new"]
+    # A valid ledger with a verified rollback allows removing only the old image.
+    state = {
+        "schema": sm.STATE_SCHEMA,
+        "current": {"image_id": "cur", "image_ref": "tg-copy:cur"},
+        "rollback": {"image_id": "cur", "image_ref": "tg-copy:cur"},
+    }
+    plan = sm.classify_images(inv, state, _policy(images_keep=2))
+    assert plan["remove"] == ["old", "new"]
+    assert plan["delete_allowed"] is True
     assert "unknown_identity" in plan["protected"]["bad"]
     assert "foreign_tag" in plan["protected"]["foreign"]
-    assert "unverified_rollback" in plan["protected"]["new"]
 
 
 def test_status_counts_same_image_id_once_and_shared_layers_not_double_counted(tmp_path):
@@ -403,10 +536,12 @@ def test_status_counts_same_image_id_once_and_shared_layers_not_double_counted(t
 
 
 def test_backup_retention_removes_only_old_unprotected_verified_set(tmp_path):
-    db, data_dir, backup_dir, runtime, compose = _base(tmp_path)
+    db, data_dir, backup_dir, runtime, compose, docker = _material_env(tmp_path)
     for day in range(1, 5):
-        _write_backup(backup_dir, db, f"tgcopy-2026120{day}-000000.db", created=f"2026-12-0{day}T00:00:00Z")
-    docker = FakeDocker()
+        _write_backup(
+            backup_dir, db, f"tgcopy-2026120{day}-000000.db",
+            created=f"2026-12-0{day}T00:00:00Z", complete=True,
+        )
     result = _run(docker, db, data_dir, backup_dir, compose, apply=True)
     assert result["ok"] is True
     # Daily RPO creates one fresh set first; retention then keeps the newest
@@ -426,7 +561,7 @@ def test_backup_retention_removes_only_old_unprotected_verified_set(tmp_path):
 
 
 def test_legacy_and_incomplete_backups_are_never_removed(tmp_path):
-    db, data_dir, backup_dir, runtime, compose = _base(tmp_path)
+    db, data_dir, backup_dir, runtime, compose, docker = _material_env(tmp_path)
     legacy, _ = _write_backup(backup_dir, db, "tgcopy-legacy.db", created="2026-12-01T00:00:00Z", write_manifest=False)
     pending, _ = _write_backup(
         backup_dir, db, "tgcopy-pending.db", created="2026-12-02T00:00:00Z", status="pending"
@@ -435,8 +570,10 @@ def test_legacy_and_incomplete_backups_are_never_removed(tmp_path):
         backup_dir, db, "tgcopy-corrupt.db", created="2026-12-03T00:00:00Z", sha_override="0" * 64
     )
     for day in range(4, 8):
-        _write_backup(backup_dir, db, f"tgcopy-2026120{day}-000000.db", created=f"2026-12-0{day}T00:00:00Z")
-    docker = FakeDocker()
+        _write_backup(
+            backup_dir, db, f"tgcopy-2026120{day}-000000.db",
+            created=f"2026-12-0{day}T00:00:00Z", complete=True,
+        )
     result = _run(docker, db, data_dir, backup_dir, compose, apply=True, policy=_policy(backup_soft_bytes=1))
     assert legacy.exists() and pending.exists() and corrupt.exists()
     status = result["status"]
@@ -448,11 +585,13 @@ def test_legacy_and_incomplete_backups_are_never_removed(tmp_path):
 
 
 def test_pinned_old_backup_is_protected_even_over_budget(tmp_path):
-    db, data_dir, backup_dir, runtime, compose = _base(tmp_path)
-    _write_backup(backup_dir, db, "tgcopy-old-pinned.db", created="2026-12-01T00:00:00Z", pinned=True)
+    db, data_dir, backup_dir, runtime, compose, docker = _material_env(tmp_path)
+    _write_backup(backup_dir, db, "tgcopy-old-pinned.db", created="2026-12-01T00:00:00Z", pinned=True, complete=True)
     for day in range(2, 5):
-        _write_backup(backup_dir, db, f"tgcopy-2026120{day}-000000.db", created=f"2026-12-0{day}T00:00:00Z")
-    docker = FakeDocker()
+        _write_backup(
+            backup_dir, db, f"tgcopy-2026120{day}-000000.db",
+            created=f"2026-12-0{day}T00:00:00Z", complete=True,
+        )
     result = _run(docker, db, data_dir, backup_dir, compose, apply=True, policy=_policy(backup_soft_bytes=1))
     assert (backup_dir / "tgcopy-old-pinned.db").exists()
     # The pinned set survives; the non-pinned older day-2 set is removable.
@@ -461,9 +600,8 @@ def test_pinned_old_backup_is_protected_even_over_budget(tmp_path):
 
 
 def test_apply_creates_restore_sets_when_below_minimum(tmp_path):
-    db, data_dir, backup_dir, runtime, compose = _base(tmp_path)
+    db, data_dir, backup_dir, runtime, compose, docker = _material_env(tmp_path)
     _write_backup(backup_dir, db, "tgcopy-one.db", created="2026-12-20T00:00:00Z")
-    docker = FakeDocker()
     result = _run(docker, db, data_dir, backup_dir, compose, apply=True, policy=_policy(backup_min_restore_sets=2))
     assert result["summary"]["created_backup_sets"] == 2
     assert result["status"]["managed"]["backups"]["verified_sets"] == 3
@@ -502,34 +640,27 @@ def test_backup_creation_failure_blocks_removal_and_reports_blocked(tmp_path, mo
     assert result["status"]["status"] == "blocked"
 
 
+def _fresh_stamp() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
 def test_image_removal_uses_exact_id_without_force_and_records_refusal(tmp_path):
-    db, data_dir, backup_dir, runtime, compose = _base(tmp_path)
-    images = {
-        "cur": _image(["tg-copy:cur"], created="2026-12-24T00:00:00Z"),
-        "rb": _image(["tg-copy:rb"], created="2026-12-23T00:00:00Z"),
-        "old1": _image(["tg-copy:old1"], created="2026-12-10T00:00:00Z"),
-        "old2": _image(["tg-copy:old2"], created="2026-12-11T00:00:00Z"),
-        "old3": _image(["tg-copy:old3"], created="2026-12-12T00:00:00Z"),
-    }
-    docker = FakeDocker(
-        images=images,
-        containers=[{"id": "c1", "image_id": "cur", "image_ref": "tg-copy:cur"}],
-        current="c1",
-        compose_images=["tg-copy:cur"],
-        refuse_remove={"old3"},
-    )
-    sm._write_state(
-        compose.parent / "state" / "storage-state.json",
-        {
-            "schema": sm.STATE_SCHEMA,
-            "current": {"image_id": "cur"},
-            "rollback": {"image_id": "rb"},
+    db, data_dir, backup_dir, runtime, compose, docker = _material_env(
+        tmp_path,
+        extra_images={
+            IMG_OLD1: _image(["tg-copy:old1"], created="2026-12-10T00:00:00Z"),
+            IMG_OLD2: _image(["tg-copy:old2"], created="2026-12-11T00:00:00Z"),
+            IMG_OLD3: _image(["tg-copy:old3"], created="2026-12-12T00:00:00Z"),
         },
+        refuse_remove={IMG_OLD3},
+    )
+    _write_backup(
+        backup_dir, db, "tgcopy-cur-000000.db", created=_fresh_stamp(), complete=True, image_id=IMG_CUR
     )
     result = _run(docker, db, data_dir, backup_dir, compose, apply=True, policy=_policy(images_keep=2))
     assert result["summary"]["removed_images"] == 2
-    assert "old1" not in docker.images and "old2" not in docker.images and "old3" in docker.images
-    assert "cur" in docker.images and "rb" in docker.images
+    assert IMG_OLD1 not in docker.images and IMG_OLD2 not in docker.images and IMG_OLD3 in docker.images
+    assert IMG_CUR in docker.images and IMG_RB in docker.images
     remove_calls = [call for call in docker.calls if call[:2] == ["image", "rm"]]
     assert len(remove_calls) == 3
     assert all(len(call) == 3 for call in remove_calls)
@@ -617,7 +748,10 @@ def test_status_thresholds_and_warning_reasons(tmp_path, monkeypatch):
 
 
 def test_staging_cleanup_only_removes_old_allowlisted_regular_files(tmp_path):
-    db, data_dir, backup_dir, runtime, compose = _base(tmp_path)
+    db, data_dir, backup_dir, runtime, compose, docker = _material_env(tmp_path)
+    _write_backup(
+        backup_dir, db, "tgcopy-cur-000000.db", created=_fresh_stamp(), complete=True, image_id=IMG_CUR
+    )
     staging = runtime / "staging"
     tmp = runtime / "tmp"
     staging.mkdir()
@@ -635,7 +769,6 @@ def test_staging_cleanup_only_removes_old_allowlisted_regular_files(tmp_path):
     outside.write_bytes(b"outside")
     os.symlink(outside, staging / "link.bin")
     (staging / "old-dir").mkdir()
-    docker = FakeDocker()
     result = _run(docker, db, data_dir, backup_dir, compose, apply=True)
     assert result["summary"]["removed_temp_files"] == 3
     assert not (staging / "old.bin").exists()
@@ -830,7 +963,7 @@ def test_corrupt_deployment_state_fails_closed(tmp_path):
 
 
 def test_minimum_restore_sets_barrier_protects_oldest_complete_set(tmp_path):
-    db, data_dir, backup_dir, runtime, compose = _base(tmp_path)
+    db, data_dir, backup_dir, runtime, compose, docker = _material_env(tmp_path)
     # Newest three: only one complete restore set; the oldest is complete and
     # would be rotated out by count, but the independent barrier keeps it.
     now = datetime.now(timezone.utc)
@@ -839,7 +972,7 @@ def test_minimum_restore_sets_barrier_protects_oldest_complete_set(tmp_path):
     _write_backup(backup_dir, db, "tgcopy-20261202-000000.db", created=(now - timedelta(hours=2)).isoformat())
     _write_backup(backup_dir, db, "tgcopy-20261201-000000.db", created=(now - timedelta(hours=3)).isoformat(), complete=True)
     result = _run(
-        FakeDocker(),
+        docker,
         db,
         data_dir,
         backup_dir,
@@ -888,22 +1021,15 @@ def test_create_failure_skips_images_staging_and_backup_removal(tmp_path, monkey
 
 
 def test_reclaimed_bytes_separates_actual_files_from_image_estimate(tmp_path):
-    db, data_dir, backup_dir, runtime, compose = _base(tmp_path)
-    images = {
-        "cur": _image(["tg-copy:cur"], created="2026-12-24T00:00:00Z"),
-        "old1": _image(["tg-copy:old1"], created="2026-12-10T00:00:00Z"),
-        "old2": _image(["tg-copy:old2"], created="2026-12-11T00:00:00Z"),
-    }
-    docker = FakeDocker(
-        images=images,
-        containers=[{"id": "c1", "image_id": "cur", "image_ref": "tg-copy:cur"}],
-        current="c1",
-        compose_images=["tg-copy:cur"],
+    db, data_dir, backup_dir, runtime, compose, docker = _material_env(
+        tmp_path,
+        extra_images={IMG_OLD1: _image(["tg-copy:old1"], created="2026-12-10T00:00:00Z")},
     )
-    _write_backup(backup_dir, db, "tgcopy-20261201-000000.db", created="2026-12-01T00:00:00Z")
-    _write_backup(backup_dir, db, "tgcopy-20261202-000000.db", created="2026-12-02T00:00:00Z")
-    _write_backup(backup_dir, db, "tgcopy-20261203-000000.db", created="2026-12-03T00:00:00Z")
-    _write_backup(backup_dir, db, "tgcopy-20261204-000000.db", created="2026-12-04T00:00:00Z")
+    for day in range(1, 5):
+        _write_backup(
+            backup_dir, db, f"tgcopy-2026120{day}-000000.db",
+            created=f"2026-12-0{day}T00:00:00Z", complete=True,
+        )
     result = _run(docker, db, data_dir, backup_dir, compose, apply=True)
     assert result["summary"]["removed_images"] == 1
     assert result["summary"]["removed_backup_sets"] == 2

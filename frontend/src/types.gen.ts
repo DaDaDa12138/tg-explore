@@ -6687,6 +6687,22 @@ export interface components {
             db_verified_sets?: number | null;
             /** Complete Restore Sets */
             complete_restore_sets?: number | null;
+            /** Material Verified Sets */
+            material_verified_sets?: number | null;
+            /** Material Unverified Sets */
+            material_unverified_sets?: number | null;
+            /** Restore Drill Verified Sets */
+            restore_drill_verified_sets?: number | null;
+            /** Restore Sets Target */
+            restore_sets_target?: number | null;
+            /** Latest Recoverable At */
+            latest_recoverable_at?: string | null;
+            /** Latest Recoverable Version */
+            latest_recoverable_version?: string | null;
+            /** Rpo Age Seconds */
+            rpo_age_seconds?: number | null;
+            /** Rpo Exceeded */
+            rpo_exceeded?: boolean | null;
             /** Deployment Sets */
             deployment_sets: number;
             /** Pending Sets */
@@ -6724,11 +6740,72 @@ export interface components {
             budget_bytes: number;
             /** Managed By App */
             managed_by_app: boolean;
+            /**
+             * Mode
+             * @default unknown
+             */
+            mode: string;
+            /**
+             * Action
+             * @default unknown
+             */
+            action: string;
+            /**
+             * Governance Available
+             * @default false
+             */
+            governance_available: boolean;
+            /** Generated At */
+            generated_at?: string | null;
+            /**
+             * Stale
+             * @default true
+             */
+            stale: boolean;
+            /** High Watermark Bytes */
+            high_watermark_bytes?: number | null;
+            /** Low Watermark Bytes */
+            low_watermark_bytes?: number | null;
+            /** Active Leases */
+            active_leases?: number | null;
+            /** Pinned Bytes */
+            pinned_bytes?: number | null;
+            /** Temp Bytes */
+            temp_bytes?: number | null;
+            /** Chunks */
+            chunks?: number | null;
+            /** Ttl Seconds */
+            ttl_seconds?: number | null;
+            /** Expired Chunks */
+            expired_chunks?: number | null;
+            /** Evictions */
+            evictions?: number | null;
+            /** Evictions Bytes */
+            evictions_bytes?: number | null;
+            /** Bypasses */
+            bypasses?: number | null;
+            /** Bypass Reasons */
+            bypass_reasons?: {
+                [key: string]: number;
+            };
+            /** Last Action */
+            last_action?: string | null;
+            /** Last Action At */
+            last_action_at?: string | null;
+            /** Last Action Bytes */
+            last_action_bytes?: number | null;
+            /**
+             * Skip Reason
+             * @default
+             */
+            skip_reason: string;
         };
         /** StorageExternalBackupsOut */
         StorageExternalBackupsOut: {
             /** Verified Sets */
             verified_sets: number;
+            /** Complete Restore Sets */
+            complete_restore_sets?: number | null;
             /** Legacy Sets */
             legacy_sets: number;
             /** Legacy Bytes */
@@ -6737,6 +6814,8 @@ export interface components {
             total_bytes: number;
             /** Scan Complete */
             scan_complete: boolean;
+            /** Latest Verified At */
+            latest_verified_at?: string | null;
         };
         /** StorageFilesystemOut */
         StorageFilesystemOut: {
@@ -6771,6 +6850,43 @@ export interface components {
             unknown_identity_count: number;
             /** Containers */
             containers?: number | null;
+            /** Restore Source Protected */
+            restore_source_protected?: number | null;
+        };
+        /** StorageInventoryClassOut */
+        StorageInventoryClassOut: {
+            /**
+             * Files
+             * @default 0
+             */
+            files: number;
+            /**
+             * Logical Bytes
+             * @default 0
+             */
+            logical_bytes: number;
+            /**
+             * Allocated Bytes
+             * @default 0
+             */
+            allocated_bytes: number;
+        };
+        /** StorageInventoryOut */
+        StorageInventoryOut: {
+            /**
+             * Complete
+             * @default true
+             */
+            complete: boolean;
+            /**
+             * Read Only
+             * @default true
+             */
+            read_only: boolean;
+            /** Summary */
+            summary?: {
+                [key: string]: components["schemas"]["StorageInventoryClassOut"];
+            };
         };
         /** StorageLastRunOut */
         StorageLastRunOut: {
@@ -6780,6 +6896,8 @@ export interface components {
             action_id?: string | null;
             /** Mode */
             mode: string;
+            /** Source */
+            source?: string | null;
             /** Applied */
             applied: boolean;
             /** Outcome */
@@ -6805,6 +6923,126 @@ export interface components {
             /** Error Count */
             error_count?: number | null;
         };
+        /** StorageLedgerGroupOut */
+        StorageLedgerGroupOut: {
+            /**
+             * Logical Bytes
+             * @default 0
+             */
+            logical_bytes: number;
+            /**
+             * Allocated Bytes
+             * @default 0
+             */
+            allocated_bytes: number;
+            /**
+             * Files
+             * @default 0
+             */
+            files: number;
+            /**
+             * Complete
+             * @default true
+             */
+            complete: boolean;
+            /** Items */
+            items?: components["schemas"]["StorageLedgerItemOut"][];
+        };
+        /** StorageLedgerItemOut */
+        StorageLedgerItemOut: {
+            /** Id */
+            id: string;
+            /**
+             * State
+             * @default
+             */
+            state: string;
+            /**
+             * Logical Bytes
+             * @default 0
+             */
+            logical_bytes: number;
+            /**
+             * Allocated Bytes
+             * @default 0
+             */
+            allocated_bytes: number;
+            /**
+             * Files
+             * @default 0
+             */
+            files: number;
+            /**
+             * Complete
+             * @default true
+             */
+            complete: boolean;
+        };
+        /** StorageLedgerOut */
+        StorageLedgerOut: {
+            /**
+             * Schema
+             * @default
+             */
+            schema: string;
+            /** Generated At */
+            generated_at?: string | null;
+            /**
+             * Budget Bytes
+             * @default 0
+             */
+            budget_bytes: number;
+            /**
+             * Known Total Bytes
+             * @default 0
+             */
+            known_total_bytes: number;
+            /**
+             * Over Budget
+             * @default false
+             */
+            over_budget: boolean;
+            /**
+             * Managed Bytes
+             * @default 0
+             */
+            managed_bytes: number;
+            /**
+             * Managed Allocated Bytes
+             * @default 0
+             */
+            managed_allocated_bytes: number;
+            /**
+             * Protected Legacy Bytes
+             * @default 0
+             */
+            protected_legacy_bytes: number;
+            /**
+             * Protected Legacy Allocated Bytes
+             * @default 0
+             */
+            protected_legacy_allocated_bytes: number;
+            /**
+             * Unknown Bytes
+             * @default 0
+             */
+            unknown_bytes: number;
+            /**
+             * Complete
+             * @default true
+             */
+            complete: boolean;
+            /** Reclaimable Bytes */
+            reclaimable_bytes?: number | null;
+            /** Groups */
+            groups?: {
+                [key: string]: components["schemas"]["StorageLedgerGroupOut"];
+            };
+            /** Business Media */
+            business_media?: {
+                [key: string]: unknown;
+            };
+        };
         /** StorageLogsOut */
         StorageLogsOut: {
             /** Container Bytes */
@@ -6826,6 +7064,8 @@ export interface components {
         StorageManagedDirBackupsOut: {
             /** Verified Sets */
             verified_sets: number;
+            /** Complete Restore Sets */
+            complete_restore_sets?: number | null;
             /** Total Bytes */
             total_bytes: number;
         };
@@ -6833,6 +7073,11 @@ export interface components {
         StorageManagedOut: {
             /** Total Bytes */
             total_bytes?: number | null;
+            /** Known Total Bytes */
+            known_total_bytes?: number | null;
+            /** Budget Bytes */
+            budget_bytes?: number | null;
+            ledger?: components["schemas"]["StorageLedgerOut"] | null;
             images: components["schemas"]["StorageImagesOut"];
             backups: components["schemas"]["StorageBackupsOut"];
             cache: components["schemas"]["StorageCacheOut"];
@@ -6848,6 +7093,7 @@ export interface components {
             legacy_backup_bytes: number;
             /** Reason */
             reason: string;
+            inventory?: components["schemas"]["StorageInventoryOut"] | null;
         };
         /** StoragePersistentOut */
         StoragePersistentOut: {
@@ -6927,6 +7173,8 @@ export interface components {
             bytes: number;
             /** Complete */
             complete: boolean;
+            /** Material Status */
+            material_status?: string | null;
             /** Source */
             source: string;
             /** Reasons */

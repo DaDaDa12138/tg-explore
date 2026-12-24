@@ -435,6 +435,15 @@ dry-run；低峰定时器 `tgcopy-storage-maintenance.timer`（每天 04:30，Pe
 部署备份（且至少 2 组可恢复），不执行全局 prune，不删除无 manifest 的旧备份。管理员可在
 设置页「存储与保留策略」看到只读状态；应用本身没有 Docker socket 或删除按钮。
 
+iteration-069 起（`storage-policy-069`），可恢复集合必须通过材料验证：数据库完整性 + 密钥副本
+（与库内加密列 Fernet HMAC 配对）+ 固定到来源镜像的 compose 副本 + 来源/回滚镜像在本机可用；
+旧版清单或无法验证的集合只算 `db_verified`。部署账本、镜像身份或扫描不完整时删除计划
+fail-closed（只报告不删除）。项目磁盘账本包含受保护旧数据（如旧 `/opt/tg-copy/backups`），
+5 GiB 软预算超限不等于可回收，逐项确认用只读清单：
+`python3 scripts/ops/storage_ledger.py --state-dir /opt/tg-copy/state --data-dir /opt/tg-copy/data --backup-dir /opt/tg-copy/state/backups --compose-dir /opt/tg-copy --inventory`。
+库缓存治理通过 `.env` 的 `LIBRARY_CACHE_MODE=off|report_only|enforce` 分阶段启用（默认 off），
+高/低水位 2 GiB / 1.6 GiB，状态写入 `data/runtime/library-cache-status.json`。
+
 安装/切换定时器、完整策略阈值、状态文件格式与回滚步骤见 `scripts/ops/README.md` 的
 “存储与保留策略维护（iteration-067）”。安装新 timer 并确认 next run 正常后，停用旧的
 `tg-copy-image-cleanup.timer` 与 `tg-copy-cache-cleanup.timer`（旧脚本分别使用全局

@@ -675,6 +675,17 @@ sudo systemctl disable --now tg-copy-image-cleanup.timer tg-copy-cache-cleanup.t
 校验和（部署前核对）：
 
 ```
-SHA256  scripts/ops/storage_maintenance.py  8803a40f98485afe68878476dc14e82d94019e14219ef3d6a068d6b62c488e31
-SHA256  scripts/ops/deploy_app.py           e666cb7faea44bacb9a40037e4c47019bb864b159f6b3867f8b90bca3f0833f0
+SHA256  scripts/ops/storage_maintenance.py  9d3195b6b6a2598a4143aa3ad861af4a761366b917ab6d7f755cac5fa7261f33
+SHA256  scripts/ops/deploy_app.py           91d37e257e7e4bc2d4297da2c1193357529b4e1bd3c90e2bff684552151fa478
+SHA256  scripts/ops/storage_ledger.py       a6a46b12e9e444532801ef91eaa5ccf235fdd53c5e099d99df0429823f277043
 ```
+
+## 存储与保留策略维护（iteration-069：可恢复性证据与有界缓存）
+
+策略版本升到 `storage-policy-069`，备份清单 schema 升到 `tgcopy-backup-set-2`（v1 旧清单只计 `db_verified`）。
+
+- 三级证据：`DB_VERIFY`（SQLite 完整性、迁移版本、计数）→ `MATERIAL_VERIFIED`（数据库 + 密钥副本 + 固定到来源镜像的 compose 副本 + 来源/回滚镜像本机可用，且密钥副本与库内 `accounts.session_enc` 通过 Fernet HMAC 配对）→ `RESTORE_DRILL_VERIFIED`（清单记录的隔离启动演练；CI 不能启动真实镜像，默认 `not_drilled`，不冒充）。只有 `material_verified` 计入“完整可恢复集合”。
+- 删除门禁 fail-closed：部署账本缺失/当前镜像与容器不一致/身份标签或版本不匹配/恢复集合来源镜像缺失/扫描不完整时，清空镜像与备份删除计划并关闭破坏性类别。创建新备份后重新扫描并重新过门禁；备份删除循环每一步都重新扫描（不再使用 `verify_hash=False`），删除前校验 inode/mtime/size/dev/uid。无 `--force`、无全局 prune。
+- 磁盘账本：`storage_ledger.py` 把 state/data/runtime/logs/backups/cache/部署临时文件/旧根（如 `/opt/tg-copy/backups`）分为 managed / protected_legacy / unknown，逻辑大小与分配大小（`st_blocks×512`、硬链接按 dev/inode 去重）分列；5 GiB 软预算包含受保护旧数据，超预算不等于可回收。`python3 scripts/ops/storage_ledger.py --inventory` 只读输出逐项清单（safe_managed_disposable / protected_required / manual_pending / unknown），不执行删除。
+- 缓存治理（`backend/app/library/cache.py`）：`LIBRARY_CACHE_MODE=off|report_only|enforce`（默认 `off`），`LIBRARY_CACHE_HIGH_BYTES`（默认 2 GiB）、`LIBRARY_CACHE_LOW_BYTES`（0 表示高水位 80%）、`LIBRARY_CACHE_TTL_SECONDS`（默认 14 天）。enforce 下写入前按水位/磁盘/inode 准入，超限旁路；LRU + TTL 回收；流出口的活跃读租约（`lease_path`）不被驱逐，全部被占用时停止缓存写入并记录 `all_pinned`；状态写 `data/runtime/library-cache-status.json`，维护作业只读汇总进状态快照。应用单实例锁保证同一数据目录只有一个写进程。
+- 状态/API/UI：known_total/budget/ledger、材料已验证/未验证/演练、最新可恢复时间与 RPO、缓存模式/动作/水位/租约/旁路、只读清单汇总；保留策略、数据库已验证、主机恢复集合分列，不再混写“6 / 保留 3”。`deploy_app.py` 在切换镜像前把恢复 compose 固定到上一版完整镜像 ID，可用 `--expected-image-id` 校验候选镜像 sha256。

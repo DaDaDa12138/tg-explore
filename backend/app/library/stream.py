@@ -715,7 +715,24 @@ class LibraryStreamer:
                     f"short chunk at part {part['idx']} offset {chunk_start}: "
                     f"{len(block)} of {block_len} bytes"
                 )
-            yield block[take_from:take_to]
+            lease_path = self.cache.path_for(
+                library.id,
+                file_row.sha256 or "",
+                int(part["idx"]),
+                int(chunk_idx),
+                version=version,
+                message_id=int(part["message_id"]),
+                channel_id=effective_channel,
+                document_id=document_id,
+                offset=int(part["offset"]),
+                part_length=int(part["length"]),
+                account_id=int(getattr(library, "account_id", 0) or 0),
+                channel_access_hash=access_hash,
+            )
+            # Hold the chunk pinned while the ASGI response yields it so a
+            # concurrent eviction cannot unlink the file underneath egress.
+            async with self.cache.lease_path(lease_path):
+                yield block[take_from:take_to]
             pos = chunk_start + take_to
 
     async def _load_block(

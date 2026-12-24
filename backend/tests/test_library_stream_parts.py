@@ -6,6 +6,8 @@ by shifting the next part's bytes into the requested offset.
 """
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -18,6 +20,13 @@ class FakeCache:
 
     def __init__(self) -> None:
         self.blocks: dict[tuple[int, int], bytes] = {}
+
+    def path_for(self, library_id, sha256, part_idx, chunk_idx, **identity) -> Path:
+        return Path("/nonexistent-fake-cache") / str(library_id) / str(part_idx) / f"{chunk_idx}.bin"
+
+    @asynccontextmanager
+    async def lease_path(self, path):
+        yield path
 
     async def get(
         self,
