@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class AuthStateOut(BaseModel):
@@ -813,10 +813,19 @@ class StorageLogsOut(BaseModel):
     container_bytes: int | None = Field(default=None, ge=0)
     app_bytes: int | None = Field(default=None, ge=0)
     total_bytes: int | None = Field(default=None, ge=0)
-    driver: str
-    max_size: str
-    max_file: str
-    compliant: bool
+    driver: str | None = None
+    max_size: str | None = None
+    max_file: str | None = None
+    compliant: bool | None = None
+
+    @field_validator("max_file", mode="before")
+    @classmethod
+    def _max_file_as_text(cls, value: Any) -> Any:
+        # 067 snapshots were written before the producer emitted text here; accept
+        # those ints so an upgrade never turns a healthy snapshot into invalid.
+        if isinstance(value, int) and not isinstance(value, bool):
+            return str(value)
+        return value
 
 
 class StorageStagingOut(BaseModel):

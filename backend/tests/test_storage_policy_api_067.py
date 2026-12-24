@@ -213,3 +213,24 @@ def test_permission_error_is_reported(client, admin, settings, monkeypatch):
     body = client.get("/api/system/storage-policy").json()
     assert body["state"] == "permission"
     assert body["snapshot"] is None
+
+
+def test_unknown_logs_and_legacy_integer_max_file_are_accepted(client, admin, settings):
+    """Unknown log facts stay null; a v0.1.52 int max_file still validates."""
+    doc = _snapshot()
+    doc["managed"]["logs"].update(
+        {"driver": None, "max_size": None, "max_file": None, "compliant": None}
+    )
+    doc["partial_reasons"] = ["container_log_unknown"]
+    _write(settings, doc)
+    body = client.get("/api/system/storage-policy").json()
+    assert body["state"] == "normal"
+    assert body["snapshot"]["managed"]["logs"]["driver"] is None
+    assert body["snapshot"]["managed"]["logs"]["max_file"] is None
+
+    doc = _snapshot()
+    doc["managed"]["logs"]["max_file"] = 3
+    _write(settings, doc)
+    body = client.get("/api/system/storage-policy").json()
+    assert body["state"] == "normal"
+    assert body["snapshot"]["managed"]["logs"]["max_file"] == "3"

@@ -702,3 +702,28 @@ def test_begin_backup_manifest_rejects_destination_outside_backup_dir(tmp_path):
     result = sm.backup_sqlite.backup(db, destination)
     with pytest.raises(sm.StorageError, match="outside backup_dir"):
         sm.begin_backup_manifest(result, backup_dir=backup_dir, data_dir=data_dir, previous=None)
+
+
+def test_status_log_max_file_matches_api_snapshot_contract(tmp_path):
+    """Regression 067: the host snapshot must validate against the API model."""
+    from app.api.schemas import StoragePolicySnapshotOut
+
+    db, data_dir, backup_dir, runtime, compose = _base(tmp_path)
+    docker = FakeDocker(
+        images={"cur": _image(["tg-copy:cur"])},
+        containers=[
+            {
+                "id": "c1",
+                "image_id": "cur",
+                "image_ref": "tg-copy:cur",
+                "log_config": {"Type": "json-file", "Config": {"max-size": "10m", "max-file": "3"}},
+            }
+        ],
+        current="c1",
+    )
+    result = _run(docker, db, data_dir, backup_dir, compose, apply=False)
+    status = result["status"]
+    assert status["managed"]["logs"]["max_file"] == "3"
+    validated = StoragePolicySnapshotOut.model_validate(status)
+    assert validated.managed.logs.max_file == "3"
+    assert validated.managed.logs.compliant is True

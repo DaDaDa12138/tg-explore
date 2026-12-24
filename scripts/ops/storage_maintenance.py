@@ -1490,7 +1490,7 @@ def _build_status(
                 "total_bytes": logs_total,
                 "driver": log_info["driver"],
                 "max_size": log_info["max_size"],
-                "max_file": log_info["max_file"],
+                "max_file": str(log_info["max_file"]) if log_info["max_file"] is not None else None,
                 "compliant": log_info["compliant"],
             },
             "staging": {"bytes": ctx["staging"]["bytes"], "files": len(ctx["staging"]["files"])},
