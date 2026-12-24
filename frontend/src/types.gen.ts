@@ -6683,6 +6683,10 @@ export interface components {
         StorageBackupsOut: {
             /** Verified Sets */
             verified_sets: number;
+            /** Db Verified Sets */
+            db_verified_sets?: number | null;
+            /** Complete Restore Sets */
+            complete_restore_sets?: number | null;
             /** Deployment Sets */
             deployment_sets: number;
             /** Pending Sets */
@@ -6705,6 +6709,12 @@ export interface components {
             keep: number;
             /** Min Restore Sets */
             min_restore_sets: number;
+            external?: components["schemas"]["StorageExternalBackupsOut"] | null;
+            managed_dir?: components["schemas"]["StorageManagedDirBackupsOut"] | null;
+            /** Protected */
+            protected?: components["schemas"]["StorageProtectedBackupOut"][];
+            /** Protected Count */
+            protected_count?: number | null;
         };
         /** StorageCacheOut */
         StorageCacheOut: {
@@ -6714,6 +6724,19 @@ export interface components {
             budget_bytes: number;
             /** Managed By App */
             managed_by_app: boolean;
+        };
+        /** StorageExternalBackupsOut */
+        StorageExternalBackupsOut: {
+            /** Verified Sets */
+            verified_sets: number;
+            /** Legacy Sets */
+            legacy_sets: number;
+            /** Legacy Bytes */
+            legacy_bytes: number;
+            /** Total Bytes */
+            total_bytes: number;
+            /** Scan Complete */
+            scan_complete: boolean;
         };
         /** StorageFilesystemOut */
         StorageFilesystemOut: {
@@ -6753,14 +6776,24 @@ export interface components {
         StorageLastRunOut: {
             /** At */
             at: string;
+            /** Action Id */
+            action_id?: string | null;
             /** Mode */
             mode: string;
             /** Applied */
             applied: boolean;
+            /** Outcome */
+            outcome?: string | null;
             /** Status */
             status: string;
             /** Reclaimed Bytes */
             reclaimed_bytes: number;
+            /** Reclaimed File Bytes */
+            reclaimed_file_bytes?: number | null;
+            /** Reclaimed Image Bytes Estimate */
+            reclaimed_image_bytes_estimate?: number | null;
+            /** Fs Free Delta Bytes */
+            fs_free_delta_bytes?: number | null;
             /** Removed Images */
             removed_images: number;
             /** Removed Backup Sets */
@@ -6769,6 +6802,8 @@ export interface components {
             created_backup_sets: number;
             /** Removed Temp Files */
             removed_temp_files: number;
+            /** Error Count */
+            error_count?: number | null;
         };
         /** StorageLogsOut */
         StorageLogsOut: {
@@ -6786,6 +6821,13 @@ export interface components {
             max_file?: string | null;
             /** Compliant */
             compliant?: boolean | null;
+        };
+        /** StorageManagedDirBackupsOut */
+        StorageManagedDirBackupsOut: {
+            /** Verified Sets */
+            verified_sets: number;
+            /** Total Bytes */
+            total_bytes: number;
         };
         /** StorageManagedOut */
         StorageManagedOut: {
@@ -6877,12 +6919,29 @@ export interface components {
             pending_confirmation: components["schemas"]["StoragePendingConfirmationOut"];
             last_run?: components["schemas"]["StorageLastRunOut"] | null;
         };
+        /** StorageProtectedBackupOut */
+        StorageProtectedBackupOut: {
+            /** Name */
+            name: string;
+            /** Bytes */
+            bytes: number;
+            /** Complete */
+            complete: boolean;
+            /** Source */
+            source: string;
+            /** Reasons */
+            reasons: string[];
+        };
         /** StorageStagingOut */
         StorageStagingOut: {
             /** Bytes */
             bytes: number;
             /** Files */
             files: number;
+            /** Removable Bytes */
+            removable_bytes?: number | null;
+            /** Removable Files */
+            removable_files?: number | null;
         };
         /** StorageThresholdsOut */
         StorageThresholdsOut: {

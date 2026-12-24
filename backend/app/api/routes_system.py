@@ -45,6 +45,13 @@ from app.utils import now, utc_iso
 
 router = APIRouter(prefix="/api/system", tags=["system"])
 
+# One download copy at a time: each copy duplicates the whole SQLite database
+# into /tmp, so two concurrent requests could exhaust the container's scratch
+# space even though each one passes the free-space check on its own.
+_download_guard = asyncio.Lock()
+_DOWNLOAD_TEMP_PREFIX = "tgcopy-backup-"
+_DOWNLOAD_TEMP_MAX_AGE = 24 * 3600
+
 
 def _count(session, model, *where):
     stmt = select(func.count()).select_from(model)
@@ -148,6 +155,30 @@ async def storage_policy(
     }
 
 
+def _prune_download_dirs(now_ts: float | None = None) -> None:
+    """Remove download copies left behind by a killed process."""
+    import os
+
+    root = Path(tempfile.gettempdir())
+    cutoff = (now_ts if now_ts is not None else datetime.now().timestamp()) - _DOWNLOAD_TEMP_MAX_AGE
+    try:
+        entries = list(os.scandir(root))
+    except OSError:
+        return
+    for entry in entries:
+        if not entry.name.startswith(_DOWNLOAD_TEMP_PREFIX):
+            continue
+        try:
+            st = entry.stat(follow_symlinks=False)
+            if not entry.is_dir(follow_symlinks=False) or st.st_uid != os.geteuid():
+                continue
+            if st.st_mtime > cutoff:
+                continue
+            shutil.rmtree(entry.path, ignore_errors=True)
+        except OSError:
+            continue
+
+
 @router.get("/backup")
 async def download_backup(
     settings: Settings = Depends(get_app_config),
@@ -159,14 +190,40 @@ async def download_backup(
             status.HTTP_400_BAD_REQUEST,
             "只有 SQLite 数据库支持在线备份；Postgres 请使用 pg_dump",
         )
-    workdir = Path(tempfile.mkdtemp(prefix="tgcopy-backup-"))
+    if _download_guard.locked():
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            "另一个备份下载正在生成，请稍后重试",
+        )
+    await _download_guard.acquire()
+    _prune_download_dirs()
+    workdir = Path(tempfile.mkdtemp(prefix=_DOWNLOAD_TEMP_PREFIX))
     # Local time in the file name: the operator reading the download folder thinks
     # in the container's timezone (TZ), not in UTC.
     target = workdir / f"tgcopy-{datetime.now():%Y%m%d-%H%M%S}.db"
-    await backup_store.copy(source, target)
+    try:
+        free = shutil.disk_usage(workdir).free
+        needed = int(source.stat().st_size) * 2 + 64 * 1024 * 1024
+        if free < needed:
+            raise HTTPException(
+                status.HTTP_507_INSUFFICIENT_STORAGE,
+                "临时空间不足，无法生成下载副本",
+            )
+        await backup_store.copy(source, target)
+    except BaseException:
+        shutil.rmtree(workdir, ignore_errors=True)
+        _download_guard.release()
+        raise
+
+    released = False
 
     def cleanup() -> None:
+        nonlocal released
+        if released:
+            return
+        released = True
         shutil.rmtree(workdir, ignore_errors=True)
+        _download_guard.release()
 
     return FileResponse(
         target,
@@ -262,9 +319,11 @@ async def delete_stored_backup(
     settings: Settings = Depends(get_app_config),
     _user=Depends(current_user),
 ):
-    path = _backup_path(settings, name)
-    try:
-        path.unlink()
-    except OSError:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "backup not found") from None
-    return {"removed": name}
+    _backup_path(settings, name)
+    # The host storage policy is the single owner of retention and deletion.
+    # The app may create and download copies but never removes a restore point
+    # behind the operator's back.
+    raise HTTPException(
+        status.HTTP_409_CONFLICT,
+        "备份由主机存储策略统一管理，应用内不提供删除",
+    )

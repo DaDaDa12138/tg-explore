@@ -9,6 +9,7 @@ the newest few files so the volume cannot grow without bound.
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import os
 import re
 import sqlite3
@@ -102,32 +103,57 @@ def rotate(root: Path, keep: int) -> list[str]:
     return removed
 
 
+def _create_sync(settings) -> dict[str, Any]:
+    source = settings.db_file
+    root = folder(settings)
+    root.mkdir(parents=True, exist_ok=True)
+    # One producer at a time inside the app. The host maintenance owns its own
+    # directory and lock; this lock only serialises app-side manual and scheduled
+    # copies so two rotations cannot race each other.
+    lock_fd = os.open(root / ".app-backup.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    host_lock_fd = None
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        host_lock_path = getattr(settings, "storage_lock_path", None)
+        if host_lock_path:
+            host_lock_fd = os.open(host_lock_path, os.O_RDONLY)
+            try:
+                fcntl.flock(host_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise RuntimeError("主机部署或存储维护正在运行，请稍后再试") from exc
+        target = root / f"tgcopy-{datetime.now():%Y%m%d-%H%M%S}.db"
+        staging = target.with_suffix(".tmp")
+        try:
+            _copy_sqlite(source, staging)
+            os.replace(staging, target)
+        finally:
+            if staging.exists():
+                try:
+                    staging.unlink()
+                except OSError:
+                    pass
+        removed = rotate(root, settings.backup_keep)
+        items = list_backups(root)
+        return {
+            "file": _entry(target),
+            "removed": removed,
+            "total_bytes": sum(int(item["bytes"]) for item in items),
+        }
+    finally:
+        if host_lock_fd is not None:
+            try:
+                fcntl.flock(host_lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(host_lock_fd)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+
+
 async def create(settings) -> dict[str, Any]:
     """Write one copy and rotate. Raises on a server database or a failed copy."""
     source = settings.db_file
     if source is None or not source.is_file():
         raise RuntimeError("只有 SQLite 数据库支持自动备份；Postgres 请使用 pg_dump")
-    root = folder(settings)
-    await asyncio.to_thread(root.mkdir, parents=True, exist_ok=True)
-    # Local time in the name: the operator reading the folder thinks in the
-    # container's timezone, not in UTC (same rule as the download endpoint).
-    target = root / f"tgcopy-{datetime.now():%Y%m%d-%H%M%S}.db"
-    # Copy under a temporary name so a listing taken mid-copy cannot mistake a
-    # half-written file for a usable backup.
-    staging = target.with_suffix(".tmp")
-    try:
-        await asyncio.to_thread(_copy_sqlite, source, staging)
-        os.replace(staging, target)
-    finally:
-        if staging.exists():
-            try:
-                staging.unlink()
-            except OSError:
-                pass
-    removed = rotate(root, settings.backup_keep)
-    items = list_backups(root)
-    return {
-        "file": _entry(target),
-        "removed": removed,
-        "total_bytes": sum(int(item["bytes"]) for item in items),
-    }
+    return await asyncio.to_thread(_create_sync, settings)

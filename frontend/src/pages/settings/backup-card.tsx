@@ -1,5 +1,5 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { Archive, Download, RefreshCw, Trash2 } from "lucide-react";
+import { Archive, Download, RefreshCw } from "lucide-react";
 import { api, errorMessage } from "../../api";
 import { fmtAgo, fmtBytes, fmtDuration } from "../../lib/format";
 import { Badge } from "../../components/ui/badge";
@@ -7,7 +7,7 @@ import { Button } from "../../components/ui/button";
 import { Card, CardBody, CardHeader } from "../../components/ui/card";
 import { Skeleton } from "../../components/ui/feedback";
 import { toast } from "../../components/ui/toast";
-import type { BackupCreateResult, BackupDeleteResult, BackupList } from "../../types";
+import type { BackupCreateResult, BackupList } from "../../types";
 
 function backupCadence(seconds: number): string {
   if (seconds >= 86400) {
@@ -28,15 +28,6 @@ export function BackupCard({ backupList }: { backupList?: BackupList }) {
       await queryClient.invalidateQueries({ queryKey: ["system-info"] });
     },
     onError: (err) => toast.error("备份失败", { description: errorMessage(err) }),
-  });
-
-  const dropBackup = useMutation({
-    mutationFn: (name: string) => api<BackupDeleteResult>("/api/system/backups/" + encodeURIComponent(name), { method: "DELETE" }),
-    onSuccess: async () => {
-      toast.success("已删除备份");
-      await queryClient.invalidateQueries({ queryKey: ["backups"] });
-    },
-    onError: (err) => toast.error("删除失败", { description: errorMessage(err) }),
   });
 
   return (
@@ -117,14 +108,6 @@ export function BackupCard({ backupList }: { backupList?: BackupList }) {
                           window.location.href = "/api/system/backups/" + item.name;
                         }}
                       />
-                      <Button
-                        size="icon-sm"
-                        variant="ghost"
-                        icon={Trash2}
-                        aria-label={"删除 " + item.name}
-                        loading={dropBackup.isPending && dropBackup.variables === item.name}
-                        onClick={() => dropBackup.mutate(item.name)}
-                      />
                     </div>
                   </li>
                 ))}
@@ -135,8 +118,8 @@ export function BackupCard({ backupList }: { backupList?: BackupList }) {
               </p>
             )}
             <p className="text-[11px] leading-relaxed text-fg-subtle">
-              备份走 SQLite 在线备份接口，不用停机；只轮转自动备份，超出保留份数的旧文件会被删除。
-              部署前的一致性备份（<code className="font-mono">tgcopy-pre-deploy-*.db</code>）由运维脚本单独保留，不在此列表。
+              备份走 SQLite 在线备份接口，不用停机；应用自动备份与主机维护共用同一预算和保护规则，达到保留目标前不会被删除。
+              应用内不提供删除入口；部署前备份与恢复材料由运维脚本统一保留，不在此列表。
             </p>
           </>
         ) : (

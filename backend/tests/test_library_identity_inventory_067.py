@@ -317,3 +317,36 @@ def test_cache_is_bounded_by_entries_and_rows(client, tmp_path, monkeypatch):
         assert len(inv._PAGE_CACHE) <= 2
         assert sum(len(entry.rows) for entry in inv._PAGE_CACHE.values()) <= 15
         assert len(inv._SUMMARY_CACHE) <= 16
+
+
+def test_summary_and_page_generations_must_match(client, tmp_path, monkeypatch):
+    _setup(client)
+    _seed_many(client, tmp_path, 6)
+    inv.clear_cache()
+
+    async def load():
+        async with client.app.state.db.read() as session:
+            return await inv.load_inventory_page(
+                session, 1, 1, CHANNEL, 1, category=None, reason=None, limit=5, offset=0
+            )
+
+    first = client.portal.call(load)
+    assert first[4] is False
+    assert inv._SUMMARY_CACHE and inv._PAGE_CACHE
+    # Simulate a newer summary landing while this page still belongs to the
+    # previous snapshot: the cache must not splice the two.
+    for entry in inv._SUMMARY_CACHE.values():
+        entry.generation += 1
+    calls = 0
+    real_query = inv.query_inventory_snapshot
+
+    async def counting(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return await real_query(*args, **kwargs)
+
+    monkeypatch.setattr(inv, "query_inventory_snapshot", counting)
+    second = client.portal.call(load)
+    assert calls == 1
+    assert second[2] == first[2]
+    assert second[4] is False

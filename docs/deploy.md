@@ -370,7 +370,8 @@ git pull
 python3 scripts/ops/deploy_app.py \
   --compose /opt/tg-copy/docker-compose.yml \
   --db /opt/tg-copy/data/tgcopy.db \
-  --backup-dir /opt/tg-copy/data/backups \
+  --backup-dir /opt/tg-copy/state/backups \
+  --state-dir /opt/tg-copy/state \
   --image tg-copy:candidate-<SHORT12> \
   --expected-revision 0019 --yes
 ```

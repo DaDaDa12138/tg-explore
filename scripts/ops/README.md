@@ -646,8 +646,8 @@ python3 scripts/ops/deploy_app.py \
 python3 scripts/ops/storage_maintenance.py \
   --compose /opt/tg-copy/docker-compose.yml \
   --db /opt/tg-copy/data/tgcopy.db \
-  --backup-dir /opt/tg-copy/data/backups \
-  --data-dir /opt/tg-copy/data --mode manual
+  --backup-dir /opt/tg-copy/state/backups \
+  --data-dir /opt/tg-copy/data --state-dir /opt/tg-copy/state --mode manual
 
 # 受控执行（低峰定时器使用同一命令加 --apply）
 python3 scripts/ops/storage_maintenance.py ... --mode daily --apply
@@ -655,7 +655,9 @@ python3 scripts/ops/storage_maintenance.py ... --mode daily --apply
 
 策略（`storage-policy-067`）：镜像保留当前健康版本 + 1 个已验证回滚版本（2 个唯一 ID）；备份保留最近 3 个已验证完整部署集合，且至少 2 个可恢复集合（不足时先生成并校验）；托管开销软预算 5 GiB，备份 1 GiB，缓存 2 GiB，日志 json-file `max-size=10m`/`max-file=3`；主机可用空间预警 `max(20%, 12 GiB)`、硬门禁 `max(10%, 8 GiB)`，部署准入还需加上镜像解包、下一次 SQLite 快照、WAL 与 512 MiB 余量。不调用全局 `docker image prune`，不使用 `--force`，不删除无 manifest 的旧备份（只在快照中列为待人工确认）。
 
-状态文件：`data/runtime/storage-status.json`（0640，只含白名单计数，无路径/镜像 ID/摘要/密钥）与 `data/runtime/storage-audit.json`（最多 30 条 / 5 MiB）。应用只读该快照，经 `GET /api/system/storage-policy` 提供给管理员；应用内没有 Docker socket，也没有删除入口。
+可信根：`--state-dir`（默认 compose 同级 `state/`，生产 `/opt/tg-copy/state`）必须 root 所有、0750、组为应用数据组；`.deploy.lock`（0640，组只读、无组/其他写）、`storage-state.json`、`storage-audit.json`、`storage-status.json` 与 `backups/` 都由 root 创建并校验 owner/mode/nlink，普通应用无法替换或伪造。应用容器只读挂载该目录，读取 `STORAGE_STATUS_PATH=/state/storage-status.json`，并以 `STORAGE_LOCK_PATH=/state/.deploy.lock` 共享同一把 flock（只读 fd 上取独占锁）；应用自动备份仍写 `data/backups/`，由维护作业作为外部备份统一计入预算与保护，应用内删除返回 409。
+
+状态文件：`state/storage-status.json`（0640，只含白名单计数，无路径/镜像 ID/摘要/密钥）与 `state/storage-audit.json`（最多 30 条 / 5 MiB）。应用只读该快照，经 `GET /api/system/storage-policy` 提供给管理员；应用内没有 Docker socket，也没有删除入口。
 
 ### 安装与定时器切换
 

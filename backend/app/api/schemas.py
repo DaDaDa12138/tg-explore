@@ -788,8 +788,31 @@ class StorageImagesOut(BaseModel):
     containers: int | None = Field(default=None, ge=0)
 
 
+class StorageProtectedBackupOut(BaseModel):
+    name: str
+    bytes: int = Field(ge=0)
+    complete: bool
+    source: str
+    reasons: list[str]
+
+
+class StorageExternalBackupsOut(BaseModel):
+    verified_sets: int = Field(ge=0)
+    legacy_sets: int = Field(ge=0)
+    legacy_bytes: int = Field(ge=0)
+    total_bytes: int = Field(ge=0)
+    scan_complete: bool
+
+
+class StorageManagedDirBackupsOut(BaseModel):
+    verified_sets: int = Field(ge=0)
+    total_bytes: int = Field(ge=0)
+
+
 class StorageBackupsOut(BaseModel):
     verified_sets: int = Field(ge=0)
+    db_verified_sets: int | None = Field(default=None, ge=0)
+    complete_restore_sets: int | None = Field(default=None, ge=0)
     deployment_sets: int = Field(ge=0)
     pending_sets: int = Field(ge=0)
     failed_sets: int = Field(ge=0)
@@ -801,6 +824,10 @@ class StorageBackupsOut(BaseModel):
     budget_bytes: int = Field(ge=0)
     keep: int = Field(ge=0)
     min_restore_sets: int = Field(ge=0)
+    external: StorageExternalBackupsOut | None = None
+    managed_dir: StorageManagedDirBackupsOut | None = None
+    protected: list[StorageProtectedBackupOut] = Field(default_factory=list)
+    protected_count: int | None = Field(default=None, ge=0)
 
 
 class StorageCacheOut(BaseModel):
@@ -831,6 +858,8 @@ class StorageLogsOut(BaseModel):
 class StorageStagingOut(BaseModel):
     bytes: int = Field(ge=0)
     files: int = Field(ge=0)
+    removable_bytes: int | None = Field(default=None, ge=0)
+    removable_files: int | None = Field(default=None, ge=0)
 
 
 class StorageAuditOut(BaseModel):
@@ -865,14 +894,20 @@ class StoragePendingConfirmationOut(BaseModel):
 
 class StorageLastRunOut(BaseModel):
     at: str
+    action_id: str | None = None
     mode: str
     applied: bool
+    outcome: str | None = None
     status: str
     reclaimed_bytes: int = Field(ge=0)
+    reclaimed_file_bytes: int | None = Field(default=None, ge=0)
+    reclaimed_image_bytes_estimate: int | None = Field(default=None, ge=0)
+    fs_free_delta_bytes: int | None = None
     removed_images: int = Field(ge=0)
     removed_backup_sets: int = Field(ge=0)
     created_backup_sets: int = Field(ge=0)
     removed_temp_files: int = Field(ge=0)
+    error_count: int | None = Field(default=None, ge=0)
 
 
 class StoragePolicySnapshotOut(BaseModel):

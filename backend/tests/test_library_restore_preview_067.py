@@ -17,6 +17,7 @@ from app.library.restore_preview import (
     _run_preview_cpu,
     preview_manifest_response,
     shutdown_preview_workers,
+    start_preview_workers,
 )
 from pydantic import ValidationError
 
@@ -229,8 +230,15 @@ async def test_preview_bytes_response_releases_lease_on_send_exception_and_timeo
     assert await _wait_until(lambda: state.active == 0 and state.reserved == 0)
 
 
+@pytest.fixture(autouse=True)
+def _preview_lifecycle():
+    start_preview_workers()
+    yield
+    shutdown_preview_workers()
+
+
 @pytest.mark.asyncio
-async def test_shutdown_clears_pool_and_new_registration_reopens(monkeypatch):
+async def test_shutdown_refuses_registration_until_explicit_lifecycle_restart(monkeypatch):
     monkeypatch.setattr(restore_preview, "get_settings", lambda: _settings())
     threads = []
 
@@ -245,6 +253,10 @@ async def test_shutdown_clears_pool_and_new_registration_reopens(monkeypatch):
     assert await one() == "ok"
     shutdown_preview_workers()
     assert restore_preview._PREVIEW_POOLS == {}
+    with pytest.raises(restore_preview.RestorePreviewError) as exc:
+        await one()
+    assert exc.value.status_code == 503
+    start_preview_workers()
     assert await one() == "ok"
     assert len(threads) == 2
     shutdown_preview_workers()
@@ -286,6 +298,18 @@ async def test_shutdown_while_worker_runs_rebuilds_pool_and_rejects_closing(monk
         async with _preview_admission() as lease:
             return await _run_preview_cpu(quick, lease=lease)
 
+    with pytest.raises(restore_preview.RestorePreviewError) as exc:
+        await new_work()
+    assert exc.value.status_code == 503
+    assert restore_preview._PREVIEW_POOLS == {}
+    assert old_pool in restore_preview._PREVIEW_DRAINING
+
+    release.set()
+    assert await task == "old"
+    assert await asyncio.to_thread(
+        lambda: old_pool not in restore_preview._PREVIEW_DRAINING
+    )
+    start_preview_workers()
     assert await new_work() == "new"
     assert restore_preview._PREVIEW_POOLS
     assert restore_preview._PREVIEW_POOLS[1] is not old_pool
@@ -295,8 +319,6 @@ async def test_shutdown_while_worker_runs_rebuilds_pool_and_rejects_closing(monk
         restore_preview._submit_preview_cpu(quick, workers=1, waiters=0)
     assert exc.value.status_code == 503
 
-    release.set()
-    assert await task == "old"
     shutdown_preview_workers()
     assert restore_preview._PREVIEW_POOLS == {}
 

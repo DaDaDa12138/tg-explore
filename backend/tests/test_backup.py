@@ -141,3 +141,25 @@ async def test_rotation_takes_the_sidecars_with_it(settings):
 
     assert not old.exists()
     assert not any(extra.exists() for extra in backup_store.sidecars(old))
+
+
+async def test_app_backup_refuses_while_host_maintenance_holds_the_lock(settings, tmp_path):
+    import fcntl
+
+    _make_db(settings.db_file)
+    lock_path = tmp_path / "host.lock"
+    lock_path.write_text("")
+    fd = lock_path.open("r")
+    fcntl.flock(fd.fileno(), fcntl.LOCK_EX)
+    settings.storage_lock_path = lock_path
+    try:
+        import pytest
+
+        with pytest.raises(RuntimeError, match="主机部署或存储维护正在运行"):
+            await backup_store.create(settings)
+    finally:
+        fcntl.flock(fd.fileno(), fcntl.LOCK_UN)
+        fd.close()
+    # After the host releases the lock the same producer succeeds.
+    result = await backup_store.create(settings)
+    assert backup_store.NAME_RE.match(result["file"]["name"])

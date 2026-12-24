@@ -123,6 +123,10 @@ class Settings(BaseSettings):
     # written under data/backups and the newest `backup_keep` files stay on disk.
     backup_interval: float = 86400.0
     backup_keep: int = 14
+    # Optional path to the host-owned storage lock (mounted read-only). When set,
+    # an app backup takes the same lock as deploy/maintenance so producers never
+    # rotate or create copies concurrently with a host operation.
+    storage_lock_path: str | None = None
     # How often old dedupe fingerprints and finished backfill jobs are pruned.
     maintenance_interval: float = 21600.0
     # Sending rate per destination channel (messages per second) and per account.

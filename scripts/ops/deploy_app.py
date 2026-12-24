@@ -9,7 +9,6 @@ not a cross-system snapshot of Telegram, marker or guard state.
 from __future__ import annotations
 
 import argparse
-import fcntl
 import json
 import sqlite3
 import subprocess
@@ -130,18 +129,24 @@ def deploy(
     dry_run: bool = False,
     policy_path: Path | None = None,
     post_deploy_maintenance: bool = True,
+    state_dir: Path | None = None,
 ) -> dict[str, object]:
     if not compose.is_file():
         raise FileNotFoundError(compose)
-    backup_dir.mkdir(parents=True, exist_ok=True)
-    lock_path = backup_dir / ".deploy.lock"
-    lock_handle = lock_path.open("a+")
+    state_dir = Path(state_dir) if state_dir is not None else compose.parent / "state"
+    try:
+        app_gid = db.stat().st_gid
+    except OSError:
+        app_gid = None
+    try:
+        lock_fd = storage_maintenance.acquire_state_lock(state_dir, create=True, gid=app_gid)
+    except storage_maintenance.LockUnavailable as exc:
+        raise RuntimeError(f"another deployment or maintenance holds the lock in {state_dir}") from exc
     try:
         try:
-            fcntl.flock(lock_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise RuntimeError(f"another deployment holds {lock_path}") from exc
-
+            storage_maintenance._ensure_state_dir(backup_dir, gid=app_gid)
+        except storage_maintenance.StorageError:
+            raise
         _run(["docker", "image", "inspect", image], dry_run=dry_run)
         images = _compose_images(compose, dry_run=dry_run)
         if not dry_run and image not in images:
@@ -191,6 +196,7 @@ def deploy(
                 backup_dir=backup_dir,
                 data_dir=db.parent,
                 previous=previous,
+                compose=compose,
             )
         else:
             result = {"destination": str(destination), "dry_run": True}
@@ -215,17 +221,24 @@ def deploy(
         maintenance: dict[str, object] | None = None
         if not dry_run:
             new_image = storage_maintenance.image_facts(docker, image)
+            new_revision = storage_maintenance.current_revision(db)
+            if not new_revision:
+                if manifest_path is not None:
+                    storage_maintenance.finalize_backup_manifest(
+                        manifest_path, status="failed", new_image=new_image, new_revision=None
+                    )
+                raise RuntimeError("post-deploy database revision is unreadable")
             storage_maintenance.finalize_backup_manifest(
                 manifest_path,
                 status="deployed",
                 new_image=new_image,
-                new_revision=str(result.get("revision") or ""),
+                new_revision=new_revision,
             )
             storage_maintenance.record_deployment_state(
-                db.parent / "runtime" / "storage-state.json",
+                state_dir / "storage-state.json",
                 new_image=new_image,
                 previous=previous,
-                new_revision=str(result.get("revision") or ""),
+                new_revision=new_revision,
                 backup_file=destination.name,
             )
             if post_deploy_maintenance:
@@ -235,6 +248,7 @@ def deploy(
                         db=db,
                         backup_dir=backup_dir,
                         data_dir=db.parent,
+                        state_dir=state_dir,
                         mode="post-deploy",
                         apply=True,
                         service=service,
@@ -259,12 +273,10 @@ def deploy(
             "admission": admission,
             "maintenance": maintenance,
             "dry_run": dry_run,
+            "state_dir": str(state_dir),
         }
     finally:
-        try:
-            fcntl.flock(lock_handle, fcntl.LOCK_UN)
-        finally:
-            lock_handle.close()
+        storage_maintenance.release_state_lock(lock_fd)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -279,6 +291,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--health-timeout", type=float, default=60.0)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--policy", type=Path)
+    parser.add_argument("--state-dir", type=Path, help="trusted operator state directory (default: <compose dir>/state)")
     parser.add_argument("--skip-post-deploy-maintenance", action="store_true")
     parser.add_argument("--yes", action="store_true", help="required for a real deployment")
     args = parser.parse_args(argv)
@@ -298,6 +311,7 @@ def main(argv: list[str] | None = None) -> int:
             dry_run=args.dry_run,
             policy_path=args.policy,
             post_deploy_maintenance=not args.skip_post_deploy_maintenance,
+            state_dir=args.state_dir,
         )
     except Exception as exc:
         print(f"deploy failed: {exc}", file=sys.stderr)

@@ -35,12 +35,63 @@ const REASON_LABELS: Record<string, string> = {
   backup_scan_incomplete: "备份扫描不完整",
   staging_scan_incomplete: "暂存扫描不完整",
   app_logs_incomplete: "应用日志扫描不完整",
+  app_backup_scan_incomplete: "应用自动备份扫描不完整",
+  incomplete_inventory: "部分存储项目未能完整读取",
+  manifest_unreadable: "备份清单不可读",
+  deployment_pending: "部署尚未完成",
+  deployment_failed: "上次部署失败",
+  manifest_status: "备份清单状态异常",
+  legacy_no_manifest: "旧格式备份，缺少恢复清单",
+  sqlite_integrity: "数据库完整性检查失败",
+  sqlite_quick_check: "数据库快速检查失败",
+  sqlite_revision_missing: "数据库迁移版本缺失",
+  sqlite_files_empty: "数据库文件记录为空",
+  sqlite_invalid: "数据库无法打开或已损坏",
+  manifest_revision_mismatch: "清单迁移版本与数据库不一致",
+  manifest_files_mismatch: "清单文件数与数据库不一致",
+  manifest_parts_mismatch: "清单分片数与数据库不一致",
+  manifest_jobs_mismatch: "清单任务数与数据库不一致",
+  manifest_schema: "备份清单格式不符",
+  manifest_name_mismatch: "备份清单文件名不符",
+  manifest_sha256_mismatch: "备份校验和与清单不一致",
+  manifest_size_mismatch: "备份大小与清单不一致",
+  secret_copy_missing: "缺少密钥副本",
+  secret_copy_untrusted: "密钥副本权限或归属不安全",
+  secret_copy_size_mismatch: "密钥副本大小不符",
+  secret_copy_sha256_mismatch: "密钥副本校验和不符",
+  compose_copy_missing: "缺少部署配置副本",
+  compose_copy_untrusted: "部署配置副本权限或归属不安全",
+  compose_copy_size_mismatch: "部署配置副本大小不符",
+  compose_copy_sha256_mismatch: "部署配置副本校验和不符",
+  minimum_restore_sets: "为保留最低可恢复集合而保护",
+  pinned: "已固定保留",
+  manual_or_unique_copy: "手动或唯一副本",
+  migration_checkpoint: "迁移检查点",
+  latest_successful_deployment: "最近一次成功部署",
+  rollback_compatible: "回滚兼容版本",
+  unique_revision: "唯一迁移版本",
+  latest_verified: "最新已验证备份",
+  not_verified: "尚未验证",
+  unknown_identity: "镜像身份未知",
+  ledger_current_missing: "部署账本记录的当前镜像不存在",
+  ledger_current_identity_invalid: "当前镜像身份校验失败",
+  ledger_rollback_missing: "部署账本记录的回滚镜像不存在",
+  ledger_rollback_identity_invalid: "回滚镜像身份校验失败",
+  maintenance_incomplete: "上次维护未完整完成",
 };
 
 const MODE_LABELS: Record<string, string> = {
   daily: "每日定时",
   "post-deploy": "部署后",
   manual: "手动",
+};
+
+const OUTCOME_LABELS: Record<string, string> = {
+  completed: "已完成",
+  no_op: "无需操作",
+  partial: "部分完成",
+  blocked: "已阻断",
+  failed: "失败",
 };
 
 function reasonLabel(code: string): string {
@@ -61,9 +112,11 @@ function summaryText(policy: StoragePolicy): string {
     lines.push("文件系统可用：" + fmtBytes(s.filesystem.free_bytes) + " / " + fmtBytes(s.filesystem.total_bytes));
     lines.push("项目可回收占用：" + fmtBytes(s.managed.total_bytes));
     lines.push("镜像：" + (s.managed.images.count ?? "未知") + " / 目标 " + s.managed.images.target);
-    lines.push("备份集合：已验证 " + s.managed.backups.verified_sets + "，保留 " + s.managed.backups.keep + "，至少 " + s.managed.backups.min_restore_sets);
+    lines.push("备份集合：数据库已验证 " + s.managed.backups.verified_sets + "，完整可恢复 " + (s.managed.backups.complete_restore_sets ?? "未知") + "，保留 " + s.managed.backups.keep + "，至少 " + s.managed.backups.min_restore_sets);
+    if (s.managed.backups.external) lines.push("应用自动备份：已验证 " + s.managed.backups.external.verified_sets + "，旧格式 " + s.managed.backups.external.legacy_sets);
     lines.push("缓存：" + fmtBytes(s.managed.cache.bytes));
     lines.push("日志：" + fmtBytes(s.managed.logs.total_bytes));
+    if (s.last_run?.outcome) lines.push("上次维护结果：" + (OUTCOME_LABELS[s.last_run.outcome] ?? s.last_run.outcome));
   }
   return lines.join("\n");
 }
@@ -176,18 +229,28 @@ export function StoragePolicyCard({ policy, loading }: { policy?: StoragePolicy;
                       {images.available ? (images.count ?? "未知") + " 个 / 目标 " + images.target + " 个" : "状态不可用"}
                     </dd>
                     <dd className="mt-0.5 break-words font-mono text-[10px] text-fg-subtle">
-                      受保护 {images.protected_count} · 身份未知 {images.unknown_identity_count} · 独占 {fmtBytes(images.unique_bytes)} · 虚拟 {fmtBytes(images.virtual_bytes)}
+                      受保护 {images.protected_count ?? "未知"} · 身份未知 {images.unknown_identity_count} · 独占 {fmtBytes(images.unique_bytes)} · 虚拟 {fmtBytes(images.virtual_bytes)}
                     </dd>
                   </div>
 
                   <div className="min-w-0">
                     <dt className="text-fg-subtle">备份集合</dt>
                     <dd className="mt-0.5 break-words text-fg">
-                      已验证 {backups.verified_sets} 组 / 保留 {backups.keep} 组 · 至少 {backups.min_restore_sets} 组可恢复
+                      数据库已验证 {backups.db_verified_sets ?? backups.verified_sets} 组 · 完整可恢复 {backups.complete_restore_sets ?? "未知"} 组 / 保留 {backups.keep} 组 · 至少 {backups.min_restore_sets} 组
                     </dd>
                     <dd className="mt-0.5 break-words font-mono text-[10px] text-fg-subtle">
                       托管 {fmtBytes(backups.managed_bytes)} / 软预算 {fmtBytes(backups.budget_bytes)} · 待处理 {backups.pending_sets} · 失败 {backups.failed_sets} · 损坏 {backups.invalid_sets}
                     </dd>
+                    {backups.external ? (
+                      <dd className="mt-0.5 break-words font-mono text-[10px] text-fg-subtle">
+                        应用自动备份 {backups.external.verified_sets} 组已验证 · {fmtBytes(backups.external.total_bytes)}（旧格式 {backups.external.legacy_sets} 组）
+                      </dd>
+                    ) : null}
+                    {(backups.protected_count ?? 0) > 0 ? (
+                      <dd className="mt-0.5 break-words text-[10px] leading-relaxed text-fg-subtle">
+                        受保护 {backups.protected_count} 组：{(backups.protected ?? []).slice(0, 3).map((b) => b.reasons.map(reasonLabel).join("、") || "受保护").filter((v, i, arr) => arr.indexOf(v) === i).join("；")}
+                      </dd>
+                    ) : null}
                     {snapshot.pending_confirmation.legacy_backup_sets > 0 ? (
                       <dd className="mt-0.5 break-words text-[10px] leading-relaxed text-warn">
                         旧格式备份 {snapshot.pending_confirmation.legacy_backup_sets} 份（{fmtBytes(snapshot.pending_confirmation.legacy_backup_bytes)}）待人工确认，不自动删除
@@ -202,10 +265,10 @@ export function StoragePolicyCard({ policy, loading }: { policy?: StoragePolicy;
                       {cache.managed_by_app ? "（应用托管）" : ""}
                     </dd>
                     <dd className="mt-0.5 break-words font-mono text-[10px] text-fg-subtle">
-                      日志 {fmtBytes(logs.total_bytes)} · {logs.driver || "未知驱动"} {logs.max_size || "—"} × {logs.max_file ?? "—"} · {logs.compliant ? "轮转合规" : "轮转不合规"}
+                      日志 {fmtBytes(logs.total_bytes)} · {logs.driver || "未知驱动"} {logs.max_size || "—"} × {logs.max_file ?? "—"} · {logs.compliant === null || logs.compliant === undefined ? "轮转状态未知" : logs.compliant ? "轮转合规" : "轮转不合规"}
                     </dd>
                     <dd className="mt-0.5 break-words font-mono text-[10px] text-fg-subtle">
-                      暂存 {fmtBytes(managed.staging.bytes)}（{managed.staging.files} 个文件） · 审计 {fmtBytes(managed.audit.bytes)}
+                      暂存 {fmtBytes(managed.staging.bytes)}（{managed.staging.files} 个文件，可清理 {fmtBytes(managed.staging.removable_bytes)}） · 审计 {fmtBytes(managed.audit.bytes)}
                     </dd>
                   </div>
                 </dl>
@@ -214,12 +277,16 @@ export function StoragePolicyCard({ policy, loading }: { policy?: StoragePolicy;
                   <p className="break-words">
                     上次维护：
                     {lastRun
-                      ? fmtAgo(lastRun.at) + "（" + fmtDate(lastRun.at) + "） · " + (MODE_LABELS[lastRun.mode] ?? lastRun.mode) + (lastRun.applied ? " · 已执行" : " · 仅计划") + " · 回收 " + fmtBytes(lastRun.reclaimed_bytes)
+                      ? fmtAgo(lastRun.at) + "（" + fmtDate(lastRun.at) + "） · " + (MODE_LABELS[lastRun.mode] ?? lastRun.mode) + (lastRun.applied ? " · 已执行" : " · 仅计划") + " · " + (lastRun.outcome ? (OUTCOME_LABELS[lastRun.outcome] ?? lastRun.outcome) : "结果未知") + " · 回收（文件实际+镜像估算） " + fmtBytes(lastRun.reclaimed_bytes)
                       : "尚无维护记录"}
                   </p>
                   {lastRun ? (
                     <p className="mt-0.5 break-words font-mono text-[10px] text-fg-subtle">
                       移除镜像 {lastRun.removed_images} · 移除备份 {lastRun.removed_backup_sets} · 新建备份 {lastRun.created_backup_sets} · 清理临时文件 {lastRun.removed_temp_files}
+                      {lastRun.reclaimed_file_bytes != null ? " · 实际文件 " + fmtBytes(lastRun.reclaimed_file_bytes) : ""}
+                      {lastRun.reclaimed_image_bytes_estimate != null ? " · 镜像估算 " + fmtBytes(lastRun.reclaimed_image_bytes_estimate) : ""}
+                      {lastRun.fs_free_delta_bytes != null ? " · 文件系统净变 " + fmtBytes(lastRun.fs_free_delta_bytes) : ""}
+                      {lastRun.error_count ? " · 错误 " + lastRun.error_count : ""}
                     </p>
                   ) : null}
                 </div>

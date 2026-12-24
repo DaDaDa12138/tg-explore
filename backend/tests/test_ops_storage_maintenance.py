@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import sqlite3
@@ -204,6 +203,7 @@ def _base(tmp_path: Path):
     backup_dir = data_dir / "backups"
     runtime = data_dir / "runtime"
     runtime.mkdir(parents=True)
+    (tmp_path / "state").mkdir(mode=0o750)
     backup_dir.mkdir(parents=True)
     db = data_dir / "tgcopy.db"
     _seed(db)
@@ -228,6 +228,7 @@ def _write_backup(
     image_id: str = "",
     write_manifest: bool = True,
     source: str = "maintenance",
+    complete: bool = False,
 ):
     destination = backup_dir / name
     result = sm.backup_sqlite.backup(db, destination)
@@ -261,6 +262,25 @@ def _write_backup(
         "pinned": pinned,
         "manual": manual,
     }
+    if complete:
+        secret_copy = destination.with_name(destination.name + ".secret.key")
+        compose_copy = destination.with_name(destination.name + ".compose.yml")
+        secret_copy.write_bytes(b"test-secret-copy")
+        compose_copy.write_bytes(b"services: {}\n")
+        os.chmod(secret_copy, 0o600)
+        os.chmod(compose_copy, 0o600)
+        manifest.update(
+            {
+                "restore_copy_schema": "tgcopy-restore-copy-1",
+                "secret_copy_file": secret_copy.name,
+                "secret_copy_bytes": secret_copy.stat().st_size,
+                "secret_copy_sha256": sm._sha256(secret_copy),
+                "compose_copy_file": compose_copy.name,
+                "compose_copy_bytes": compose_copy.stat().st_size,
+                "compose_copy_sha256": sm._sha256(compose_copy),
+                "rollback_image_id": "rb",
+            }
+        )
     sm.write_manifest(destination, manifest)
     return destination, manifest
 
@@ -276,6 +296,7 @@ def _run(docker, db, data_dir, backup_dir, compose, *, apply=False, policy=None,
         service="tg-copy",
         policy=policy or _policy(),
         docker=docker,
+        state_dir=compose.parent / "state",
     )
 
 
@@ -302,9 +323,13 @@ def test_dry_run_is_read_only(tmp_path):
     docker = FakeDocker(images={"cur": _image(["tg-copy:cur"])}, current=None)
     result = _run(docker, db, data_dir, backup_dir, compose, apply=False, policy=_policy(backup_min_restore_sets=2))
     assert result["ok"] is True and result["apply"] is False
-    assert result["plan"]["create_restore_sets"] == 1
-    assert not (runtime / "storage-status.json").exists()
-    assert not (runtime / "storage-audit.json").exists()
+    # The fixture is a DB-only backup: it is verified, but not a complete
+    # restore set (no secret/compose copy or rollback image), so the plan needs
+    # the full minimum of two new sets.
+    assert result["plan"]["create_restore_sets"] == 2
+    state = compose.parent / "state"
+    assert not (state / "storage-status.json").exists()
+    assert not (state / "storage-audit.json").exists()
     assert not any(call[:2] == ["image", "rm"] for call in docker.calls)
 
 
@@ -384,14 +409,20 @@ def test_backup_retention_removes_only_old_unprotected_verified_set(tmp_path):
     docker = FakeDocker()
     result = _run(docker, db, data_dir, backup_dir, compose, apply=True)
     assert result["ok"] is True
-    assert result["summary"]["removed_backup_sets"] == 1
+    # Daily RPO creates one fresh set first; retention then keeps the newest
+    # three verified sets and removes the two oldest.
+    assert result["summary"]["created_backup_sets"] == 1
+    assert result["summary"]["removed_backup_sets"] == 2
     assert not (backup_dir / "tgcopy-20261201-000000.db").exists()
     assert not (backup_dir / "tgcopy-20261201-000000.db.manifest.json").exists()
-    assert (backup_dir / "tgcopy-20261202-000000.db").exists()
-    status = json.loads((runtime / "storage-status.json").read_text())
+    assert not (backup_dir / "tgcopy-20261202-000000.db").exists()
+    assert (backup_dir / "tgcopy-20261203-000000.db").exists()
+    assert (backup_dir / "tgcopy-20261204-000000.db").exists()
+    state = compose.parent / "state"
+    status = json.loads((state / "storage-status.json").read_text())
     assert status["managed"]["backups"]["verified_sets"] == 3
-    audit = json.loads((runtime / "storage-audit.json").read_text())
-    assert audit["last"]["removed_backup_sets"] == 1
+    audit = json.loads((state / "storage-audit.json").read_text())
+    assert audit["last"]["removed_backup_sets"] == 2
 
 
 def test_legacy_and_incomplete_backups_are_never_removed(tmp_path):
@@ -424,7 +455,8 @@ def test_pinned_old_backup_is_protected_even_over_budget(tmp_path):
     docker = FakeDocker()
     result = _run(docker, db, data_dir, backup_dir, compose, apply=True, policy=_policy(backup_soft_bytes=1))
     assert (backup_dir / "tgcopy-old-pinned.db").exists()
-    assert result["summary"]["removed_backup_sets"] == 0
+    # The pinned set survives; the non-pinned older day-2 set is removable.
+    assert result["summary"]["removed_backup_sets"] == 1
     assert "backup_budget_over_budget" in result["status"]["reasons"]
 
 
@@ -433,11 +465,11 @@ def test_apply_creates_restore_sets_when_below_minimum(tmp_path):
     _write_backup(backup_dir, db, "tgcopy-one.db", created="2026-12-20T00:00:00Z")
     docker = FakeDocker()
     result = _run(docker, db, data_dir, backup_dir, compose, apply=True, policy=_policy(backup_min_restore_sets=2))
-    assert result["summary"]["created_backup_sets"] == 1
-    assert result["status"]["managed"]["backups"]["verified_sets"] == 2
+    assert result["summary"]["created_backup_sets"] == 2
+    assert result["status"]["managed"]["backups"]["verified_sets"] == 3
     assert (backup_dir / "tgcopy-one.db").exists()
     manifests = list(backup_dir.glob("*.manifest.json"))
-    assert len(manifests) == 2
+    assert len(manifests) == 3
     for manifest_path in manifests:
         manifest = json.loads(manifest_path.read_text())
         assert manifest["schema"] == sm.MANIFEST_SCHEMA
@@ -454,7 +486,15 @@ def test_backup_creation_failure_blocks_removal_and_reports_blocked(tmp_path, mo
 
     monkeypatch.setattr(sm, "create_backup_set", fail)
     docker = FakeDocker()
-    result = _run(docker, db, data_dir, backup_dir, compose, apply=True, policy=_policy(backup_min_restore_sets=5))
+    result = _run(
+        docker,
+        db,
+        data_dir,
+        backup_dir,
+        compose,
+        apply=True,
+        policy=_policy(backup_keep=5, backup_min_restore_sets=5),
+    )
     assert result["ok"] is False
     assert result["summary"]["removed_backup_sets"] == 0
     assert (backup_dir / "tgcopy-20261201-000000.db").exists()
@@ -478,14 +518,13 @@ def test_image_removal_uses_exact_id_without_force_and_records_refusal(tmp_path)
         compose_images=["tg-copy:cur"],
         refuse_remove={"old3"},
     )
-    (runtime / "storage-state.json").write_text(
-        json.dumps(
-            {
-                "schema": sm.STATE_SCHEMA,
-                "current": {"image_id": "cur"},
-                "rollback": {"image_id": "rb"},
-            }
-        )
+    sm._write_state(
+        compose.parent / "state" / "storage-state.json",
+        {
+            "schema": sm.STATE_SCHEMA,
+            "current": {"image_id": "cur"},
+            "rollback": {"image_id": "rb"},
+        },
     )
     result = _run(docker, db, data_dir, backup_dir, compose, apply=True, policy=_policy(images_keep=2))
     assert result["summary"]["removed_images"] == 2
@@ -612,16 +651,15 @@ def test_staging_cleanup_only_removes_old_allowlisted_regular_files(tmp_path):
 
 def test_lock_blocks_concurrent_apply(tmp_path):
     db, data_dir, backup_dir, runtime, compose = _base(tmp_path)
-    handle = (backup_dir / ".deploy.lock").open("a+")
-    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    state = compose.parent / "state"
+    fd = sm.acquire_state_lock(state, create=True)
     try:
         docker = FakeDocker()
         result = _run(docker, db, data_dir, backup_dir, compose, apply=True)
         assert result["locked"] is True and result["ok"] is False
-        assert not (runtime / "storage-status.json").exists()
+        assert not (state / "storage-status.json").exists()
     finally:
-        fcntl.flock(handle, fcntl.LOCK_UN)
-        handle.close()
+        sm.release_state_lock(fd)
 
 
 def test_audit_history_and_status_are_bounded(tmp_path):
@@ -630,12 +668,13 @@ def test_audit_history_and_status_are_bounded(tmp_path):
     docker = FakeDocker()
     for _ in range(4):
         _run(docker, db, data_dir, backup_dir, compose, apply=True, policy=policy)
-    audit = json.loads((runtime / "storage-audit.json").read_text())
+    state = compose.parent / "state"
+    audit = json.loads((state / "storage-audit.json").read_text())
     assert audit["schema"] == sm.AUDIT_SCHEMA
     assert len(audit["history"]) == 2
-    assert (runtime / "storage-audit.json").stat().st_size <= policy.audit_max_bytes
-    assert (runtime / "storage-status.json").stat().st_size <= policy.status_max_bytes
-    assert (runtime / "storage-status.json").stat().st_mode & 0o777 == 0o640
+    assert (state / "storage-audit.json").stat().st_size <= policy.audit_max_bytes
+    assert (state / "storage-status.json").stat().st_size <= policy.status_max_bytes
+    assert (state / "storage-status.json").stat().st_mode & 0o777 == 0o640
 
 
 def test_manifest_lifecycle_contains_no_secret_material(tmp_path):
@@ -727,3 +766,151 @@ def test_status_log_max_file_matches_api_snapshot_contract(tmp_path):
     validated = StoragePolicySnapshotOut.model_validate(status)
     assert validated.managed.logs.max_file == "3"
     assert validated.managed.logs.compliant is True
+
+
+def test_policy_rejects_invalid_values(tmp_path):
+    for bad in (
+        {"images_keep": 0},
+        {"backup_keep": 1, "backup_min_restore_sets": 2},
+        {"host_free_warn_ratio": float("nan")},
+        {"backup_soft_bytes": True},
+        {"log_max_size": "10x"},
+        {"pinned_images": "abc"},
+    ):
+        with pytest.raises(sm.StorageError):
+            sm.Policy(**bad)
+    path = tmp_path / "policy.json"
+    path.write_text("[]")
+    with pytest.raises(sm.StorageError):
+        sm.Policy.load(path)
+
+
+def test_manifest_claims_do_not_verify_a_non_database_file(tmp_path):
+    backup_dir = tmp_path / "backups"
+    backup_dir.mkdir()
+    fake = backup_dir / "tgcopy-fake.db"
+    fake.write_text("not a sqlite database")
+    manifest = {
+        "schema": sm.MANIFEST_SCHEMA,
+        "backup_file": fake.name,
+        "created_at": "2026-12-24T00:00:00Z",
+        "verified_at": "2026-12-24T00:00:00Z",
+        "bytes": fake.stat().st_size,
+        "sha256": sm._sha256(fake),
+        "integrity": "ok",
+        "revision": "0019",
+        "files": 1,
+        "parts": 1,
+        "jobs": 0,
+        "source": "maintenance",
+        "deployment_status": "verified",
+    }
+    sm.write_manifest(fake, manifest)
+    scanned = sm.scan_backups(backup_dir, _policy())
+    item = next(i for i in scanned["sets"] if i["name"] == fake.name)
+    assert item["kind"] == "invalid"
+    assert item["db_evidence"]["verified"] is False
+    assert scanned["verified"] == []
+
+
+def test_safe_unlink_refuses_hardlinks(tmp_path):
+    (tmp_path / "a.db").write_text("x")
+    os.link(tmp_path / "a.db", tmp_path / "b.db")
+    with pytest.raises(sm.StorageError, match="hardlinked"):
+        sm._safe_unlink_dir(tmp_path, "a.db")
+
+
+def test_corrupt_deployment_state_fails_closed(tmp_path):
+    db, data_dir, backup_dir, runtime, compose = _base(tmp_path)
+    state = compose.parent / "state"
+    (state / "storage-state.json").write_text("{not json")
+    os.chmod(state / "storage-state.json", 0o600)
+    with pytest.raises(sm.StorageError, match="deployment state"):
+        _run(FakeDocker(), db, data_dir, backup_dir, compose, apply=False)
+
+
+def test_minimum_restore_sets_barrier_protects_oldest_complete_set(tmp_path):
+    db, data_dir, backup_dir, runtime, compose = _base(tmp_path)
+    # Newest three: only one complete restore set; the oldest is complete and
+    # would be rotated out by count, but the independent barrier keeps it.
+    now = datetime.now(timezone.utc)
+    _write_backup(backup_dir, db, "tgcopy-20261204-000000.db", created=now.isoformat(), complete=True)
+    _write_backup(backup_dir, db, "tgcopy-20261203-000000.db", created=(now - timedelta(hours=1)).isoformat())
+    _write_backup(backup_dir, db, "tgcopy-20261202-000000.db", created=(now - timedelta(hours=2)).isoformat())
+    _write_backup(backup_dir, db, "tgcopy-20261201-000000.db", created=(now - timedelta(hours=3)).isoformat(), complete=True)
+    result = _run(
+        FakeDocker(),
+        db,
+        data_dir,
+        backup_dir,
+        compose,
+        apply=False,
+        policy=_policy(backup_keep=3, backup_min_restore_sets=2),
+    )
+    assert result["plan"]["create_restore_sets"] == 0
+    assert "tgcopy-20261201-000000.db" in result["plan"]["backup_protected"]
+    assert "minimum_restore_sets" in result["plan"]["backup_protected"]["tgcopy-20261201-000000.db"]
+
+
+def test_create_failure_skips_images_staging_and_backup_removal(tmp_path, monkeypatch):
+    db, data_dir, backup_dir, runtime, compose = _base(tmp_path)
+    (backup_dir / "crash.db.tmp").write_text("x")
+    os.utime(backup_dir / "crash.db.tmp", (1, 1))
+    images = {
+        "cur": _image(["tg-copy:cur"], created="2026-12-24T00:00:00Z"),
+        "old1": _image(["tg-copy:old1"], created="2026-12-10T00:00:00Z"),
+        "old2": _image(["tg-copy:old2"], created="2026-12-11T00:00:00Z"),
+    }
+    docker = FakeDocker(
+        images=images,
+        containers=[{"id": "c1", "image_id": "cur", "image_ref": "tg-copy:cur"}],
+        current="c1",
+        compose_images=["tg-copy:cur"],
+    )
+    _write_backup(backup_dir, db, "tgcopy-20261201-000000.db", created="2026-12-01T00:00:00Z")
+    _write_backup(backup_dir, db, "tgcopy-20261202-000000.db", created="2026-12-02T00:00:00Z")
+    _write_backup(backup_dir, db, "tgcopy-20261203-000000.db", created="2026-12-03T00:00:00Z")
+    _write_backup(backup_dir, db, "tgcopy-20261204-000000.db", created="2026-12-04T00:00:00Z")
+
+    def fail(**_kwargs):
+        raise sm.StorageError("disk full")
+
+    monkeypatch.setattr(sm, "create_backup_set", fail)
+    result = _run(docker, db, data_dir, backup_dir, compose, apply=True)
+    assert result["ok"] is False and result["outcome"] == "blocked"
+    assert result["summary"]["removed_images"] == 0
+    assert result["summary"]["removed_backup_sets"] == 0
+    assert result["summary"]["removed_temp_files"] == 0
+    assert set(result["summary"]["skipped_categories"]) == {"backup_removal", "image_removal", "staging_cleanup"}
+    assert not any(call[:2] == ["image", "rm"] for call in docker.calls)
+    assert (backup_dir / "crash.db.tmp").exists()
+    assert (backup_dir / "tgcopy-20261201-000000.db").exists()
+
+
+def test_reclaimed_bytes_separates_actual_files_from_image_estimate(tmp_path):
+    db, data_dir, backup_dir, runtime, compose = _base(tmp_path)
+    images = {
+        "cur": _image(["tg-copy:cur"], created="2026-12-24T00:00:00Z"),
+        "old1": _image(["tg-copy:old1"], created="2026-12-10T00:00:00Z"),
+        "old2": _image(["tg-copy:old2"], created="2026-12-11T00:00:00Z"),
+    }
+    docker = FakeDocker(
+        images=images,
+        containers=[{"id": "c1", "image_id": "cur", "image_ref": "tg-copy:cur"}],
+        current="c1",
+        compose_images=["tg-copy:cur"],
+    )
+    _write_backup(backup_dir, db, "tgcopy-20261201-000000.db", created="2026-12-01T00:00:00Z")
+    _write_backup(backup_dir, db, "tgcopy-20261202-000000.db", created="2026-12-02T00:00:00Z")
+    _write_backup(backup_dir, db, "tgcopy-20261203-000000.db", created="2026-12-03T00:00:00Z")
+    _write_backup(backup_dir, db, "tgcopy-20261204-000000.db", created="2026-12-04T00:00:00Z")
+    result = _run(docker, db, data_dir, backup_dir, compose, apply=True)
+    assert result["summary"]["removed_images"] == 1
+    assert result["summary"]["removed_backup_sets"] == 2
+    assert result["summary"]["reclaimed_file_bytes"] > 0
+    assert result["summary"]["reclaimed_image_bytes_estimate"] == 100_000
+    last = result["status"]["last_run"]
+    assert last["reclaimed_file_bytes"] == result["summary"]["reclaimed_file_bytes"]
+    assert last["reclaimed_image_bytes_estimate"] == 100_000
+    assert "fs_free_delta_bytes" in last
+    assert last["outcome"] in ("completed", "partial")
