@@ -757,6 +757,146 @@ class SystemInfoOut(BaseModel):
     backups: dict[str, Any]
 
 
+class StorageThresholdsOut(BaseModel):
+    host_free_warn_bytes: int = Field(ge=0)
+    host_free_hard_bytes: int = Field(ge=0)
+    managed_overhead_soft_bytes: int = Field(ge=0)
+    backup_soft_bytes: int = Field(ge=0)
+    cache_soft_bytes: int = Field(ge=0)
+    images_keep: int = Field(ge=0)
+    backup_keep: int = Field(ge=0)
+    backup_min_restore_sets: int = Field(ge=0)
+
+
+class StorageFilesystemOut(BaseModel):
+    total_bytes: int = Field(ge=0)
+    free_bytes: int = Field(ge=0)
+    used_bytes: int = Field(ge=0)
+    free_percent: float = Field(ge=0, le=100)
+    inodes_total: int = Field(ge=0)
+    inodes_free: int = Field(ge=0)
+
+
+class StorageImagesOut(BaseModel):
+    available: bool
+    count: int | None = Field(default=None, ge=0)
+    target: int = Field(ge=0)
+    unique_bytes: int | None = Field(default=None, ge=0)
+    virtual_bytes: int | None = Field(default=None, ge=0)
+    protected_count: int | None = Field(default=None, ge=0)
+    unknown_identity_count: int = Field(ge=0)
+    containers: int | None = Field(default=None, ge=0)
+
+
+class StorageBackupsOut(BaseModel):
+    verified_sets: int = Field(ge=0)
+    deployment_sets: int = Field(ge=0)
+    pending_sets: int = Field(ge=0)
+    failed_sets: int = Field(ge=0)
+    invalid_sets: int = Field(ge=0)
+    legacy_sets: int = Field(ge=0)
+    legacy_bytes: int = Field(ge=0)
+    managed_bytes: int = Field(ge=0)
+    total_bytes: int = Field(ge=0)
+    budget_bytes: int = Field(ge=0)
+    keep: int = Field(ge=0)
+    min_restore_sets: int = Field(ge=0)
+
+
+class StorageCacheOut(BaseModel):
+    bytes: int | None = Field(default=None, ge=0)
+    budget_bytes: int = Field(ge=0)
+    managed_by_app: bool
+
+
+class StorageLogsOut(BaseModel):
+    container_bytes: int | None = Field(default=None, ge=0)
+    app_bytes: int | None = Field(default=None, ge=0)
+    total_bytes: int | None = Field(default=None, ge=0)
+    driver: str
+    max_size: str
+    max_file: str
+    compliant: bool
+
+
+class StorageStagingOut(BaseModel):
+    bytes: int = Field(ge=0)
+    files: int = Field(ge=0)
+
+
+class StorageAuditOut(BaseModel):
+    bytes: int | None = Field(default=None, ge=0)
+
+
+class StorageManagedOut(BaseModel):
+    total_bytes: int | None = Field(default=None, ge=0)
+    images: StorageImagesOut
+    backups: StorageBackupsOut
+    cache: StorageCacheOut
+    logs: StorageLogsOut
+    staging: StorageStagingOut
+    audit: StorageAuditOut
+
+
+class StoragePersistentOut(BaseModel):
+    database_bytes: int = Field(ge=0)
+    wal_bytes: int = Field(ge=0)
+    shm_bytes: int = Field(ge=0)
+    total_bytes: int = Field(ge=0)
+    secret_key_present: bool
+    secret_key_mode: str | None
+    media_measured: bool
+
+
+class StoragePendingConfirmationOut(BaseModel):
+    legacy_backup_sets: int = Field(ge=0)
+    legacy_backup_bytes: int = Field(ge=0)
+    reason: str
+
+
+class StorageLastRunOut(BaseModel):
+    at: str
+    mode: str
+    applied: bool
+    status: str
+    reclaimed_bytes: int = Field(ge=0)
+    removed_images: int = Field(ge=0)
+    removed_backup_sets: int = Field(ge=0)
+    created_backup_sets: int = Field(ge=0)
+    removed_temp_files: int = Field(ge=0)
+
+
+class StoragePolicySnapshotOut(BaseModel):
+    """Host maintenance snapshot, whitelisted: no paths, IDs, digests or secrets."""
+
+    schema_version: str = Field(alias="schema")
+    policy_version: str
+    generated_at: str
+    status: Literal["normal", "warn", "blocked"]
+    complete: bool
+    partial_reasons: list[str]
+    reasons: list[str]
+    thresholds: StorageThresholdsOut
+    filesystem: StorageFilesystemOut
+    managed: StorageManagedOut
+    persistent: StoragePersistentOut
+    pending_confirmation: StoragePendingConfirmationOut
+    last_run: StorageLastRunOut | None = None
+
+
+class StoragePolicyOut(BaseModel):
+    """GET /api/system/storage-policy — read-only view of the host snapshot."""
+
+    state: Literal["normal", "warn", "blocked", "stale", "no_report", "permission", "invalid"]
+    message: str
+    generated_at: str | None = None
+    age_seconds: int | None = Field(default=None, ge=0)
+    stale_after_seconds: int = Field(ge=0)
+    reasons: list[str]
+    partial_reasons: list[str]
+    snapshot: StoragePolicySnapshotOut | None = None
+
+
 class BackupFileOut(BaseModel):
     name: str
     bytes: int

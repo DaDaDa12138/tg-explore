@@ -157,6 +157,7 @@ class ReadDiagnosticsResponse(BaseModel):
     coverage: str = "full"
     coverage_reason: str | None = None
     tracked: bool = True
+    active_untracked_requests: int = 0
     evicted_scopes: int = 0
     untracked_requests: int = 0
     scope_evicted_in_window: int = 0
@@ -238,7 +239,12 @@ def _hist_bucket(value_ms: float) -> int:
 @dataclass
 class _Bucket:
     started: int = 0
-    settled_outside: int = 0
+    # Distribution of (finish bucket index - start bucket index), clamped to
+    # [-bucket_count, bucket_count].  At snapshot time this lets us derive how
+    # many in-window settlements had a start bucket outside the *snapshot*
+    # window (either expired earlier or, after a wall-clock rollback, in the
+    # future relative to the current window).  Bounded: 2*bucket_count+1 ints.
+    settled_start_ages: list[int] = field(default_factory=list)
     completed: int = 0
     cancelled: int = 0
     failed: int = 0
@@ -269,7 +275,6 @@ class _LossRecord:
     last_at: float
     evicted: int = 0
     untracked: int = 0
-    active_untracked: int = 0
 
 
 @dataclass
@@ -316,6 +321,7 @@ class ReadObservation:
         "cache_coalesced_count",
         "cache_bypasses_count",
         "error_code",
+        "untracked",
         "_finished",
     )
 
@@ -342,6 +348,7 @@ class ReadObservation:
         self.cache_coalesced_count = 0
         self.cache_bypasses_count = 0
         self.error_code: str | None = None
+        self.untracked = not scope.tracked
         self._finished = False
 
     def mark_reader_first_chunk(self) -> None:
@@ -464,6 +471,12 @@ class ReadDiagnostics:
             else max(64, self.max_scopes * 2),
         )
         self._losses: OrderedDict[tuple[int, int], _LossRecord] = OrderedDict()
+        # Exact count of live untracked media requests per scope.  This is
+        # separate from the windowed loss record so that evicting a loss
+        # record can never make a still-running untracked request disappear.
+        # Its size is bounded by actual concurrent untracked requests.
+        self._active_untracked: dict[tuple[int, int], int] = {}
+        self._loss_dropped_at: float | None = None
         self.evicted_scopes = 0
         self.untracked_requests = 0
         self.loss_records_dropped = 0
@@ -519,14 +532,14 @@ class ReadDiagnostics:
         cutoff = now_ts - self.max_age_seconds
         for key in list(self._losses):
             record = self._losses[key]
-            if record.active_untracked == 0 and record.last_at < cutoff:
+            if record.last_at < cutoff:
                 self._losses.pop(key, None)
 
     def _loss_record(self, key: tuple[int, int], now_ts: float) -> _LossRecord | None:
         record = self._losses.get(key)
         if record is None:
             return None
-        if record.active_untracked > 0 or record.last_at >= now_ts - self.max_age_seconds:
+        if record.last_at >= now_ts - self.max_age_seconds:
             return record
         return None
 
@@ -542,16 +555,10 @@ class ReadDiagnostics:
         record = self._losses.get(key)
         if record is None:
             if len(self._losses) >= self.max_loss_scopes:
-                victim = next(
-                    (
-                        candidate
-                        for candidate, item in self._losses.items()
-                        if item.active_untracked == 0
-                    ),
-                    next(iter(self._losses)),
-                )
+                victim = next(iter(self._losses))
                 self._losses.pop(victim, None)
                 self.loss_records_dropped += 1
+                self._loss_dropped_at = now_ts
             record = _LossRecord(last_at=now_ts)
             self._losses[key] = record
         else:
@@ -615,7 +622,7 @@ class ReadDiagnostics:
         index = int(now_ts // self.bucket_seconds)
         bucket = scope.buckets.get(index)
         if bucket is None:
-            bucket = _Bucket()
+            bucket = _Bucket(settled_start_ages=[0] * (2 * self.bucket_count + 1))
             scope.buckets[index] = bucket
         return bucket
 
@@ -668,8 +675,9 @@ class ReadDiagnostics:
         scope.recent.append(record)
         bucket.started += 1
         scope.active += 1
-        if not scope.tracked and scope.loss is not None:
-            scope.loss.active_untracked += 1
+        if not scope.tracked:
+            key = (scope.library_id, scope.account_id)
+            self._active_untracked[key] = self._active_untracked.get(key, 0) + 1
         scope.last_media_at = now_dt
         scope.updated_at = now_dt
         scope.last_seen_monotonic = self._monotonic()
@@ -681,12 +689,12 @@ class ReadDiagnostics:
         now_dt = self._now()
         self._prune_scope(scope, now_ts)
         bucket = self._bucket(scope, now_ts)
-        start_index = int(float(observation.record.get("_started_epoch", now_ts)) // self.bucket_seconds)
-        if start_index not in scope.buckets:
-            # The start bucket already left the window. Count the outcome
-            # once in the finish bucket and mark the missing start instead
-            # of inventing a second start, which would double-count.
-            bucket.settled_outside += 1
+        finish_index = int(now_ts // self.bucket_seconds)
+        start_index = int(
+            float(observation.record.get("_started_epoch", now_ts)) // self.bucket_seconds
+        )
+        age = max(-self.bucket_count, min(self.bucket_count, finish_index - start_index))
+        bucket.settled_start_ages[age + self.bucket_count] += 1
         scope.active = max(0, scope.active - 1)
         if status == "complete":
             bucket.completed += 1
@@ -725,8 +733,14 @@ class ReadDiagnostics:
             scope.last_error_at = now_dt
         scope.updated_at = now_dt
         scope.last_seen_monotonic = self._monotonic()
+        if observation.untracked:
+            key = (scope.library_id, scope.account_id)
+            remaining = max(0, self._active_untracked.get(key, 0) - 1)
+            if remaining:
+                self._active_untracked[key] = remaining
+            else:
+                self._active_untracked.pop(key, None)
         if not scope.tracked and scope.loss is not None:
-            scope.loss.active_untracked = max(0, scope.loss.active_untracked - 1)
             scope.loss.last_at = max(scope.loss.last_at, now_ts)
         observation.record.update(
             {
@@ -874,6 +888,7 @@ class ReadDiagnostics:
         coverage: str = "full",
         tracked: bool = True,
         active: int = 0,
+        active_untracked_requests: int = 0,
         coverage_reason: str | None = None,
         loss: _LossRecord | None = None,
     ) -> dict[str, Any]:
@@ -892,6 +907,7 @@ class ReadDiagnostics:
             "coverage": coverage,
             "coverage_reason": coverage_reason,
             "tracked": tracked,
+            "active_untracked_requests": active_untracked_requests,
             "evicted_scopes": self.evicted_scopes,
             "untracked_requests": self.untracked_requests,
             "scope_evicted_in_window": loss.evicted if loss is not None else 0,
@@ -1061,7 +1077,11 @@ class ReadDiagnostics:
         key = (int(library_id), int(account_id))
         scope = self._scopes.get(key)
         record = self._loss_record(key, now_ts)
-        active_untracked = record.active_untracked if record is not None else 0
+        active_untracked = self._active_untracked.get(key, 0)
+        loss_dropped_recent = (
+            self._loss_dropped_at is not None
+            and now_ts - self._loss_dropped_at <= self.max_age_seconds
+        )
         if scope is None:
             if active_untracked > 0:
                 return self._empty_snapshot(
@@ -1069,6 +1089,7 @@ class ReadDiagnostics:
                     coverage="untracked",
                     tracked=False,
                     active=active_untracked,
+                    active_untracked_requests=active_untracked,
                     coverage_reason="active_untracked_requests",
                     loss=record,
                 )
@@ -1076,6 +1097,7 @@ class ReadDiagnostics:
                 return self._empty_snapshot(
                     key,
                     coverage="partial",
+                    active_untracked_requests=active_untracked,
                     coverage_reason=(
                         "scope_evicted_in_window"
                         if record.evicted
@@ -1083,13 +1105,20 @@ class ReadDiagnostics:
                     ),
                     loss=record,
                 )
+            if loss_dropped_recent:
+                return self._empty_snapshot(
+                    key,
+                    coverage="unknown",
+                    tracked=False,
+                    active_untracked_requests=active_untracked,
+                    coverage_reason="loss_records_dropped_in_window",
+                )
             return self._empty_snapshot(key)
         self._prune_scope(scope, now_ts)
-        totals = _Bucket()
+        totals = _Bucket(settled_start_ages=[0] * (2 * self.bucket_count + 1))
         for bucket in scope.buckets.values():
             for name in (
                 "started",
-                "settled_outside",
                 "completed",
                 "cancelled",
                 "failed",
@@ -1117,6 +1146,18 @@ class ReadDiagnostics:
                 totals.server_histogram[index] += count
             for index, count in enumerate(bucket.reader_histogram):
                 totals.reader_histogram[index] += count
+        now_index = int(now_ts // self.bucket_seconds)
+        settled_from_outside_window = 0
+        for index, bucket in scope.buckets.items():
+            distance = now_index - index
+            for age_index, count in enumerate(bucket.settled_start_ages):
+                if not count:
+                    continue
+                age = age_index - self.bucket_count
+                # start bucket = finish bucket - age; inside the snapshot
+                # window only when cutoff <= start <= now_index.
+                if age < -distance or age > self.bucket_count - 1 - distance:
+                    settled_from_outside_window += count
         now_dt = self._now()
         window_start = max(self.started_at, now_dt - timedelta(seconds=self.max_age_seconds))
         if scope.buckets:
@@ -1132,17 +1173,19 @@ class ReadDiagnostics:
         ]
         coverage = "full"
         coverage_reason: str | None = None
-        if record is not None:
-            if active_untracked > 0:
-                coverage = "partial"
-                coverage_reason = "active_untracked_requests"
-            elif record.evicted or record.untracked:
-                coverage = "partial"
-                coverage_reason = (
-                    "scope_evicted_in_window"
-                    if record.evicted
-                    else "scope_untracked_in_window"
-                )
+        if active_untracked > 0:
+            coverage = "partial"
+            coverage_reason = "active_untracked_requests"
+        elif record is not None and (record.evicted or record.untracked):
+            coverage = "partial"
+            coverage_reason = (
+                "scope_evicted_in_window"
+                if record.evicted
+                else "scope_untracked_in_window"
+            )
+        elif loss_dropped_recent:
+            coverage = "unknown"
+            coverage_reason = "loss_records_dropped_in_window"
         return {
             "scope": {"library_id": scope.library_id, "account_id": scope.account_id},
             "process_local": True,
@@ -1150,6 +1193,7 @@ class ReadDiagnostics:
             "coverage": coverage,
             "coverage_reason": coverage_reason,
             "tracked": True,
+            "active_untracked_requests": active_untracked,
             "evicted_scopes": self.evicted_scopes,
             "untracked_requests": self.untracked_requests,
             "scope_evicted_in_window": record.evicted if record is not None else 0,
@@ -1160,7 +1204,7 @@ class ReadDiagnostics:
             "window_seconds": self.max_age_seconds,
             "summary": self._summary(
                 started_in_window=totals.started,
-                settled_from_outside_window=totals.settled_outside,
+                settled_from_outside_window=settled_from_outside_window,
                 active=scope.active + active_untracked,
                 completed=totals.completed,
                 cancelled=totals.cancelled,

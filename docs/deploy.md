@@ -359,14 +359,24 @@ location /rss/ {
 
 ## 6. 升级
 
+生产环境不要手工 `docker compose up` 或执行全局 `docker image prune -f`。升级必须走
+`scripts/ops/deploy_app.py`：它持有 `backup_dir/.deploy.lock`、校验镜像与 Alembic revision、
+拒绝运行中的库任务、先做在线 SQLite 备份并校验，再替换容器；失败时不会启动新容器。
+部署后同一把锁内还会运行一次 `storage_maintenance.py --mode post-deploy --apply`，
+写入存储状态与审计记录。
+
 ```bash
 git pull
-docker compose build --pull
-docker compose up -d
-docker image prune -f
+python3 scripts/ops/deploy_app.py \
+  --compose /opt/tg-copy/docker-compose.yml \
+  --db /opt/tg-copy/data/tgcopy.db \
+  --backup-dir /opt/tg-copy/data/backups \
+  --image tg-copy:candidate-<SHORT12> \
+  --expected-revision 0019 --yes
 ```
 
-数据库 schema 由 Alembic 在启动时自动迁移（`Database.migrate()`）：空库直接建到 head；
+本地开发仍可 `docker compose up -d --build`，但不得对共享镜像缓存执行全局 prune；镜像/备份
+生命周期由第 7 节的存储维护定时器负责。数据库 schema 由 Alembic 在启动时自动迁移（`Database.migrate()`）：空库直接建到 head；
 没有 `alembic_version` 的老库先做一次性 adoption（补列/索引、重建 `rss_feeds`、回填来源）再
 `stamp 0001`；已有版本号的库只 `upgrade head`。**升级前请先做一次上面的备份**——迁移会改表结构，
 备份是唯一的退路。
@@ -415,6 +425,19 @@ docker compose logs -f --tail=200      # 日志
 curl -s localhost:8000/healthz | jq    # 健康检查
 docker stats tg-copy                   # 资源占用
 ```
+
+### 存储与保留策略
+
+镜像、备份集合、暂存文件和状态快照由 `scripts/ops/storage_maintenance.py` 统一治理，默认
+dry-run；低峰定时器 `tgcopy-storage-maintenance.timer`（每天 04:30，Persistent）执行
+`--mode daily --apply`。它保留当前健康镜像 + 1 个已验证回滚镜像、最近 3 组已验证完整
+部署备份（且至少 2 组可恢复），不执行全局 prune，不删除无 manifest 的旧备份。管理员可在
+设置页「存储与保留策略」看到只读状态；应用本身没有 Docker socket 或删除按钮。
+
+安装/切换定时器、完整策略阈值、状态文件格式与回滚步骤见 `scripts/ops/README.md` 的
+“存储与保留策略维护（iteration-067）”。安装新 timer 并确认 next run 正常后，停用旧的
+`tg-copy-image-cleanup.timer` 与 `tg-copy-cache-cleanup.timer`（旧脚本分别使用全局
+`docker image prune -f` 和直接 `find -mtime +14 -delete`，不符合当前策略）。
 
 日志默认按 10 MB × 3 轮转。应用日志同时保留最近 500 条在内存环形缓冲里，界面「诊断 → 运行日志」
 可以按级别（全部 / 信息 / 警告 / 错误）筛选查看，重启后清空。

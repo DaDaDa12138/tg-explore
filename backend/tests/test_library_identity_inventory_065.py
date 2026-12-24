@@ -138,16 +138,16 @@ def test_identity_inventory_is_bounded_aggregated_and_redacted(client, tmp_path)
     assert body["returned"] == 2
     summary = body["summary"]
     assert summary["strong_evidence"] == 1
-    assert body["rules_version"] == "identity-inventory-066"
+    assert body["rules_version"] == "identity-inventory-067"
     assert summary["identity"]["confirmed"] == 1
-    assert summary["identity"]["legacy_unknown"] == 1
-    assert summary["identity"]["unknown"] == 2
+    assert summary["identity"]["legacy_unknown"] == 0
+    assert summary["identity"]["unknown"] == 3
     assert summary["identity"]["not_applicable"] == 1
     assert summary["categories"] == {
         "complete": 1,
         "insufficient": 2,
-        "conflict": 0,
-        "legacy": 1,
+        "conflict": 1,
+        "legacy": 0,
         "not_applicable": 1,
     }
     assert summary["material"] == {
@@ -157,10 +157,11 @@ def test_identity_inventory_is_bounded_aggregated_and_redacted(client, tmp_path)
         "not_applicable": 1,
     }
     assert summary["document_id"]["known"] == 2
-    assert summary["document_id"]["unknown"] == 1
-    assert summary["document_id"]["not_applicable"] == 2
+    assert summary["document_id"]["unknown"] == 2
+    assert summary["document_id"]["not_applicable"] == 1
     assert summary["document_size"]["known"] == 1
-    assert summary["document_size"]["unknown"] == 2
+    assert summary["document_size"]["unknown"] == 3
+    assert summary["document_size"]["not_applicable"] == 1
     assert [item["file_id"] for item in body["items"]] == [1, 2]
     assert body["items"][0]["identity_state"] == "confirmed"
     assert body["items"][0]["category"] == "complete"

@@ -20,6 +20,29 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import backup_sqlite
+import storage_maintenance
+
+
+class _RunDocker:
+    """Storage-maintenance docker adapter backed by deploy_app._run."""
+
+    def __init__(self, *, dry_run: bool) -> None:
+        self.dry_run = dry_run
+
+    def run_result(self, args: list[str], *, timeout: float = 30.0):
+        try:
+            proc = _run(["docker", *args], dry_run=self.dry_run)
+        except subprocess.CalledProcessError as exc:
+            return exc.returncode, exc.stdout or "", exc.stderr or ""
+        return proc.returncode, proc.stdout or "", proc.stderr or ""
+
+    def run(self, args: list[str], *, timeout: float = 30.0) -> str:
+        rc, stdout, stderr = self.run_result(args, timeout=timeout)
+        if rc != 0:
+            raise storage_maintenance.DockerError(
+                f"docker {args[0]} failed rc={rc}: {stderr.strip()[:240]}"
+            )
+        return stdout
 
 
 def _run(command: list[str], *, dry_run: bool = False) -> subprocess.CompletedProcess[str]:
@@ -105,6 +128,8 @@ def deploy(
     allow_active_jobs: bool = False,
     health_timeout: float = 60.0,
     dry_run: bool = False,
+    policy_path: Path | None = None,
+    post_deploy_maintenance: bool = True,
 ) -> dict[str, object]:
     if not compose.is_file():
         raise FileNotFoundError(compose)
@@ -130,10 +155,24 @@ def deploy(
                 f"{active} library job(s) are queued/running; drain them or pass --allow-active-jobs"
             )
 
+        policy = storage_maintenance.Policy.load(policy_path)
+        docker = _RunDocker(dry_run=dry_run)
+        previous = None
+        admission: dict[str, object] | None = None
+        if not dry_run:
+            previous = storage_maintenance.current_deployment(docker, compose, service)
+            admission = storage_maintenance.assert_disk_admission(
+                compose=compose, db=db, image=image, docker=docker, policy=policy
+            )
+            print(json.dumps({"admission": admission}, ensure_ascii=False), flush=True)
+
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         destination = backup_dir / f"tgcopy-pre-deploy-{stamp}.db"
-        if destination.exists():
-            raise FileExistsError(destination)
+        counter = 2
+        while destination.exists():
+            destination = backup_dir / f"tgcopy-pre-deploy-{stamp}-{counter}.db"
+            counter += 1
+        manifest_path: Path | None = None
         if not dry_run:
             result = backup_sqlite.backup(db, destination)
             if result.get("integrity") != "ok":
@@ -147,21 +186,78 @@ def deploy(
             if int(result.get("files") or 0) <= 0:
                 raise RuntimeError("backup has no library files")
             print(json.dumps({"backup": result}, ensure_ascii=False), flush=True)
+            _destination, manifest_path = storage_maintenance.begin_backup_manifest(
+                result,
+                backup_dir=backup_dir,
+                data_dir=db.parent,
+                previous=previous,
+            )
         else:
             result = {"destination": str(destination), "dry_run": True}
 
-        _run(
-            ["docker", "compose", "-f", str(compose), "up", "-d", "--no-deps", service],
-            dry_run=dry_run,
-        )
-        container = _container_id(compose, service, dry_run=dry_run)
-        health = _wait_healthy(container, health_timeout, dry_run=dry_run)
+        try:
+            _run(
+                ["docker", "compose", "-f", str(compose), "up", "-d", "--no-deps", service],
+                dry_run=dry_run,
+            )
+            container = _container_id(compose, service, dry_run=dry_run)
+            health = _wait_healthy(container, health_timeout, dry_run=dry_run)
+        except BaseException:
+            if manifest_path is not None:
+                try:
+                    storage_maintenance.finalize_backup_manifest(
+                        manifest_path, status="failed", new_image=None, new_revision=None
+                    )
+                except Exception as exc:
+                    print(f"manifest finalize failed: {exc}", file=sys.stderr, flush=True)
+            raise
+
+        maintenance: dict[str, object] | None = None
+        if not dry_run:
+            new_image = storage_maintenance.image_facts(docker, image)
+            storage_maintenance.finalize_backup_manifest(
+                manifest_path,
+                status="deployed",
+                new_image=new_image,
+                new_revision=str(result.get("revision") or ""),
+            )
+            storage_maintenance.record_deployment_state(
+                db.parent / "runtime" / "storage-state.json",
+                new_image=new_image,
+                previous=previous,
+                new_revision=str(result.get("revision") or ""),
+                backup_file=destination.name,
+            )
+            if post_deploy_maintenance:
+                try:
+                    outcome = storage_maintenance.run_maintenance(
+                        compose=compose,
+                        db=db,
+                        backup_dir=backup_dir,
+                        data_dir=db.parent,
+                        mode="post-deploy",
+                        apply=True,
+                        service=service,
+                        policy=policy,
+                        docker=docker,
+                        lock_held=True,
+                    )
+                    maintenance = {
+                        "ok": bool(outcome.get("ok")),
+                        "status": (outcome.get("status") or {}).get("status"),
+                        "summary": outcome.get("summary"),
+                        "error": outcome.get("error"),
+                    }
+                except Exception as exc:
+                    maintenance = {"ok": False, "error": str(exc)[:240]}
         return {
             "image": image,
             "service": service,
             "container": container,
             "health": health,
             "backup": result,
+            "admission": admission,
+            "maintenance": maintenance,
             "dry_run": dry_run,
         }
     finally:
@@ -182,6 +278,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--allow-active-jobs", action="store_true")
     parser.add_argument("--health-timeout", type=float, default=60.0)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--policy", type=Path)
+    parser.add_argument("--skip-post-deploy-maintenance", action="store_true")
     parser.add_argument("--yes", action="store_true", help="required for a real deployment")
     args = parser.parse_args(argv)
     if not args.dry_run and not args.yes:
@@ -198,6 +296,8 @@ def main(argv: list[str] | None = None) -> int:
             allow_active_jobs=args.allow_active_jobs,
             health_timeout=args.health_timeout,
             dry_run=args.dry_run,
+            policy_path=args.policy,
+            post_deploy_maintenance=not args.skip_post_deploy_maintenance,
         )
     except Exception as exc:
         print(f"deploy failed: {exc}", file=sys.stderr)

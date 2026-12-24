@@ -15,11 +15,19 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import FileResponse
+from pydantic import ValidationError
 from sqlalchemy import func, select
 from starlette.background import BackgroundTask
 
 from app.api.deps import current_user, get_app_config, get_db, get_runtimes
-from app.api.schemas import BackupCreateOut, BackupDeleteOut, BackupListOut, SystemInfoOut
+from app.api.schemas import (
+    BackupCreateOut,
+    BackupDeleteOut,
+    BackupListOut,
+    StoragePolicyOut,
+    StoragePolicySnapshotOut,
+    SystemInfoOut,
+)
 from app.config import Settings
 from app.db.models import (
     D_PENDING,
@@ -32,6 +40,7 @@ from app.db.models import (
 from app.db.session import Database
 from app.obs import backup as backup_store
 from app.obs import disk as disk_probe
+from app.obs import storage_status
 from app.utils import now, utc_iso
 
 router = APIRouter(prefix="/api/system", tags=["system"])
@@ -106,6 +115,36 @@ async def system_info(
         # Same idea for the database copies: an empty folder should be visible, and
         # a restart must not hide the copies already on disk.
         "backups": (await _backup_state(settings, runtimes))["state"],
+    }
+
+
+@router.get("/storage-policy", response_model=StoragePolicyOut)
+async def storage_policy(
+    settings: Settings = Depends(get_app_config),
+    _user=Depends(current_user),
+):
+    """Read-only view of the host storage snapshot; never touches Docker."""
+    result = storage_status.read_storage_status(settings.data_dir)
+    snapshot = None
+    if result["raw"] is not None:
+        try:
+            snapshot = StoragePolicySnapshotOut.model_validate(result["raw"])
+        except ValidationError:
+            result = {
+                **result,
+                "state": "invalid",
+                "message": "存储状态快照内容不符合约定格式",
+                "raw": None,
+            }
+    return {
+        "state": result["state"],
+        "message": result["message"],
+        "generated_at": result["generated_at"],
+        "age_seconds": result["age_seconds"],
+        "stale_after_seconds": result["stale_after_seconds"],
+        "reasons": result["reasons"],
+        "partial_reasons": result["partial_reasons"],
+        "snapshot": snapshot,
     }
 
 

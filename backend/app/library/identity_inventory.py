@@ -1,9 +1,12 @@
 """Read-only classification of local identity evidence for library files.
 
 One SQL expression classifies every non-deleted file of a library from the
-parts of its *current* immutable version.  The summary, the filtered counts
-and the item list are all derived from that one result set, so a partition
-can never disagree with the list it labels.
+parts of its *current* immutable version.  Summary, filtered counts and the
+item page are all derived from that one classification inside a single read
+transaction; filtering, grouping and pagination are pushed into SQL so the
+browser never receives a full materialised row list.  A bounded cache keeps
+only the small summary and at most a few small pages, with one in-flight
+query per scope (singleflight).
 
 The evidence here is local: rows in library_files / library_parts.  Nothing
 in this module contacts Telegram, and no remote identifier (message, document,
@@ -14,6 +17,7 @@ classification as a read permission, a deletion proof or a re-send proof.
 """
 from __future__ import annotations
 
+import asyncio
 import threading
 import time
 from collections import OrderedDict
@@ -24,7 +28,7 @@ from sqlalchemy import and_, case, func, or_, select
 from app.db.models import LibraryFile, LibraryPart
 from app.utils import now, utc_iso
 
-INVENTORY_RULES_VERSION = "identity-inventory-066"
+INVENTORY_RULES_VERSION = "identity-inventory-067"
 
 CATEGORY_COMPLETE = "complete"
 CATEGORY_INSUFFICIENT = "insufficient"
@@ -129,10 +133,29 @@ LIB_FILE_FAILED = "failed"
 LIB_FILE_SKIPPED = "skipped"
 LIB_PART_DELIVERED = ("sent", "verified")
 
+# Reasons whose row has no archived material contract at all: document/size/
+# material attributes are genuinely not applicable (N/A is never inferred
+# from a missing value).  Everything else with zero inspected parts is
+# "unknown", not N/A.
+_NOT_APPLICABLE_REASONS = (
+    REASON_NOT_ARCHIVED,
+    REASON_SKIPPED,
+    REASON_FAILED,
+    REASON_ZERO_BYTE,
+)
+
 _CACHE_TTL_SECONDS = 30.0
-_CACHE_MAX_ENTRIES = 8
+_CACHE_MAX_AGE_SECONDS = 120.0
+_SUMMARY_MAX_ENTRIES = 16
+_PAGE_MAX_ENTRIES = 64
+_PAGE_MAX_ROWS = 1024
+_INFLIGHT_MAX_ENTRIES = 64
+
 _CACHE_LOCK = threading.Lock()
-_CACHE: "OrderedDict[tuple, _CacheEntry]" = OrderedDict()
+_SUMMARY_CACHE: "OrderedDict[tuple, _SummaryEntry]" = OrderedDict()
+_PAGE_CACHE: "OrderedDict[tuple, _PageEntry]" = OrderedDict()
+_INFLIGHT: dict[tuple, asyncio.Event] = {}
+_OUTCOMES: "OrderedDict[tuple, tuple[bool, object]]" = OrderedDict()
 
 
 @dataclass(frozen=True)
@@ -171,11 +194,61 @@ class InventoryRow:
         }
 
 
+@dataclass(frozen=True)
+class InventorySummary:
+    total: int
+    categories: dict[str, int]
+    reasons: list[dict]
+    document_id: dict[str, int]
+    document_size: dict[str, int]
+    material: dict[str, int]
+
+    def as_dict(self) -> dict:
+        complete = self.categories[CATEGORY_COMPLETE]
+        legacy = self.categories[CATEGORY_LEGACY]
+        return {
+            "total": self.total,
+            "categories": dict(self.categories),
+            "reasons": [dict(item) for item in self.reasons],
+            "strong_evidence": complete,
+            "identity": {
+                "confirmed": complete,
+                "legacy_unknown": legacy,
+                "unknown": self.categories[CATEGORY_INSUFFICIENT]
+                + self.categories[CATEGORY_CONFLICT],
+                "conflict": self.categories[CATEGORY_CONFLICT],
+                "insufficient": self.categories[CATEGORY_INSUFFICIENT],
+                "not_applicable": self.categories[CATEGORY_NOT_APPLICABLE],
+            },
+            "document_id": dict(self.document_id),
+            "document_size": dict(self.document_size),
+            "material": dict(self.material),
+        }
+
+
+@dataclass(frozen=True)
+class InventorySnapshot:
+    summary: InventorySummary
+    items: tuple[InventoryRow, ...]
+    matched: int
+    generated_at: str
+
+
 @dataclass
-class _CacheEntry:
-    rows: list[InventoryRow]
+class _SummaryEntry:
+    summary: InventorySummary
     generated_at: str
     expires_at: float
+    created_at: float
+
+
+@dataclass
+class _PageEntry:
+    rows: tuple[InventoryRow, ...]
+    matched: int
+    generated_at: str
+    expires_at: float
+    created_at: float
 
 
 def _flag(condition) -> object:
@@ -352,8 +425,16 @@ def _aggregate_subquery(files, parts, library_channel: int, library_account: int
     )
 
 
-def classified_select(library_id: int, library_channel: int, library_account: int):
-    """The single classification expression used by summary and items."""
+def classified_subquery(library_id: int, library_channel: int, library_account: int):
+    """One bounded classification relation shared by summary, count and page.
+
+    Legacy rows use the same hard-conflict cascade as current rows
+    (layout/message/channel/duplicate/count/account/document-size/account
+    binding/document/send/status); only the final fallback differs
+    (legacy_material vs complete_identity_evidence).  A legacy row with a
+    document-size mismatch or an unconfirmed send state is therefore never
+    silently labelled generic legacy material.
+    """
     files = _files_subquery(int(library_id))
     parts = _parts_subquery(files)
     agg = _aggregate_subquery(files, parts, library_channel, library_account)
@@ -371,33 +452,25 @@ def classified_select(library_id: int, library_channel: int, library_account: in
     doc_size_bad = c.doc_size_bad > 0
     account_wrong = c.account_wrong > 0
     not_delivered = c.bad_status > 0
+    bad_send_state = c.bad_send_state > 0
 
-    legacy_reason = case(
-        (layout_bad, REASON_LAYOUT_INVALID),
-        (message_bad, REASON_MESSAGE_INVALID),
-        (channel_bad, REASON_CHANNEL_MISMATCH),
-        (duplicate, REASON_DUPLICATE_MESSAGE),
-        (part_count_mismatch, REASON_PART_COUNT_MISMATCH),
-        (account_wrong, REASON_ACCOUNT_MISMATCH),
-        (not_delivered, REASON_NOT_DELIVERED),
-        else_=REASON_LEGACY,
-    )
-    current_reason = case(
+    hard_chain = (
         (layout_bad, REASON_LAYOUT_INVALID),
         (message_bad, REASON_MESSAGE_INVALID),
         (channel_bad, REASON_CHANNEL_MISMATCH),
         (duplicate, REASON_DUPLICATE_MESSAGE),
         (c.part_count == 0, REASON_PART_COUNT_UNKNOWN),
-        (c.part_count != c.parts, REASON_PART_COUNT_MISMATCH),
+        (part_count_mismatch, REASON_PART_COUNT_MISMATCH),
         (account_wrong, REASON_ACCOUNT_MISMATCH),
         (doc_size_bad, REASON_DOC_SIZE_MISMATCH),
         (c.account_missing > 0, REASON_ACCOUNT_MISSING),
         (c.doc_missing > 0, REASON_DOC_MISSING),
         (c.random_missing > 0, REASON_SEND_MISSING),
         (not_delivered, REASON_NOT_DELIVERED),
-        (c.bad_send_state > 0, REASON_SEND_UNCONFIRMED),
-        else_=REASON_COMPLETE,
+        (bad_send_state, REASON_SEND_UNCONFIRMED),
     )
+    current_reason = case(*hard_chain, else_=REASON_COMPLETE)
+    legacy_reason = case(*hard_chain, else_=REASON_LEGACY)
     zero_byte = and_(
         c.status == LIB_FILE_DONE,
         c.parts == 0,
@@ -423,18 +496,42 @@ def classified_select(library_id: int, library_channel: int, library_account: in
     ).label("reason")
 
     return select(
-        c.file_id,
-        c.name,
-        c.parts,
+        c.file_id.label("file_id"),
+        c.name.label("name"),
+        c.parts.label("parts"),
         c.part_count.label("expected_parts"),
-        c.version_uuid,
-        c.size,
-        c.verified_at,
-        c.other_version_parts,
-        c.doc_missing,
-        c.size_missing,
+        c.version_uuid.label("version_uuid"),
+        c.size.label("size"),
+        c.verified_at.label("verified_at"),
+        c.other_version_parts.label("other_version_parts"),
+        c.doc_missing.label("doc_missing"),
+        c.size_missing.label("size_missing"),
         reason,
+    ).subquery("inv_classified")
+
+
+def _state_expressions(classified):
+    c = classified.c
+    not_applicable = c.reason.in_(_NOT_APPLICABLE_REASONS)
+    doc_state = case(
+        (not_applicable, "not_applicable"),
+        (c.parts == 0, "unknown"),
+        (c.doc_missing > 0, "unknown"),
+        else_="known",
     )
+    size_state = case(
+        (not_applicable, "not_applicable"),
+        (c.parts == 0, "unknown"),
+        (c.size_missing > 0, "unknown"),
+        else_="known",
+    )
+    material = case(
+        (not_applicable, "not_applicable"),
+        (c.parts == 0, "unknown"),
+        (c.version_uuid == "", "legacy"),
+        else_="current",
+    )
+    return doc_state, size_state, material
 
 
 def _row_from_mapping(row) -> InventoryRow:
@@ -442,10 +539,16 @@ def _row_from_mapping(row) -> InventoryRow:
     category = REASON_CATEGORY[reason]
     parts = int(row["parts"] or 0)
     expected = int(row["expected_parts"] or 0)
-    if parts == 0:
+    if reason in _NOT_APPLICABLE_REASONS:
+        # Only contract-proven "no archived material" rows are N/A.  A
+        # missing part/document/size is unknown, never N/A.
         doc_state = "not_applicable"
         size_state = "not_applicable"
-        material = "unknown" if expected > 0 else "not_applicable"
+        material = "not_applicable"
+    elif parts == 0:
+        doc_state = "unknown"
+        size_state = "unknown"
+        material = "unknown"
     else:
         doc_state = "known" if int(row["doc_missing"] or 0) == 0 else "unknown"
         size_state = "known" if int(row["size_missing"] or 0) == 0 else "unknown"
@@ -475,72 +578,349 @@ def _row_from_mapping(row) -> InventoryRow:
     )
 
 
-async def query_inventory_rows(session, library_id: int, library_channel: int, library_account: int) -> list[InventoryRow]:
-    statement = classified_select(library_id, library_channel, library_account)
-    result = await session.execute(statement.order_by(statement.selected_columns[0]))
-    return [_row_from_mapping(row) for row in result.mappings().all()]
-
-
-async def load_inventory(
+async def query_inventory_snapshot(
     session,
     library_id: int,
-    account_id: int,
     library_channel: int,
     library_account: int,
     *,
-    refresh: bool = False,
-) -> tuple[list[InventoryRow], str, bool]:
-    """Return (rows, generated_at, stale) using a short-lived display cache.
+    category: str | None,
+    reason: str | None,
+    limit: int,
+    offset: int,
+) -> InventorySnapshot:
+    """Run summary, filtered count and page on one connection/transaction."""
+    classified = classified_subquery(library_id, library_channel, library_account)
+    c = classified.c
 
-    The cache is for the read-only inventory view only.  It is never consulted
-    when deciding whether bytes may be read, deleted or re-sent.
-    """
+    reason_rows = (
+        await session.execute(
+            select(c.reason, func.count()).select_from(classified).group_by(c.reason)
+        )
+    ).all()
+    reasons_count: dict[str, int] = {}
+    categories = {name: 0 for name in CATEGORY_ORDER}
+    for code, count in reason_rows:
+        code = str(code)
+        count = int(count or 0)
+        reasons_count[code] = count
+        categories[REASON_CATEGORY[code]] += count
+
+    doc_state, size_state, material = _state_expressions(classified)
+    state_rows = (
+        await session.execute(
+            select(doc_state, size_state, material, func.count())
+            .select_from(classified)
+            .group_by(doc_state, size_state, material)
+        )
+    ).all()
+    doc = {"known": 0, "unknown": 0, "not_applicable": 0}
+    size = {"known": 0, "unknown": 0, "not_applicable": 0}
+    material_counts = {
+        "current": 0,
+        "legacy": 0,
+        "unknown": 0,
+        "not_applicable": 0,
+    }
+    total = 0
+    for doc_key, size_key, material_key, count in state_rows:
+        count = int(count or 0)
+        total += count
+        doc[str(doc_key)] += count
+        size[str(size_key)] += count
+        material_counts[str(material_key)] += count
+
+    ordered_reasons = [
+        {
+            "reason": code,
+            "category": REASON_CATEGORY[code],
+            "count": count,
+        }
+        for code, count in sorted(
+            reasons_count.items(),
+            key=lambda item: (
+                CATEGORY_ORDER.index(REASON_CATEGORY[item[0]]),
+                -item[1],
+                item[0],
+            ),
+        )
+    ]
+    summary = InventorySummary(
+        total=total,
+        categories=categories,
+        reasons=ordered_reasons,
+        document_id=doc,
+        document_size=size,
+        material=material_counts,
+    )
+
+    conditions = []
+    if category:
+        conditions.append(
+            c.reason.in_([code for code, cat in REASON_CATEGORY.items() if cat == category])
+        )
+    if reason:
+        conditions.append(c.reason == reason)
+    filtered = select(classified).where(*conditions) if conditions else select(classified)
+    filtered_sub = filtered.subquery("inv_filtered")
+    matched = int(
+        (
+            await session.execute(select(func.count()).select_from(filtered_sub))
+        ).scalar_one()
+    )
+    page = (
+        await session.execute(
+            select(classified)
+            .where(*conditions)
+            .order_by(c.file_id)
+            .limit(int(limit))
+            .offset(int(offset))
+        )
+    ).mappings().all()
+    items = tuple(_row_from_mapping(row) for row in page)
+    return InventorySnapshot(
+        summary=summary,
+        items=items,
+        matched=matched,
+        generated_at=utc_iso(now()) or "",
+    )
+
+
+def _cache_key(session, library_id, account_id, library_channel, library_account) -> tuple:
     try:
         database_key = str(session.get_bind().url)
     except Exception:
         database_key = ""
-    key = (
+    return (
         database_key,
         int(library_id),
         int(account_id),
         int(library_channel),
         int(library_account),
     )
+
+
+def _page_key(base: tuple, category, reason, limit, offset) -> tuple:
+    return base + (category or "", reason or "", int(limit), int(offset))
+
+
+def _prune_cache(now_mono: float) -> None:
+    for cache in (_SUMMARY_CACHE, _PAGE_CACHE):
+        for key in [
+            key
+            for key, entry in cache.items()
+            if entry.expires_at <= now_mono
+            or now_mono - entry.created_at > _CACHE_MAX_AGE_SECONDS
+        ]:
+            cache.pop(key, None)
+    while len(_SUMMARY_CACHE) > _SUMMARY_MAX_ENTRIES:
+        _SUMMARY_CACHE.popitem(last=False)
+    while len(_PAGE_CACHE) > _PAGE_MAX_ENTRIES:
+        _PAGE_CACHE.popitem(last=False)
+    total_rows = sum(len(entry.rows) for entry in _PAGE_CACHE.values())
+    while _PAGE_CACHE and total_rows > _PAGE_MAX_ROWS:
+        _, dropped = _PAGE_CACHE.popitem(last=False)
+        total_rows -= len(dropped.rows)
+
+
+def _lookup(base: tuple, page_key: tuple, now_mono: float, *, allow_stale: bool):
+    with _CACHE_LOCK:
+        summary_entry = _SUMMARY_CACHE.get(base)
+        page_entry = _PAGE_CACHE.get(page_key)
+        if (
+            summary_entry is not None
+            and page_entry is not None
+            and summary_entry.expires_at > now_mono
+            and page_entry.expires_at > now_mono
+        ):
+            return (
+                summary_entry.summary,
+                page_entry.rows,
+                page_entry.matched,
+                page_entry.generated_at,
+                False,
+            )
+        if allow_stale and summary_entry is not None and page_entry is not None:
+            newest_created = max(summary_entry.created_at, page_entry.created_at)
+            if now_mono - newest_created <= _CACHE_MAX_AGE_SECONDS:
+                return (
+                    summary_entry.summary,
+                    page_entry.rows,
+                    page_entry.matched,
+                    page_entry.generated_at,
+                    True,
+                )
+    return None
+
+
+def _invalidate_base(base: tuple) -> None:
+    with _CACHE_LOCK:
+        _SUMMARY_CACHE.pop(base, None)
+        for key in [key for key in _PAGE_CACHE if key[: len(base)] == base]:
+            _PAGE_CACHE.pop(key, None)
+
+
+def _invalidate_other_pages(base: tuple, keep_page_key: tuple) -> None:
+    with _CACHE_LOCK:
+        for key in [
+            key for key in _PAGE_CACHE if key[: len(base)] == base and key != keep_page_key
+        ]:
+            _PAGE_CACHE.pop(key, None)
+
+
+def _store(base: tuple, page_key: tuple, snapshot: InventorySnapshot, limit: int, offset: int) -> None:
     now_mono = time.monotonic()
+    expires_at = now_mono + _CACHE_TTL_SECONDS
     with _CACHE_LOCK:
-        entry = _CACHE.get(key)
-        if entry is not None and not refresh and entry.expires_at > now_mono:
-            _CACHE.move_to_end(key)
-            return entry.rows, entry.generated_at, False
+        _SUMMARY_CACHE[base] = _SummaryEntry(
+            summary=snapshot.summary,
+            generated_at=snapshot.generated_at,
+            expires_at=expires_at,
+            created_at=now_mono,
+        )
+        _SUMMARY_CACHE.move_to_end(base)
+        _PAGE_CACHE[page_key] = _PageEntry(
+            rows=snapshot.items,
+            matched=snapshot.matched,
+            generated_at=snapshot.generated_at,
+            expires_at=expires_at,
+            created_at=now_mono,
+        )
+        _PAGE_CACHE.move_to_end(page_key)
+        _prune_cache(now_mono)
+    del limit, offset
+
+
+async def load_inventory_page(
+    session,
+    library_id: int,
+    account_id: int,
+    library_channel: int,
+    library_account: int,
+    *,
+    category: str | None,
+    reason: str | None,
+    limit: int,
+    offset: int,
+    refresh: bool = False,
+):
+    """Return (summary, rows, matched, generated_at, stale).
+
+    The cache holds only a small summary and bounded pages.  Concurrent
+    requests for the same scope coalesce behind one in-flight query
+    (singleflight); a failed refresh falls back to a bounded-age stale
+    summary/page when one exists, never to a full-table Python scan.
+    """
+    base = _cache_key(session, library_id, account_id, library_channel, library_account)
+    page_key = _page_key(base, category, reason, limit, offset)
+    now_mono = time.monotonic()
+    stale_fallback = None
+    if refresh:
+        previous = _lookup(base, page_key, now_mono, allow_stale=True)
+        if previous is not None:
+            stale_fallback = (previous[0], previous[1], previous[2], previous[3], True)
+    cached = None if refresh else _lookup(base, page_key, now_mono, allow_stale=False)
+    if cached is not None:
+        return cached
+
+    # Singleflight per base scope.  The leader queries; followers wait and
+    # reuse the leader's outcome (or the bounded stale entry on failure).
+    event: asyncio.Event | None = None
+    leader = False
+    with _CACHE_LOCK:
+        event = _INFLIGHT.get(base)
+        if event is None:
+            event = asyncio.Event()
+            _INFLIGHT[base] = event
+            leader = True
+    if not leader:
+        await event.wait()
+        with _CACHE_LOCK:
+            outcome = _OUTCOMES.get(base)
+        if outcome is not None:
+            ok, outcome_page_key, payload = outcome
+            if outcome_page_key == page_key:
+                if ok:
+                    return payload
+                stale = stale_fallback or _lookup(base, page_key, time.monotonic(), allow_stale=True)
+                if stale is not None:
+                    return stale
+                raise payload  # type: ignore[misc]
+        # Different page key (or the leader vanished): serve our own page.
+        cached = _lookup(base, page_key, time.monotonic(), allow_stale=False)
+        if cached is not None:
+            return cached
+        return await _query_and_store(
+            session, base, page_key, library_id, library_channel, library_account,
+            category=category, reason=reason, limit=limit, offset=offset,
+        )
+
     try:
-        rows = await query_inventory_rows(session, library_id, library_channel, library_account)
-    except Exception:
-        if entry is not None:
-            return entry.rows, entry.generated_at, True
+        result = await _query_and_store(
+            session, base, page_key, library_id, library_channel, library_account,
+            category=category, reason=reason, limit=limit, offset=offset,
+        )
+        if refresh:
+            _invalidate_other_pages(base, page_key)
+        with _CACHE_LOCK:
+            _OUTCOMES[base] = (True, page_key, result)
+            _OUTCOMES.move_to_end(base)
+            while len(_OUTCOMES) > _INFLIGHT_MAX_ENTRIES:
+                _OUTCOMES.popitem(last=False)
+        return result
+    except Exception as exc:
+        stale = stale_fallback or _lookup(base, page_key, time.monotonic(), allow_stale=True)
+        with _CACHE_LOCK:
+            _OUTCOMES[base] = (False, page_key, exc)
+            _OUTCOMES.move_to_end(base)
+            while len(_OUTCOMES) > _INFLIGHT_MAX_ENTRIES:
+                _OUTCOMES.popitem(last=False)
+        if stale is not None:
+            return stale
         raise
-    generated_at = utc_iso(now()) or ""
-    entry = _CacheEntry(
-        rows=rows,
-        generated_at=generated_at,
-        expires_at=time.monotonic() + _CACHE_TTL_SECONDS,
+    finally:
+        with _CACHE_LOCK:
+            _INFLIGHT.pop(base, None)
+        event.set()
+
+
+async def _query_and_store(
+    session, base, page_key, library_id, library_channel, library_account,
+    *, category, reason, limit, offset,
+):
+    snapshot = await query_inventory_snapshot(
+        session,
+        library_id,
+        library_channel,
+        library_account,
+        category=category,
+        reason=reason,
+        limit=limit,
+        offset=offset,
     )
-    with _CACHE_LOCK:
-        _CACHE[key] = entry
-        _CACHE.move_to_end(key)
-        while len(_CACHE) > _CACHE_MAX_ENTRIES:
-            _CACHE.popitem(last=False)
-    return rows, generated_at, False
+    _store(base, page_key, snapshot, limit, offset)
+    return (
+        snapshot.summary,
+        snapshot.items,
+        snapshot.matched,
+        snapshot.generated_at,
+        False,
+    )
 
 
 def clear_cache() -> None:
     """Drop cached classifications (tests and explicit refreshes)."""
     with _CACHE_LOCK:
-        _CACHE.clear()
+        _SUMMARY_CACHE.clear()
+        _PAGE_CACHE.clear()
+        _OUTCOMES.clear()
+        _INFLIGHT.clear()
 
 
 def filter_rows(
     rows: list[InventoryRow], category: str | None, reason: str | None
 ) -> list[InventoryRow]:
+    """Compatibility helper for small in-memory test fixtures only."""
     selected = rows
     if category:
         selected = [row for row in selected if row.category == category]
@@ -550,6 +930,7 @@ def filter_rows(
 
 
 def summarize(rows: list[InventoryRow]) -> dict:
+    """Compatibility helper for small in-memory test fixtures only."""
     categories = {name: 0 for name in CATEGORY_ORDER}
     reasons: dict[str, int] = {}
     doc = {"known": 0, "unknown": 0, "not_applicable": 0}

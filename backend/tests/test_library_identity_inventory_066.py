@@ -176,7 +176,7 @@ EXPECTED = {
     22: ("insufficient", "current_version_parts_missing"),
     23: ("insufficient", "parts_missing"),
     26: ("insufficient", "part_count_unknown"),
-    20: ("legacy", "legacy_material"),
+    20: ("conflict", "document_size_mismatch"),
     18: ("not_applicable", "skipped_by_rule"),
     19: ("not_applicable", "not_archived_yet"),
     21: ("not_applicable", "zero_byte_file"),
@@ -191,7 +191,7 @@ def test_every_reason_and_partition_adds_up(client, tmp_path):
     body = response.json()
     assert body["read_only"] is True
     assert body["remote_probe"] is False
-    assert body["rules_version"] == "identity-inventory-066"
+    assert body["rules_version"] == "identity-inventory-067"
     assert body["total"] == 27
     assert body["matched"] == 27
     assert body["returned"] == 27
@@ -213,8 +213,8 @@ def test_every_reason_and_partition_adds_up(client, tmp_path):
     assert summary["categories"] == {
         "complete": 4,
         "insufficient": 10,
-        "conflict": 9,
-        "legacy": 1,
+        "conflict": 10,
+        "legacy": 0,
         "not_applicable": 3,
     }
     assert sum(summary["categories"].values()) == body["total"]
@@ -226,9 +226,9 @@ def test_every_reason_and_partition_adds_up(client, tmp_path):
     assert summary["strong_evidence"] == 4
     identity = summary["identity"]
     assert identity["confirmed"] == 4
-    assert identity["legacy_unknown"] == 1
+    assert identity["legacy_unknown"] == 0
     assert identity["insufficient"] == 10
-    assert identity["conflict"] == 9
+    assert identity["conflict"] == 10
     assert identity["unknown"] == identity["insufficient"] + identity["conflict"]
     assert identity["not_applicable"] == 3
     assert (
@@ -257,8 +257,8 @@ def test_filters_paginate_and_reject_unknown_values(client, tmp_path):
     _seed(client, tmp_path)
 
     conflict = client.get("/api/library/libraries/1/identity-inventory?category=conflict&limit=200").json()
-    assert conflict["matched"] == 9
-    assert conflict["returned"] == 9
+    assert conflict["matched"] == 10
+    assert conflict["returned"] == 10
     assert {item["category"] for item in conflict["items"]} == {"conflict"}
     assert conflict["summary"]["total"] == 27
 
@@ -274,8 +274,8 @@ def test_filters_paginate_and_reject_unknown_values(client, tmp_path):
     assert none["items"] == []
 
     legacy = client.get("/api/library/libraries/1/identity-inventory?category=legacy").json()
-    assert legacy["matched"] == 1
-    assert legacy["items"][0]["file_id"] == 20
+    assert legacy["matched"] == 0
+    assert legacy["items"] == []
 
     page1 = client.get("/api/library/libraries/1/identity-inventory?limit=5&offset=0").json()
     page2 = client.get("/api/library/libraries/1/identity-inventory?limit=5&offset=5").json()

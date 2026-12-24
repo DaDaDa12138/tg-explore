@@ -5,6 +5,10 @@ bucket where it began and *settled* only in the bucket where it finished.
 When the start bucket has already rolled out of the window, the outcome must
 still be counted once in the finish bucket, and the missing start must be
 reported explicitly rather than silently inventing a second start.
+
+067 note: settled_from_outside_window is evaluated against the *snapshot*
+window (settled in window AND start bucket outside the current window), so
+the assertion at the snapshot-window boundary below changed from 0 to 1.
 """
 
 from __future__ import annotations
@@ -83,7 +87,9 @@ def test_start_bucket_expiry_keeps_settled_outcome_then_finish_bucket_expires():
     assert summary["started_in_window"] == 0
     assert summary["media_requests"] == 0
     assert summary["settled_in_window"] == 1
-    assert summary["settled_from_outside_window"] == 0
+    # snapshot-window semantics (067): the settlement is still inside the
+    # window while its start bucket is now outside it.
+    assert summary["settled_from_outside_window"] == 1
     assert summary["completed"] == 1
     assert summary["bytes_sent"] == 10
     assert summary["active"] == 0

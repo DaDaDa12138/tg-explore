@@ -636,3 +636,43 @@ python3 scripts/ops/deploy_app.py \
 ```
 
 脚本持有 `data/.deploy.lock`，校验 compose 选中的镜像，拒绝 `queued/running` 任务；随后调用 `backup_sqlite.py`，备份失败、完整性不为 `ok`、revision 不符或没有文件时以非零退出，不会执行 `docker compose up`。启动后等待容器 `healthy`，失败只报错，不自动用旧数据库覆盖当前状态。`--dry-run` 只打印步骤，不写备份、不启动容器。
+
+## 存储与保留策略维护（iteration-067）
+
+`storage_maintenance.py` 统一管理生产机上的 tg-copy 镜像、自动备份集合、暂存文件与只读状态快照。默认 dry-run，只有显式 `--apply` 才删除或创建文件；部署后由 `deploy_app.py` 自动以 `--mode post-deploy --apply` 调用一次（持有同一个 `.deploy.lock`）。
+
+```bash
+# 只出计划，不写文件
+python3 scripts/ops/storage_maintenance.py \
+  --compose /opt/tg-copy/docker-compose.yml \
+  --db /opt/tg-copy/data/tgcopy.db \
+  --backup-dir /opt/tg-copy/data/backups \
+  --data-dir /opt/tg-copy/data --mode manual
+
+# 受控执行（低峰定时器使用同一命令加 --apply）
+python3 scripts/ops/storage_maintenance.py ... --mode daily --apply
+```
+
+策略（`storage-policy-067`）：镜像保留当前健康版本 + 1 个已验证回滚版本（2 个唯一 ID）；备份保留最近 3 个已验证完整部署集合，且至少 2 个可恢复集合（不足时先生成并校验）；托管开销软预算 5 GiB，备份 1 GiB，缓存 2 GiB，日志 json-file `max-size=10m`/`max-file=3`；主机可用空间预警 `max(20%, 12 GiB)`、硬门禁 `max(10%, 8 GiB)`，部署准入还需加上镜像解包、下一次 SQLite 快照、WAL 与 512 MiB 余量。不调用全局 `docker image prune`，不使用 `--force`，不删除无 manifest 的旧备份（只在快照中列为待人工确认）。
+
+状态文件：`data/runtime/storage-status.json`（0640，只含白名单计数，无路径/镜像 ID/摘要/密钥）与 `data/runtime/storage-audit.json`（最多 30 条 / 5 MiB）。应用只读该快照，经 `GET /api/system/storage-policy` 提供给管理员；应用内没有 Docker socket，也没有删除入口。
+
+### 安装与定时器切换
+
+```bash
+sudo install -m 0644 scripts/ops/systemd/tgcopy-storage-maintenance.service /etc/systemd/system/
+sudo install -m 0644 scripts/ops/systemd/tgcopy-storage-maintenance.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now tgcopy-storage-maintenance.timer
+# 旧的镜像/缓存清理定时器由本组件取代，确认新定时器 next run 正常后再停用
+sudo systemctl disable --now tg-copy-image-cleanup.timer tg-copy-cache-cleanup.timer
+```
+
+生产部署时把 `scripts/ops/storage_maintenance.py` 与更新后的 `deploy_app.py`、`backup_sqlite.py` 放到 `/opt/tg-copy/scripts/`（systemd 单元按该路径编写）。回滚：停用新 timer，恢复旧的 `cleanup-images.sh` / `cleanup-cache.sh` 定时器，删除新单元并 `daemon-reload`；不删除已有备份与镜像。
+
+校验和（部署前核对）：
+
+```
+SHA256  scripts/ops/storage_maintenance.py  8803a40f98485afe68878476dc14e82d94019e14219ef3d6a068d6b62c488e31
+SHA256  scripts/ops/deploy_app.py           e666cb7faea44bacb9a40037e4c47019bb864b159f6b3867f8b90bca3f0833f0
+```

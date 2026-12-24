@@ -76,6 +76,7 @@
   "GET /api/system/backups": "BackupListOut",
   "GET /api/system/backups/{name}": null,
   "GET /api/system/info": "SystemInfoOut",
+  "GET /api/system/storage-policy": "StoragePolicyOut",
   "GET /api/traffic": "TrafficOverviewOut",
   "GET /healthz": null,
   "GET /rss/favicon.ico": null,
