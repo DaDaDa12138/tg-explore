@@ -694,14 +694,13 @@ class ChunkCache:
             if self._usage_bytes + incoming > self.max_bytes:
                 self._note_bypass("budget_exceeded")
                 return False
-        target = self.low_watermark_bytes if self.mode == "enforce" else self.soft_bytes
+        if self.mode == "enforce":
+            # High-watermark admission above already evicted down to the low
+            # target; keep the hysteresis instead of evicting on every write.
+            return True
+        target = self.soft_bytes
         if self._usage_bytes + incoming > target:
             self._evict_to(max(0, target - incoming))
-            if self.mode == "enforce" and self._usage_bytes + incoming > self.high_watermark_bytes:
-                reason = "all_pinned" if self._all_evictable_leased() else "budget_exceeded"
-                self._skip_reason = reason
-                self._note_bypass(reason)
-                return False
         return True
 
     def _evict_to(self, target: int) -> int:
