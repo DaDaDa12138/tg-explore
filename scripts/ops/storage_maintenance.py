@@ -21,7 +21,6 @@ import sqlite3
 import stat
 import subprocess
 import sys
-import uuid
 from dataclasses import dataclass, field, fields
 from datetime import datetime, timezone
 from pathlib import Path
