@@ -32,6 +32,7 @@ interface DiagnosticsResponse {
   shared_across_workers: boolean;
   coverage: "full" | "partial" | "untracked" | string;
   coverage_reason?: string | null;
+  active_untracked_requests?: number;
   tracked: boolean;
   evicted_scopes: number;
   untracked_requests: number;
@@ -172,6 +173,7 @@ const COVERAGE_REASON_LABEL: Record<string, string> = {
   active_untracked_requests: "当前范围有进行中的请求未被跟踪（同时访问范围已满）",
   scope_evicted_in_window: "当前范围在窗口内因范围表容量被淘汰",
   scope_untracked_in_window: "当前范围在窗口内曾因容量未被跟踪",
+  loss_records_dropped_in_window: "当前范围失真记录在窗口内因容量不足被丢弃，无法确认覆盖是否完整",
 };
 
 function Metric({
@@ -239,6 +241,7 @@ export function ReadDiagnosticsCard({
   const outsideWindow = data ? (data.summary.settled_from_outside_window ?? 0) : 0;
   const scopeEvicted = data ? (data.scope_evicted_in_window ?? 0) : 0;
   const scopeUntracked = data ? (data.scope_untracked_in_window ?? 0) : 0;
+  const activeUntracked = data ? (data.active_untracked_requests ?? 0) : 0;
   const history = data?.process_history;
 
   function copySummary() {
@@ -258,7 +261,7 @@ export function ReadDiagnosticsCard({
       `发送/预期 ${fmtBytes(summary.bytes_sent)}/${fmtBytes(summary.bytes_expected)} · reader ${fmtBytes(summary.reader_bytes)} · 上游媒体 ${fmtBytes(summary.upstream_media_bytes)}`,
       `缓存 命中 ${summary.cache.hits}（含身份 RPC ${summary.cache_hits_with_identity_rpc} / 无 ${summary.cache_hits_without_identity_rpc}）/ 未命中 ${summary.cache.misses} / 合并 ${summary.cache.coalesced} / 绕过 ${summary.cache.bypasses}`,
       `WebDAV 元数据 ${summary.webdav_metadata_requests} · Telegram 元数据 RPC ${summary.telegram_metadata_calls} · 身份锁定 ${summary.identity_lock_calls}（touched ${summary.touched_parts} / legacy ${summary.legacy_touched_parts}）`,
-      `覆盖：当前范围窗口内 已淘汰 scope ${scopeEvicted} / 未跟踪请求 ${scopeUntracked}${history ? ` · 进程历史累计（自 ${fmtShortDate(history.since)}）已淘汰 ${history.evicted_scopes} / 未跟踪 ${history.untracked_requests} / 丢弃失真记录 ${history.loss_records_dropped}` : ""}；未跟踪不等于零流量`,
+      `覆盖：当前范围窗口内 已淘汰 scope ${scopeEvicted} / 未跟踪请求 ${scopeUntracked} / 进行中未跟踪 ${activeUntracked}${history ? ` · 进程历史累计（自 ${fmtShortDate(history.since)}）已淘汰 ${history.evicted_scopes} / 未跟踪 ${history.untracked_requests} / 丢弃失真记录 ${history.loss_records_dropped}` : ""}；未跟踪不等于零流量`,
       `缓存命中是 chunk 命中，不等于整次请求命中；发送字节是 ASGI 成功接受字节，不等于客户端已收到`,
       `最近错误 ${summary.last_error ? (ERROR_LABEL[summary.last_error] ?? summary.last_error) : "无"}`,
       `下一步 ${summary.last_error ? (ERROR_NEXT_STEP[summary.last_error] ?? "查看服务日志") : "无需处理"}`,
@@ -338,7 +341,7 @@ export function ReadDiagnosticsCard({
                   。
                 </p>
                 <p className="mt-1">
-                  当前范围窗口内：已淘汰 {fmtNumber(scopeEvicted)} 个范围，未跟踪 {fmtNumber(scopeUntracked)} 次请求。
+                  当前范围窗口内：已淘汰 {fmtNumber(scopeEvicted)} 个范围，未跟踪 {fmtNumber(scopeUntracked)} 次请求，进行中未跟踪 {fmtNumber(activeUntracked)} 次请求。
                   未跟踪请求不计入下面的数字，不能把这里当作“零流量”的确认。
                   当前范围失真记录在 24 小时无更新后自动过期；重启进程或降低同时访问的库/账号数可恢复完整覆盖。
                 </p>
@@ -632,7 +635,7 @@ export function ReadDiagnosticsCard({
               <dl className="mt-3 grid gap-2 sm:grid-cols-2">
                 <div>
                   <dt className="text-fg-subtle">Range 规划器</dt>
-                  <dd className="font-mono text-fg">
+                  <dd className="break-words font-mono text-fg">
                     {data.technical.planner_engine ?? "—"} / {data.technical.range_planning ?? "—"}
                   </dd>
                 </div>
@@ -642,11 +645,11 @@ export function ReadDiagnosticsCard({
                 </div>
                 <div>
                   <dt className="text-fg-subtle">元数据缓存</dt>
-                  <dd className="font-mono text-fg">{data.technical.metadata_cache ?? "—"}</dd>
+                  <dd className="break-words font-mono text-fg">{data.technical.metadata_cache ?? "—"}</dd>
                 </div>
                 <div>
                   <dt className="text-fg-subtle">并发合并</dt>
-                  <dd className="font-mono text-fg">{data.technical.coalescing ?? "—"}</dd>
+                  <dd className="break-words font-mono text-fg">{data.technical.coalescing ?? "—"}</dd>
                 </div>
                 <div>
                   <dt className="text-fg-subtle">统计范围</dt>
@@ -662,11 +665,11 @@ export function ReadDiagnosticsCard({
                   </dd>
                 </div>
               </dl>
-              <p className="mt-2 text-[11px] leading-relaxed text-fg-subtle">
+              <p className="mt-2 break-words text-[11px] leading-relaxed text-fg-subtle">
                 计数仅来自真实 WebDAV 读路径与缓存/元数据调用；不包含额外探测 I/O。服务端首个响应块以 ASGI 成功接受首个非空 body frame 为准，不含客户端 RTT；buffered 读取要等完整 buffer 后才计。发送字节是 ASGI 成功接受的字节，不等于客户端已收到；缓存命中是 chunk 命中，不等于整次请求命中。p50/p95 基于固定桶直方图：有限值以 ≤ 标出，表示桶上界；超过 60s 的样本进入 overflow 桶并显示为 &gt;60 s（下界），方法标记为 fixed-histogram-overflow；样本不足（p50 需 5 条、p95 需 20 条）显示为“样本不足”，无样本显示为“无样本”，不会把缺失值写成 60 s 上界。
               </p>
-              <p className="mt-2 text-[11px] leading-relaxed text-fg-subtle">
-                时间窗口为近 24 小时、5 分钟桶。窗口内开始（started_in_window，media_requests 同值）按开始所在桶计数；窗口内结束（settled_in_window = 完成 + 取消 + 失败）与结束相关的字节、缓存、元数据与直方图记在结束所在桶；开始桶先过期时，结束只计入“窗口外开始、窗口内结束”，不跨桶补记开始计数。进行中（active）是当前 gauge。observed_since 是当前进程实际可观察起点，不早于滚动窗口起点。覆盖（coverage）只反映当前范围在当前窗口内的失真：当前范围窗口内被淘汰或未跟踪的计数，以及是否有进行中请求未被跟踪；进程历史累计（evicted_scopes/untracked_requests/loss_records_dropped，自进程启动）只是历史警告，不代表当前范围失真。当前范围失真记录在 24 小时无更新后过期，进程历史需重启进程归零；未跟踪请求不计入统计，不能当作零流量。
+              <p className="mt-2 break-words text-[11px] leading-relaxed text-fg-subtle">
+                时间窗口为近 24 小时、5 分钟桶。窗口内开始（started_in_window，media_requests 同值）按开始所在桶计数；窗口内结束（settled_in_window = 完成 + 取消 + 失败）与结束相关的字节、缓存、元数据与直方图记在结束所在桶；其中开始所在桶在当前快照窗口之外的部分，另计入“窗口外开始、窗口内结束”（settled_from_outside_window），按快照时刻重新判定，不补记开始计数。进行中（active）是当前 gauge，含未被跟踪的进行中请求。observed_since 是当前进程实际可观察起点，不早于滚动窗口起点。覆盖（coverage）只反映当前范围在当前窗口内的失真：当前范围窗口内被淘汰或未跟踪的计数、是否有进行中请求未被跟踪，以及失真记录是否因容量被丢弃（unknown）；进程历史累计（evicted_scopes/untracked_requests/loss_records_dropped，自进程启动）只是历史警告，不代表当前范围失真。当前范围失真记录在 24 小时无更新后过期，进程历史需重启进程归零；被丢弃的失真记录不会自动恢复为完整覆盖，需等风险窗口过期；未跟踪请求不计入统计，不能当作零流量。
               </p>
             </details>
           </>

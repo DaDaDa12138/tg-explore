@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "TG Copy",
-    "version": "0.1.51"
+    "version": "0.1.52"
   },
   "paths": {
     "/healthz": {
@@ -3721,6 +3721,28 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/SystemInfoOut"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/system/storage-policy": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Storage Policy",
+        "description": "Read-only view of the host storage snapshot; never touches Docker.",
+        "operationId": "storage_policy_api_system_storage_policy_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StoragePolicyOut"
                 }
               }
             }
@@ -13830,6 +13852,11 @@
             "title": "Tracked",
             "default": true
           },
+          "active_untracked_requests": {
+            "type": "integer",
+            "title": "Active Untracked Requests",
+            "default": 0
+          },
           "evicted_scopes": {
             "type": "integer",
             "title": "Evicted Scopes",
@@ -19366,6 +19393,754 @@
           "recent"
         ],
         "title": "StatsOut"
+      },
+      "StorageAuditOut": {
+        "properties": {
+          "bytes": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bytes"
+          }
+        },
+        "type": "object",
+        "title": "StorageAuditOut"
+      },
+      "StorageBackupsOut": {
+        "properties": {
+          "verified_sets": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Verified Sets"
+          },
+          "deployment_sets": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Deployment Sets"
+          },
+          "pending_sets": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Pending Sets"
+          },
+          "failed_sets": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Failed Sets"
+          },
+          "invalid_sets": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Invalid Sets"
+          },
+          "legacy_sets": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Legacy Sets"
+          },
+          "legacy_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Legacy Bytes"
+          },
+          "managed_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Managed Bytes"
+          },
+          "total_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Total Bytes"
+          },
+          "budget_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Budget Bytes"
+          },
+          "keep": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Keep"
+          },
+          "min_restore_sets": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Min Restore Sets"
+          }
+        },
+        "type": "object",
+        "required": [
+          "verified_sets",
+          "deployment_sets",
+          "pending_sets",
+          "failed_sets",
+          "invalid_sets",
+          "legacy_sets",
+          "legacy_bytes",
+          "managed_bytes",
+          "total_bytes",
+          "budget_bytes",
+          "keep",
+          "min_restore_sets"
+        ],
+        "title": "StorageBackupsOut"
+      },
+      "StorageCacheOut": {
+        "properties": {
+          "bytes": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bytes"
+          },
+          "budget_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Budget Bytes"
+          },
+          "managed_by_app": {
+            "type": "boolean",
+            "title": "Managed By App"
+          }
+        },
+        "type": "object",
+        "required": [
+          "budget_bytes",
+          "managed_by_app"
+        ],
+        "title": "StorageCacheOut"
+      },
+      "StorageFilesystemOut": {
+        "properties": {
+          "total_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Total Bytes"
+          },
+          "free_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Free Bytes"
+          },
+          "used_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Used Bytes"
+          },
+          "free_percent": {
+            "type": "number",
+            "maximum": 100.0,
+            "minimum": 0.0,
+            "title": "Free Percent"
+          },
+          "inodes_total": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Inodes Total"
+          },
+          "inodes_free": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Inodes Free"
+          }
+        },
+        "type": "object",
+        "required": [
+          "total_bytes",
+          "free_bytes",
+          "used_bytes",
+          "free_percent",
+          "inodes_total",
+          "inodes_free"
+        ],
+        "title": "StorageFilesystemOut"
+      },
+      "StorageImagesOut": {
+        "properties": {
+          "available": {
+            "type": "boolean",
+            "title": "Available"
+          },
+          "count": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Count"
+          },
+          "target": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Target"
+          },
+          "unique_bytes": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Unique Bytes"
+          },
+          "virtual_bytes": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Virtual Bytes"
+          },
+          "protected_count": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Protected Count"
+          },
+          "unknown_identity_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Unknown Identity Count"
+          },
+          "containers": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Containers"
+          }
+        },
+        "type": "object",
+        "required": [
+          "available",
+          "target",
+          "unknown_identity_count"
+        ],
+        "title": "StorageImagesOut"
+      },
+      "StorageLastRunOut": {
+        "properties": {
+          "at": {
+            "type": "string",
+            "title": "At"
+          },
+          "mode": {
+            "type": "string",
+            "title": "Mode"
+          },
+          "applied": {
+            "type": "boolean",
+            "title": "Applied"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "reclaimed_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Reclaimed Bytes"
+          },
+          "removed_images": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Removed Images"
+          },
+          "removed_backup_sets": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Removed Backup Sets"
+          },
+          "created_backup_sets": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Created Backup Sets"
+          },
+          "removed_temp_files": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Removed Temp Files"
+          }
+        },
+        "type": "object",
+        "required": [
+          "at",
+          "mode",
+          "applied",
+          "status",
+          "reclaimed_bytes",
+          "removed_images",
+          "removed_backup_sets",
+          "created_backup_sets",
+          "removed_temp_files"
+        ],
+        "title": "StorageLastRunOut"
+      },
+      "StorageLogsOut": {
+        "properties": {
+          "container_bytes": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Container Bytes"
+          },
+          "app_bytes": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "App Bytes"
+          },
+          "total_bytes": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Total Bytes"
+          },
+          "driver": {
+            "type": "string",
+            "title": "Driver"
+          },
+          "max_size": {
+            "type": "string",
+            "title": "Max Size"
+          },
+          "max_file": {
+            "type": "string",
+            "title": "Max File"
+          },
+          "compliant": {
+            "type": "boolean",
+            "title": "Compliant"
+          }
+        },
+        "type": "object",
+        "required": [
+          "driver",
+          "max_size",
+          "max_file",
+          "compliant"
+        ],
+        "title": "StorageLogsOut"
+      },
+      "StorageManagedOut": {
+        "properties": {
+          "total_bytes": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Total Bytes"
+          },
+          "images": {
+            "$ref": "#/components/schemas/StorageImagesOut"
+          },
+          "backups": {
+            "$ref": "#/components/schemas/StorageBackupsOut"
+          },
+          "cache": {
+            "$ref": "#/components/schemas/StorageCacheOut"
+          },
+          "logs": {
+            "$ref": "#/components/schemas/StorageLogsOut"
+          },
+          "staging": {
+            "$ref": "#/components/schemas/StorageStagingOut"
+          },
+          "audit": {
+            "$ref": "#/components/schemas/StorageAuditOut"
+          }
+        },
+        "type": "object",
+        "required": [
+          "images",
+          "backups",
+          "cache",
+          "logs",
+          "staging",
+          "audit"
+        ],
+        "title": "StorageManagedOut"
+      },
+      "StoragePendingConfirmationOut": {
+        "properties": {
+          "legacy_backup_sets": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Legacy Backup Sets"
+          },
+          "legacy_backup_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Legacy Backup Bytes"
+          },
+          "reason": {
+            "type": "string",
+            "title": "Reason"
+          }
+        },
+        "type": "object",
+        "required": [
+          "legacy_backup_sets",
+          "legacy_backup_bytes",
+          "reason"
+        ],
+        "title": "StoragePendingConfirmationOut"
+      },
+      "StoragePersistentOut": {
+        "properties": {
+          "database_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Database Bytes"
+          },
+          "wal_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Wal Bytes"
+          },
+          "shm_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Shm Bytes"
+          },
+          "total_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Total Bytes"
+          },
+          "secret_key_present": {
+            "type": "boolean",
+            "title": "Secret Key Present"
+          },
+          "secret_key_mode": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Secret Key Mode"
+          },
+          "media_measured": {
+            "type": "boolean",
+            "title": "Media Measured"
+          }
+        },
+        "type": "object",
+        "required": [
+          "database_bytes",
+          "wal_bytes",
+          "shm_bytes",
+          "total_bytes",
+          "secret_key_present",
+          "secret_key_mode",
+          "media_measured"
+        ],
+        "title": "StoragePersistentOut"
+      },
+      "StoragePolicyOut": {
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "normal",
+              "warn",
+              "blocked",
+              "stale",
+              "no_report",
+              "permission",
+              "invalid"
+            ],
+            "title": "State"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "generated_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Generated At"
+          },
+          "age_seconds": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Age Seconds"
+          },
+          "stale_after_seconds": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Stale After Seconds"
+          },
+          "reasons": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Reasons"
+          },
+          "partial_reasons": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Partial Reasons"
+          },
+          "snapshot": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StoragePolicySnapshotOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "state",
+          "message",
+          "stale_after_seconds",
+          "reasons",
+          "partial_reasons"
+        ],
+        "title": "StoragePolicyOut",
+        "description": "GET /api/system/storage-policy — read-only view of the host snapshot."
+      },
+      "StoragePolicySnapshotOut": {
+        "properties": {
+          "schema": {
+            "type": "string",
+            "title": "Schema"
+          },
+          "policy_version": {
+            "type": "string",
+            "title": "Policy Version"
+          },
+          "generated_at": {
+            "type": "string",
+            "title": "Generated At"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "normal",
+              "warn",
+              "blocked"
+            ],
+            "title": "Status"
+          },
+          "complete": {
+            "type": "boolean",
+            "title": "Complete"
+          },
+          "partial_reasons": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Partial Reasons"
+          },
+          "reasons": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Reasons"
+          },
+          "thresholds": {
+            "$ref": "#/components/schemas/StorageThresholdsOut"
+          },
+          "filesystem": {
+            "$ref": "#/components/schemas/StorageFilesystemOut"
+          },
+          "managed": {
+            "$ref": "#/components/schemas/StorageManagedOut"
+          },
+          "persistent": {
+            "$ref": "#/components/schemas/StoragePersistentOut"
+          },
+          "pending_confirmation": {
+            "$ref": "#/components/schemas/StoragePendingConfirmationOut"
+          },
+          "last_run": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StorageLastRunOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "schema",
+          "policy_version",
+          "generated_at",
+          "status",
+          "complete",
+          "partial_reasons",
+          "reasons",
+          "thresholds",
+          "filesystem",
+          "managed",
+          "persistent",
+          "pending_confirmation"
+        ],
+        "title": "StoragePolicySnapshotOut",
+        "description": "Host maintenance snapshot, whitelisted: no paths, IDs, digests or secrets."
+      },
+      "StorageStagingOut": {
+        "properties": {
+          "bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Bytes"
+          },
+          "files": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Files"
+          }
+        },
+        "type": "object",
+        "required": [
+          "bytes",
+          "files"
+        ],
+        "title": "StorageStagingOut"
+      },
+      "StorageThresholdsOut": {
+        "properties": {
+          "host_free_warn_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Host Free Warn Bytes"
+          },
+          "host_free_hard_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Host Free Hard Bytes"
+          },
+          "managed_overhead_soft_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Managed Overhead Soft Bytes"
+          },
+          "backup_soft_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Backup Soft Bytes"
+          },
+          "cache_soft_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Cache Soft Bytes"
+          },
+          "images_keep": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Images Keep"
+          },
+          "backup_keep": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Backup Keep"
+          },
+          "backup_min_restore_sets": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Backup Min Restore Sets"
+          }
+        },
+        "type": "object",
+        "required": [
+          "host_free_warn_bytes",
+          "host_free_hard_bytes",
+          "managed_overhead_soft_bytes",
+          "backup_soft_bytes",
+          "cache_soft_bytes",
+          "images_keep",
+          "backup_keep",
+          "backup_min_restore_sets"
+        ],
+        "title": "StorageThresholdsOut"
       },
       "SyncRequest": {
         "properties": {

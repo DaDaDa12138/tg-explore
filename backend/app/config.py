@@ -278,6 +278,10 @@ class Settings(BaseSettings):
     # assembly. A running worker thread is never abandoned; the request may
     # stop waiting and return preview_busy while the owned slot drains.
     restore_preview_total_timeout: float = 60.0
+    # Independent egress budget for a preview/report response body. It does
+    # not extend the CPU/admission deadline and covers a slow client pinning
+    # the lease after computation has already finished.
+    restore_preview_egress_timeout: float = 30.0
     # 0 hashes every file before upload. A positive value skips the pre-hash for
     # files above it and relies on the post-upload size/sample verification.
     library_hash_max_bytes: int = 0
@@ -407,7 +411,12 @@ class Settings(BaseSettings):
             raise ValueError("RESTORE_PREVIEW_CPU_CONCURRENCY must be between 1 and 16")
         return parsed
 
-    @field_validator("restore_preview_cpu_timeout", "restore_preview_total_timeout", mode="before")
+    @field_validator(
+        "restore_preview_cpu_timeout",
+        "restore_preview_total_timeout",
+        "restore_preview_egress_timeout",
+        mode="before",
+    )
     @classmethod
     def _parse_preview_timeout(cls, value: object) -> object:
         try:

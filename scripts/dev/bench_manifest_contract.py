@@ -745,7 +745,7 @@ def main() -> int:
     from app import __version__ as app_version
 
     results: dict = {
-        "artifact": "bench-manifest-066",
+        "artifact": "bench-manifest-067",
         "generated_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
         "commit": _git_commit(),
         "app_version": app_version,
@@ -761,7 +761,11 @@ def main() -> int:
         "fixture": "synthetic_manifest_sizes",
         "contract_version": CONTRACT_VERSION,
         "python": platform.python_version(),
+        "python_implementation": platform.python_implementation(),
+        "python_build": list(platform.python_build()),
         "platform": platform.platform(),
+        "os": platform.system(),
+        "os_release": platform.release(),
         "machine": platform.machine(),
         "cpu_count": os.cpu_count(),
         "runner": os.environ.get("GITHUB_ACTIONS", "") == "true" and "github-actions" or "local",
@@ -803,6 +807,14 @@ def main() -> int:
         size_result: dict = {
             "target_bytes": target,
             "raw_bytes": len(raw),
+            "payload_sha256": expected.sha256,
+            "payload_scope": {
+                "library_id": 4,
+                "job_id": 42,
+                "generation": 1,
+                "manifest_uuid": MANIFEST_UUID,
+                "created_at": "2026-12-21T01:02:03Z",
+            },
             "files": files,
             "parts": parts,
             "iterations": iterations,

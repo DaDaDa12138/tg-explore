@@ -1,13 +1,14 @@
 import type { ReactNode } from "react";
 import { ShieldAlert } from "lucide-react";
 import { TwoFactorCard } from "../components/security-card";
-import { useBackups, useSettings, useSystemInfo } from "../data/queries";
+import { useBackups, useSettings, useStoragePolicy, useSystemInfo } from "../data/queries";
 import { Card, CardBody } from "../components/ui/card";
 import { PageHeader } from "../components/ui/page-header";
 import { AppearanceCard } from "./settings/appearance-card";
 import { BackupCard } from "./settings/backup-card";
 import { CredentialsCard } from "./settings/credentials-card";
 import { ProxyCard } from "./settings/proxy-card";
+import { StoragePolicyCard } from "./settings/storage-policy-card";
 import { SystemCard } from "./settings/system-card";
 import { TransferCard } from "./settings/transfer-card";
 
@@ -45,6 +46,7 @@ export default function SettingsPage({ publicApi, apiId }: { publicApi: boolean;
   const { data: system } = useSystemInfo();
   const backups = useBackups();
   const backupList = backups.data;
+  const storagePolicy = useStoragePolicy();
 
   return (
     <div className="space-y-4">
@@ -111,11 +113,14 @@ export default function SettingsPage({ publicApi, apiId }: { publicApi: boolean;
         <SettingsSection
           id="settings-system"
           title="系统维护"
-          description="运行状态、自动备份与恢复边界。"
+          description="运行状态、自动备份、存储与保留策略。"
         >
           <div className="grid items-start gap-4 lg:grid-cols-2">
             <SystemCard system={system} />
             <BackupCard backupList={backupList} />
+            <div className="min-w-0 lg:col-span-2">
+              <StoragePolicyCard policy={storagePolicy.data} loading={storagePolicy.isLoading} />
+            </div>
           </div>
         </SettingsSection>
       </div>

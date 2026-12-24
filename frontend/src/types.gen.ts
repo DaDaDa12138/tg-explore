@@ -1408,6 +1408,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/system/storage-policy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Storage Policy
+         * @description Read-only view of the host storage snapshot; never touches Docker.
+         */
+        get: operations["storage_policy_api_system_storage_policy_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/system/backup": {
         parameters: {
             query?: never;
@@ -4805,6 +4825,11 @@ export interface components {
              */
             tracked: boolean;
             /**
+             * Active Untracked Requests
+             * @default 0
+             */
+            active_untracked_requests: number;
+            /**
              * Evicted Scopes
              * @default 0
              */
@@ -6648,6 +6673,235 @@ export interface components {
             per_destination: components["schemas"]["PerDestinationOut"][];
             /** Recent */
             recent: components["schemas"]["DeliveryOut"][];
+        };
+        /** StorageAuditOut */
+        StorageAuditOut: {
+            /** Bytes */
+            bytes?: number | null;
+        };
+        /** StorageBackupsOut */
+        StorageBackupsOut: {
+            /** Verified Sets */
+            verified_sets: number;
+            /** Deployment Sets */
+            deployment_sets: number;
+            /** Pending Sets */
+            pending_sets: number;
+            /** Failed Sets */
+            failed_sets: number;
+            /** Invalid Sets */
+            invalid_sets: number;
+            /** Legacy Sets */
+            legacy_sets: number;
+            /** Legacy Bytes */
+            legacy_bytes: number;
+            /** Managed Bytes */
+            managed_bytes: number;
+            /** Total Bytes */
+            total_bytes: number;
+            /** Budget Bytes */
+            budget_bytes: number;
+            /** Keep */
+            keep: number;
+            /** Min Restore Sets */
+            min_restore_sets: number;
+        };
+        /** StorageCacheOut */
+        StorageCacheOut: {
+            /** Bytes */
+            bytes?: number | null;
+            /** Budget Bytes */
+            budget_bytes: number;
+            /** Managed By App */
+            managed_by_app: boolean;
+        };
+        /** StorageFilesystemOut */
+        StorageFilesystemOut: {
+            /** Total Bytes */
+            total_bytes: number;
+            /** Free Bytes */
+            free_bytes: number;
+            /** Used Bytes */
+            used_bytes: number;
+            /** Free Percent */
+            free_percent: number;
+            /** Inodes Total */
+            inodes_total: number;
+            /** Inodes Free */
+            inodes_free: number;
+        };
+        /** StorageImagesOut */
+        StorageImagesOut: {
+            /** Available */
+            available: boolean;
+            /** Count */
+            count?: number | null;
+            /** Target */
+            target: number;
+            /** Unique Bytes */
+            unique_bytes?: number | null;
+            /** Virtual Bytes */
+            virtual_bytes?: number | null;
+            /** Protected Count */
+            protected_count?: number | null;
+            /** Unknown Identity Count */
+            unknown_identity_count: number;
+            /** Containers */
+            containers?: number | null;
+        };
+        /** StorageLastRunOut */
+        StorageLastRunOut: {
+            /** At */
+            at: string;
+            /** Mode */
+            mode: string;
+            /** Applied */
+            applied: boolean;
+            /** Status */
+            status: string;
+            /** Reclaimed Bytes */
+            reclaimed_bytes: number;
+            /** Removed Images */
+            removed_images: number;
+            /** Removed Backup Sets */
+            removed_backup_sets: number;
+            /** Created Backup Sets */
+            created_backup_sets: number;
+            /** Removed Temp Files */
+            removed_temp_files: number;
+        };
+        /** StorageLogsOut */
+        StorageLogsOut: {
+            /** Container Bytes */
+            container_bytes?: number | null;
+            /** App Bytes */
+            app_bytes?: number | null;
+            /** Total Bytes */
+            total_bytes?: number | null;
+            /** Driver */
+            driver: string;
+            /** Max Size */
+            max_size: string;
+            /** Max File */
+            max_file: string;
+            /** Compliant */
+            compliant: boolean;
+        };
+        /** StorageManagedOut */
+        StorageManagedOut: {
+            /** Total Bytes */
+            total_bytes?: number | null;
+            images: components["schemas"]["StorageImagesOut"];
+            backups: components["schemas"]["StorageBackupsOut"];
+            cache: components["schemas"]["StorageCacheOut"];
+            logs: components["schemas"]["StorageLogsOut"];
+            staging: components["schemas"]["StorageStagingOut"];
+            audit: components["schemas"]["StorageAuditOut"];
+        };
+        /** StoragePendingConfirmationOut */
+        StoragePendingConfirmationOut: {
+            /** Legacy Backup Sets */
+            legacy_backup_sets: number;
+            /** Legacy Backup Bytes */
+            legacy_backup_bytes: number;
+            /** Reason */
+            reason: string;
+        };
+        /** StoragePersistentOut */
+        StoragePersistentOut: {
+            /** Database Bytes */
+            database_bytes: number;
+            /** Wal Bytes */
+            wal_bytes: number;
+            /** Shm Bytes */
+            shm_bytes: number;
+            /** Total Bytes */
+            total_bytes: number;
+            /** Secret Key Present */
+            secret_key_present: boolean;
+            /** Secret Key Mode */
+            secret_key_mode: string | null;
+            /** Media Measured */
+            media_measured: boolean;
+        };
+        /**
+         * StoragePolicyOut
+         * @description GET /api/system/storage-policy — read-only view of the host snapshot.
+         */
+        StoragePolicyOut: {
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "normal" | "warn" | "blocked" | "stale" | "no_report" | "permission" | "invalid";
+            /** Message */
+            message: string;
+            /** Generated At */
+            generated_at?: string | null;
+            /** Age Seconds */
+            age_seconds?: number | null;
+            /** Stale After Seconds */
+            stale_after_seconds: number;
+            /** Reasons */
+            reasons: string[];
+            /** Partial Reasons */
+            partial_reasons: string[];
+            snapshot?: components["schemas"]["StoragePolicySnapshotOut"] | null;
+        };
+        /**
+         * StoragePolicySnapshotOut
+         * @description Host maintenance snapshot, whitelisted: no paths, IDs, digests or secrets.
+         */
+        StoragePolicySnapshotOut: {
+            /** Schema */
+            schema: string;
+            /** Policy Version */
+            policy_version: string;
+            /** Generated At */
+            generated_at: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "normal" | "warn" | "blocked";
+            /** Complete */
+            complete: boolean;
+            /** Partial Reasons */
+            partial_reasons: string[];
+            /** Reasons */
+            reasons: string[];
+            thresholds: components["schemas"]["StorageThresholdsOut"];
+            filesystem: components["schemas"]["StorageFilesystemOut"];
+            managed: components["schemas"]["StorageManagedOut"];
+            persistent: components["schemas"]["StoragePersistentOut"];
+            pending_confirmation: components["schemas"]["StoragePendingConfirmationOut"];
+            last_run?: components["schemas"]["StorageLastRunOut"] | null;
+        };
+        /** StorageStagingOut */
+        StorageStagingOut: {
+            /** Bytes */
+            bytes: number;
+            /** Files */
+            files: number;
+        };
+        /** StorageThresholdsOut */
+        StorageThresholdsOut: {
+            /** Host Free Warn Bytes */
+            host_free_warn_bytes: number;
+            /** Host Free Hard Bytes */
+            host_free_hard_bytes: number;
+            /** Managed Overhead Soft Bytes */
+            managed_overhead_soft_bytes: number;
+            /** Backup Soft Bytes */
+            backup_soft_bytes: number;
+            /** Cache Soft Bytes */
+            cache_soft_bytes: number;
+            /** Images Keep */
+            images_keep: number;
+            /** Backup Keep */
+            backup_keep: number;
+            /** Backup Min Restore Sets */
+            backup_min_restore_sets: number;
         };
         /** SyncRequest */
         SyncRequest: {
@@ -9481,6 +9735,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SystemInfoOut"];
+                };
+            };
+        };
+    };
+    storage_policy_api_system_storage_policy_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StoragePolicyOut"];
                 };
             };
         };

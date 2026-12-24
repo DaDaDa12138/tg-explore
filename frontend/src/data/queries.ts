@@ -23,6 +23,7 @@ import type {
   SettingsSummary,
   Source,
   Stats,
+  StoragePolicy,
   SystemInfo,
   TotpStatus,
   TrafficOverview,
@@ -180,6 +181,14 @@ export function useBackups() {
   return useQuery({
     queryKey: ["backups"],
     queryFn: ({ signal }) => api<BackupList>("/api/system/backups", { signal }),
+    refetchInterval: 60000,
+  });
+}
+
+export function useStoragePolicy() {
+  return useQuery({
+    queryKey: ["storage-policy"],
+    queryFn: ({ signal }) => api<StoragePolicy>("/api/system/storage-policy", { signal }),
     refetchInterval: 60000,
   });
 }

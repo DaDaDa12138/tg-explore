@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily TG Copy storage retention maintenance (low peak)
+
+[Timer]
+OnCalendar=*-*-* 04:30:00
+Persistent=true
+RandomizedDelaySec=600
+AccuracySec=1min
+Unit=tgcopy-storage-maintenance.service
+
+[Install]
+WantedBy=timers.target

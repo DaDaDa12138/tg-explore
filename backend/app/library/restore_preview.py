@@ -399,30 +399,6 @@ _ADMISSION_LOCK = threading.Lock()
 _CURRENT_PREVIEW_LEASE: contextvars.ContextVar[Any] = contextvars.ContextVar(
     "restore_preview_lease", default=None
 )
-_RESPONSE_LEASE: contextvars.ContextVar[Any] = contextvars.ContextVar(
-    "restore_preview_response_lease", default=None
-)
-
-
-def bind_response_lease(report: Any) -> None:
-    """Expose the report lease to the Response constructed for this request.
-
-    FastAPI validates the endpoint return value against the response_model and
-    only then instantiates the concrete response class. The endpoint calls
-    this helper right before returning the report so the response class can
-    hold the admission lease for the whole ASGI send.
-    """
-    _RESPONSE_LEASE.set(getattr(report, "_preview_lease", None))
-
-
-def take_response_lease() -> Any:
-    """Consume the lease bound by bind_response_lease (one response only)."""
-    lease = _RESPONSE_LEASE.get()
-    if lease is not None:
-        _RESPONSE_LEASE.set(None)
-    return lease
-
-
 def _admission_state(loop: asyncio.AbstractEventLoop) -> _PreviewAdmissionState:
     with _ADMISSION_LOCK:
         state = _ADMISSION_STATES.get(loop)
@@ -730,39 +706,30 @@ def _report_filename(report: Mapping[str, Any]) -> str:
     )
 
 
-class _LeaseBoundBytes(bytes):
-    """Bytes that keep an admission lease alive until the buffer is freed."""
+@dataclass
+class PreviewReportHandle:
+    """Explicit owner of the admission hold for a report mapping.
 
-    def __new__(cls, value: bytes, lease: Any):
-        obj = super().__new__(cls, value)
-        lease.add_hold()
-        obj._preview_lease = lease
-        return obj
+    The old implementation released the lease from __del__. Callers now
+    receive this handle and must call close() or use it as a context manager;
+    the HTTP response path owns the lease explicitly instead.
+    """
 
-    def __del__(self):
-        lease = getattr(self, "_preview_lease", None)
-        if lease is not None:
-            try:
-                lease.release_hold_from_any_thread()
-            except Exception:
-                pass
+    report: Mapping[str, Any]
+    lease: Any
+    _closed: bool = False
 
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self.lease.release_hold_from_any_thread()
 
-class _LeaseBoundDict(dict):
-    """Dict that keeps an admission lease alive through response encoding."""
+    def __enter__(self) -> "PreviewReportHandle":
+        return self
 
-    def __init__(self, value: Mapping[str, Any], lease: Any) -> None:
-        super().__init__(value)
-        lease.add_hold()
-        self._preview_lease = lease
-
-    def __del__(self):
-        lease = getattr(self, "_preview_lease", None)
-        if lease is not None:
-            try:
-                lease.release_hold_from_any_thread()
-            except Exception:
-                pass
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -2475,19 +2442,59 @@ def _serialize_preview_report(report: Mapping[str, Any]) -> bytes:
     ).encode("utf-8")
 
 
+def _validate_and_serialize_preview_report(report: Mapping[str, Any]) -> bytes:
+    """Validate the public response schema and render JSON in one worker call.
+
+    FastAPI normally runs response_model validation and JSONResponse rendering
+    on the event loop. The POST endpoint instead calls this function inside
+    the owned preview worker, then returns the resulting bytes through an
+    explicit lease-owning response. The model is still declared on the route,
+    so OpenAPI keeps the same schema and security contract.
+    """
+    from app.library.restore_schemas import RestorePreviewReport
+
+    validated = RestorePreviewReport.model_validate(report)
+    payload = validated.model_dump(mode="json", by_alias=True)
+    return json.dumps(
+        payload,
+        ensure_ascii=False,
+        allow_nan=False,
+        indent=None,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+
 async def preview_manifest(
     session: AsyncSession,
     library_id: int,
     identity: MaterialIdentity,
-) -> dict[str, Any]:
+) -> PreviewReportHandle:
     async with _restore_deadline():
         async with _preview_admission() as lease:
             report = await _preview_manifest_admitted(
                 session, library_id, identity, lease=lease
             )
-            # The lease stays attached through FastAPI response_model
-            # validation and JSON encoding; see _LeaseBoundDict.
-            return _LeaseBoundDict(report, lease)
+            lease.add_hold()
+            return PreviewReportHandle(report=report, lease=lease)
+
+
+async def preview_manifest_response(
+    session: AsyncSession,
+    library_id: int,
+    identity: MaterialIdentity,
+) -> tuple[bytes, Any]:
+    """Return validated JSON bytes plus the explicit lease for the response."""
+    async with _restore_deadline():
+        async with _preview_admission() as lease:
+            report = await _preview_manifest_admitted(
+                session, library_id, identity, lease=lease
+            )
+            raw = await _run_preview_cpu(
+                _validate_and_serialize_preview_report, report, lease=lease
+            )
+            # The response object owns this hold until the ASGI send finishes.
+            lease.add_hold()
+            return raw, lease
 
 
 async def _preview_manifest_admitted(
@@ -2673,7 +2680,7 @@ async def download_manifest(
     session: AsyncSession,
     library_id: int,
     identity: MaterialIdentity,
-) -> tuple[bytes, str]:
+) -> tuple[bytes, str, Any]:
     async with _restore_deadline():
         async with _preview_admission() as lease:
             material, library, job = await load_material(session, library_id, identity)
@@ -2693,17 +2700,18 @@ async def download_manifest(
             )
             del _verification, _parsed_meta, _parsed
             filename = _safe_filename(material)
-            # Raw bytes are returned exactly as stored/encoded by the
-            # verifier; the lease remains attached until Response.body is
-            # freed after the send completes.
-            return _LeaseBoundBytes(raw, lease), filename
+            # Raw bytes are returned exactly as stored/encoded by the verifier.
+            # The HTTP response takes this explicit hold and releases it in its
+            # finally block after the send completes.
+            lease.add_hold()
+            return raw, filename, lease
 
 
 async def preview_report(
     session: AsyncSession,
     library_id: int,
     identity: MaterialIdentity,
-) -> tuple[bytes, str]:
+) -> tuple[bytes, str, Any]:
     async with _restore_deadline():
         async with _preview_admission() as lease:
             report = await _preview_manifest_admitted(
@@ -2713,4 +2721,5 @@ async def preview_report(
             raw = await _run_preview_cpu(
                 _serialize_preview_report, report, lease=lease
             )
-            return _LeaseBoundBytes(raw, lease), filename
+            lease.add_hold()
+            return raw, filename, lease

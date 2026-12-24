@@ -70,9 +70,7 @@ from app.library import importer, remote_probe, restore_preview, restore_schemas
 from app.library.identity_inventory import (
     INVENTORY_RULES_VERSION,
     REASON_CATEGORY,
-    filter_rows,
-    load_inventory,
-    summarize,
+    load_inventory_page,
 )
 from app.library.origin import normalize_amane_origin, normalize_origin_payload
 from app.library.read_diagnostics import ReadDiagnosticsResponse
@@ -761,16 +759,18 @@ async def identity_inventory(
     if reason is not None and reason not in REASON_CATEGORY:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "unknown reason")
     async with db.read() as session:
-        rows, generated_at, stale = await load_inventory(
+        summary, items, matched, generated_at, stale = await load_inventory_page(
             session,
             library_id=int(library.id),
             account_id=int(library.account_id or 0),
             library_channel=int(library.channel_id or 0),
             library_account=int(library.account_id or 0),
+            category=category,
+            reason=reason,
+            limit=limit,
+            offset=offset,
             refresh=refresh,
         )
-    matched = filter_rows(rows, category, reason)
-    page = matched[offset : offset + limit]
     return {
         "library_id": int(library.id),
         "account_id": int(library.account_id or 0),
@@ -779,14 +779,14 @@ async def identity_inventory(
         "rules_version": INVENTORY_RULES_VERSION,
         "generated_at": generated_at,
         "stale": stale,
-        "total": len(rows),
-        "matched": len(matched),
-        "returned": len(page),
+        "total": summary.total,
+        "matched": matched,
+        "returned": len(items),
         "limit": limit,
         "offset": offset,
         "filters": {"category": category, "reason": reason},
-        "summary": summarize(rows),
-        "items": [row.as_item() for row in page],
+        "summary": summary.as_dict(),
+        "items": [row.as_item() for row in items],
     }
 
 
@@ -5230,57 +5230,69 @@ def _restore_identity(
     )
 
 
-class _PreviewReportResponse(JSONResponse):
-    """JSON response that keeps the preview admission lease until send ends."""
+class _PreviewBytesResponse(JSONResponse):
+    """Bytes response that owns the preview admission lease explicitly.
+
+    The response holds one lease reference from construction until the ASGI
+    send finishes (or is cancelled/times out), then releases it in finally.
+    Egress has its own timeout so a slow client cannot pin the lease forever.
+    """
+
+    media_type = "application/json"
+
+    def render(self, content: Any) -> bytes:
+        # The report is already validated and serialized JSON bytes in the worker.
+        # Returning them unchanged keeps 64-bit integers, key order and raw bytes exact.
+        if isinstance(content, (bytes, bytearray, memoryview)):
+            return bytes(content)
+        return super().render(content)
 
     def __init__(
         self,
-        content: Any,
+        content: bytes,
+        lease: Any,
+        *,
+        filename: str | None = None,
+        egress_timeout: float = 30.0,
         status_code: int = 200,
-        headers: dict[str, str] | None = None,
-        media_type: str | None = None,
-        background: Any = None,
     ) -> None:
-        lease = restore_preview.take_response_lease()
         self._preview_lease = lease
-        if lease is not None:
-            lease.add_hold()
+        self._preview_egress_timeout = egress_timeout
+        headers = {
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        }
+        if filename is not None:
+            headers["Content-Disposition"] = f'attachment; filename="{filename}"'
         super().__init__(
-            content,
+            content=content,
             status_code=status_code,
             headers=headers,
-            media_type=media_type,
-            background=background,
+            media_type="application/json; charset=utf-8",
         )
 
     async def __call__(self, scope, receive, send) -> None:
         try:
-            await super().__call__(scope, receive, send)
+            async with asyncio.timeout(self._preview_egress_timeout):
+                await super().__call__(scope, receive, send)
         finally:
             lease = self._preview_lease
             self._preview_lease = None
             if lease is not None:
                 lease.release_hold_from_any_thread()
 
-    def __del__(self) -> None:
-        lease = getattr(self, "_preview_lease", None)
-        if lease is not None:
-            self._preview_lease = None
-            try:
-                lease.release_hold_from_any_thread()
-            except Exception:
-                pass
 
-
-def _restore_download_response(raw: bytes, filename: str) -> Response:
-    return Response(
-        content=raw,
-        media_type="application/json; charset=utf-8",
-        headers={
-            "Content-Disposition": f'attachment; filename="{filename}"',
-            "Cache-Control": "private, no-store",
-            "X-Content-Type-Options": "nosniff",
-        },
+def _restore_download_response(
+    raw: bytes,
+    filename: str,
+    lease: Any,
+    egress_timeout: float = 30.0,
+) -> Response:
+    return _PreviewBytesResponse(
+        raw,
+        lease,
+        filename=filename,
+        egress_timeout=egress_timeout,
     )
 
 
@@ -5329,12 +5341,13 @@ async def list_restore_manifests(
     "/libraries/{library_id}/restore-preview",
     response_model=restore_schemas.RestorePreviewReport,
     responses=_RESTORE_ERROR_RESPONSES,
-    response_class=_PreviewReportResponse,
+    response_class=_PreviewBytesResponse,
 )
 async def preview_restore_manifest(
     library_id: int,
     payload: RestorePreviewIn,
     db: Database = Depends(get_db),
+    settings: Settings = Depends(get_app_config),
     _user=Depends(current_user),
 ):
     """Build a DB-only restore report for one exact generation. Never applies it."""
@@ -5348,7 +5361,9 @@ async def preview_restore_manifest(
     )
     async with db.read() as session:
         try:
-            report = await restore_preview.preview_manifest(session, library_id, identity)
+            raw, lease = await restore_preview.preview_manifest_response(
+                session, library_id, identity
+            )
         except restore_preview.RestorePreviewError as exc:
             headers = (
                 {"Retry-After": str(exc.retry_after)}
@@ -5358,8 +5373,15 @@ async def preview_restore_manifest(
             raise HTTPException(
                 status_code=exc.status_code, detail=exc.detail, headers=headers
             ) from exc
-    restore_preview.bind_response_lease(report)
-    return report
+    try:
+        return _PreviewBytesResponse(
+            raw,
+            lease,
+            egress_timeout=settings.restore_preview_egress_timeout,
+        )
+    except BaseException:
+        lease.release_hold_from_any_thread()
+        raise
 
 
 @router.get(
@@ -5376,6 +5398,7 @@ async def download_restore_manifest(
     expected_uuid: str = Query(default=""),
     expected_sha256: str = Query(default=""),
     db: Database = Depends(get_db),
+    settings: Settings = Depends(get_app_config),
     _user=Depends(current_user),
 ):
     """Download the original UTF-8 bytes after identity, size and SHA checks."""
@@ -5389,7 +5412,9 @@ async def download_restore_manifest(
     )
     async with db.read() as session:
         try:
-            raw, filename = await restore_preview.download_manifest(session, library_id, identity)
+            raw, filename, lease = await restore_preview.download_manifest(
+                session, library_id, identity
+            )
         except restore_preview.RestorePreviewError as exc:
             headers = (
                 {"Retry-After": str(exc.retry_after)}
@@ -5399,7 +5424,16 @@ async def download_restore_manifest(
             raise HTTPException(
                 status_code=exc.status_code, detail=exc.detail, headers=headers
             ) from exc
-    return _restore_download_response(raw, filename)
+    try:
+        return _restore_download_response(
+            raw,
+            filename,
+            lease,
+            egress_timeout=settings.restore_preview_egress_timeout,
+        )
+    except BaseException:
+        lease.release_hold_from_any_thread()
+        raise
 
 
 @router.get(
@@ -5416,6 +5450,7 @@ async def download_restore_preview_report(
     expected_uuid: str = Query(default=""),
     expected_sha256: str = Query(default=""),
     db: Database = Depends(get_db),
+    settings: Settings = Depends(get_app_config),
     _user=Depends(current_user),
 ):
     """Download the read-only preview report as a private attachment."""
@@ -5429,7 +5464,9 @@ async def download_restore_preview_report(
     )
     async with db.read() as session:
         try:
-            raw, filename = await restore_preview.preview_report(session, library_id, identity)
+            raw, filename, lease = await restore_preview.preview_report(
+                session, library_id, identity
+            )
         except restore_preview.RestorePreviewError as exc:
             headers = (
                 {"Retry-After": str(exc.retry_after)}
@@ -5439,7 +5476,16 @@ async def download_restore_preview_report(
             raise HTTPException(
                 status_code=exc.status_code, detail=exc.detail, headers=headers
             ) from exc
-    return _restore_download_response(raw, filename)
+    try:
+        return _restore_download_response(
+            raw,
+            filename,
+            lease,
+            egress_timeout=settings.restore_preview_egress_timeout,
+        )
+    except BaseException:
+        lease.release_hold_from_any_thread()
+        raise
 
 
 @router.post("/libraries/{library_id}/import", status_code=status.HTTP_201_CREATED)

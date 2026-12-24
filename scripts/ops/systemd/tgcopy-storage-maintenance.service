@@ -1,0 +1,13 @@
+[Unit]
+Description=TG Copy storage retention and disk lifecycle maintenance
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/tg-copy
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 /opt/tg-copy/scripts/storage_maintenance.py --compose /opt/tg-copy/docker-compose.yml --db /opt/tg-copy/data/tgcopy.db --backup-dir /opt/tg-copy/data/backups --data-dir /opt/tg-copy/data --mode daily --apply
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=20min

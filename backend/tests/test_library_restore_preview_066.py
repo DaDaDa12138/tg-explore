@@ -239,10 +239,11 @@ async def test_download_manifest_verifies_in_worker_thread(monkeypatch):
 
     monkeypatch.setattr(restore_preview, "load_material", fake_load)
     monkeypatch.setattr(restore_preview, "_verify_manifest_bytes", fake_verify)
-    raw, filename = await download_manifest(object(), 4, MaterialIdentity())
+    raw, filename, lease = await download_manifest(object(), 4, MaterialIdentity())
     assert thread_ids and thread_ids[0] != threading.get_ident()
     assert raw == b"raw-bytes"
     assert filename.endswith("-manifest.json")
+    lease.release_hold_from_any_thread()
 
 
 @pytest.mark.asyncio
@@ -282,10 +283,11 @@ async def test_preview_report_serialization_runs_in_worker_thread(monkeypatch):
         return original_dumps(*args, **kwargs)
 
     monkeypatch.setattr(restore_preview.json, "dumps", tracked_dumps)
-    raw, filename = await preview_report(object(), 4, MaterialIdentity())
+    raw, filename, lease = await preview_report(object(), 4, MaterialIdentity())
     assert dump_threads and dump_threads[0] != threading.get_ident()
     assert json.loads(raw)["report_version"] == 1
     assert filename.endswith("-restore-report.json")
+    lease.release_hold_from_any_thread()
 
 
 def test_download_endpoints_set_retry_after(client, admin, monkeypatch):
@@ -732,12 +734,12 @@ async def test_result_buffer_lease_holds_admission_until_freed(monkeypatch):
         return report
 
     monkeypatch.setattr(restore_preview, "_preview_manifest_admitted", fake_admitted)
-    result = await preview_manifest(object(), 4, MaterialIdentity())
+    handle = await preview_manifest(object(), 4, MaterialIdentity())
     state = restore_preview._admission_state(asyncio.get_running_loop())
     assert state.active == 1
     assert state.reserved == 8 * MiB
-    del result
-    gc.collect()
+    handle.close()
+    handle.close()  # idempotent explicit release, no GC needed
     assert await _wait_until(lambda: state.active == 0 and state.reserved == 0)
 
     async def fake_load(session, library_id, identity):
@@ -748,11 +750,11 @@ async def test_result_buffer_lease_holds_admission_until_freed(monkeypatch):
 
     monkeypatch.setattr(restore_preview, "load_material", fake_load)
     monkeypatch.setattr(restore_preview, "_verify_manifest_bytes", fake_verify)
-    raw, _filename = await download_manifest(object(), 4, MaterialIdentity())
+    raw, _filename, lease = await download_manifest(object(), 4, MaterialIdentity())
     assert state.active == 1
     assert state.reserved == 8 * MiB
-    del raw
-    gc.collect()
+    lease.release_hold_from_any_thread()
+    lease.release_hold_from_any_thread()
     assert await _wait_until(lambda: state.active == 0 and state.reserved == 0)
 
 

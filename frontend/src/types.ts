@@ -262,6 +262,8 @@ export interface BackupState {
 
 export type BackupList = Omit<components["schemas"]["BackupListOut"], "state"> & { state: BackupState };
 
+export type StoragePolicy = components["schemas"]["StoragePolicyOut"];
+
 export type BackfillJobStatus = "running" | "finished" | "failed" | "cancelled";
 
 export type BackfillJob = Omit<components["schemas"]["BackfillJobOut"], "status"> & {
