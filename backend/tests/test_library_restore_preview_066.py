@@ -24,6 +24,7 @@ from app.library.restore_preview import (
     preview_manifest,
     preview_report,
     shutdown_preview_workers,
+    start_preview_workers,
 )
 
 MiB = 1024 * 1024
@@ -90,6 +91,13 @@ async def _wait_until(predicate, timeout=2.0):
             return True
         await asyncio.sleep(0.01)
     return predicate()
+
+
+@pytest.fixture(autouse=True)
+def _preview_lifecycle():
+    restore_preview.start_preview_workers()
+    yield
+    restore_preview.shutdown_preview_workers()
 
 
 @pytest.mark.asyncio
@@ -208,6 +216,7 @@ async def test_shutdown_wakes_queued_zero_timeout_waiter(monkeypatch):
 
     release.set()
     assert await first == "done"
+    start_preview_workers()
 
 
 @pytest.mark.asyncio

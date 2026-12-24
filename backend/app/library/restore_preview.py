@@ -188,12 +188,36 @@ class _PreviewPool:
 
 
 _PREVIEW_POOLS: dict[int, _PreviewPool] = {}
+_PREVIEW_DRAINING: list[_PreviewPool] = []
 _PREVIEW_POOLS_LOCK = threading.Lock()
+_PREVIEW_ACCEPTING = True
+
+
+def _retire_pool_if_drained(pool: _PreviewPool) -> None:
+    with _PREVIEW_POOLS_LOCK:
+        with pool.lock:
+            drained = pool.closing and pool.pending == 0 and pool.active == 0
+        if drained and pool in _PREVIEW_DRAINING:
+            _PREVIEW_DRAINING.remove(pool)
+
+
+def start_preview_workers() -> None:
+    """Open a new lifecycle generation.  Called only by ASGI lifespan startup."""
+    global _PREVIEW_ACCEPTING
+    with _PREVIEW_POOLS_LOCK:
+        _PREVIEW_ACCEPTING = True
 
 
 def _preview_pool(workers: int) -> _PreviewPool:
     workers = max(1, int(workers))
     with _PREVIEW_POOLS_LOCK:
+        if not _PREVIEW_ACCEPTING:
+            raise RestorePreviewError(
+                503,
+                "preview_busy",
+                "预演计算资源繁忙，请稍后重试。",
+                retry_after=5,
+            )
         pool = _PREVIEW_POOLS.get(workers)
         if pool is None:
             pool = _PreviewPool(
@@ -241,6 +265,7 @@ def _submit_preview_cpu(
         finally:
             with pool.lock:
                 pool.active -= 1
+            _retire_pool_if_drained(pool)
 
     try:
         future = pool.executor.submit(runner)
@@ -248,6 +273,7 @@ def _submit_preview_cpu(
         with pool.lock:
             pool.pending -= 1
             closing = pool.closing
+        _retire_pool_if_drained(pool)
         if closing:
             raise RestorePreviewError(
                 503,
@@ -265,6 +291,7 @@ def _submit_preview_cpu(
             with pool.lock:
                 if not state["started"]:
                     pool.pending -= 1
+            _retire_pool_if_drained(pool)
 
     future.add_done_callback(done)
     return future
@@ -374,14 +401,24 @@ def _call_soon_threadsafe(loop: asyncio.AbstractEventLoop, callback, *args) -> N
 
 
 def shutdown_preview_workers() -> None:
-    """Stop accepting preview work and cancel only work that has not started."""
+    """Close the current lifecycle generation and cancel only unstarted work.
+
+    The pool map stays empty and new registrations are refused until an
+    explicit ASGI lifespan restart calls start_preview_workers().  Pools whose
+    workers are still running remain tracked as draining so their leases are
+    held until the real function returns.
+    """
+    global _PREVIEW_ACCEPTING
     with _PREVIEW_POOLS_LOCK:
         pools = list(_PREVIEW_POOLS.values())
         _PREVIEW_POOLS.clear()
+        _PREVIEW_ACCEPTING = False
+        _PREVIEW_DRAINING.extend(pools)
     for pool in pools:
         with pool.lock:
             pool.closing = True
         pool.executor.shutdown(wait=False, cancel_futures=True)
+        _retire_pool_if_drained(pool)
 
 
 @dataclass

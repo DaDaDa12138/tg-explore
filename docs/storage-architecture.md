@@ -1,7 +1,7 @@
 # Storage architecture review (tg-copy)
 
 - Date: 2026-12-23
-- App version: 0.1.53 (iteration 067 plus post-deploy storage snapshot contract hotfix)
+- App version: 0.1.54 (iteration 068 storage governance)
 - Scope: compare Telegram-backed file storage designs and record the evolution decision for tg-copy. No production migration, new account, purchase, or upload destination was introduced.
 
 - v0.1.37 (iteration 055) turns the version table into the read/write boundary: `library_parts` is keyed by `(file_id, version_uuid, idx)`, a candidate gets its own UUID and parts, and `_publish_file_version` switches the `LibraryFile` current pointer in one transaction while the previous current stays readable. Cleanup now verifies the manifest generation ledger (sent state, receipt message/document, UUID, payload digest, size, source hash), captured upload policy/ephemeral source, and all checks for the exact version/layout/account/peer; a newer failed/interrupted/rate_limit/queued/running check blocks an older success. Automatic deletion uses a durable `deleting` receipt, a same-directory quarantine rename, post-rename identity/writer/integrity verification, and only then unlink; a missing path is recorded as `external_missing`, never as an application-confirmed `deleted`. Migration 0015 adds per-version parts, source ctime, version job id, and append-only manifest events.

@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
+import weakref
 from collections import OrderedDict
 from dataclasses import dataclass
 
@@ -150,12 +151,19 @@ _SUMMARY_MAX_ENTRIES = 16
 _PAGE_MAX_ENTRIES = 64
 _PAGE_MAX_ROWS = 1024
 _INFLIGHT_MAX_ENTRIES = 64
+_INFLIGHT_WAITERS_MAX = 128
+_QUERY_MAX_CONCURRENCY = 4
 
 _CACHE_LOCK = threading.Lock()
 _SUMMARY_CACHE: "OrderedDict[tuple, _SummaryEntry]" = OrderedDict()
 _PAGE_CACHE: "OrderedDict[tuple, _PageEntry]" = OrderedDict()
-_INFLIGHT: dict[tuple, asyncio.Event] = {}
-_OUTCOMES: "OrderedDict[tuple, tuple[bool, object]]" = OrderedDict()
+_INFLIGHT: dict[tuple, tuple[asyncio.Event, int]] = {}
+_OUTCOMES: "OrderedDict[tuple, tuple[asyncio.Event, bool, object]]" = OrderedDict()
+_GENERATION = 0
+_QUERY_SEMAPHORES: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = (
+    weakref.WeakKeyDictionary()
+)
+_QUERY_SEMAPHORE_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -240,15 +248,18 @@ class _SummaryEntry:
     generated_at: str
     expires_at: float
     created_at: float
+    generation: int
 
 
 @dataclass
 class _PageEntry:
+    summary: InventorySummary
     rows: tuple[InventoryRow, ...]
     matched: int
     generated_at: str
     expires_at: float
     created_at: float
+    generation: int
 
 
 def _flag(condition) -> object:
@@ -590,6 +601,11 @@ async def query_inventory_snapshot(
     offset: int,
 ) -> InventorySnapshot:
     """Run summary, filtered count and page on one connection/transaction."""
+    # SQLAlchemy autobegin is not a guarantee that the SELECTs share one SQLite
+    # read snapshot.  Start the transaction explicitly when the caller has not
+    # already opened one, so all reads below see the same database snapshot.
+    if hasattr(session, "in_transaction") and not session.in_transaction():
+        await session.begin()
     classified = classified_subquery(library_id, library_channel, library_account)
     c = classified.c
 
@@ -704,14 +720,16 @@ def _page_key(base: tuple, category, reason, limit, offset) -> tuple:
     return base + (category or "", reason or "", int(limit), int(offset))
 
 
+def _entry_expired(entry, now_mono: float) -> bool:
+    # A monotonic clock rollback must never extend the lifetime of a snapshot.
+    if now_mono < entry.created_at:
+        return True
+    return entry.expires_at <= now_mono or now_mono - entry.created_at > _CACHE_MAX_AGE_SECONDS
+
+
 def _prune_cache(now_mono: float) -> None:
     for cache in (_SUMMARY_CACHE, _PAGE_CACHE):
-        for key in [
-            key
-            for key, entry in cache.items()
-            if entry.expires_at <= now_mono
-            or now_mono - entry.created_at > _CACHE_MAX_AGE_SECONDS
-        ]:
+        for key in [key for key, entry in cache.items() if _entry_expired(entry, now_mono)]:
             cache.pop(key, None)
     while len(_SUMMARY_CACHE) > _SUMMARY_MAX_ENTRIES:
         _SUMMARY_CACHE.popitem(last=False)
@@ -727,30 +745,31 @@ def _lookup(base: tuple, page_key: tuple, now_mono: float, *, allow_stale: bool)
     with _CACHE_LOCK:
         summary_entry = _SUMMARY_CACHE.get(base)
         page_entry = _PAGE_CACHE.get(page_key)
-        if (
-            summary_entry is not None
-            and page_entry is not None
-            and summary_entry.expires_at > now_mono
+        if summary_entry is None or page_entry is None:
+            return None
+        # Summary and page must come from the same immutable snapshot.  A
+        # newer page for another offset can never lend its summary to an old
+        # page, and an old page can never be paired with a newer summary.
+        if summary_entry.generation != page_entry.generation:
+            return None
+        if now_mono < page_entry.created_at or now_mono < summary_entry.created_at:
+            return None
+        oldest = min(summary_entry.created_at, page_entry.created_at)
+        if now_mono - oldest > _CACHE_MAX_AGE_SECONDS:
+            return None
+        fresh = (
+            summary_entry.expires_at > now_mono
             and page_entry.expires_at > now_mono
-        ):
-            return (
-                summary_entry.summary,
-                page_entry.rows,
-                page_entry.matched,
-                page_entry.generated_at,
-                False,
-            )
-        if allow_stale and summary_entry is not None and page_entry is not None:
-            newest_created = max(summary_entry.created_at, page_entry.created_at)
-            if now_mono - newest_created <= _CACHE_MAX_AGE_SECONDS:
-                return (
-                    summary_entry.summary,
-                    page_entry.rows,
-                    page_entry.matched,
-                    page_entry.generated_at,
-                    True,
-                )
-    return None
+        )
+        if not fresh and not allow_stale:
+            return None
+        return (
+            page_entry.summary,
+            page_entry.rows,
+            page_entry.matched,
+            page_entry.generated_at,
+            not fresh,
+        )
 
 
 def _invalidate_base(base: tuple) -> None:
@@ -769,26 +788,67 @@ def _invalidate_other_pages(base: tuple, keep_page_key: tuple) -> None:
 
 
 def _store(base: tuple, page_key: tuple, snapshot: InventorySnapshot, limit: int, offset: int) -> None:
+    global _GENERATION
     now_mono = time.monotonic()
     expires_at = now_mono + _CACHE_TTL_SECONDS
     with _CACHE_LOCK:
+        _GENERATION += 1
+        generation = _GENERATION
         _SUMMARY_CACHE[base] = _SummaryEntry(
             summary=snapshot.summary,
             generated_at=snapshot.generated_at,
             expires_at=expires_at,
             created_at=now_mono,
+            generation=generation,
         )
         _SUMMARY_CACHE.move_to_end(base)
         _PAGE_CACHE[page_key] = _PageEntry(
+            summary=snapshot.summary,
             rows=snapshot.items,
             matched=snapshot.matched,
             generated_at=snapshot.generated_at,
             expires_at=expires_at,
             created_at=now_mono,
+            generation=generation,
         )
         _PAGE_CACHE.move_to_end(page_key)
         _prune_cache(now_mono)
     del limit, offset
+
+
+def _query_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    with _QUERY_SEMAPHORE_LOCK:
+        semaphore = _QUERY_SEMAPHORES.get(loop)
+        if semaphore is None:
+            semaphore = asyncio.Semaphore(_QUERY_MAX_CONCURRENCY)
+            _QUERY_SEMAPHORES[loop] = semaphore
+        return semaphore
+
+
+async def _query_and_store(
+    session, base, page_key, library_id, library_channel, library_account,
+    *, category, reason, limit, offset,
+):
+    async with _query_semaphore():
+        snapshot = await query_inventory_snapshot(
+            session,
+            library_id,
+            library_channel,
+            library_account,
+            category=category,
+            reason=reason,
+            limit=limit,
+            offset=offset,
+        )
+    _store(base, page_key, snapshot, limit, offset)
+    return (
+        snapshot.summary,
+        snapshot.items,
+        snapshot.matched,
+        snapshot.generated_at,
+        False,
+    )
 
 
 async def load_inventory_page(
@@ -806,55 +866,87 @@ async def load_inventory_page(
 ):
     """Return (summary, rows, matched, generated_at, stale).
 
-    The cache holds only a small summary and bounded pages.  Concurrent
-    requests for the same scope coalesce behind one in-flight query
-    (singleflight); a failed refresh falls back to a bounded-age stale
-    summary/page when one exists, never to a full-table Python scan.
+    Singleflight is keyed by the exact page request, never by the base scope:
+    different offsets do not inherit the leader's page or bypass admission.
+    Every cached page owns its summary and generation, so a stale row list can
+    never be returned with a newer summary.  Outcomes keep only a short error
+    code, never a live exception object (and therefore never its traceback).
     """
     base = _cache_key(session, library_id, account_id, library_channel, library_account)
     page_key = _page_key(base, category, reason, limit, offset)
-    now_mono = time.monotonic()
-    stale_fallback = None
-    if refresh:
-        previous = _lookup(base, page_key, now_mono, allow_stale=True)
-        if previous is not None:
-            stale_fallback = (previous[0], previous[1], previous[2], previous[3], True)
-    cached = None if refresh else _lookup(base, page_key, now_mono, allow_stale=False)
-    if cached is not None:
-        return cached
-
-    # Singleflight per base scope.  The leader queries; followers wait and
-    # reuse the leader's outcome (or the bounded stale entry on failure).
-    event: asyncio.Event | None = None
-    leader = False
-    with _CACHE_LOCK:
-        event = _INFLIGHT.get(base)
-        if event is None:
-            event = asyncio.Event()
-            _INFLIGHT[base] = event
-            leader = True
-    if not leader:
-        await event.wait()
-        with _CACHE_LOCK:
-            outcome = _OUTCOMES.get(base)
-        if outcome is not None:
-            ok, outcome_page_key, payload = outcome
-            if outcome_page_key == page_key:
-                if ok:
-                    return payload
-                stale = stale_fallback or _lookup(base, page_key, time.monotonic(), allow_stale=True)
-                if stale is not None:
-                    return stale
-                raise payload  # type: ignore[misc]
-        # Different page key (or the leader vanished): serve our own page.
+    if not refresh:
         cached = _lookup(base, page_key, time.monotonic(), allow_stale=False)
         if cached is not None:
             return cached
-        return await _query_and_store(
-            session, base, page_key, library_id, library_channel, library_account,
-            category=category, reason=reason, limit=limit, offset=offset,
-        )
 
+    event: asyncio.Event | None = None
+    leader = False
+    with _CACHE_LOCK:
+        current = _INFLIGHT.get(page_key)
+        if current is not None:
+            event, waiters = current
+            if waiters >= _INFLIGHT_WAITERS_MAX:
+                event = None
+            else:
+                _INFLIGHT[page_key] = (event, waiters + 1)
+        elif len(_INFLIGHT) < _INFLIGHT_MAX_ENTRIES:
+            event = asyncio.Event()
+            _INFLIGHT[page_key] = (event, 0)
+            leader = True
+
+    if leader:
+        assert event is not None
+        try:
+            result = await _query_and_store(
+                session, base, page_key, library_id, library_channel, library_account,
+                category=category, reason=reason, limit=limit, offset=offset,
+            )
+            if refresh:
+                _invalidate_other_pages(base, page_key)
+            with _CACHE_LOCK:
+                _OUTCOMES[page_key] = (event, True, result)
+                _OUTCOMES.move_to_end(page_key)
+                while len(_OUTCOMES) > _INFLIGHT_MAX_ENTRIES:
+                    _OUTCOMES.popitem(last=False)
+            return result
+        except BaseException as exc:
+            error = (type(exc).__name__, str(exc)[:240])
+            with _CACHE_LOCK:
+                _OUTCOMES[page_key] = (event, False, error)
+                _OUTCOMES.move_to_end(page_key)
+                while len(_OUTCOMES) > _INFLIGHT_MAX_ENTRIES:
+                    _OUTCOMES.popitem(last=False)
+            stale = _lookup(base, page_key, time.monotonic(), allow_stale=True)
+            if stale is not None and isinstance(exc, Exception):
+                return (stale[0], stale[1], stale[2], stale[3], True)
+            raise
+        finally:
+            with _CACHE_LOCK:
+                current = _INFLIGHT.get(page_key)
+                if current is not None and current[0] is event:
+                    _INFLIGHT.pop(page_key, None)
+            event.set()
+
+    if event is not None:
+        await event.wait()
+        with _CACHE_LOCK:
+            outcome = _OUTCOMES.get(page_key)
+        if outcome is not None and outcome[0] is event:
+            ok, payload = outcome[1], outcome[2]
+            if ok:
+                return payload
+            stale = _lookup(base, page_key, time.monotonic(), allow_stale=True)
+            if stale is not None:
+                return (stale[0], stale[1], stale[2], stale[3], True)
+            error_type, message = payload  # type: ignore[misc]
+            raise RuntimeError(f"{error_type}: {message}")
+
+    # A cancelled leader (or a saturated in-flight table) never shares its
+    # outcome with this request; re-check the cache, then query under the same
+    # admission semaphore as every other page.
+    cached = _lookup(base, page_key, time.monotonic(), allow_stale=False)
+    if cached is not None:
+        return cached
     try:
         result = await _query_and_store(
             session, base, page_key, library_id, library_channel, library_account,
@@ -862,50 +954,12 @@ async def load_inventory_page(
         )
         if refresh:
             _invalidate_other_pages(base, page_key)
-        with _CACHE_LOCK:
-            _OUTCOMES[base] = (True, page_key, result)
-            _OUTCOMES.move_to_end(base)
-            while len(_OUTCOMES) > _INFLIGHT_MAX_ENTRIES:
-                _OUTCOMES.popitem(last=False)
         return result
-    except Exception as exc:
-        stale = stale_fallback or _lookup(base, page_key, time.monotonic(), allow_stale=True)
-        with _CACHE_LOCK:
-            _OUTCOMES[base] = (False, page_key, exc)
-            _OUTCOMES.move_to_end(base)
-            while len(_OUTCOMES) > _INFLIGHT_MAX_ENTRIES:
-                _OUTCOMES.popitem(last=False)
+    except Exception:
+        stale = _lookup(base, page_key, time.monotonic(), allow_stale=True)
         if stale is not None:
-            return stale
+            return (stale[0], stale[1], stale[2], stale[3], True)
         raise
-    finally:
-        with _CACHE_LOCK:
-            _INFLIGHT.pop(base, None)
-        event.set()
-
-
-async def _query_and_store(
-    session, base, page_key, library_id, library_channel, library_account,
-    *, category, reason, limit, offset,
-):
-    snapshot = await query_inventory_snapshot(
-        session,
-        library_id,
-        library_channel,
-        library_account,
-        category=category,
-        reason=reason,
-        limit=limit,
-        offset=offset,
-    )
-    _store(base, page_key, snapshot, limit, offset)
-    return (
-        snapshot.summary,
-        snapshot.items,
-        snapshot.matched,
-        snapshot.generated_at,
-        False,
-    )
 
 
 def clear_cache() -> None:

@@ -12,6 +12,7 @@ import argparse
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -34,6 +35,7 @@ MANIFEST_SCHEMA = "tgcopy-backup-set-1"
 POLICY_VERSION = "storage-policy-067"
 LOCK_NAME = ".deploy.lock"
 MANIFEST_SUFFIX = ".manifest.json"
+APP_BACKUP_RE = re.compile(r"^tgcopy-\d{8}-\d{6}\.db$")
 
 MIB = 1024 * 1024
 GIB = 1024 * 1024 * 1024
@@ -72,21 +74,93 @@ class Policy:
     pinned_images: tuple[str, ...] = ()
     pinned_backups: tuple[str, ...] = ()
 
+    def __post_init__(self) -> None:
+        def integer(name: str, *, minimum: int, maximum: int | None = None) -> None:
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise StorageError(f"policy {name} must be an integer")
+            if value < minimum or (maximum is not None and value > maximum):
+                raise StorageError(f"policy {name} is outside its allowed range")
+
+        def number(name: str, *, minimum: float, maximum: float | None = None) -> float:
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+                raise StorageError(f"policy {name} must be a finite number")
+            value = float(value)
+            if value < minimum or (maximum is not None and value > maximum):
+                raise StorageError(f"policy {name} is outside its allowed range")
+            object.__setattr__(self, name, value)
+            return value
+
+        if not isinstance(self.service, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,62}", self.service):
+            raise StorageError("policy service must be a non-empty container service name")
+        integer("images_keep", minimum=1, maximum=32)
+        integer("backup_keep", minimum=1, maximum=100)
+        integer("backup_min_restore_sets", minimum=0, maximum=100)
+        if self.backup_keep < self.backup_min_restore_sets:
+            raise StorageError("policy backup_keep must be >= backup_min_restore_sets")
+        warn_ratio = number("host_free_warn_ratio", minimum=0.0, maximum=1.0)
+        hard_ratio = number("host_free_hard_ratio", minimum=0.0, maximum=1.0)
+        if hard_ratio > warn_ratio:
+            raise StorageError("policy host_free_hard_ratio must be <= host_free_warn_ratio")
+        integer("host_free_warn_min_bytes", minimum=0)
+        integer("host_free_hard_min_bytes", minimum=0)
+        for name in (
+            "managed_overhead_soft_bytes",
+            "backup_soft_bytes",
+            "cache_soft_bytes",
+            "audit_max_bytes",
+            "status_max_bytes",
+            "staging_max_age_seconds",
+            "temp_backup_max_age_seconds",
+        ):
+            integer(name, minimum=1)
+        if self.status_max_bytes < 4096 or self.status_max_bytes > MIB:
+            raise StorageError("policy status_max_bytes is outside its allowed range")
+        if self.audit_max_bytes > 64 * MIB:
+            raise StorageError("policy audit_max_bytes is outside its allowed range")
+        integer("log_max_file", minimum=1, maximum=32)
+        if not isinstance(self.log_max_size, str) or not re.fullmatch(r"[1-9][0-9]*[kmg]", self.log_max_size):
+            raise StorageError("policy log_max_size must look like 10m")
+        integer("audit_max_entries", minimum=1, maximum=1000)
+        integer("reserve_bytes", minimum=0)
+        for name in ("pinned_images", "pinned_backups"):
+            values = getattr(self, name)
+            if not isinstance(values, tuple) or any(not isinstance(v, str) or not v for v in values):
+                raise StorageError(f"policy {name} must be a tuple of non-empty strings")
+        if self.backup_soft_bytes > self.managed_overhead_soft_bytes:
+            # A smaller overall soft budget than its backup component is contradictory.
+            raise StorageError("policy backup_soft_bytes must be <= managed_overhead_soft_bytes")
+
     @classmethod
     def load(cls, path: Path | None) -> "Policy":
         if path is None:
             return cls()
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        path = Path(path)
+        try:
+            st = os.lstat(path)
+        except OSError as exc:
+            raise StorageError(f"policy file unavailable: {exc}") from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise StorageError("policy file must be a regular file")
+        if st.st_size > 64 * 1024:
+            raise StorageError("policy file is too large")
+        try:
+            raw = json.loads(_read_small_text(path, 64 * 1024))
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            raise StorageError(f"policy file is not valid JSON: {exc}") from exc
         if not isinstance(raw, dict):
             raise StorageError("policy must be a JSON object")
         known = {item.name for item in fields(cls)}
         unknown = sorted(set(raw) - known)
         if unknown:
             raise StorageError(f"unknown policy keys: {unknown}")
-        if "pinned_images" in raw:
-            raw["pinned_images"] = tuple(str(v) for v in raw["pinned_images"])
-        if "pinned_backups" in raw:
-            raw["pinned_backups"] = tuple(str(v) for v in raw["pinned_backups"])
+        for key in ("pinned_images", "pinned_backups"):
+            if key in raw:
+                value = raw[key]
+                if not isinstance(value, list) or any(not isinstance(v, str) or not v for v in value):
+                    raise StorageError(f"policy {key} must be a list of non-empty strings")
+                raw[key] = tuple(value)
         return cls(**raw)
 
 
@@ -332,7 +406,7 @@ def classify_images(
                 protected[image_id].append(reason)
 
     if not inv.available:
-        return {"protected": protected, "tgcopy_ids": [], "candidates": [], "remove": []}
+        return {"protected": protected, "tgcopy_ids": [], "candidates": [], "remove": [], "ledger_issues": []}
 
     current_id = None
     if inv.current_container_id:
@@ -347,10 +421,25 @@ def classify_images(
         protect(image_id, "compose_selected")
     current_state = state.get("current") or {}
     rollback_state = state.get("rollback") or {}
+    ledger_issues: list[str] = []
     if current_state.get("image_id"):
-        protect(str(current_state["image_id"]), "ledger_current")
+        ledger_id = str(current_state["image_id"])
+        info = inv.images.get(ledger_id)
+        if info is None:
+            ledger_issues.append("ledger_current_missing")
+        elif not _image_identity_valid(info, policy.service):
+            ledger_issues.append("ledger_current_identity_invalid")
+        else:
+            protect(ledger_id, "ledger_current")
     if rollback_state.get("image_id"):
-        protect(str(rollback_state["image_id"]), "verified_rollback")
+        ledger_id = str(rollback_state["image_id"])
+        info = inv.images.get(ledger_id)
+        if info is None:
+            ledger_issues.append("ledger_rollback_missing")
+        elif not _image_identity_valid(info, policy.service):
+            ledger_issues.append("ledger_rollback_identity_invalid")
+        else:
+            protect(ledger_id, "verified_rollback")
     for pin in policy.pinned_images:
         if pin in inv.images:
             protect(pin, "pinned")
@@ -399,6 +488,7 @@ def classify_images(
         "tgcopy_ids": tgcopy_ids,
         "candidates": candidates,
         "remove": remove,
+        "ledger_issues": ledger_issues,
     }
 
 
@@ -428,6 +518,78 @@ def _read_json_file(path: Path, max_bytes: int = 1024 * 1024) -> Any:
         os.close(fd)
 
 
+def _read_small_text(path: Path, max_bytes: int) -> str:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise StorageError(f"not a regular file: {path.name}")
+        if st.st_size > max_bytes:
+            raise StorageError(f"file too large: {path.name}")
+        data = b""
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            data += chunk
+            if len(data) > max_bytes:
+                raise StorageError(f"file too large: {path.name}")
+        return data.decode("utf-8")
+    finally:
+        os.close(fd)
+
+
+def _check_private_dir(path: Path) -> None:
+    """The state directory must not be replaceable by the unprivileged app."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError as exc:
+        raise StorageError(f"state directory missing: {path}") from exc
+    if not stat.S_ISDIR(st.st_mode):
+        raise StorageError(f"state path is not a directory: {path}")
+    if os.path.realpath(path) != str(Path(path).absolute()):
+        raise StorageError(f"state path contains a symlink: {path}")
+    if st.st_uid != os.geteuid():
+        raise StorageError("state directory owner is not the operator")
+    if st.st_mode & 0o022:
+        raise StorageError("state directory is group/world writable")
+    parent = path.parent
+    try:
+        parent_st = os.lstat(parent)
+    except OSError as exc:
+        raise StorageError(f"state parent unavailable: {exc}") from exc
+    if not stat.S_ISDIR(parent_st.st_mode) or parent_st.st_uid != os.geteuid() or parent_st.st_mode & 0o022:
+        raise StorageError("state parent is not a trusted non-writable directory")
+    if os.path.realpath(parent) != str(parent.absolute()):
+        raise StorageError("state parent contains a symlink")
+
+
+def _ensure_state_dir(path: Path, *, gid: int | None = None) -> None:
+    if not os.path.lexists(path):
+        path.mkdir(mode=0o750, parents=False)
+        os.chmod(path, 0o750)
+        if gid is not None:
+            try:
+                os.chown(path, -1, gid)
+            except PermissionError:
+                pass
+    _check_private_dir(path)
+
+
+def _check_trusted_file(path: Path, *, max_bytes: int | None = None) -> os.stat_result:
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+        raise StorageError(f"untrusted file type: {path.name}")
+    if st.st_uid != os.geteuid() or st.st_mode & 0o077:
+        raise StorageError(f"untrusted file ownership/mode: {path.name}")
+    if st.st_nlink != 1:
+        raise StorageError(f"untrusted hardlink count: {path.name}")
+    if max_bytes is not None and st.st_size > max_bytes:
+        raise StorageError(f"file too large: {path.name}")
+    return st
+
+
 def _atomic_write_json(
     path: Path,
     payload: Any,
@@ -439,7 +601,8 @@ def _atomic_write_json(
     data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     if max_bytes is not None and len(data) > max_bytes:
         raise StorageError(f"snapshot exceeds {max_bytes} bytes")
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.parent.is_dir():
+        raise StorageError(f"target directory missing: {path.parent}")
     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     fd = os.open(
         temporary,
@@ -448,7 +611,12 @@ def _atomic_write_json(
     )
     try:
         try:
-            os.write(fd, data)
+            view = memoryview(data)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("short write")
+                view = view[written:]
             os.fsync(fd)
             os.fchmod(fd, mode)
             if gid is not None:
@@ -567,6 +735,53 @@ def _db_sizes(db: Path) -> dict[str, int]:
     return out
 
 
+def _write_restore_copy(source: Path, target: Path, *, max_bytes: int = 2 * 1024 * 1024) -> int:
+    st = os.lstat(source)
+    if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+        raise StorageError(f"restore source is not a regular file: {source.name}")
+    data = source.read_bytes()
+    if len(data) > max_bytes:
+        raise StorageError(f"restore source too large: {source.name}")
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError("short write")
+            view = view[written:]
+        os.fsync(fd)
+        os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+    return len(data)
+
+
+def _restore_materials(backup_path: Path, data_dir: Path, compose: Path | None) -> dict[str, Any]:
+    materials: dict[str, Any] = {
+        "secret_copy_file": "",
+        "secret_copy_bytes": 0,
+        "secret_copy_sha256": "",
+        "compose_copy_file": "",
+        "compose_copy_bytes": 0,
+        "compose_copy_sha256": "",
+    }
+    secret = data_dir / "secret.key"
+    if os.path.lexists(secret):
+        target = backup_path.with_name(backup_path.name + ".secret.key")
+        size = _write_restore_copy(secret, target)
+        materials["secret_copy_file"] = target.name
+        materials["secret_copy_bytes"] = size
+        materials["secret_copy_sha256"] = _sha256(target)
+    if compose is not None and compose.is_file():
+        target = backup_path.with_name(backup_path.name + ".compose.yml")
+        size = _write_restore_copy(compose, target)
+        materials["compose_copy_file"] = target.name
+        materials["compose_copy_bytes"] = size
+        materials["compose_copy_sha256"] = _sha256(target)
+    return materials
+
+
 def _base_manifest(
     result: dict[str, Any],
     *,
@@ -576,6 +791,7 @@ def _base_manifest(
     data_dir: Path,
     now: datetime,
     deployment_status: str,
+    restore_materials: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     secret_present, secret_mode = _secret_key_info(data_dir)
     current = state.get("current") or {}
@@ -607,6 +823,15 @@ def _base_manifest(
         "migration_checkpoint": False,
         "pinned": False,
         "manual": False,
+        "restore_copy_schema": "tgcopy-restore-copy-1",
+        **{key: (restore_materials or {}).get(key, "") for key in (
+            "secret_copy_file",
+            "secret_copy_bytes",
+            "secret_copy_sha256",
+            "compose_copy_file",
+            "compose_copy_bytes",
+            "compose_copy_sha256",
+        )},
     }
 
 
@@ -635,6 +860,7 @@ def create_backup_set(
     policy: Policy,
     now: datetime | None = None,
     deployment_status: str = "verified",
+    compose: Path | None = None,
 ) -> tuple[Path, dict[str, Any]]:
     if not db.is_file():
         raise StorageError(f"database not found: {db}")
@@ -644,6 +870,7 @@ def create_backup_set(
     result = backup_sqlite.backup(db, destination)
     if result.get("integrity") != "ok" or not result.get("revision"):
         raise StorageError("backup verification failed")
+    materials = _restore_materials(destination, data_dir, compose)
     manifest = _base_manifest(
         result,
         backup_file=destination.name,
@@ -652,9 +879,47 @@ def create_backup_set(
         data_dir=data_dir,
         now=now,
         deployment_status=deployment_status,
+        restore_materials=materials,
     )
     write_manifest(destination, manifest)
     return destination, manifest
+
+
+def _verify_backup_database(backup_path: Path) -> tuple[bool, str, dict[str, Any]]:
+    """Open a backup read-only and derive restorability evidence from its bytes.
+
+    Manifest statements are claims, not proof. The database itself must pass
+    SQLite integrity checks and expose a non-empty Alembic revision and the core
+    library tables. Only read-only statements are executed.
+    """
+    details: dict[str, Any] = {"revision": None, "files": None, "parts": None, "jobs": None, "quick_check": False}
+    try:
+        uri = "file:" + backup_path.as_posix().replace("?", "%3f").replace("#", "%23") + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+        try:
+            conn.execute("PRAGMA query_only = ON")
+            rows = conn.execute("PRAGMA integrity_check").fetchall()
+            if rows != [("ok",)]:
+                return False, "sqlite_integrity", details
+            qrows = conn.execute("PRAGMA quick_check").fetchall()
+            if qrows != [("ok",)]:
+                return False, "sqlite_quick_check", details
+            details["quick_check"] = True
+            rev_row = conn.execute("SELECT version_num FROM alembic_version").fetchone()
+            revision = str(rev_row[0]) if rev_row and rev_row[0] else ""
+            if not revision:
+                return False, "sqlite_revision_missing", details
+            details["revision"] = revision
+            for table, key in (("library_files", "files"), ("library_parts", "parts"), ("library_jobs", "jobs")):
+                count = conn.execute(f"SELECT count(*) FROM {table}").fetchone()
+                details[key] = int(count[0]) if count else None
+            if not details["files"]:
+                return False, "sqlite_files_empty", details
+            return True, "ok", details
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False, "sqlite_invalid", details
 
 
 def _verify_manifest(backup_path: Path, manifest: Any) -> tuple[bool, str]:
@@ -672,12 +937,39 @@ def _verify_manifest(backup_path: Path, manifest: Any) -> tuple[bool, str]:
         st = os.lstat(backup_path)
     except FileNotFoundError:
         return False, "backup_missing"
-    if not stat.S_ISREG(st.st_mode):
+    if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
         return False, "backup_not_regular"
     if int(manifest.get("bytes") or -1) != st.st_size:
         return False, "manifest_size_mismatch"
     if str(manifest.get("sha256") or "") != _sha256(backup_path):
         return False, "manifest_sha256_mismatch"
+    ok, why, details = _verify_backup_database(backup_path)
+    if not ok:
+        return False, why
+    if details["revision"] != manifest.get("revision"):
+        return False, "manifest_revision_mismatch"
+    for key in ("files", "parts", "jobs"):
+        claimed = manifest.get(key)
+        if claimed is not None and int(claimed) != details.get(key):
+            return False, f"manifest_{key}_mismatch"
+    for prefix in ("secret_copy", "compose_copy"):
+        copy_name = manifest.get(f"{prefix}_file")
+        if not copy_name:
+            continue
+        copy_path = backup_path.with_name(str(copy_name))
+        try:
+            st = os.lstat(copy_path)
+        except FileNotFoundError:
+            return False, f"{prefix}_missing"
+        if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode) or st.st_uid != os.geteuid():
+            return False, f"{prefix}_untrusted"
+        if st.st_mode & 0o077 or st.st_nlink != 1:
+            return False, f"{prefix}_untrusted"
+        if int(manifest.get(f"{prefix}_bytes") or -1) != st.st_size:
+            return False, f"{prefix}_size_mismatch"
+        expected_sha = str(manifest.get(f"{prefix}_sha256") or "")
+        if expected_sha and _sha256(copy_path) != expected_sha:
+            return False, f"{prefix}_sha256_mismatch"
     return True, "ok"
 
 
@@ -723,7 +1015,18 @@ def scan_backups(
                 manifest = None
         kind = "legacy"
         reasons: list[str] = []
+        db_ok, db_why, db_details = _verify_backup_database(path)
+        db_evidence = {
+            "verified": db_ok,
+            "reason": db_why,
+            "revision": db_details.get("revision"),
+            "files": db_details.get("files"),
+            "parts": db_details.get("parts"),
+            "jobs": db_details.get("jobs"),
+        }
+        manifest_status = ""
         if manifest_present:
+            manifest_status = str((manifest or {}).get("deployment_status") or "")
             if manifest is None:
                 kind = "invalid"
                 reasons.append("manifest_unreadable")
@@ -732,33 +1035,53 @@ def scan_backups(
                 if not ok:
                     kind = "invalid"
                     reasons.append(why)
+                elif not db_ok:
+                    kind = "invalid"
+                    reasons.append(db_why)
                 else:
-                    status = manifest.get("deployment_status")
-                    if status in ("deployed", "verified"):
+                    if manifest_status in ("deployed", "verified"):
                         kind = "verified"
-                    elif status == "pending":
+                    elif manifest_status == "pending":
                         kind = "pending"
                         reasons.append("deployment_pending")
-                    elif status == "failed":
+                    elif manifest_status == "failed":
                         kind = "failed"
                         reasons.append("deployment_failed")
                     else:
                         kind = "invalid"
                         reasons.append("manifest_status")
+        elif APP_BACKUP_RE.match(name) and db_ok:
+            kind = "verified"
+            reasons.append("app_backup_db_verified")
+        elif APP_BACKUP_RE.match(name):
+            kind = "invalid"
+            reasons.append(db_why)
         else:
             reasons.append("legacy_no_manifest")
         record = {
             "name": name,
             "path": path,
             "bytes": st.st_size,
-            "sha256": (manifest or {}).get("sha256", ""),
+            "sha256": (manifest or {}).get("sha256", "") if manifest is not None else "",
             "created_at": (manifest or {}).get("created_at") or _iso(datetime.fromtimestamp(st.st_mtime, timezone.utc)),
             "kind": kind,
             "manifest": manifest,
+            "manifest_present": manifest_present,
+            "manifest_status": manifest_status,
+            "restore_complete": bool(
+                kind == "verified"
+                and (manifest or {}).get("secret_copy_file")
+                and (manifest or {}).get("compose_copy_file")
+                and (manifest or {}).get("rollback_image_id")
+            ),
+            "db_evidence": db_evidence,
+            "source": "app" if APP_BACKUP_RE.match(name) else ("manifest" if manifest_present else "legacy"),
             "reasons": reasons,
             "manifest_path": str(manifest_file) if manifest_present else "",
             "mtime_ns": st.st_mtime_ns,
             "inode": st.st_ino,
+            "dev": st.st_dev,
+            "uid": st.st_uid,
         }
         sets.append(record)
         if kind == "legacy":
@@ -844,6 +1167,23 @@ def plan_backup_removals(
             protected[item["name"]] = sorted(set(protected.get(item["name"], []) + reasons))
             continue
         remove.append(item)
+    # Independent barrier: never drop below the minimum number of complete
+    # restore sets (DB + secret + compose + rollback image reference). A DB-only
+    # backup is useful evidence but does not satisfy disaster recovery.
+    restorable = [item for item in verified if item.get("restore_complete")]
+    allowed_remove = max(0, len(restorable) - policy.backup_min_restore_sets)
+    kept_remove: list[dict[str, Any]] = []
+    removed_complete = 0
+    for item in remove:
+        if item.get("restore_complete"):
+            if removed_complete >= allowed_remove:
+                protected[item["name"]] = sorted(
+                    set(protected.get(item["name"], []) + ["minimum_restore_sets"])
+                )
+                continue
+            removed_complete += 1
+        kept_remove.append(item)
+    remove = kept_remove
     return {
         "keep": [item["name"] for item in keep],
         "older": [item["name"] for item in older],
@@ -854,13 +1194,21 @@ def plan_backup_removals(
 
 
 def _scan_staging(
-    backup_dir: Path, runtime_dir: Path, policy: Policy, now: datetime
+    backup_dir: Path,
+    runtime_dirs: list[Path],
+    policy: Policy,
+    now: datetime,
+    *,
+    extra_dirs: list[Path] | None = None,
 ) -> dict[str, Any]:
-    files: list[dict[str, Any]] = []
+    """Inventory every staging/temporary file; only old, verified ones are removable."""
+    removable: list[dict[str, Any]] = []
+    total_files = 0
+    total_bytes = 0
     complete = True
 
     def consider(directory: Path, predicate: Any, max_age: int) -> None:
-        nonlocal complete
+        nonlocal complete, total_files, total_bytes
         if not directory.exists():
             return
         if not _safe_dir(directory):
@@ -875,16 +1223,20 @@ def _scan_staging(
                         if not predicate(entry.name):
                             continue
                         st = entry.stat(follow_symlinks=False)
+                        total_files += 1
+                        total_bytes += st.st_size
                         age = now.timestamp() - st.st_mtime
-                        if age < max_age:
+                        if age < max_age or st.st_uid != os.geteuid() or st.st_nlink != 1:
                             continue
-                        files.append(
+                        removable.append(
                             {
                                 "dir": str(directory),
                                 "name": entry.name,
                                 "bytes": st.st_size,
                                 "inode": st.st_ino,
                                 "mtime_ns": st.st_mtime_ns,
+                                "dev": st.st_dev,
+                                "uid": st.st_uid,
                             }
                         )
                     except OSError:
@@ -894,12 +1246,21 @@ def _scan_staging(
 
     consider(
         backup_dir,
-        lambda name: name.startswith(".") and name.endswith(".tmp"),
+        lambda name: name.endswith(".tmp"),
         policy.temp_backup_max_age_seconds,
     )
-    for sub in ("staging", "tmp"):
-        consider(runtime_dir / sub, lambda name: True, policy.staging_max_age_seconds)
-    return {"files": files, "bytes": sum(item["bytes"] for item in files), "complete": complete}
+    for runtime_dir in runtime_dirs:
+        for sub in ("staging", "tmp"):
+            consider(runtime_dir / sub, lambda name: True, policy.staging_max_age_seconds)
+    for directory in extra_dirs or []:
+        consider(directory, lambda name: True, policy.staging_max_age_seconds)
+    return {
+        "files": removable,
+        "bytes": total_bytes,
+        "files_total": total_files,
+        "removable_bytes": sum(item["bytes"] for item in removable),
+        "complete": complete,
+    }
 
 
 def _log_compliance(log_config: dict[str, Any] | None, policy: Policy) -> dict[str, Any]:
@@ -931,8 +1292,10 @@ def _safe_unlink_dir(directory: Path, name: str, expected: dict[str, Any] | None
             st = os.lstat(name, dir_fd=dir_fd)
         except FileNotFoundError:
             return False
-        if not stat.S_ISREG(st.st_mode):
+        if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
             raise StorageError(f"refusing to unlink non-regular file: {name}")
+        if st.st_nlink != 1:
+            raise StorageError(f"refusing to unlink hardlinked file: {name}")
         if expected is not None:
             if expected.get("inode") and int(expected["inode"]) != st.st_ino:
                 raise StorageError(f"inode changed before delete: {name}")
@@ -940,6 +1303,10 @@ def _safe_unlink_dir(directory: Path, name: str, expected: dict[str, Any] | None
                 raise StorageError(f"mtime changed before delete: {name}")
             if expected.get("bytes") is not None and int(expected["bytes"]) != st.st_size:
                 raise StorageError(f"size changed before delete: {name}")
+            if expected.get("dev") is not None and int(expected["dev"]) != st.st_dev:
+                raise StorageError(f"device changed before delete: {name}")
+            if expected.get("uid") is not None and int(expected["uid"]) != st.st_uid:
+                raise StorageError(f"owner changed before delete: {name}")
         os.unlink(name, dir_fd=dir_fd)
         return True
     finally:
@@ -949,17 +1316,73 @@ def _safe_unlink_dir(directory: Path, name: str, expected: dict[str, Any] | None
 def _read_state(path: Path) -> dict[str, Any]:
     if not os.path.lexists(path):
         return {}
+    _check_private_dir(path.parent)
+    _check_trusted_file(path, max_bytes=256 * 1024)
     try:
         raw = _read_json_file(path, max_bytes=256 * 1024)
-    except (StorageError, OSError, ValueError, json.JSONDecodeError):
-        return {}
+    except (StorageError, OSError, ValueError, json.JSONDecodeError) as exc:
+        raise StorageError(f"deployment state is unreadable: {exc}") from exc
     if not isinstance(raw, dict) or raw.get("schema") != STATE_SCHEMA:
-        return {}
+        raise StorageError("deployment state schema is invalid")
     return raw
 
 
 def _write_state(path: Path, state: dict[str, Any]) -> None:
+    _check_private_dir(path.parent)
     _atomic_write_json(path, state, mode=0o600)
+
+
+class LockUnavailable(RuntimeError):
+    pass
+
+
+def acquire_state_lock(state_dir: Path, *, create: bool, gid: int | None = None) -> int:
+    """Single operator lock shared by deploy and every backup producer.
+
+    The lock lives in a root-owned directory that the app cannot write, so an
+    app-side process cannot forge lock presence or replace the lock file.
+    """
+    state_dir = Path(state_dir)
+    if create:
+        _ensure_state_dir(state_dir, gid=gid)
+    else:
+        _check_private_dir(state_dir)
+    lock_path = state_dir / LOCK_NAME
+    fd = os.open(
+        lock_path,
+        os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
+        0o640,
+    )
+    try:
+        # The app shares this lock read-only (flock works on a read-only fd), so
+        # the file is group-readable but never group/world-writable.  The group
+        # is the app's data group, set once when the state dir is created.
+        if gid is not None:
+            os.fchown(fd, -1, gid)
+            os.fchmod(fd, 0o640)
+        st = os.fstat(fd)
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or st.st_uid != os.geteuid()
+            or st.st_mode & 0o027
+            or st.st_nlink != 1
+        ):
+            raise StorageError("lock file ownership/mode is untrusted")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise LockUnavailable("another deployment or maintenance holds the lock") from exc
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def release_state_lock(fd: int) -> None:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
 
 def current_revision(db: Path) -> str | None:
@@ -1073,6 +1496,7 @@ def begin_backup_manifest(
     data_dir: Path,
     previous: dict[str, Any] | None,
     now: datetime | None = None,
+    compose: Path | None = None,
 ) -> tuple[Path, Path]:
     now = now or _now()
     destination = Path(str(result["destination"]))
@@ -1097,6 +1521,7 @@ def begin_backup_manifest(
         data_dir=data_dir,
         now=now,
         deployment_status="pending",
+        restore_materials=_restore_materials(destination, data_dir, compose),
     )
     manifest_path = write_manifest(destination, manifest)
     return destination, manifest_path
@@ -1180,6 +1605,7 @@ def _collect(
     db: Path,
     backup_dir: Path,
     data_dir: Path,
+    state_dir: Path,
     policy: Policy,
     now: datetime,
     verify_hash: bool,
@@ -1187,9 +1613,19 @@ def _collect(
     runtime_dir = data_dir / "runtime"
     cache_dir = data_dir / "cache" / "library"
     inv = inspect_docker(docker, compose, service)
-    state_path = runtime_dir / "storage-state.json"
+    state_path = state_dir / "storage-state.json"
     state = _read_state(state_path)
     backups = scan_backups(backup_dir, policy, verify_hash=verify_hash)
+    app_backup_dir = data_dir / "backups"
+    external = None
+    if app_backup_dir.resolve() != backup_dir.resolve() and app_backup_dir.exists():
+        try:
+            external = scan_backups(app_backup_dir, policy, verify_hash=verify_hash)
+        except Exception:
+            external = {
+                "sets": [], "verified": [], "legacy_sets": 0, "legacy_bytes": 0,
+                "managed_bytes": 0, "total_bytes": 0, "scan_complete": False,
+            }
     fs = _fs_inventory(data_dir)
     cache_bytes, cache_complete = _dir_size(cache_dir)
     cache_safe = _safe_dir(cache_dir) if cache_dir.exists() else True
@@ -1204,8 +1640,8 @@ def _collect(
                 container_log_bytes = st.st_size
         except OSError:
             container_log_bytes = 0
-    staging = _scan_staging(backup_dir, runtime_dir, policy, now)
-    audit_path = runtime_dir / "storage-audit.json"
+    staging = _scan_staging(backup_dir, [runtime_dir, state_dir], policy, now)
+    audit_path = state_dir / "storage-audit.json"
     audit_bytes = 0
     try:
         st = os.lstat(audit_path)
@@ -1216,6 +1652,7 @@ def _collect(
     return {
         "now": now,
         "runtime_dir": runtime_dir,
+        "state_dir": state_dir,
         "state_path": state_path,
         "audit_path": audit_path,
         "cache_dir": cache_dir,
@@ -1225,6 +1662,7 @@ def _collect(
         "inv": inv,
         "state": state,
         "backups": backups,
+        "external_backups": external,
         "fs": fs,
         "thresholds": _thresholds(fs, policy),
         "app_logs_bytes": app_logs_bytes,
@@ -1243,8 +1681,17 @@ def _plan(ctx: dict[str, Any], policy: Policy) -> dict[str, Any]:
     inv: DockerInventory = ctx["inv"]
     image_plan = classify_images(inv, ctx["state"], policy)
     backups = ctx["backups"]
-    verified_count = len(backups["verified"])
-    need_restore = max(0, policy.backup_min_restore_sets - verified_count)
+    complete_count = sum(1 for item in backups["verified"] if item.get("restore_complete"))
+    need_restore = max(0, policy.backup_min_restore_sets - complete_count)
+    newest_verified = max(
+        (item.get("created_at") or "" for item in backups["verified"]),
+        default="",
+    )
+    newest_dt = _parse_iso(newest_verified) if newest_verified else None
+    fresh_due = newest_dt is None or (ctx["now"] - newest_dt).total_seconds() >= 20 * 3600
+    if need_restore == 0 and fresh_due:
+        # RPO: create one fresh set per day even when retention is already full.
+        need_restore = 1
     backup_plan = plan_backup_removals(
         backups, state=ctx["state"], policy=policy, current_revision=ctx["revision"]
     )
@@ -1263,6 +1710,7 @@ def _execute_plan(
     plan: dict[str, Any],
     policy: Policy,
     docker: Any,
+    compose: Path,
     db: Path,
     backup_dir: Path,
     data_dir: Path,
@@ -1273,11 +1721,20 @@ def _execute_plan(
         "removed_backup_sets": 0,
         "removed_images": 0,
         "removed_temp_files": 0,
+        "reclaimed_file_bytes": 0,
+        "reclaimed_image_bytes_estimate": 0,
         "reclaimed_bytes_estimate": 0,
         "errors": [],
         "refused_images": [],
+        "skipped_categories": [],
     }
     state = ctx["state"]
+
+    def fail(message: str) -> None:
+        summary["errors"].append(message)
+
+    # 1) Create first. A failure here closes the gate for every destructive
+    # category: an incomplete restore inventory never licenses a deletion.
     create_failed = False
     for _ in range(plan["create_restore_sets"]):
         try:
@@ -1290,29 +1747,36 @@ def _execute_plan(
                 policy=policy,
                 now=now,
                 deployment_status="verified",
+                compose=compose,
             )
             summary["created_backup_sets"] += 1
         except Exception as exc:
             create_failed = True
-            summary["errors"].append(f"backup_create_failed: {str(exc)[:160]}")
+            fail(f"backup_create_failed: {str(exc)[:160]}")
             break
     if create_failed:
         summary["backup_create_failed"] = True
+        summary["skipped_categories"] = ["backup_removal", "image_removal", "staging_cleanup"]
+        return summary
 
-    # A failed backup creation never licenses deleting an older complete set.
-    removal_plan = {"remove": []}
-    if not create_failed:
-        backups = scan_backups(backup_dir, policy, verify_hash=True)
-        removal_plan = plan_backup_removals(
-            backups, state=state, policy=policy, current_revision=ctx["revision"]
-        )
-    for item in removal_plan["remove"]:
+    # 2) Backup removal. Re-verify each set directly from disk and re-plan
+    # against a fresh scan; never trust the earlier plan's identity.
+    backups = scan_backups(backup_dir, policy, verify_hash=True)
+    removal_plan = plan_backup_removals(
+        backups, state=state, policy=policy, current_revision=ctx["revision"]
+    )
+    for index, item in enumerate(removal_plan["remove"]):
+        if any(e.startswith("backup_remove") for e in summary["errors"]):
+            remaining = [x["name"] for x in removal_plan["remove"][index:]]
+            if remaining:
+                summary["skipped_backups"] = remaining
+            break
         try:
             manifest_path = _manifest_path(item["path"])
             manifest = _read_json_file(manifest_path, max_bytes=256 * 1024)
             ok, why = _verify_manifest(item["path"], manifest)
             if not ok:
-                summary["errors"].append(f"backup_reverify_failed: {item['name']}: {why}")
+                fail(f"backup_reverify_failed: {item['name']}: {why}")
                 continue
             fresh = scan_backups(backup_dir, policy, verify_hash=False)
             fresh_plan = plan_backup_removals(
@@ -1320,51 +1784,85 @@ def _execute_plan(
             )
             if item["name"] not in {x["name"] for x in fresh_plan["remove"]}:
                 continue
-            expected = {"inode": item["inode"], "mtime_ns": item["mtime_ns"], "bytes": item["bytes"]}
-            if not _safe_unlink_dir(backup_dir, item["name"], expected):
+            expected = {
+                "inode": item["inode"], "mtime_ns": item["mtime_ns"],
+                "bytes": item["bytes"], "dev": item.get("dev"), "uid": item.get("uid"),
+            }
+            before = _safe_dir(backup_dir)
+            if not before or not _safe_unlink_dir(backup_dir, item["name"], expected):
+                fail(f"backup_unlink_refused: {item['name']}")
                 continue
-            _safe_unlink_dir(backup_dir, manifest_path.name)
-            for suffix in ("-wal", "-shm"):
-                _safe_unlink_dir(backup_dir, item["name"] + suffix)
             summary["removed_backup_sets"] += 1
-            summary["reclaimed_bytes_estimate"] += item["bytes"]
+            summary["reclaimed_file_bytes"] += item["bytes"]
+            sidecars = [manifest_path.name, item["name"] + "-wal", item["name"] + "-shm"]
+            sidecars += [str(manifest.get(k)) for k in ("secret_copy_file", "compose_copy_file") if manifest.get(k)]
+            for side in sidecars:
+                try:
+                    if os.path.lexists(backup_dir / side) and not _safe_unlink_dir(backup_dir, side):
+                        fail(f"backup_sidecar_refused: {side}")
+                except Exception as exc:
+                    fail(f"backup_sidecar_failed: {side}: {str(exc)[:120]}")
         except Exception as exc:
-            summary["errors"].append(f"backup_remove_failed: {item['name']}: {str(exc)[:160]}")
+            fail(f"backup_remove_failed: {item['name']}: {str(exc)[:160]}")
 
-    # Images: re-inventory right before each removal and re-check protection.
-    for image_id in plan["images"]["remove"]:
-        try:
-            fresh_inv = inspect_docker(docker, None, policy.service)
-            fresh_plan = classify_images(fresh_inv, state, policy)
-            if image_id not in fresh_plan["remove"]:
-                continue
-            info = fresh_inv.images.get(image_id)
-            if info is None:
-                continue
-            if not all(tag.startswith(f"{policy.service}:") for tag in info.tags) or not _image_identity_valid(
-                info, policy.service
-            ):
-                continue
-            rc, _stdout, stderr = docker.run_result(["image", "rm", image_id])
-            if rc == 0:
-                summary["removed_images"] += 1
-                summary["reclaimed_bytes_estimate"] += info.unique_bytes
-            else:
-                summary["refused_images"].append(image_id[:19])
-                summary["errors"].append(f"image_remove_refused: {image_id[:19]}: {stderr.strip()[:120]}")
-        except Exception as exc:
-            summary["errors"].append(f"image_remove_failed: {image_id[:19]}: {str(exc)[:120]}")
+    # 3) Images: re-inventory WITH compose (compose-selected images stay
+    # protected), re-check ledger/protection, then remove exact image IDs.
+    if not any(e.startswith(("backup_remove", "backup_reverify", "backup_sidecar", "backup_unlink")) for e in summary["errors"]):
+        for index, image_id in enumerate(plan["images"]["remove"]):
+            if any(e.startswith("image_remove") for e in summary["errors"]):
+                summary["skipped_images"] = plan["images"]["remove"][index:]
+                break
+            try:
+                fresh_inv = inspect_docker(docker, compose, policy.service)
+                if not fresh_inv.available:
+                    fail(f"image_inventory_failed: {str(fresh_inv.error)[:120]}")
+                    break
+                fresh_plan = classify_images(fresh_inv, state, policy)
+                if image_id not in fresh_plan["remove"]:
+                    continue
+                info = fresh_inv.images.get(image_id)
+                if info is None:
+                    continue
+                if not all(tag.startswith(f"{policy.service}:") for tag in info.tags) or not _image_identity_valid(
+                    info, policy.service
+                ):
+                    continue
+                rc, _stdout, stderr = docker.run_result(["image", "rm", image_id])
+                if rc == 0:
+                    summary["removed_images"] += 1
+                    summary["reclaimed_image_bytes_estimate"] += info.unique_bytes
+                    summary["reclaimed_bytes_estimate"] += info.unique_bytes
+                else:
+                    summary["refused_images"].append(image_id[:19])
+                    fail(f"image_remove_refused: {image_id[:19]}: {stderr.strip()[:120]}")
+            except Exception as exc:
+                fail(f"image_remove_failed: {image_id[:19]}: {str(exc)[:120]}")
+    else:
+        summary["skipped_categories"].append("image_removal")
 
-    for item in ctx["staging"]["files"]:
-        try:
-            directory = Path(item["dir"])
-            if not _safe_dir(directory):
-                continue
-            if _safe_unlink_dir(directory, item["name"], item):
-                summary["removed_temp_files"] += 1
-                summary["reclaimed_bytes_estimate"] += item["bytes"]
-        except Exception as exc:
-            summary["errors"].append(f"temp_remove_failed: {item['name']}: {str(exc)[:120]}")
+    # 4) Staging cleanup only when the earlier categories completed cleanly.
+    if not summary["errors"]:
+        for item in ctx["staging"]["files"]:
+            try:
+                directory = Path(item["dir"])
+                if not _safe_dir(directory):
+                    fail(f"temp_unsafe_dir: {item['dir']}")
+                    continue
+                expected = {
+                    "inode": item["inode"], "mtime_ns": item["mtime_ns"],
+                    "bytes": item["bytes"], "dev": item.get("dev"), "uid": item.get("uid"),
+                }
+                if _safe_unlink_dir(directory, item["name"], expected):
+                    summary["removed_temp_files"] += 1
+                    summary["reclaimed_file_bytes"] += item["bytes"]
+                else:
+                    fail(f"temp_unlink_refused: {item['name']}")
+            except Exception as exc:
+                fail(f"temp_remove_failed: {item['name']}: {str(exc)[:120]}")
+    else:
+        summary["skipped_categories"].append("staging_cleanup")
+
+    summary["reclaimed_bytes_estimate"] += summary["reclaimed_file_bytes"]
     return summary
 
 
@@ -1379,6 +1877,10 @@ def _build_status(
 ) -> dict[str, Any]:
     inv: DockerInventory = ctx["inv"]
     backups = ctx["backups"]
+    external = ctx.get("external_backups") or {
+        "sets": [], "verified": [], "legacy_sets": 0, "legacy_bytes": 0,
+        "managed_bytes": 0, "total_bytes": 0, "scan_complete": True,
+    }
     fs = ctx["fs"]
     thresholds = ctx["thresholds"]
     state = ctx["state"]
@@ -1389,21 +1891,44 @@ def _build_status(
     unique_bytes = sum(inv.images[i].unique_bytes for i in tgcopy_ids)
     virtual_bytes = sum(inv.images[i].size_bytes for i in tgcopy_ids)
     logs_total = ctx["container_log_bytes"] + ctx["app_logs_bytes"]
+    all_backup_bytes = backups["total_bytes"] + external["total_bytes"]
     managed_total = (
         unique_bytes
-        + backups["total_bytes"]
+        + all_backup_bytes
         + ctx["cache_bytes"]
         + logs_total
         + ctx["staging"]["bytes"]
         + ctx["audit_bytes"]
     )
     verified = backups["verified"]
+    ext_verified = external["verified"]
+    all_verified = verified + ext_verified
+    complete_sets = sum(1 for item in verified if item.get("restore_complete"))
     deployment_sets = sum(
-        1 for item in verified if (item.get("manifest") or {}).get("deployment_status") == "deployed"
+        1 for item in all_verified
+        if (item.get("manifest") or {}).get("deployment_status") == "deployed"
     )
-    pending_sets = sum(1 for item in backups["sets"] if item["kind"] == "pending")
-    failed_sets = sum(1 for item in backups["sets"] if item["kind"] == "failed")
-    invalid_sets = sum(1 for item in backups["sets"] if item["kind"] == "invalid")
+    pending_sets = sum(1 for item in (backups["sets"] + external["sets"]) if item["kind"] == "pending")
+    failed_sets = sum(1 for item in (backups["sets"] + external["sets"]) if item["kind"] == "failed")
+    invalid_sets = sum(1 for item in (backups["sets"] + external["sets"]) if item["kind"] == "invalid")
+    legacy_sets = backups["legacy_sets"] + external["legacy_sets"]
+    legacy_bytes = backups["legacy_bytes"] + external["legacy_bytes"]
+    managed_backup_bytes = backups["managed_bytes"] + external["managed_bytes"]
+    protected_sets = [
+        {
+            "name": item["name"],
+            "bytes": item["bytes"],
+            "complete": bool(item.get("restore_complete")),
+            "source": item.get("source", "manifest"),
+            "reasons": _backup_protection_reasons(
+                item, verified=verified, state=state, policy=policy, current_revision=ctx["revision"]
+            ),
+        }
+        for item in verified
+        if _backup_protection_reasons(
+            item, verified=verified, state=state, policy=policy, current_revision=ctx["revision"]
+        )
+    ]
 
     blocked: list[str] = list(blocked_extra)
     warnings: list[str] = list(warnings_extra)
@@ -1414,7 +1939,7 @@ def _build_status(
         warnings.append("host_free_below_warn")
     if managed_total > policy.managed_overhead_soft_bytes:
         warnings.append("managed_overhead_over_budget")
-    if backups["managed_bytes"] > policy.backup_soft_bytes:
+    if managed_backup_bytes > policy.backup_soft_bytes:
         warnings.append("backup_budget_over_budget")
     if ctx["cache_safe"] and ctx["cache_bytes"] > policy.cache_soft_bytes:
         warnings.append("cache_over_budget")
@@ -1431,16 +1956,22 @@ def _build_status(
         partial.append("backup_scan_incomplete")
     if not ctx["staging"]["complete"]:
         partial.append("staging_scan_incomplete")
+    if not external.get("scan_complete", True):
+        partial.append("app_backup_scan_incomplete")
     if not ctx["app_logs_complete"]:
         partial.append("app_logs_incomplete")
-    if len(verified) < policy.backup_min_restore_sets:
+    if complete_sets < policy.backup_min_restore_sets:
         warnings.append("backup_sets_below_minimum")
+    if partial:
+        warnings.append("incomplete_inventory")
     if inv.available and len(tgcopy_ids) > policy.images_keep:
         warnings.append("images_over_target")
     if ctx["secret"][0] and ctx["secret"][1] not in ("0600", "0400"):
         warnings.append("secret_key_mode_weak")
     if not ctx["secret"][0]:
         warnings.append("secret_key_missing")
+    for issue in image_plan.get("ledger_issues") or []:
+        warnings.append(issue)
     reasons = list(dict.fromkeys(blocked + warnings))
     status = "blocked" if blocked else "warn" if warnings else "normal"
     return {
@@ -1466,18 +1997,33 @@ def _build_status(
                 "containers": len(inv.containers) if inv.available else None,
             },
             "backups": {
-                "verified_sets": len(verified),
+                "verified_sets": len(all_verified),
+                "db_verified_sets": len(all_verified),
+                "complete_restore_sets": complete_sets,
                 "deployment_sets": deployment_sets,
                 "pending_sets": pending_sets,
                 "failed_sets": failed_sets,
                 "invalid_sets": invalid_sets,
-                "legacy_sets": backups["legacy_sets"],
-                "legacy_bytes": backups["legacy_bytes"],
-                "managed_bytes": backups["managed_bytes"],
-                "total_bytes": backups["total_bytes"],
+                "legacy_sets": legacy_sets,
+                "legacy_bytes": legacy_bytes,
+                "managed_bytes": managed_backup_bytes,
+                "total_bytes": all_backup_bytes,
                 "budget_bytes": policy.backup_soft_bytes,
                 "keep": policy.backup_keep,
                 "min_restore_sets": policy.backup_min_restore_sets,
+                "external": {
+                    "verified_sets": len(ext_verified),
+                    "legacy_sets": external["legacy_sets"],
+                    "legacy_bytes": external["legacy_bytes"],
+                    "total_bytes": external["total_bytes"],
+                    "scan_complete": bool(external.get("scan_complete", True)),
+                },
+                "managed_dir": {
+                    "verified_sets": len(verified),
+                    "total_bytes": backups["total_bytes"],
+                },
+                "protected": protected_sets[:50],
+                "protected_count": len(protected_sets),
             },
             "cache": {
                 "bytes": ctx["cache_bytes"],
@@ -1493,7 +2039,12 @@ def _build_status(
                 "max_file": str(log_info["max_file"]) if log_info["max_file"] is not None else None,
                 "compliant": log_info["compliant"],
             },
-            "staging": {"bytes": ctx["staging"]["bytes"], "files": len(ctx["staging"]["files"])},
+            "staging": {
+                "bytes": ctx["staging"]["bytes"],
+                "files": ctx["staging"].get("files_total", len(ctx["staging"]["files"])),
+                "removable_bytes": ctx["staging"].get("removable_bytes", 0),
+                "removable_files": len(ctx["staging"]["files"]),
+            },
             "audit": {"bytes": ctx["audit_bytes"]},
         },
         "persistent": {
@@ -1506,8 +2057,8 @@ def _build_status(
             "media_measured": False,
         },
         "pending_confirmation": {
-            "legacy_backup_sets": backups["legacy_sets"],
-            "legacy_backup_bytes": backups["legacy_bytes"],
+            "legacy_backup_sets": legacy_sets,
+            "legacy_backup_bytes": legacy_bytes,
             "reason": "legacy_backups_without_manifest",
         },
         "last_run": last_run,
@@ -1521,21 +2072,37 @@ def _audit_entry(
     apply: bool,
     status: dict[str, Any],
     summary: dict[str, Any] | None,
+    action_id: str,
+    outcome: str,
+    fs_free_delta_bytes: int | None = None,
 ) -> dict[str, Any]:
+    summary = summary or {}
     return {
         "at": _iso(now),
+        "action_id": action_id,
         "mode": mode,
         "applied": apply,
+        "outcome": outcome,
         "status": status["status"],
         "complete": status["complete"],
         "reasons": status["reasons"][:10],
         "partial_reasons": status["partial_reasons"][:10],
-        "reclaimed_bytes": int((summary or {}).get("reclaimed_bytes_estimate") or 0),
-        "removed_images": int((summary or {}).get("removed_images") or 0),
-        "removed_backup_sets": int((summary or {}).get("removed_backup_sets") or 0),
-        "created_backup_sets": int((summary or {}).get("created_backup_sets") or 0),
-        "removed_temp_files": int((summary or {}).get("removed_temp_files") or 0),
-        "error_count": len((summary or {}).get("errors") or []),
+        "reclaimed_bytes": int(summary.get("reclaimed_file_bytes") or 0)
+        + int(summary.get("reclaimed_image_bytes_estimate") or 0),
+        "reclaimed_file_bytes": int(summary.get("reclaimed_file_bytes") or 0),
+        "reclaimed_image_bytes_estimate": int(summary.get("reclaimed_image_bytes_estimate") or 0),
+        "fs_free_delta_bytes": fs_free_delta_bytes,
+        "removed_images": int(summary.get("removed_images") or 0),
+        "removed_backup_sets": int(summary.get("removed_backup_sets") or 0),
+        "created_backup_sets": int(summary.get("created_backup_sets") or 0),
+        "removed_temp_files": int(summary.get("removed_temp_files") or 0),
+        "error_count": len(summary.get("errors") or []),
+        "error_codes": sorted({
+            str(e).split(":", 1)[0] for e in (summary.get("errors") or [])
+        })[:10],
+        "skipped_categories": list(summary.get("skipped_categories") or []),
+        "verified_sets": status["managed"]["backups"]["verified_sets"],
+        "complete_restore_sets": status["managed"]["backups"]["complete_restore_sets"],
         "managed_total_bytes": status["managed"]["total_bytes"],
         "free_bytes": status["filesystem"]["free_bytes"],
     }
@@ -1567,6 +2134,7 @@ def run_maintenance(
     db: Path,
     backup_dir: Path,
     data_dir: Path | None = None,
+    state_dir: Path | None = None,
     mode: str = "daily",
     apply: bool = False,
     service: str | None = None,
@@ -1578,29 +2146,33 @@ def run_maintenance(
     policy = policy or Policy()
     service = service or policy.service
     data_dir = data_dir or db.parent
+    state_dir = state_dir or (Path(compose).parent / "state")
     docker = docker or Docker()
     now = now or _now()
     backup_dir = Path(backup_dir)
     data_dir = Path(data_dir)
-    runtime_dir = data_dir / "runtime"
-    status_path = runtime_dir / "storage-status.json"
-    audit_path = runtime_dir / "storage-audit.json"
-    lock_path = backup_dir / LOCK_NAME
+    state_dir = Path(state_dir)
+    status_path = state_dir / "storage-status.json"
+    audit_path = state_dir / "storage-audit.json"
     lock_handle = None
     if apply and not lock_held:
-        backup_dir.mkdir(parents=True, exist_ok=True)
-        lock_handle = lock_path.open("a+")
+        gid = None
         try:
-            fcntl.flock(lock_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            lock_handle.close()
+            gid = data_dir.stat().st_gid
+        except OSError:
+            gid = None
+        try:
+            lock_handle = acquire_state_lock(state_dir, create=True, gid=gid)
+        except LockUnavailable as exc:
             return {
                 "ok": False,
                 "locked": True,
                 "apply": True,
                 "mode": mode,
-                "error": "another deployment or maintenance holds the lock",
+                "error": str(exc),
             }
+    elif state_dir.exists():
+        _check_private_dir(state_dir)
     try:
         ctx = _collect(
             docker=docker,
@@ -1609,6 +2181,7 @@ def run_maintenance(
             db=db,
             backup_dir=backup_dir,
             data_dir=data_dir,
+            state_dir=state_dir,
             policy=policy,
             now=now,
             verify_hash=True,
@@ -1643,8 +2216,11 @@ def run_maintenance(
                     "remove_backup_sets": [item["name"] for item in plan["backups"]["remove"]],
                     "remove_temp_files": [item["name"] for item in plan["staging_files"]],
                     "cache_action": "report_only",
+                    "remove_images_protected": plan["images"].get("protected", {}),
+                    "backup_protected": plan["backups"].get("protected", {}),
                 },
                 "status": status,
+                "status_path": str(status_path),
             }
 
         before_fs = ctx["fs"]
@@ -1653,6 +2229,7 @@ def run_maintenance(
             plan=plan,
             policy=policy,
             docker=docker,
+            compose=compose,
             db=db,
             backup_dir=backup_dir,
             data_dir=data_dir,
@@ -1665,61 +2242,106 @@ def run_maintenance(
             db=db,
             backup_dir=backup_dir,
             data_dir=data_dir,
+            state_dir=state_dir,
             policy=policy,
             now=_now(),
             verify_hash=True,
         )
-        reclaimed = max(0, after["fs"]["free_bytes"] - before_fs["free_bytes"])
-        summary["reclaimed_bytes"] = reclaimed
+        fs_delta = int(after["fs"]["free_bytes"]) - int(before_fs["free_bytes"])
+        summary["fs_free_delta_bytes"] = fs_delta
+        summary["reclaimed_bytes"] = (
+            int(summary.get("reclaimed_file_bytes") or 0)
+            + int(summary.get("reclaimed_image_bytes_estimate") or 0)
+        )
+        errors = summary.get("errors") or []
+        actions = (
+            summary.get("created_backup_sets", 0)
+            + summary.get("removed_backup_sets", 0)
+            + summary.get("removed_images", 0)
+            + summary.get("removed_temp_files", 0)
+        )
+        if summary.get("backup_create_failed"):
+            outcome = "blocked"
+        elif errors:
+            outcome = "partial" if actions else "failed"
+        elif actions == 0:
+            outcome = "no_op"
+        else:
+            outcome = "completed"
+        summary["outcome"] = outcome
         blocked_extra: list[str] = []
+        warnings_extra: list[str] = []
         if summary.get("backup_create_failed"):
             blocked_extra.append("backup_create_failed")
+        if errors:
+            warnings_extra.append("maintenance_incomplete")
         if not db.is_file():
             blocked_extra.append("database_missing")
         if not after["inv"].available:
             blocked_extra.append("docker_unavailable")
-        # Build status first without last_run, then attach the audit entry.
         status = _build_status(
             after,
             policy=policy,
             apply=True,
             last_run=None,
             blocked_extra=blocked_extra,
-            warnings_extra=[],
+            warnings_extra=warnings_extra,
         )
-        entry = _audit_entry(now=now, mode=mode, apply=True, status=status, summary=summary)
+        action_id = f"{now.strftime('%Y%m%dT%H%M%SZ')}-{mode}"
+        entry = _audit_entry(
+            now=now,
+            mode=mode,
+            apply=True,
+            status=status,
+            summary=summary,
+            action_id=action_id,
+            outcome=outcome,
+            fs_free_delta_bytes=fs_delta,
+        )
         status["last_run"] = {
             "at": entry["at"],
+            "action_id": action_id,
             "mode": entry["mode"],
             "applied": True,
+            "outcome": outcome,
             "status": entry["status"],
             "reclaimed_bytes": entry["reclaimed_bytes"],
+            "reclaimed_file_bytes": entry["reclaimed_file_bytes"],
+            "reclaimed_image_bytes_estimate": entry["reclaimed_image_bytes_estimate"],
+            "fs_free_delta_bytes": fs_delta,
             "removed_images": entry["removed_images"],
             "removed_backup_sets": entry["removed_backup_sets"],
             "created_backup_sets": entry["created_backup_sets"],
             "removed_temp_files": entry["removed_temp_files"],
+            "error_count": entry["error_count"],
         }
+        gid = None
         try:
-            gid = os.stat(runtime_dir).st_gid
+            gid = os.stat(state_dir).st_gid
         except OSError:
             gid = None
-        _atomic_write_json(status_path, status, mode=0o640, gid=gid, max_bytes=policy.status_max_bytes)
-        _write_audit(audit_path, entry, policy, gid)
+        write_error = None
+        try:
+            _atomic_write_json(status_path, status, mode=0o640, gid=gid, max_bytes=policy.status_max_bytes)
+            _write_audit(audit_path, entry, policy, gid)
+        except Exception as exc:
+            write_error = f"status_write_failed: {str(exc)[:160]}"
         return {
-            "ok": not blocked_extra,
+            "ok": not blocked_extra and not errors and write_error is None,
             "locked": False,
             "apply": True,
             "mode": mode,
+            "outcome": outcome,
+            "action_id": action_id,
             "summary": summary,
             "status": status,
             "status_path": str(status_path),
+            "audit_path": str(audit_path),
+            **({"error": write_error} if write_error else {}),
         }
     finally:
         if lock_handle is not None:
-            try:
-                fcntl.flock(lock_handle, fcntl.LOCK_UN)
-            finally:
-                lock_handle.close()
+            release_state_lock(lock_handle)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1728,6 +2350,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--db", type=Path, required=True)
     parser.add_argument("--backup-dir", type=Path, required=True)
     parser.add_argument("--data-dir", type=Path)
+    parser.add_argument("--state-dir", type=Path, help="trusted operator-owned state directory (default: <compose dir>/state)")
     parser.add_argument("--mode", choices=("daily", "post-deploy", "manual"), default="daily")
     parser.add_argument("--apply", action="store_true", help="perform the planned actions; default is a read-only plan")
     parser.add_argument("--service")
@@ -1740,6 +2363,7 @@ def main(argv: list[str] | None = None) -> int:
             db=args.db,
             backup_dir=args.backup_dir,
             data_dir=args.data_dir,
+            state_dir=args.state_dir,
             mode=args.mode,
             apply=args.apply,
             service=args.service,

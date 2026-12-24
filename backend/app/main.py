@@ -45,7 +45,7 @@ from app.db.session import Database
 from app.library.cache import ChunkCache, MessageCache
 from app.library.jobs import LibraryWorker
 from app.library.read_diagnostics import ReadDiagnostics
-from app.library.restore_preview import shutdown_preview_workers
+from app.library.restore_preview import shutdown_preview_workers, start_preview_workers
 from app.library.stream import LibraryStreamer
 from app.library.webdav import WebDAVApp
 from app.obs import logbuffer, logfile, logfilter
@@ -172,6 +172,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "同一个数据目录只能跑一个实例，否则会重复发送并可能损坏 SQLite。"
             )
         app.state.started_at = now()
+        start_preview_workers()
         await db.migrate()
         if settings.library_roots:
             # 0003 added libraries.root; rows created before that have an empty

@@ -17,6 +17,13 @@ def _settings(*, concurrency: int, timeout: float):
     )
 
 
+@pytest.fixture(autouse=True)
+def _preview_lifecycle():
+    restore_preview.start_preview_workers()
+    yield
+    restore_preview.shutdown_preview_workers()
+
+
 @pytest.mark.asyncio
 async def test_preview_cpu_worker_keeps_the_event_loop_responsive(monkeypatch):
     monkeypatch.setattr(
@@ -151,7 +158,11 @@ async def test_worker_exception_and_shutdown_do_not_leak_slots(monkeypatch):
         await _run_preview_cpu(boom)
     assert await _run_preview_cpu(lambda: "after-exception") == "after-exception"
     restore_preview.shutdown_preview_workers()
-    assert await _run_preview_cpu(lambda: "after-shutdown") == "after-shutdown"
+    with pytest.raises(RestorePreviewError) as raised:
+        await _run_preview_cpu(lambda: "after-shutdown")
+    assert raised.value.status_code == 503
+    restore_preview.start_preview_workers()
+    assert await _run_preview_cpu(lambda: "after-restart") == "after-restart"
 
 
 @pytest.mark.asyncio

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import fcntl
 import json
 import sqlite3
 import sys
@@ -170,16 +169,20 @@ def test_concurrent_deploy_is_rejected(tmp_path, monkeypatch):
     compose.write_text("services:\n  tg-copy:\n    image: test\n")
     backups = tmp_path / "backups"
     backups.mkdir()
-    handle = (backups / ".deploy.lock").open("a+")
-    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    state = tmp_path / "state"
+    fd = storage_maintenance.acquire_state_lock(state, create=True)
     try:
         with pytest.raises(RuntimeError, match="another deployment"):
             deploy_app.deploy(
-                compose=compose, db=db, backup_dir=backups, image="test", service="tg-copy"
+                compose=compose,
+                db=db,
+                backup_dir=backups,
+                image="test",
+                service="tg-copy",
+                state_dir=state,
             )
     finally:
-        fcntl.flock(handle, fcntl.LOCK_UN)
-        handle.close()
+        storage_maintenance.release_state_lock(fd)
 
 
 def test_unhealthy_container_fails_deploy(tmp_path, monkeypatch):
@@ -274,11 +277,12 @@ def test_deploy_writes_manifest_state_and_runs_post_deploy_maintenance(tmp_path,
     assert manifest["secret_key_present"] is True
     assert manifest["secret_key_mode"] == "0600"
 
-    state = json.loads((runtime / "storage-state.json").read_text())
+    state_dir = compose.parent / "state"
+    state = json.loads((state_dir / "storage-state.json").read_text())
     assert state["current"]["image_id"] == "new-id"
     assert state["rollback"]["image_id"] == "old-id"
-    assert (runtime / "storage-status.json").is_file()
-    assert (runtime / "storage-audit.json").is_file()
+    assert (state_dir / "storage-status.json").is_file()
+    assert (state_dir / "storage-audit.json").is_file()
     assert not any(call[:2] == ["image", "rm"] for call in docker.calls)
     assert any("up" in call for call in calls)
 
@@ -306,8 +310,9 @@ def test_failed_deploy_marks_manifest_failed_without_success_state(tmp_path, mon
     manifest = json.loads(manifests[0].read_text())
     assert manifest["deployment_status"] == "failed"
     assert manifest["deployed_at"] is None
-    assert not (runtime / "storage-state.json").exists()
-    assert not (runtime / "storage-status.json").exists()
+    state_dir = compose.parent / "state"
+    assert not (state_dir / "storage-state.json").exists()
+    assert not (state_dir / "storage-status.json").exists()
     assert not any(call[:2] == ["image", "rm"] for call in docker.calls)
 
 

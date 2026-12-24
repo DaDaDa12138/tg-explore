@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "TG Copy",
-    "version": "0.1.53"
+    "version": "0.1.54"
   },
   "paths": {
     "/healthz": {
@@ -19419,6 +19419,30 @@
             "minimum": 0.0,
             "title": "Verified Sets"
           },
+          "db_verified_sets": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Db Verified Sets"
+          },
+          "complete_restore_sets": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Complete Restore Sets"
+          },
           "deployment_sets": {
             "type": "integer",
             "minimum": 0.0,
@@ -19473,6 +19497,45 @@
             "type": "integer",
             "minimum": 0.0,
             "title": "Min Restore Sets"
+          },
+          "external": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StorageExternalBackupsOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "managed_dir": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StorageManagedDirBackupsOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "protected": {
+            "items": {
+              "$ref": "#/components/schemas/StorageProtectedBackupOut"
+            },
+            "type": "array",
+            "title": "Protected"
+          },
+          "protected_count": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Protected Count"
           }
         },
         "type": "object",
@@ -19522,6 +19585,43 @@
           "managed_by_app"
         ],
         "title": "StorageCacheOut"
+      },
+      "StorageExternalBackupsOut": {
+        "properties": {
+          "verified_sets": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Verified Sets"
+          },
+          "legacy_sets": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Legacy Sets"
+          },
+          "legacy_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Legacy Bytes"
+          },
+          "total_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Total Bytes"
+          },
+          "scan_complete": {
+            "type": "boolean",
+            "title": "Scan Complete"
+          }
+        },
+        "type": "object",
+        "required": [
+          "verified_sets",
+          "legacy_sets",
+          "legacy_bytes",
+          "total_bytes",
+          "scan_complete"
+        ],
+        "title": "StorageExternalBackupsOut"
       },
       "StorageFilesystemOut": {
         "properties": {
@@ -19659,6 +19759,17 @@
             "type": "string",
             "title": "At"
           },
+          "action_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Action Id"
+          },
           "mode": {
             "type": "string",
             "title": "Mode"
@@ -19666,6 +19777,17 @@
           "applied": {
             "type": "boolean",
             "title": "Applied"
+          },
+          "outcome": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Outcome"
           },
           "status": {
             "type": "string",
@@ -19675,6 +19797,41 @@
             "type": "integer",
             "minimum": 0.0,
             "title": "Reclaimed Bytes"
+          },
+          "reclaimed_file_bytes": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reclaimed File Bytes"
+          },
+          "reclaimed_image_bytes_estimate": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reclaimed Image Bytes Estimate"
+          },
+          "fs_free_delta_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fs Free Delta Bytes"
           },
           "removed_images": {
             "type": "integer",
@@ -19695,6 +19852,18 @@
             "type": "integer",
             "minimum": 0.0,
             "title": "Removed Temp Files"
+          },
+          "error_count": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Count"
           }
         },
         "type": "object",
@@ -19796,6 +19965,26 @@
         },
         "type": "object",
         "title": "StorageLogsOut"
+      },
+      "StorageManagedDirBackupsOut": {
+        "properties": {
+          "verified_sets": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Verified Sets"
+          },
+          "total_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Total Bytes"
+          }
+        },
+        "type": "object",
+        "required": [
+          "verified_sets",
+          "total_bytes"
+        ],
+        "title": "StorageManagedDirBackupsOut"
       },
       "StorageManagedOut": {
         "properties": {
@@ -20088,6 +20277,43 @@
         "title": "StoragePolicySnapshotOut",
         "description": "Host maintenance snapshot, whitelisted: no paths, IDs, digests or secrets."
       },
+      "StorageProtectedBackupOut": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Bytes"
+          },
+          "complete": {
+            "type": "boolean",
+            "title": "Complete"
+          },
+          "source": {
+            "type": "string",
+            "title": "Source"
+          },
+          "reasons": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Reasons"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "bytes",
+          "complete",
+          "source",
+          "reasons"
+        ],
+        "title": "StorageProtectedBackupOut"
+      },
       "StorageStagingOut": {
         "properties": {
           "bytes": {
@@ -20099,6 +20325,30 @@
             "type": "integer",
             "minimum": 0.0,
             "title": "Files"
+          },
+          "removable_bytes": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Removable Bytes"
+          },
+          "removable_files": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Removable Files"
           }
         },
         "type": "object",

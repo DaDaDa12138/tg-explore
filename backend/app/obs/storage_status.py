@@ -65,7 +65,8 @@ def _string_list(value: Any, limit: int = 20) -> list[str]:
 
 def read_storage_status(data_dir: Path, *, now: float | None = None) -> dict[str, Any]:
     """Return a validated state plus the raw snapshot (whitelisted by the caller)."""
-    path = Path(data_dir) / "runtime" / "storage-status.json"
+    override = os.environ.get("STORAGE_STATUS_PATH", "").strip()
+    path = Path(override) if override else Path(data_dir) / "runtime" / "storage-status.json"
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path, flags)
