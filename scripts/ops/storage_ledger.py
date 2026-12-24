@@ -438,6 +438,7 @@ def inventory_backups(
     now: datetime | None = None,
     sets_by_name: dict[str, dict[str, Any]] | None = None,
     protected_names: set[str] | None = None,
+    retained_names: set[str] | None = None,
 ) -> dict[str, Any]:
     """List every backup-related file with a read-only classification.
 
@@ -447,6 +448,7 @@ def inventory_backups(
     now = now or datetime.now(timezone.utc)
     sets_by_name = sets_by_name or {}
     protected_names = protected_names or set()
+    retained_names = retained_names or set()
     items: list[dict[str, Any]] = []
     complete = True
     seen_sha: dict[str, str] = {}
@@ -499,6 +501,10 @@ def inventory_backups(
                                 classification = CLASS_PROTECTED
                                 action = "keep"
                                 reason = "protected_restore_material"
+                            elif record.get("kind") == "verified" and set_name in retained_names:
+                                classification = CLASS_MANUAL
+                                action = "keep"
+                                reason = "verified_set_within_retention"
                             elif record.get("kind") == "verified":
                                 classification = CLASS_SAFE
                                 action = "eligible_for_policy_removal"

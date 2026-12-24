@@ -2182,6 +2182,7 @@ def _inventory_summary(
     data_dir: Path,
     backups: dict[str, Any],
     external: dict[str, Any] | None,
+    policy: Policy,
     now: datetime,
 ) -> dict[str, Any] | None:
     roots = [{"id": "managed", "path": backup_dir, "role": "managed"}]
@@ -2195,14 +2196,24 @@ def _inventory_summary(
     sets_by_name = {item["name"]: item for item in backups.get("sets") or []}
     for item in (external or {}).get("sets") or []:
         sets_by_name.setdefault(item["name"], item)
+    managed_verified = backups.get("verified") or []
+    external_verified = (external or {}).get("verified") or []
     protected_names = {
         item["name"]
-        for item in (backups.get("verified") or []) + ((external or {}).get("verified") or [])
+        for item in managed_verified + external_verified
         if item.get("restore_complete")
+    }
+    retained_names = {
+        item["name"]
+        for item in managed_verified[: policy.backup_keep] + external_verified[: policy.backup_keep]
     }
     try:
         inv = storage_ledger.inventory_backups(
-            roots=roots, now=now, sets_by_name=sets_by_name, protected_names=protected_names
+            roots=roots,
+            now=now,
+            sets_by_name=sets_by_name,
+            protected_names=protected_names,
+            retained_names=retained_names,
         )
     except Exception:
         return None
@@ -2286,6 +2297,7 @@ def _collect(
         data_dir=data_dir,
         backups=backups,
         external=external,
+        policy=policy,
         now=now,
     )
     cache_status = _read_cache_governance(data_dir, now)

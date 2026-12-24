@@ -749,3 +749,29 @@ def test_cache_status_contract_read_by_storage_maintenance(tmp_path):
     (runtime / "library-cache-status.json").write_text(json.dumps(status))
     parsed = sm._read_cache_governance(data_dir, now)
     assert sm._cache_action(parsed, status["bytes"], policy) == "protected"
+
+
+def test_inventory_retention_and_outside_retention_classification(tmp_path):
+    import storage_ledger
+
+    managed = tmp_path / "managed"
+    managed.mkdir()
+    for name in ("tgcopy-a.db", "tgcopy-b.db", "tgcopy-c.db"):
+        (managed / name).write_bytes(b"x" * 16)
+    sets = {
+        "tgcopy-a.db": {"kind": "verified", "restore_complete": False},
+        "tgcopy-b.db": {"kind": "verified", "restore_complete": False},
+        "tgcopy-c.db": {"kind": "verified", "restore_complete": True},
+    }
+    inv = storage_ledger.inventory_backups(
+        roots=[{"id": "managed", "path": managed, "role": "managed"}],
+        sets_by_name=sets,
+        retained_names={"tgcopy-a.db"},
+        protected_names={"tgcopy-c.db"},
+    )
+    by_path = {item["relative_path"]: item for item in inv["items"]}
+    assert by_path["tgcopy-a.db"]["classification"] == storage_ledger.CLASS_MANUAL
+    assert by_path["tgcopy-a.db"]["reason"] == "verified_set_within_retention"
+    assert by_path["tgcopy-b.db"]["classification"] == storage_ledger.CLASS_SAFE
+    assert by_path["tgcopy-b.db"]["action"] == "eligible_for_policy_removal"
+    assert by_path["tgcopy-c.db"]["classification"] == storage_ledger.CLASS_PROTECTED
