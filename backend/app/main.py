@@ -150,6 +150,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ttl_seconds=settings.library_cache_ttl_seconds,
         status_path=settings.library_cache_status_file,
     )
+    # Publish the governance snapshot once at boot so the read-only storage
+    # policy card can show mode/watermarks before the first cache write.
+    try:
+        library_cache.write_status()
+    except OSError:
+        pass
     read_diagnostics = ReadDiagnostics()
     library_streamer = LibraryStreamer(
         db=db,
