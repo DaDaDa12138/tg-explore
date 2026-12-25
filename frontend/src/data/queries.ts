@@ -22,6 +22,9 @@ import type {
   RuntimeSummary,
   SettingsSummary,
   Source,
+  SourceIssueCategory,
+  SourceIssuePage,
+  SourceIssueReason,
   Stats,
   StoragePolicy,
   SystemInfo,
@@ -150,6 +153,43 @@ export function useDeliveries(filters: DeliveryFilters) {
         signal,
       }),
     getNextPageParam: (last) => (last.has_more ? last.items[last.items.length - 1]?.id : undefined),
+  });
+}
+
+export interface SourceIssueFilters {
+  category: SourceIssueCategory;
+  q: string;
+  folder?: number;
+  reason?: SourceIssueReason;
+  limit: number;
+  offset: number;
+}
+
+/**
+ * One page of an account's source read issues. Read-only, bounded and
+ * server-filtered: the account card never pulls the whole source list.
+ */
+export function useSourceIssues(accountId: number | undefined, filters: SourceIssueFilters) {
+  return useQuery({
+    queryKey: ["source-issues", accountId, filters],
+    enabled: Boolean(accountId),
+    queryFn: ({ signal }) =>
+      api<SourceIssuePage>(`/api/accounts/${accountId}/source-issues`, {
+        query: {
+          category: filters.category,
+          q: filters.q || undefined,
+          folder: filters.folder,
+          reason: filters.reason,
+          limit: filters.limit,
+          offset: filters.offset,
+        },
+        signal,
+      }),
+    // 404/422 are answers, not transient failures: retrying would only hide them.
+    retry: (count, err) => {
+      const status = (err as { status?: number }).status;
+      return count < 1 && status !== 403 && status !== 404 && status !== 422;
+    },
   });
 }
 

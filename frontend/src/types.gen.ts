@@ -197,6 +197,31 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/accounts/{account_id}/source-issues": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Source Issues
+         * @description Bounded, read-only exception workbench for one account.
+         *
+         *     The account list stays light: the UI only asks for this page when the
+         *     operator opens the anomaly entry. Everything here is a database read in one
+         *     session, so the summary, the filtered count and the page share a snapshot.
+         *     No RPC, no worker wake-up, no Source mutation.
+         */
+        get: operations["list_source_issues_api_accounts__account_id__source_issues_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/accounts/login/start": {
         parameters: {
             query?: never;
@@ -6603,6 +6628,168 @@ export interface components {
             password: string;
         };
         /**
+         * SourceIssueFolderOut
+         * @description A Telegram folder the problem source belongs to.
+         */
+        SourceIssueFolderOut: {
+            /** Id */
+            id: number;
+            /** Folder Id */
+            folder_id: number;
+            /** Title */
+            title: string;
+        };
+        /**
+         * SourceIssuePageOut
+         * @description GET /api/accounts/{id}/source-issues — bounded, SQL-filtered page.
+         */
+        SourceIssuePageOut: {
+            /** Schema Version */
+            schema_version: string;
+            /** Generated At */
+            generated_at: string;
+            /** Account Id */
+            account_id: number;
+            /** Category */
+            category: string;
+            /** Q */
+            q: string;
+            /** Folder */
+            folder: number | null;
+            /** Reason */
+            reason: string | null;
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Total */
+            total: number;
+            /** Has More */
+            has_more: boolean;
+            summary: components["schemas"]["SourceIssueSummaryOut"];
+            /** Items */
+            items: components["schemas"]["SourceIssueRowOut"][];
+        };
+        /**
+         * SourceIssueRowOut
+         * @description One source with a recorded read problem.
+         *
+         *     Raw last_error text is never returned: the persisted sentence can carry
+         *     arbitrary Telegram details. Only the whitelisted classification, flags and
+         *     timestamps leave the server. record_updated_at is the row's updated_at
+         *     (when the record last changed), not when a read failed.
+         */
+        SourceIssueRowOut: {
+            /** Id */
+            id: number;
+            /** Channel Id */
+            channel_id: number;
+            /** Title */
+            title: string;
+            /** Username */
+            username: string | null;
+            /** Kind */
+            kind: string;
+            /**
+             * Category
+             * @enum {string}
+             */
+            category: "unreadable" | "read_error" | "disabled";
+            /** Code */
+            code: string;
+            /** Label */
+            label: string;
+            /** Error Code */
+            error_code: string | null;
+            /** Error Label */
+            error_label: string | null;
+            /** Enabled */
+            enabled: boolean;
+            /** Unreadable */
+            unreadable: boolean;
+            /** Can Read */
+            can_read: boolean;
+            /** Is Member */
+            is_member: boolean;
+            /** Block Code */
+            block_code: string | null;
+            /** Block Label */
+            block_label: string | null;
+            /** Record Updated At */
+            record_updated_at: string | null;
+            /** Last Synced At */
+            last_synced_at: string | null;
+            /** Last Msg Id */
+            last_msg_id: number;
+            /** Head Msg Id */
+            head_msg_id: number;
+            /** Lag */
+            lag: number;
+            /**
+             * Read State
+             * @enum {string}
+             */
+            read_state: "unreadable" | "read_error" | "disabled" | "unknown" | "behind" | "caught_up";
+            /** Folders */
+            folders: components["schemas"]["SourceIssueFolderOut"][];
+            /** Rule Count */
+            rule_count: number;
+            /** Rules */
+            rules: components["schemas"]["SourceIssueRuleOut"][];
+            /** Rules Truncated */
+            rules_truncated: boolean;
+        };
+        /**
+         * SourceIssueRuleOut
+         * @description An enabled rule that currently applies to this source.
+         *
+         *     Mirrors the ingest resolution: a source-specific route wins over a folder
+         *     route for the same destination; folder routes are the fallback.
+         */
+        SourceIssueRuleOut: {
+            /** Id */
+            id: number;
+            /** Mode */
+            mode: string;
+            /**
+             * Scope
+             * @enum {string}
+             */
+            scope: "source" | "folder";
+            /** Folder Title */
+            folder_title: string | null;
+            /** Destination Id */
+            destination_id: number;
+            /** Destination Channel Id */
+            destination_channel_id: number;
+            /** Destination Title */
+            destination_title: string;
+            /** Destination Username */
+            destination_username: string | null;
+        };
+        /**
+         * SourceIssueSummaryOut
+         * @description Account-wide exception counts; categories partition the rows.
+         */
+        SourceIssueSummaryOut: {
+            /** Sources Total */
+            sources_total: number;
+            /** Active */
+            active: number;
+            /** Unreadable */
+            unreadable: number;
+            /** Read Error */
+            read_error: number;
+            /** Disabled */
+            disabled: number;
+            /** All */
+            all: number;
+            /** Sources With Errors */
+            sources_with_errors: number;
+            /** Unreadable Sources */
+            unreadable_sources: number;
+        };
+        /**
          * SourceOut
          * @description A channel the account follows, as /api/sources and /api/folders return it.
          */
@@ -6762,6 +6949,18 @@ export interface components {
              * @default true
              */
             stale: boolean;
+            /**
+             * Fresh
+             * @default false
+             */
+            fresh: boolean;
+            /**
+             * Status Source
+             * @default none
+             */
+            status_source: string;
+            status_publish?: components["schemas"]["StorageCachePublishOut"] | null;
+            telemetry?: components["schemas"]["StorageCacheTelemetryOut"];
             /** High Watermark Bytes */
             high_watermark_bytes?: number | null;
             /** Low Watermark Bytes */
@@ -6799,6 +6998,57 @@ export interface components {
              * @default
              */
             skip_reason: string;
+        };
+        /** StorageCachePublishOut */
+        StorageCachePublishOut: {
+            /**
+             * Ok
+             * @default false
+             */
+            ok: boolean;
+            /**
+             * Generation
+             * @default 0
+             */
+            generation: number;
+            /** Last Attempt At */
+            last_attempt_at?: string | null;
+            /** Last Success At */
+            last_success_at?: string | null;
+            /** Last Error Code */
+            last_error_code?: string | null;
+            /** Last Error At */
+            last_error_at?: string | null;
+            /**
+             * Failures
+             * @default 0
+             */
+            failures: number;
+        };
+        /** StorageCacheTelemetryOut */
+        StorageCacheTelemetryOut: {
+            /**
+             * Present
+             * @default false
+             */
+            present: boolean;
+            /**
+             * Ready
+             * @default false
+             */
+            ready: boolean;
+            /** Mode */
+            mode?: string | null;
+            /**
+             * Owned By Data Owner
+             * @default false
+             */
+            owned_by_data_owner: boolean;
+            /**
+             * Reason
+             * @default
+             */
+            reason: string;
         };
         /** StorageExternalBackupsOut */
         StorageExternalBackupsOut: {
@@ -6887,6 +7137,48 @@ export interface components {
             summary?: {
                 [key: string]: components["schemas"]["StorageInventoryClassOut"];
             };
+            /** Items */
+            items?: components["schemas"]["StoragePendingItemOut"][];
+            /**
+             * Total Items
+             * @default 0
+             */
+            total_items: number;
+            /**
+             * Truncated
+             * @default false
+             */
+            truncated: boolean;
+            /**
+             * Pending Bytes
+             * @default 0
+             */
+            pending_bytes: number;
+            /**
+             * Unknown Bytes
+             * @default 0
+             */
+            unknown_bytes: number;
+            /**
+             * Safe Bytes
+             * @default 0
+             */
+            safe_bytes: number;
+            /**
+             * Protected Bytes
+             * @default 0
+             */
+            protected_bytes: number;
+            /**
+             * Pending Reclaim Estimate Bytes
+             * @default 0
+             */
+            pending_reclaim_estimate_bytes: number;
+            /**
+             * Pending Reclaim Estimate Complete
+             * @default true
+             */
+            pending_reclaim_estimate_complete: boolean;
         };
         /** StorageLastRunOut */
         StorageLastRunOut: {
@@ -6923,6 +7215,34 @@ export interface components {
             /** Error Count */
             error_count?: number | null;
         };
+        /** StorageLedgerCategoryOut */
+        StorageLedgerCategoryOut: {
+            /**
+             * Logical Bytes
+             * @default 0
+             */
+            logical_bytes: number;
+            /**
+             * Allocated Bytes
+             * @default 0
+             */
+            allocated_bytes: number;
+            /**
+             * Files
+             * @default 0
+             */
+            files: number;
+            /**
+             * Items
+             * @default 0
+             */
+            items: number;
+            /**
+             * Complete
+             * @default true
+             */
+            complete: boolean;
+        };
         /** StorageLedgerGroupOut */
         StorageLedgerGroupOut: {
             /**
@@ -6957,6 +7277,11 @@ export interface components {
              * @default
              */
             state: string;
+            /**
+             * Category
+             * @default
+             */
+            category: string;
             /**
              * Logical Bytes
              * @default 0
@@ -6997,6 +7322,20 @@ export interface components {
              * @default 0
              */
             known_total_bytes: number;
+            /** Files Bytes */
+            files_bytes?: number | null;
+            /** Files Allocated Bytes */
+            files_allocated_bytes?: number | null;
+            /**
+             * Image Estimate Bytes
+             * @default 0
+             */
+            image_estimate_bytes: number;
+            /**
+             * Container Log Bytes
+             * @default 0
+             */
+            container_log_bytes: number;
             /**
              * Over Budget
              * @default false
@@ -7028,12 +7367,36 @@ export interface components {
              */
             unknown_bytes: number;
             /**
+             * Unknown Allocated Bytes
+             * @default 0
+             */
+            unknown_allocated_bytes: number;
+            /**
+             * Business Bytes
+             * @default 0
+             */
+            business_bytes: number;
+            /**
+             * Persistent Bytes
+             * @default 0
+             */
+            persistent_bytes: number;
+            /**
+             * Rebuildable Bytes
+             * @default 0
+             */
+            rebuildable_bytes: number;
+            /**
              * Complete
              * @default true
              */
             complete: boolean;
             /** Reclaimable Bytes */
             reclaimable_bytes?: number | null;
+            /** Categories */
+            categories?: {
+                [key: string]: components["schemas"]["StorageLedgerCategoryOut"];
+            };
             /** Groups */
             groups?: {
                 [key: string]: components["schemas"]["StorageLedgerGroupOut"];
@@ -7075,8 +7438,14 @@ export interface components {
             total_bytes?: number | null;
             /** Known Total Bytes */
             known_total_bytes?: number | null;
+            /** Known Total Allocated Bytes */
+            known_total_allocated_bytes?: number | null;
             /** Budget Bytes */
             budget_bytes?: number | null;
+            /** Components */
+            components?: {
+                [key: string]: unknown;
+            };
             ledger?: components["schemas"]["StorageLedgerOut"] | null;
             images: components["schemas"]["StorageImagesOut"];
             backups: components["schemas"]["StorageBackupsOut"];
@@ -7094,6 +7463,82 @@ export interface components {
             /** Reason */
             reason: string;
             inventory?: components["schemas"]["StorageInventoryOut"] | null;
+        };
+        /**
+         * StoragePendingItemOut
+         * @description One bounded, masked entry of the read-only pending-approval list.
+         */
+        StoragePendingItemOut: {
+            /** Id */
+            id: string;
+            /**
+             * Root
+             * @default
+             */
+            root: string;
+            /**
+             * Relative Path
+             * @default
+             */
+            relative_path: string;
+            /**
+             * Type
+             * @default
+             */
+            type: string;
+            /**
+             * Classification
+             * @default
+             */
+            classification: string;
+            /**
+             * Action
+             * @default none
+             */
+            action: string;
+            /**
+             * Reason
+             * @default
+             */
+            reason: string;
+            /**
+             * Logical Bytes
+             * @default 0
+             */
+            logical_bytes: number;
+            /**
+             * Allocated Bytes
+             * @default 0
+             */
+            allocated_bytes: number;
+            /**
+             * Age Days
+             * @default 0
+             */
+            age_days: number;
+            /**
+             * Mode
+             * @default
+             */
+            mode: string;
+            /** Set */
+            set?: string | null;
+            /** Version */
+            version?: string | null;
+            /** Revision */
+            revision?: string | null;
+            /** Duplicate Of */
+            duplicate_of?: string | null;
+            /**
+             * Reclaim Estimate Bytes
+             * @default 0
+             */
+            reclaim_estimate_bytes: number;
+            /**
+             * Reversible
+             * @default false
+             */
+            reversible: boolean;
         };
         /** StoragePersistentOut */
         StoragePersistentOut: {
@@ -7982,6 +8427,44 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AccountOut"][];
+                };
+            };
+        };
+    };
+    list_source_issues_api_accounts__account_id__source_issues_get: {
+        parameters: {
+            query?: {
+                category?: "active" | "unreadable" | "read_error" | "disabled" | "all";
+                q?: string;
+                folder?: number | null;
+                reason?: ("unreadable" | "rate_limit" | "slow_mode" | "channel_unavailable" | "permission" | "session" | "network" | "filtered" | "protected" | "catchup_failed") | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path: {
+                account_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceIssuePageOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

@@ -275,6 +275,7 @@ class ContainerInfo:
     image_id: str
     image_ref: str
     state: str
+    health: str
     labels: dict[str, str]
     log_config: dict[str, Any]
     log_path: str
@@ -350,6 +351,7 @@ def inspect_docker(docker: Any, compose: Path | None, service: str) -> DockerInv
                         image_id=item.get("Image") or "",
                         image_ref=config.get("Image") or "",
                         state=((item.get("State") or {}).get("Status") or ""),
+                        health=((((item.get("State") or {}).get("Health") or {}).get("Status")) or "none"),
                         labels=config.get("Labels") or {},
                         log_config={"Type": log_cfg.get("Type"), "Config": log_cfg.get("Config") or {}},
                         log_path=item.get("LogPath") or "",
@@ -386,7 +388,7 @@ def _image_refs_to_ids(inv: DockerInventory, refs: list[str]) -> set[str]:
     wanted = set(refs)
     found: set[str] = set()
     for image_id, info in inv.images.items():
-        if any(tag in wanted for tag in info.tags):
+        if image_id in wanted or any(tag in wanted for tag in info.tags):
             found.add(image_id)
     return found
 
@@ -461,13 +463,20 @@ def _pin_compose_image(text: str, service: str, image: str) -> str:
     raise StorageError(f"compose service image not found while pinning: {service}")
 
 
-def _fernet_token_valid(secret: str, token: str) -> bool:
-    """Verify a Fernet token HMAC with the project secret (no decryption)."""
+def _fernet_token_shape(token: str) -> bytes | None:
     try:
         raw = base64.urlsafe_b64decode(token.encode("ascii"))
     except Exception:
-        return False
+        return None
     if len(raw) < 73 or raw[0] != 0x80:
+        return None
+    return raw
+
+
+def _fernet_token_valid(secret: str, token: str) -> bool:
+    """Verify a Fernet token HMAC with the project secret (no decryption)."""
+    raw = _fernet_token_shape(token)
+    if raw is None:
         return False
     digest = hashlib.sha256(secret.encode("utf-8")).digest()
     # Fernet splits the 32-byte key: signing key is the first 16 bytes.
@@ -476,7 +485,13 @@ def _fernet_token_valid(secret: str, token: str) -> bool:
 
 
 def _verify_secret_pairing(db_path: Path, secret_text: str) -> tuple[str, str]:
-    """Prove the restore secret can decrypt the backup's encrypted material.
+    """Check the restore secret against every encrypted account token.
+
+    This is an HMAC pairing proof only: it does not decrypt tokens and makes
+    no claim that plaintext was recovered.  All encrypted rows must be
+    supported Fernet tokens and every one must match; a single match cannot
+    hide another account encrypted with a different key.  Raw secrets and
+    tokens are never returned or logged.
 
     Returns (state, reason): ok | unproven | mismatch | unavailable.
     """
@@ -488,17 +503,22 @@ def _verify_secret_pairing(db_path: Path, secret_text: str) -> tuple[str, str]:
     try:
         try:
             rows = conn.execute(
-                "SELECT session_enc FROM accounts WHERE session_enc IS NOT NULL AND session_enc != '' LIMIT 50"
+                "SELECT session_enc FROM accounts WHERE session_enc IS NOT NULL AND session_enc != ''"
             ).fetchall()
         except sqlite3.Error:
             return "unproven", "accounts_table_missing"
         tokens = [str(row[0]) for row in rows if row and row[0]]
         if not tokens:
             return "unproven", "no_encrypted_material"
+        mismatch = False
         for token in tokens:
-            if _fernet_token_valid(secret_text, token):
-                return "ok", "fernet_hmac_match"
-        return "mismatch", "fernet_hmac_mismatch"
+            if _fernet_token_shape(token) is None:
+                return "unproven", "unsupported_encrypted_material"
+            if not _fernet_token_valid(secret_text, token):
+                mismatch = True
+        if mismatch:
+            return "mismatch", "fernet_hmac_mismatch"
+        return "ok", "fernet_hmac_match"
     finally:
         conn.close()
 
@@ -541,6 +561,15 @@ def _verify_materials(
     if not isinstance(binding, dict):
         binding = {}
     hard_failure = False
+    if str(binding.get("service") or "") != service:
+        reasons.append("compose_binding_service_mismatch")
+        hard_failure = True
+    if not _is_full_image_id(binding.get("image_id")):
+        reasons.append("compose_binding_image_missing")
+        hard_failure = True
+    elif str(binding.get("image_id")) != source_id:
+        reasons.append("compose_binding_image_mismatch")
+        hard_failure = True
 
     # --- secret copy: format + pairing with the backup's encrypted rows ---
     secret_name = str(manifest.get("secret_copy_file") or "")
@@ -577,6 +606,9 @@ def _verify_materials(
     if not compose_name:
         reasons.append("compose_copy_missing")
     else:
+        if not str(binding.get("compose_sha256") or ""):
+            reasons.append("compose_binding_sha_missing")
+            hard_failure = True
         compose_path = backup_path.with_name(compose_name)
         try:
             compose_text = _read_small_text(compose_path, 2 * 1024 * 1024)
@@ -591,13 +623,13 @@ def _verify_materials(
                 evidence["compose"]["pinned"] = True
             elif source_id and image_line == str(source.get("image_ref") or ""):
                 reasons.append("compose_not_pinned")
-            elif binding.get("image_id") and image_line == str(binding.get("image_id")):
-                compose_ok = True
-                evidence["compose"]["pinned"] = True
             else:
+                # The compose image must be the exact source full image ID.
+                # A fallback field (binding image_id, image_ref, tag) is never
+                # accepted as proof that compose pins the restored image.
                 reasons.append("compose_image_mismatch")
                 hard_failure = True
-            if binding.get("compose_sha256") and str(manifest.get("compose_copy_sha256") or "") != str(binding.get("compose_sha256")):
+            if str(manifest.get("compose_copy_sha256") or "") != str(binding.get("compose_sha256") or ""):
                 reasons.append("compose_binding_sha_mismatch")
                 hard_failure = True
         except (OSError, StorageError) as exc:
@@ -605,7 +637,7 @@ def _verify_materials(
 
     # --- source deployment claims ---
     source_complete = bool(
-        source_id.startswith("sha256:")
+        _is_full_image_id(source_id)
         and source_version
         and source_revision
         and source_title == service
@@ -647,13 +679,26 @@ def _verify_materials(
         except (DockerError, ValueError, json.JSONDecodeError):
             reasons.append("image_missing")
 
-    # --- rollback target: a claimed rollback image must exist and match ---
+    # --- rollback target: every declared target must exist and match ---
+    # The declaration is checked even when it names the same image as the
+    # source; the actual OCI labels, not the manifest claim, decide identity.
     target = manifest.get("target_rollback")
     if not isinstance(target, dict):
         target = {}
+    rollback_declared = bool(target)
+    rollback_ok = not rollback_declared
     rollback_id = str(target.get("image_id") or "")
-    if rollback_id and rollback_id != source_id:
-        if docker is None:
+    if rollback_declared:
+        target_version = str(target.get("version") or "")
+        target_revision = str(target.get("revision") or "")
+        target_title = str(target.get("title") or "")
+        if not _is_full_image_id(rollback_id):
+            reasons.append("target_rollback_image_id_invalid")
+            hard_failure = True
+        elif not target_version or not target_revision or target_title != service:
+            reasons.append("target_rollback_incomplete")
+            hard_failure = True
+        elif docker is None:
             reasons.append("target_rollback_unchecked")
         else:
             evidence["rollback"]["checked"] = True
@@ -665,13 +710,14 @@ def _verify_materials(
                     identity = (
                         str(item.get("Id") or "") == rollback_id
                         and labels.get("org.opencontainers.image.title") == service
-                        and str(labels.get("org.opencontainers.image.version") or "") == str(target.get("version") or "")
-                        and str(labels.get("org.opencontainers.image.revision") or "") == str(target.get("revision") or "")
+                        and str(labels.get("org.opencontainers.image.version") or "") == target_version
+                        and str(labels.get("org.opencontainers.image.revision") or "") == target_revision
                     )
                     evidence["rollback"]["present"] = True
                     evidence["rollback"]["identity"] = identity
                     if identity:
                         evidence["rollback"]["verified"] = True
+                        rollback_ok = True
                     else:
                         reasons.append("target_rollback_identity_mismatch")
                         hard_failure = True
@@ -682,15 +728,34 @@ def _verify_materials(
                 reasons.append("target_rollback_unavailable")
                 hard_failure = True
 
+    # A manifest's own drill claim is not independent proof.  It is recorded
+    # as a claim only; the drill stays unverified until an operator-controlled
+    # record (outside this app-writable manifest) proves it.
     drill = manifest.get("restore_drill")
     if isinstance(drill, dict) and str(drill.get("status") or "") in ("drilled", "verified") and drill.get("at"):
-        evidence["drill"] = {"status": "verified", "at": drill.get("at"), "producer": drill.get("producer") or ""}
+        evidence["drill"] = {
+            "status": "claimed_unverified",
+            "claimed_status": str(drill.get("status") or ""),
+            "at": drill.get("at"),
+            "producer": drill.get("producer") or "",
+            "verified": False,
+            "reason": "manifest_self_report_only",
+        }
+    else:
+        evidence["drill"] = {"status": "not_drilled", "verified": False}
 
     if hard_failure:
         return {"status": "failed", "evidence": evidence}
-    if secret_ok and compose_ok and image_ok and source_complete:
+    if secret_ok and compose_ok and image_ok and source_complete and rollback_ok:
         return {"status": "material_verified", "evidence": evidence}
     return {"status": "db_verified", "evidence": evidence}
+
+
+FULL_IMAGE_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+def _is_full_image_id(value: Any) -> bool:
+    return isinstance(value, str) and bool(FULL_IMAGE_ID_RE.fullmatch(value))
 
 
 def _image_identity_valid(info: ImageInfo, service: str) -> bool:
@@ -709,7 +774,14 @@ def classify_images(
     *,
     restore_source_images: set[str] | None = None,
 ) -> dict[str, Any]:
-    """Classify tg-copy images. Any ledger doubt makes the plan fail closed."""
+    """Classify tg-copy images. Any ledger doubt makes the plan fail closed.
+
+    Removal is only allowed when the current container is really running and
+    healthy on the exact image recorded by the private deployment ledger, the
+    rollback (LKG) record is complete and matches the actual OCI image, the
+    compose service selects the current image, and current != rollback.  A
+    missing field is never treated as a match.
+    """
     protected: dict[str, list[str]] = {}
     tgcopy_ids: list[str] = []
     ledger_issues: list[str] = []
@@ -730,51 +802,75 @@ def classify_images(
             "delete_allowed": False,
         }
 
-    current_id = None
+    current_container = None
     if inv.current_container_id:
         for container in inv.containers:
             if container.id == inv.current_container_id:
-                current_id = container.image_id
-    if not inv.current_container_id or not current_id:
+                current_container = container
+                break
+    current_id = current_container.image_id if current_container else None
+    if not inv.current_container_id or current_container is None or not current_id:
         ledger_issues.append("current_container_unknown")
+    else:
+        if current_container.state != "running":
+            ledger_issues.append("current_container_not_running")
+        if str(current_container.health or "none") not in ("healthy", "none"):
+            ledger_issues.append("current_container_unhealthy")
+        if not _is_full_image_id(current_id):
+            ledger_issues.append("current_container_image_id_invalid")
     if current_id:
         protect(current_id, "current_container")
     for container in inv.containers:
         protect(container.image_id, "container_reference")
-    for image_id in _image_refs_to_ids(inv, inv.compose_images):
+    compose_ids = _image_refs_to_ids(inv, inv.compose_images)
+    for image_id in compose_ids:
         protect(image_id, "compose_selected")
+    if not inv.compose_images:
+        ledger_issues.append("compose_selection_missing")
+    elif current_id and current_id not in compose_ids:
+        ledger_issues.append("compose_current_mismatch")
+
     current_state = state.get("current") or {}
     rollback_state = state.get("rollback") or {}
-    if not current_state.get("image_id"):
-        ledger_issues.append("ledger_missing")
-    else:
-        ledger_id = str(current_state["image_id"])
-        info = inv.images.get(ledger_id)
+
+    def validate_ledger_image(entry: dict[str, Any], prefix: str) -> str | None:
+        raw_id = entry.get("image_id")
+        if not raw_id:
+            ledger_issues.append(f"ledger_{prefix}_missing")
+            return None
+        if not _is_full_image_id(raw_id):
+            ledger_issues.append(f"ledger_{prefix}_image_id_invalid")
+            return None
+        image_id = str(raw_id)
+        info = inv.images.get(image_id)
         if info is None:
-            ledger_issues.append("ledger_current_missing")
-        elif not _image_identity_valid(info, policy.service):
-            ledger_issues.append("ledger_current_identity_invalid")
-        else:
-            protect(ledger_id, "ledger_current")
-            if current_id and current_id != ledger_id:
-                ledger_issues.append("current_container_mismatch")
-            version = str(current_state.get("version") or "")
-            revision = str(current_state.get("revision") or "")
-            if version and info.labels.get("org.opencontainers.image.version") != version:
-                ledger_issues.append("ledger_current_version_mismatch")
-            if revision and info.labels.get("org.opencontainers.image.revision") != revision:
-                ledger_issues.append("ledger_current_revision_mismatch")
-    if not rollback_state.get("image_id"):
-        ledger_issues.append("ledger_rollback_missing")
-    else:
-        ledger_id = str(rollback_state["image_id"])
-        info = inv.images.get(ledger_id)
-        if info is None:
-            ledger_issues.append("ledger_rollback_missing")
-        elif not _image_identity_valid(info, policy.service):
-            ledger_issues.append("ledger_rollback_identity_invalid")
-        else:
-            protect(ledger_id, "verified_rollback")
+            ledger_issues.append(f"ledger_{prefix}_missing")
+            return None
+        protect(image_id, "ledger_current" if prefix == "current" else "verified_rollback")
+        if not _image_identity_valid(info, policy.service):
+            ledger_issues.append(f"ledger_{prefix}_identity_invalid")
+            return image_id
+        declared_title = entry.get("title")
+        if declared_title is not None and str(declared_title) != policy.service:
+            ledger_issues.append(f"ledger_{prefix}_title_mismatch")
+        for name, label in (
+            ("version", "org.opencontainers.image.version"),
+            ("revision", "org.opencontainers.image.revision"),
+        ):
+            declared = entry.get(name)
+            if not isinstance(declared, str) or not declared.strip():
+                ledger_issues.append(f"ledger_{prefix}_{name}_missing")
+            elif info.labels.get(label) != declared:
+                ledger_issues.append(f"ledger_{prefix}_{name}_mismatch")
+        return image_id
+
+    current_ledger_id = validate_ledger_image(current_state, "current")
+    rollback_ledger_id = validate_ledger_image(rollback_state, "rollback")
+    if current_ledger_id and rollback_ledger_id and current_ledger_id == rollback_ledger_id:
+        ledger_issues.append("current_equals_rollback")
+    if current_ledger_id and current_id and current_id != current_ledger_id:
+        ledger_issues.append("current_container_mismatch")
+
     for source_id in sorted(restore_source_images or set()):
         if not source_id:
             continue
@@ -795,7 +891,7 @@ def classify_images(
         if any(tag.startswith(f"{policy.service}:") for tag in tags):
             tgcopy_ids.append(image_id)
         if not tags:
-            if any(tag.startswith(f"{policy.service}:") for tag in tags) or _image_identity_valid(info, policy.service):
+            if _image_identity_valid(info, policy.service):
                 protect(image_id, "untagged_unknown")
             continue
         if not all(tag.startswith(f"{policy.service}:") for tag in tags):
@@ -806,10 +902,8 @@ def classify_images(
             protect(image_id, "unknown_identity")
 
     candidates = [i for i in tgcopy_ids if i not in protected]
-    rollback_verified = (
-        bool(rollback_state.get("image_id"))
-        and str(rollback_state["image_id"]) in inv.images
-        and _image_identity_valid(inv.images[str(rollback_state["image_id"])], policy.service)
+    rollback_verified = bool(rollback_ledger_id) and not any(
+        issue.startswith("ledger_rollback") for issue in ledger_issues
     )
     if not rollback_verified and policy.images_keep >= 2:
         spare = sorted(
@@ -1426,6 +1520,7 @@ def scan_backups(
     verify_hash: bool = True,
     docker: Any = None,
     service: str | None = None,
+    trusted: bool = True,
 ) -> dict[str, Any]:
     """Inventory backup sets and classify their recoverability evidence.
 
@@ -1433,6 +1528,10 @@ def scan_backups(
     database passes integrity checks, the restore secret pairs with the
     backup's encrypted rows, the restore compose pins the exact source image,
     and that image is locally present with matching OCI labels.
+
+    trusted=False is the app-writable DB-only cohort.  Its manifests and
+    material copies are never allowed to prove material completeness or count
+    toward the host restore barrier, even when they look internally valid.
     """
     service = service or policy.service
     sets: list[dict[str, Any]] = []
@@ -1511,12 +1610,14 @@ def scan_backups(
                         kind = "invalid"
                         reasons.append("manifest_status")
                     if kind == "verified":
-                        if verify_hash:
+                        if verify_hash and trusted:
                             material = _verify_materials(path, manifest, docker=docker, service=service)
                             if material["status"] == "failed":
                                 kind = "invalid"
                                 reasons.append("material_verification_failed")
                                 reasons.extend(str(r) for r in material["evidence"].get("reasons", [])[:4])
+                        elif not trusted:
+                            material = {"status": "db_verified", "evidence": {"reasons": ["untrusted_domain"]}}
                         else:
                             material = {"status": "db_verified", "evidence": {"reasons": ["hash_unverified"]}}
         elif APP_BACKUP_RE.match(name) and db_ok:
@@ -1543,8 +1644,10 @@ def scan_backups(
             "restore_set_id": str((manifest or {}).get("restore_set_id") or ""),
             "material_status": material_status,
             "material_evidence": material_evidence,
-            "restore_drill_verified": bool(drill_evidence.get("status") == "verified"),
-            "restore_complete": bool(kind == "verified" and material_status == "material_verified"),
+            "trusted": trusted,
+            "trust_domain": "host" if trusted else "app",
+            "restore_drill_verified": bool(trusted and drill_evidence.get("status") == "verified"),
+            "restore_complete": bool(trusted and kind == "verified" and material_status == "material_verified"),
             "db_evidence": db_evidence,
             "source": "app" if APP_BACKUP_RE.match(name) else ("manifest" if manifest_present else "legacy"),
             "reasons": reasons,
@@ -1600,6 +1703,10 @@ def _backup_protection_reasons(
         reasons.append("migration_checkpoint")
     if item["kind"] != "verified":
         reasons.append("not_verified")
+    elif not item.get("restore_complete"):
+        # An old copy that cannot be proven restorable is retained and the
+        # reason is reported; disk pressure never licenses dropping it.
+        reasons.append("material_unverified")
     deployed = [v for v in verified if (v.get("manifest") or {}).get("deployment_status") == "deployed"]
     if deployed and item["name"] == deployed[0]["name"]:
         reasons.append("latest_successful_deployment")
@@ -1859,6 +1966,45 @@ def release_state_lock(fd: int) -> None:
         os.close(fd)
 
 
+def _state_lock_held(state_dir: Path) -> bool:
+    """Return True only when a live process holds the shared state lock."""
+    lock_path = Path(state_dir) / LOCK_NAME
+    try:
+        st = os.lstat(lock_path)
+    except OSError:
+        return False
+    if (
+        not stat.S_ISREG(st.st_mode)
+        or st.st_uid != os.geteuid()
+        or st.st_mode & 0o027
+        or st.st_nlink != 1
+    ):
+        return False
+    try:
+        fd = os.open(lock_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return False
+    held = False
+    try:
+        fst = os.fstat(fd)
+        if (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
+            return False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            held = True
+        except OSError:
+            held = False
+        else:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                held = False
+    finally:
+        os.close(fd)
+    return held
+
+
 def current_revision(db: Path) -> str | None:
     if not db.is_file():
         return None
@@ -2087,6 +2233,7 @@ CACHE_STATUS_SCHEMA = "tgcopy-cache-governance-1"
 CACHE_STATUS_NAME = "library-cache-status.json"
 CACHE_MODES = ("off", "report_only", "enforce")
 CACHE_STALE_SECONDS = 900
+CACHE_TELEMETRY_DIRNAME = "telemetry"
 
 
 def _int_field(raw: dict[str, Any], key: str, default: int | None = None) -> int | None:
@@ -2096,16 +2243,155 @@ def _int_field(raw: dict[str, Any], key: str, default: int | None = None) -> int
     return value
 
 
-def _read_cache_governance(data_dir: Path, now: datetime) -> dict[str, Any] | None:
-    path = data_dir / "runtime" / CACHE_STATUS_NAME
+def cache_telemetry_dir(data_dir: Path) -> Path:
+    """App-owned telemetry directory (one level below the shared runtime dir)."""
+    return data_dir / "runtime" / CACHE_TELEMETRY_DIRNAME
+
+
+def _cache_status_candidates(data_dir: Path) -> list[tuple[str, Path]]:
+    runtime = data_dir / "runtime"
+    return [
+        ("telemetry", cache_telemetry_dir(data_dir) / CACHE_STATUS_NAME),
+        # Compatibility read of the pre-070 location.  data/runtime is shared
+        # with host tools that reset it to root:amane 0750, so new publishes go
+        # to the telemetry subdirectory; an old file is still accepted.
+        ("legacy", runtime / CACHE_STATUS_NAME),
+    ]
+
+
+def _owner_allows(st: os.stat_result, owner: os.stat_result, bits: int) -> bool:
+    if st.st_uid == owner.st_uid:
+        return bool(st.st_mode & (bits << 6))
+    if st.st_gid == owner.st_gid:
+        return bool(st.st_mode & (bits << 3))
+    return bool(st.st_mode & bits)
+
+
+def _telemetry_dir_state(data_dir: Path) -> dict[str, Any]:
+    """Read-only state of the app-owned cache telemetry directory."""
+    info: dict[str, Any] = {
+        "present": False,
+        "ready": False,
+        "mode": None,
+        "owned_by_data_owner": False,
+        "reason": "missing",
+    }
     try:
-        st = os.lstat(path)
-        if not stat.S_ISREG(st.st_mode) or st.st_size > 256 * 1024:
-            return None
-        raw = _read_json_file(path, max_bytes=256 * 1024)
-    except (OSError, StorageError, ValueError, json.JSONDecodeError):
-        return None
-    if not isinstance(raw, dict) or raw.get("schema") != CACHE_STATUS_SCHEMA:
+        data_st = os.lstat(data_dir)
+    except OSError:
+        info["reason"] = "data_dir_missing"
+        return info
+    telemetry = cache_telemetry_dir(data_dir)
+    try:
+        st = os.lstat(telemetry)
+    except OSError:
+        return info
+    if not stat.S_ISDIR(st.st_mode):
+        info["reason"] = "not_dir"
+        return info
+    info["present"] = True
+    info["mode"] = f"{stat.S_IMODE(st.st_mode):04o}"
+    info["owned_by_data_owner"] = st.st_uid == data_st.st_uid and st.st_gid == data_st.st_gid
+    if not _owner_allows(st, data_st, 0o2):
+        info["reason"] = "not_writable_by_app"
+        return info
+    try:
+        parent = os.lstat(data_dir / "runtime")
+    except OSError:
+        info["reason"] = "runtime_missing"
+        return info
+    if not stat.S_ISDIR(parent.st_mode) or not _owner_allows(parent, data_st, 0o1):
+        info["reason"] = "runtime_not_traversable"
+        return info
+    info["ready"] = True
+    info["reason"] = ""
+    return info
+
+
+def ensure_cache_telemetry_dir(data_dir: Path) -> dict[str, Any]:
+    """Create data/runtime/telemetry owned by the data directory's uid:gid (0750).
+
+    data/runtime is shared with host-side tools (the qBittorrent progress
+    monitor chowns it to root:amane 0750); the app-owned subdirectory keeps the
+    cache status writable across those rewrites without loosening permissions.
+    Only the telemetry directory is created/chowned; an existing data/runtime
+    is never chmod/chown-ed.
+    """
+    data_dir = Path(data_dir)
+    result: dict[str, Any] = {"ok": False, "created": False, "error": None}
+    try:
+        data_st = os.stat(data_dir)
+    except OSError:
+        result["error"] = "data_dir_stat_failed"
+        return result
+    uid, gid = data_st.st_uid, data_st.st_gid
+    runtime = data_dir / "runtime"
+    try:
+        rt = os.lstat(runtime)
+    except FileNotFoundError:
+        try:
+            runtime.mkdir(mode=0o750)
+            if os.geteuid() == 0:
+                os.chown(runtime, uid, gid)
+        except OSError:
+            result["error"] = "runtime_create_failed"
+            return result
+    except OSError:
+        result["error"] = "runtime_stat_failed"
+        return result
+    else:
+        if not stat.S_ISDIR(rt.st_mode):
+            result["error"] = "runtime_not_dir"
+            return result
+    telemetry = cache_telemetry_dir(data_dir)
+    try:
+        st = os.lstat(telemetry)
+    except FileNotFoundError:
+        try:
+            telemetry.mkdir(mode=0o750)
+            result["created"] = True
+        except OSError:
+            result["error"] = "telemetry_create_failed"
+            return result
+    except OSError:
+        result["error"] = "telemetry_stat_failed"
+        return result
+    else:
+        if not stat.S_ISDIR(st.st_mode):
+            result["error"] = "telemetry_not_dir"
+            return result
+    try:
+        os.chmod(telemetry, 0o750)
+        if os.geteuid() == 0:
+            os.chown(telemetry, uid, gid)
+    except OSError:
+        result["error"] = "telemetry_chmod_failed"
+        return result
+    state = _telemetry_dir_state(data_dir)
+    result["ok"] = bool(state["ready"])
+    result["state"] = state
+    if not result["ok"] and not result["error"]:
+        result["error"] = str(state.get("reason") or "not_ready")
+    return result
+
+
+def _read_cache_governance(data_dir: Path, now: datetime) -> dict[str, Any] | None:
+    raw: dict[str, Any] | None = None
+    source = ""
+    for name, path in _cache_status_candidates(data_dir):
+        try:
+            st = os.lstat(path)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > 256 * 1024:
+                continue
+            candidate = _read_json_file(path, max_bytes=256 * 1024)
+        except (OSError, StorageError, ValueError, json.JSONDecodeError):
+            continue
+        if not isinstance(candidate, dict) or candidate.get("schema") != CACHE_STATUS_SCHEMA:
+            continue
+        raw = candidate
+        source = name
+        break
+    if raw is None:
         return None
     mode = raw.get("mode") if raw.get("mode") in CACHE_MODES else "unknown"
     generated = raw.get("generated_at")
@@ -2117,11 +2403,27 @@ def _read_cache_governance(data_dir: Path, now: datetime) -> dict[str, Any] | No
         for key, value in list(reasons_raw.items())[:16]:
             if isinstance(key, str) and isinstance(value, int) and not isinstance(value, bool) and value >= 0:
                 reasons[key[:40]] = value
+    publish: dict[str, Any] | None = None
+    publish_raw = raw.get("publish")
+    if isinstance(publish_raw, dict):
+        publish = {
+            "ok": bool(publish_raw.get("ok")),
+            "generation": _int_field(publish_raw, "generation", 0),
+            "last_attempt_at": str(publish_raw.get("last_attempt_at") or "")[:40] or None,
+            "last_success_at": str(publish_raw.get("last_success_at") or "")[:40] or None,
+            "last_error_code": str(publish_raw.get("last_error_code") or "")[:40] or None,
+            "last_error_at": str(publish_raw.get("last_error_at") or "")[:40] or None,
+            "failures": _int_field(publish_raw, "failures", 0),
+        }
+    stale = age is None or age > CACHE_STALE_SECONDS
     return {
         "available": True,
+        "source": source,
         "generated_at": _iso(generated_dt) if generated_dt else None,
         "age_seconds": age,
-        "stale": age is None or age > CACHE_STALE_SECONDS,
+        "stale": stale,
+        "fresh": (not stale) and (publish is None or bool(publish.get("ok"))),
+        "status_publish": publish,
         "mode": mode,
         "high_watermark_bytes": _int_field(raw, "high_watermark_bytes"),
         "low_watermark_bytes": _int_field(raw, "low_watermark_bytes"),
@@ -2157,12 +2459,67 @@ def _cache_action(status: dict[str, Any] | None, cache_bytes: int, policy: Polic
     return "none"
 
 
+def _dedupe_backup_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Count each physical material set once.
+
+    The key combines restore_set_id, content hash and file identity so a copy
+    of the same file (same dev/inode) is counted once, while distinct backup
+    files that happen to carry identical database bytes remain distinct sets.
+    """
+    seen: set[tuple[Any, ...]] = set()
+    unique: list[dict[str, Any]] = []
+    for item in records:
+        restore_set_id = str(item.get("restore_set_id") or "")
+        digest = str(item.get("sha256") or "")
+        if item.get("dev") is not None and item.get("inode") is not None:
+            key: tuple[Any, ...] = (
+                "file", int(item["dev"]), int(item["inode"]), restore_set_id, digest
+            )
+        elif restore_set_id or digest:
+            key = ("set", restore_set_id, digest)
+        else:
+            key = ("name", str(item.get("name") or ""))
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(item)
+    return unique
+
+
 def _restore_set_facts(
     backups: dict[str, Any], external: dict[str, Any] | None
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[str]]:
+    """Separate the host's private material sets from the app-writable cohort.
+
+    Only host-private, trusted, material-verified sets count as restore sets
+    or contribute protected source/rollback images.  Duplicate copies of the
+    same restore_set_id, file identity, or content hash count once.
+    """
     external = external or {}
-    all_verified = list(backups.get("verified") or []) + list(external.get("verified") or [])
-    restore_sets = [item for item in all_verified if item.get("restore_complete")]
+    host_verified = _dedupe_backup_records(list(backups.get("verified") or []))
+    app_verified = _dedupe_backup_records(list(external.get("verified") or []))
+    # A copy of a host-private set in the app-writable cohort is the same
+    # material set, not a second one.  Trust-domain separation still keeps
+    # only host records eligible as restore sets.
+    host_keys = {
+        (str(item.get("restore_set_id") or ""), str(item.get("sha256") or ""))
+        for item in host_verified
+        if item.get("restore_set_id") or item.get("sha256")
+    }
+    app_verified = [
+        item
+        for item in app_verified
+        if not (
+            (str(item.get("restore_set_id") or ""), str(item.get("sha256") or "")) in host_keys
+            and (item.get("restore_set_id") or item.get("sha256"))
+        )
+    ]
+    all_verified = host_verified + app_verified
+    restore_sets = [
+        item
+        for item in host_verified
+        if item.get("restore_complete") and item.get("trusted", True)
+    ]
     restore_sets.sort(key=lambda item: (str(item.get("created_at")), item["name"]), reverse=True)
     images: set[str] = set()
     for item in restore_sets:
@@ -2216,10 +2573,75 @@ def _inventory_summary(
         )
     except Exception:
         return None
+    summary = inv.get("summary") or {}
+    items = inv.get("items") or []
+
+    def _bucket(name: str) -> dict[str, int]:
+        raw = summary.get(name) or {}
+        return {
+            "files": int(raw.get("files") or 0),
+            "logical_bytes": int(raw.get("logical_bytes") or 0),
+            "allocated_bytes": int(raw.get("allocated_bytes") or 0),
+        }
+
+    pending = [
+        item
+        for item in items
+        if item.get("classification") in (storage_ledger.CLASS_MANUAL, storage_ledger.CLASS_UNKNOWN)
+    ]
+    pending.sort(key=lambda item: (-int(item.get("logical_bytes") or 0), str(item.get("id") or "")))
+    shown: list[dict[str, Any]] = []
+    for item in pending[:40]:
+        classification = str(item.get("classification") or "")
+        action = str(item.get("action") or "none")
+        logical = int(item.get("logical_bytes") or 0)
+        # Only manual_pending rows that are not retained on purpose could be
+        # reclaimed after an operator approves them; nothing here is deleted
+        # by this tool.  Unknown rows carry no estimate.
+        estimate = logical if classification == storage_ledger.CLASS_MANUAL and action != "keep" else 0
+        shown.append(
+            {
+                "id": str(item.get("id") or "")[:300],
+                "root": str(item.get("root") or "")[:40],
+                "relative_path": str(item.get("relative_path") or "")[:300],
+                "type": str(item.get("type") or "")[:40],
+                "classification": classification[:40],
+                "action": action[:60],
+                "reason": str(item.get("reason") or "")[:80],
+                "logical_bytes": logical,
+                "allocated_bytes": int(item.get("allocated_bytes") or 0),
+                "age_days": int(item.get("age_seconds") or 0) // 86400,
+                "mode": str(item.get("mode") or "")[:8],
+                "set": str(item.get("set") or "")[:120] or None,
+                "version": str(item.get("version") or "")[:40] or None,
+                "revision": str(item.get("revision") or "")[:40] or None,
+                "duplicate_of": str(item.get("duplicate_of") or "")[:300] or None,
+                "reclaim_estimate_bytes": estimate,
+                "reversible": bool(item.get("duplicate_of")),
+            }
+        )
+    manual = _bucket(storage_ledger.CLASS_MANUAL)
+    unknown = _bucket(storage_ledger.CLASS_UNKNOWN)
+    safe = _bucket(storage_ledger.CLASS_SAFE)
+    protected = _bucket(storage_ledger.CLASS_PROTECTED)
+    pending_reclaim_all = sum(
+        int(item.get("logical_bytes") or 0)
+        for item in pending
+        if item.get("classification") == storage_ledger.CLASS_MANUAL and item.get("action") != "keep"
+    )
     return {
         "complete": bool(inv.get("complete")),
-        "summary": inv.get("summary") or {},
+        "summary": summary,
         "read_only": True,
+        "items": shown,
+        "total_items": len(pending),
+        "truncated": len(pending) > len(shown),
+        "pending_bytes": manual["logical_bytes"],
+        "unknown_bytes": unknown["logical_bytes"],
+        "safe_bytes": safe["logical_bytes"],
+        "protected_bytes": protected["logical_bytes"],
+        "pending_reclaim_estimate_bytes": pending_reclaim_all,
+        "pending_reclaim_estimate_complete": True,
     }
 
 
@@ -2247,7 +2669,12 @@ def _collect(
     if app_backup_dir.resolve() != backup_dir.resolve() and app_backup_dir.exists():
         try:
             external = scan_backups(
-                app_backup_dir, policy, verify_hash=verify_hash, docker=docker, service=service
+                app_backup_dir,
+                policy,
+                verify_hash=verify_hash,
+                docker=docker,
+                service=service,
+                trusted=False,
             )
         except Exception:
             external = {
@@ -2301,8 +2728,10 @@ def _collect(
     )
     cache_status = _read_cache_governance(data_dir, now)
     cache_action = _cache_action(cache_status, cache_bytes, policy)
+    cache_telemetry = _telemetry_dir_state(data_dir)
     return {
         "now": now,
+        "cache_telemetry": cache_telemetry,
         "runtime_dir": runtime_dir,
         "state_dir": state_dir,
         "state_path": state_path,
@@ -2326,10 +2755,92 @@ def _collect(
         "container_log_bytes": container_log_bytes,
         "log_info": log_info,
         "staging": staging,
+        "backup_dir": backup_dir,
+        "data_dir": data_dir,
+        "external_dir": app_backup_dir if external is not None else None,
         "audit_bytes": audit_bytes,
         "db_sizes": _db_sizes(db),
         "revision": current_revision(db),
         "secret": _secret_key_info(data_dir),
+    }
+
+
+def _deletion_gate(
+    *,
+    inv: DockerInventory,
+    state: dict[str, Any],
+    backups: dict[str, Any],
+    external: dict[str, Any] | None,
+    policy: Policy,
+    now: datetime,
+    staging: dict[str, Any] | None = None,
+    lock_ok: bool = True,
+    require_lock: bool = False,
+    state_path: Path | None = None,
+    backup_dir: Path | None = None,
+    external_dir: Path | None = None,
+    ledger_available: bool = True,
+) -> dict[str, Any]:
+    """Authoritative fail-closed gate shared by planning and execution.
+
+    Any failure here means every destructive category stays closed.  The same
+    inputs are re-read and re-verified before every unlink/rm in execution.
+    """
+    reasons: list[str] = []
+
+    def block(reason: str) -> None:
+        if reason not in reasons:
+            reasons.append(reason)
+
+    if not inv.available:
+        block("docker_unavailable")
+    if not backups.get("scan_complete"):
+        block("backup_scan_incomplete")
+    if not (external or {}).get("scan_complete", True):
+        block("app_backup_scan_incomplete")
+    if staging is not None and staging.get("complete") is False:
+        block("staging_scan_incomplete")
+    if require_lock and not lock_ok:
+        block("state_lock_not_held")
+    if state_path is not None and os.path.lexists(state_path):
+        try:
+            _check_private_dir(state_path.parent)
+            _check_trusted_file(state_path, max_bytes=256 * 1024)
+        except (StorageError, OSError):
+            block("state_file_unsafe")
+    if backup_dir is not None and not _safe_dir(backup_dir):
+        block("backup_dir_unsafe")
+    if external_dir is not None and external_dir.exists() and not _safe_dir(external_dir):
+        block("app_backup_dir_unsafe")
+    if not ledger_available:
+        block("ledger_unavailable")
+
+    all_verified, restore_sets, restore_images = _restore_set_facts(backups, external)
+    if len(restore_sets) < policy.backup_min_restore_sets:
+        block("restore_sets_below_minimum")
+    newest = max((str(item.get("created_at") or "") for item in restore_sets), default="")
+    newest_dt = _parse_iso(newest) if newest else None
+    if newest_dt is None:
+        block("restore_rpo_exceeded")
+    else:
+        age = (now - newest_dt).total_seconds()
+        if age < -300:
+            block("restore_timestamp_future")
+        elif age > 26 * 3600:
+            block("restore_rpo_exceeded")
+
+    image_plan = classify_images(inv, state, policy, restore_source_images=restore_images)
+    if not image_plan.get("delete_allowed"):
+        block("image_ledger_issues")
+        for issue in image_plan.get("ledger_issues") or []:
+            block(f"image:{issue}")
+    return {
+        "ok": not reasons,
+        "reasons": reasons,
+        "all_verified": all_verified,
+        "restore_sets": restore_sets,
+        "restore_images": restore_images,
+        "image_plan": image_plan,
     }
 
 
@@ -2338,7 +2849,6 @@ def _plan(ctx: dict[str, Any], policy: Policy) -> dict[str, Any]:
     backups = ctx["backups"]
     external = ctx.get("external_backups") or {}
     all_verified, restore_sets, restore_images = _restore_set_facts(backups, external)
-    image_plan = classify_images(inv, ctx["state"], policy, restore_source_images=restore_images)
     complete_count = len(restore_sets)
     need_restore = max(0, policy.backup_min_restore_sets - complete_count)
     newest_restore = max((item.get("created_at") or "" for item in restore_sets), default="")
@@ -2350,17 +2860,26 @@ def _plan(ctx: dict[str, Any], policy: Policy) -> dict[str, Any]:
     backup_plan = plan_backup_removals(
         backups, state=ctx["state"], policy=policy, current_revision=ctx["revision"]
     )
-    deletion_blocked: list[str] = []
-    if not backups.get("scan_complete") or not external.get("scan_complete", True):
-        deletion_blocked.append("backup_scan_incomplete")
-    if complete_count < policy.backup_min_restore_sets:
-        deletion_blocked.append("restore_sets_below_minimum")
-    if fresh_due:
+    gate = _deletion_gate(
+        inv=inv,
+        state=ctx["state"],
+        backups=backups,
+        external=external,
+        policy=policy,
+        now=ctx["now"],
+        staging=ctx.get("staging"),
+        require_lock=False,
+        state_path=ctx.get("state_path"),
+        backup_dir=ctx.get("backup_dir"),
+        external_dir=ctx.get("external_dir"),
+        ledger_available=ctx.get("ledger") is not None,
+    )
+    image_plan = gate["image_plan"]
+    deletion_blocked = list(gate["reasons"])
+    if fresh_due and "restore_rpo_exceeded" not in deletion_blocked:
         # RPO is about to be refreshed by a new backup: until that set exists
         # and re-verifies, no destructive category may open.
         deletion_blocked.append("restore_rpo_exceeded")
-    if not image_plan.get("delete_allowed"):
-        deletion_blocked.append("image_ledger_issues")
     if deletion_blocked:
         image_plan = {**image_plan, "remove": [], "delete_allowed": False}
         backup_plan = {**backup_plan, "remove": [], "remove_bytes": 0}
@@ -2368,7 +2887,7 @@ def _plan(ctx: dict[str, Any], policy: Policy) -> dict[str, Any]:
         "images": image_plan,
         "backups": backup_plan,
         "create_restore_sets": need_restore,
-        "staging_files": ctx["staging"]["files"],
+        "staging_files": [] if deletion_blocked else ctx["staging"]["files"],
         "cache": {
             "bytes": ctx["cache_bytes"],
             "budget_bytes": policy.cache_soft_bytes,
@@ -2410,8 +2929,7 @@ def _execute_plan(
         summary["errors"].append(message)
 
     def fresh_state() -> dict[str, Any]:
-        state = _read_state(ctx["state_path"])
-        return state
+        return _read_state(ctx["state_path"])
 
     def fresh_scan() -> tuple[dict[str, Any], dict[str, Any]]:
         backups = scan_backups(
@@ -2420,7 +2938,12 @@ def _execute_plan(
         app_dir = data_dir / "backups"
         if app_dir.is_dir() and app_dir.resolve() != backup_dir.resolve():
             external = scan_backups(
-                app_dir, policy, verify_hash=True, docker=docker, service=policy.service
+                app_dir,
+                policy,
+                verify_hash=True,
+                docker=docker,
+                service=policy.service,
+                trusted=False,
             )
         else:
             external = {
@@ -2429,26 +2952,113 @@ def _execute_plan(
             }
         return backups, external
 
-    def gate_ok(backups: dict[str, Any], external: dict[str, Any]) -> bool:
-        all_verified, restore_sets, _images = _restore_set_facts(backups, external)
-        if not backups.get("scan_complete") or not external.get("scan_complete", True):
-            fail("backup_scan_incomplete")
-            return False
-        if len(restore_sets) < policy.backup_min_restore_sets:
-            fail(f"restore_sets_below_minimum: {len(restore_sets)}")
-            return False
-        newest = max((str(item.get("created_at") or "") for item in restore_sets), default="")
-        newest_dt = _parse_iso(newest) if newest else None
-        if newest_dt is None or (now - newest_dt).total_seconds() > 26 * 3600:
-            fail("restore_rpo_exceeded")
-            return False
-        return True
-
     def close_destructive(reason: str) -> None:
         for category in ("backup_removal", "image_removal", "staging_cleanup"):
             if category not in summary["skipped_categories"]:
                 summary["skipped_categories"].append(category)
         summary["closed_reason"] = reason
+
+    def fresh_gate() -> dict[str, Any] | None:
+        """Re-read state/inventory/materials and apply the shared gate."""
+        try:
+            state = fresh_state()
+        except Exception as exc:
+            fail(f"state_unreadable: {str(exc)[:120]}")
+            return None
+        inv = inspect_docker(docker, compose, policy.service)
+        if not inv.available:
+            fail(f"image_inventory_failed: {str(inv.error)[:120]}")
+            return None
+        backups, external = fresh_scan()
+        staging = _scan_staging(
+            backup_dir, [data_dir / "runtime", ctx["state_dir"]], policy, now
+        )
+        gate = _deletion_gate(
+            inv=inv,
+            state=state,
+            backups=backups,
+            external=external,
+            policy=policy,
+            now=now,
+            staging=staging,
+            lock_ok=_state_lock_held(ctx["state_dir"]),
+            require_lock=True,
+            state_path=ctx["state_path"],
+            backup_dir=backup_dir,
+            external_dir=ctx.get("external_dir"),
+            ledger_available=ctx.get("ledger") is not None,
+        )
+        if not gate["ok"]:
+            for reason in gate["reasons"]:
+                fail(reason)
+            return None
+        return {
+            "state": state,
+            "inv": inv,
+            "backups": backups,
+            "external": external,
+            "staging": staging,
+            "gate": gate,
+        }
+
+    def post_delete_reasons(
+        item: dict[str, Any],
+        backups: dict[str, Any],
+        external: dict[str, Any],
+        state: dict[str, Any],
+        inv: DockerInventory,
+    ) -> list[str]:
+        remaining_verified = [
+            v for v in backups.get("verified", []) if v.get("name") != item.get("name")
+        ]
+        remaining = {**backups, "verified": remaining_verified}
+        _all, sets, images = _restore_set_facts(remaining, external)
+        reasons: list[str] = []
+        if len(sets) < policy.backup_min_restore_sets:
+            reasons.append("post_delete_restore_sets_below_minimum")
+        newest = max((str(x.get("created_at") or "") for x in sets), default="")
+        newest_dt = _parse_iso(newest) if newest else None
+        if newest_dt is None:
+            reasons.append("post_delete_restore_rpo_exceeded")
+        else:
+            age = (now - newest_dt).total_seconds()
+            if age < -300:
+                reasons.append("post_delete_restore_timestamp_future")
+            elif age > 26 * 3600:
+                reasons.append("post_delete_restore_rpo_exceeded")
+        image_plan = classify_images(inv, state, policy, restore_source_images=images)
+        if not image_plan.get("delete_allowed"):
+            reasons.append("post_delete_image_ledger_issues")
+        return reasons
+
+    def backup_sidecars(item: dict[str, Any], manifest: dict[str, Any]) -> list[str] | None:
+        name = item["name"]
+        manifest_path = _manifest_path(item["path"])
+        if manifest_path.parent != backup_dir or manifest_path.name != name + MANIFEST_SUFFIX:
+            fail(f"backup_manifest_path_unsafe: {name}")
+            return None
+        sidecars = [manifest_path.name, name + "-wal", name + "-shm"]
+        for key in ("secret_copy_file", "compose_copy_file"):
+            raw = manifest.get(key)
+            if not raw:
+                continue
+            side = str(raw)
+            if (
+                "/" in side
+                or "\\" in side
+                or side in (".", "..")
+                or not side.startswith(name + ".")
+            ):
+                fail(f"backup_sidecar_unbound: {side}")
+                return None
+            sidecars.append(side)
+        seen: set[str] = set()
+        ordered: list[str] = []
+        for side in sidecars:
+            if side not in seen:
+                seen.add(side)
+                ordered.append(side)
+        return ordered
 
     # 1) Create first. A failure here closes the gate for every destructive
     # category: an incomplete restore inventory never licenses a deletion.
@@ -2478,19 +3088,22 @@ def _execute_plan(
         return summary
 
     # 2) Re-establish the strong barrier from actual materials after creation.
-    backups, external = fresh_scan()
-    if not gate_ok(backups, external):
+    snapshot = fresh_gate()
+    if snapshot is None:
         close_destructive("restore_gate_failed")
         return summary
 
-    # 3) Backup removal. Re-scan (hash + material verification) for every
-    # candidate; never trust an earlier plan or verify_hash=False.
-    state = fresh_state()
+    # 3) Backup removal. Re-scan (hash + material verification) and re-run the
+    # full gate for every candidate; never trust an earlier plan.
     while True:
-        backups, external = fresh_scan()
-        if not gate_ok(backups, external):
+        snapshot = fresh_gate()
+        if snapshot is None:
             close_destructive("restore_gate_failed")
             break
+        backups = snapshot["backups"]
+        external = snapshot["external"]
+        state = snapshot["state"]
+        inv = snapshot["inv"]
         removal_plan = plan_backup_removals(
             backups, state=state, policy=policy, current_revision=ctx["revision"]
         )
@@ -2504,64 +3117,106 @@ def _execute_plan(
             ok, why = _verify_manifest(item["path"], manifest)
             if not ok:
                 fail(f"backup_reverify_failed: {item['name']}: {why}")
+                close_destructive("backup_reverify_failed")
+                break
+            if not isinstance(manifest, dict):
+                fail(f"backup_reverify_failed: {item['name']}: manifest_not_object")
+                close_destructive("backup_reverify_failed")
+                break
+            sidecars = backup_sidecars(item, manifest)
+            if sidecars is None:
+                close_destructive("backup_sidecar_unsafe")
+                break
+            post_reasons = post_delete_reasons(item, backups, external, state, inv)
+            if post_reasons:
+                for reason in post_reasons:
+                    fail(f"post_delete_protection_failed: {reason}")
+                close_destructive("post_delete_gate_failed")
+                break
+            # Re-run the complete gate once more immediately before the
+            # unlink, and confirm this candidate is still removable.
+            snapshot2 = fresh_gate()
+            if snapshot2 is None:
+                close_destructive("restore_gate_failed")
+                break
+            removal_plan2 = plan_backup_removals(
+                snapshot2["backups"],
+                state=snapshot2["state"],
+                policy=policy,
+                current_revision=ctx["revision"],
+            )
+            fresh_item = next(
+                (c for c in removal_plan2["remove"] if c.get("name") == item["name"]), None
+            )
+            if fresh_item is None:
+                fail(f"backup_removal_no_longer_allowed: {item['name']}")
+                close_destructive("post_delete_gate_failed")
                 break
             expected = {
-                "inode": item["inode"], "mtime_ns": item["mtime_ns"],
-                "bytes": item["bytes"], "dev": item.get("dev"), "uid": item.get("uid"),
+                "inode": fresh_item["inode"], "mtime_ns": fresh_item["mtime_ns"],
+                "bytes": fresh_item["bytes"], "dev": fresh_item.get("dev"),
+                "uid": fresh_item.get("uid"),
             }
             before = _safe_dir(backup_dir)
-            if not before or not _safe_unlink_dir(backup_dir, item["name"], expected):
-                fail(f"backup_unlink_refused: {item['name']}")
+            if not before or not _safe_unlink_dir(backup_dir, fresh_item["name"], expected):
+                fail(f"backup_unlink_refused: {fresh_item['name']}")
+                close_destructive("backup_unlink_refused")
                 break
             summary["removed_backup_sets"] += 1
-            summary["reclaimed_file_bytes"] += item["bytes"]
-            sidecars = [manifest_path.name, item["name"] + "-wal", item["name"] + "-shm"]
-            sidecars += [
-                str(manifest.get(k)) for k in ("secret_copy_file", "compose_copy_file") if manifest.get(k)
-            ]
+            summary["reclaimed_file_bytes"] += fresh_item["bytes"]
             for side in sidecars:
                 try:
-                    if os.path.lexists(backup_dir / side) and not _safe_unlink_dir(backup_dir, side):
+                    if not os.path.lexists(backup_dir / side):
+                        continue
+                    side_st = os.lstat(backup_dir / side)
+                    side_expected = {
+                        "inode": side_st.st_ino, "mtime_ns": side_st.st_mtime_ns,
+                        "bytes": side_st.st_size, "dev": side_st.st_dev,
+                        "uid": side_st.st_uid,
+                    }
+                    if not _safe_unlink_dir(backup_dir, side, side_expected):
                         fail(f"backup_sidecar_refused: {side}")
+                        close_destructive("backup_sidecar_refused")
+                        break
                 except Exception as exc:
                     fail(f"backup_sidecar_failed: {side}: {str(exc)[:120]}")
+                    close_destructive("backup_sidecar_failed")
+                    break
         except Exception as exc:
             fail(f"backup_remove_failed: {item['name']}: {str(exc)[:160]}")
+            close_destructive("backup_remove_failed")
             break
-        if any(e.startswith(("backup_reverify", "backup_sidecar", "backup_unlink")) for e in summary["errors"]):
+        if summary["errors"]:
             break
         if summary["removed_backup_sets"] > 256:
             fail("backup_remove_bounded")
+            close_destructive("backup_remove_bounded")
             break
 
-    # 4) Images: re-inventory WITH compose, protect every image referenced by a
-    # material-verified restore set, then remove exact image IDs only when the
-    # unified fail-closed gate still allows it.
+    # 4) Images: every round re-inventories, re-scans and re-runs the full
+    # gate (including current/LKG and the restore-source protection graph).
     if not summary["errors"]:
-        state = fresh_state()
         for _ in range(64):
             try:
-                fresh_inv = inspect_docker(docker, compose, policy.service)
-                if not fresh_inv.available:
-                    fail(f"image_inventory_failed: {str(fresh_inv.error)[:120]}")
+                snapshot = fresh_gate()
+                if snapshot is None:
+                    close_destructive("image_gate_failed")
                     break
-                backups, external = fresh_scan()
-                _all, _restore_sets, restore_images = _restore_set_facts(backups, external)
-                fresh_plan = classify_images(
-                    fresh_inv, state, policy, restore_source_images=restore_images
-                )
-                if not fresh_plan.get("delete_allowed"):
-                    break
+                fresh_plan = snapshot["gate"]["image_plan"]
                 candidates = list(fresh_plan["remove"])
                 if not candidates:
                     break
                 image_id = candidates[0]
-                info = fresh_inv.images.get(image_id)
+                info = snapshot["inv"].images.get(image_id)
                 if info is None:
+                    fail(f"image_missing_after_gate: {image_id[:19]}")
+                    close_destructive("image_identity_invalid")
                     break
                 if not all(tag.startswith(f"{policy.service}:") for tag in info.tags) or not _image_identity_valid(
                     info, policy.service
                 ):
+                    fail(f"image_identity_invalid: {image_id[:19]}")
+                    close_destructive("image_identity_invalid")
                     break
                 rc, _stdout, stderr = docker.run_result(["image", "rm", image_id])
                 if rc == 0:
@@ -2571,33 +3226,45 @@ def _execute_plan(
                 else:
                     summary["refused_images"].append(image_id[:19])
                     fail(f"image_remove_refused: {image_id[:19]}: {stderr.strip()[:120]}")
+                    close_destructive("image_remove_refused")
                     break
             except Exception as exc:
                 fail(f"image_remove_failed: {str(exc)[:120]}")
+                close_destructive("image_remove_failed")
                 break
     else:
         if "image_removal" not in summary["skipped_categories"]:
             summary["skipped_categories"].append("image_removal")
 
-    # 5) Staging cleanup only when the earlier categories completed cleanly.
+    # 5) Staging cleanup only under the same fresh gate and from a fresh scan.
     if not summary["errors"]:
-        for item in ctx["staging"]["files"]:
-            try:
-                directory = Path(item["dir"])
-                if not _safe_dir(directory):
-                    fail(f"temp_unsafe_dir: {item['dir']}")
-                    continue
-                expected = {
-                    "inode": item["inode"], "mtime_ns": item["mtime_ns"],
-                    "bytes": item["bytes"], "dev": item.get("dev"), "uid": item.get("uid"),
-                }
-                if _safe_unlink_dir(directory, item["name"], expected):
-                    summary["removed_temp_files"] += 1
-                    summary["reclaimed_file_bytes"] += item["bytes"]
-                else:
-                    fail(f"temp_unlink_refused: {item['name']}")
-            except Exception as exc:
-                fail(f"temp_remove_failed: {item['name']}: {str(exc)[:120]}")
+        snapshot = fresh_gate()
+        if snapshot is None:
+            close_destructive("staging_gate_failed")
+        else:
+            for item in snapshot["staging"]["files"]:
+                try:
+                    directory = Path(item["dir"])
+                    if not _safe_dir(directory):
+                        fail(f"temp_unsafe_dir: {item['dir']}")
+                        close_destructive("temp_unsafe_dir")
+                        break
+                    expected = {
+                        "inode": item["inode"], "mtime_ns": item["mtime_ns"],
+                        "bytes": item["bytes"], "dev": item.get("dev"),
+                        "uid": item.get("uid"),
+                    }
+                    if _safe_unlink_dir(directory, item["name"], expected):
+                        summary["removed_temp_files"] += 1
+                        summary["reclaimed_file_bytes"] += item["bytes"]
+                    else:
+                        fail(f"temp_unlink_refused: {item['name']}")
+                        close_destructive("temp_unlink_refused")
+                        break
+                except Exception as exc:
+                    fail(f"temp_remove_failed: {item['name']}: {str(exc)[:120]}")
+                    close_destructive("temp_remove_failed")
+                    break
     else:
         if "staging_cleanup" not in summary["skipped_categories"]:
             summary["skipped_categories"].append("staging_cleanup")
@@ -2642,7 +3309,22 @@ def _build_status(
         + ctx["audit_bytes"]
     )
     ledger = ctx.get("ledger")
-    known_total = int(ledger["known_total_bytes"]) if ledger else managed_total
+    # One budget number: every measured on-disk file (ledger), the Docker image
+    # unique-size estimate (never the virtual size), and container json logs.
+    # The sum excludes nothing that was measured; library media roots stay
+    # unmeasured and are reported as such.
+    image_estimate_bytes = unique_bytes if inv.available else 0
+    container_log_bytes = int(ctx["container_log_bytes"] or 0)
+    if ledger is not None:
+        ledger_files_bytes = int(ledger.get("known_total_bytes") or 0)
+        ledger_files_allocated = int(ledger.get("known_total_allocated_bytes") or 0)
+        known_total = ledger_files_bytes + image_estimate_bytes + container_log_bytes
+        known_total_allocated = ledger_files_allocated + image_estimate_bytes + container_log_bytes
+    else:
+        ledger_files_bytes = None
+        ledger_files_allocated = None
+        known_total = managed_total
+        known_total_allocated = None
     verified = backups["verified"]
     ext_verified = external["verified"]
     complete_sets = len(restore_sets)
@@ -2709,6 +3391,12 @@ def _build_status(
         warnings.append("cache_governance_unknown")
     elif cache_status.get("stale"):
         warnings.append("cache_governance_stale")
+    telemetry = ctx.get("cache_telemetry") or {}
+    if not telemetry.get("ready"):
+        warnings.append("cache_telemetry_not_ready")
+    publish = (cache_status or {}).get("status_publish") or {}
+    if publish and not publish.get("ok"):
+        warnings.append("cache_status_publish_failed")
     log_info = ctx["log_info"]
     if not log_info["known"]:
         partial.append("container_log_unknown")
@@ -2757,6 +3445,7 @@ def _build_status(
                         "id": str(item.get("id") or "")[:80],
                         "label": str(item.get("label") or "")[:80],
                         "state": str(item.get("state") or "")[:20],
+                        "category": str(item.get("category") or "")[:40],
                         "logical_bytes": int(item.get("logical_bytes") or 0),
                         "allocated_bytes": int(item.get("allocated_bytes") or 0),
                         "files": int(item.get("files") or 0),
@@ -2770,16 +3459,25 @@ def _build_status(
             "generated_at": ledger.get("generated_at"),
             "budget_bytes": int(ledger.get("budget_bytes") or policy.managed_overhead_soft_bytes),
             "known_total_bytes": known_total,
+            "files_bytes": ledger_files_bytes,
+            "files_allocated_bytes": ledger_files_allocated,
+            "image_estimate_bytes": image_estimate_bytes,
+            "container_log_bytes": container_log_bytes,
             "over_budget": bool(known_total > policy.managed_overhead_soft_bytes),
             "managed_bytes": int(ledger.get("managed_bytes") or 0),
             "managed_allocated_bytes": int(ledger.get("managed_allocated_bytes") or 0),
             "protected_legacy_bytes": int(ledger.get("protected_legacy_bytes") or 0),
             "protected_legacy_allocated_bytes": int(ledger.get("protected_legacy_allocated_bytes") or 0),
             "unknown_bytes": int(ledger.get("unknown_bytes") or 0),
+            "unknown_allocated_bytes": int(ledger.get("unknown_allocated_bytes") or 0),
+            "business_bytes": int(ledger.get("business_bytes") or 0),
+            "persistent_bytes": int(ledger.get("persistent_bytes") or 0),
+            "rebuildable_bytes": int(ledger.get("rebuildable_bytes") or 0),
             "complete": bool(ledger.get("complete")),
             "reclaimable_bytes": None,
+            "categories": ledger.get("categories") or {},
             "groups": groups,
-            "business_media": {"measured": False},
+            "business_media": ledger.get("business_media") or {"measured": False},
         }
 
     inventory = ctx.get("inventory")
@@ -2789,6 +3487,15 @@ def _build_status(
             "complete": bool(inventory.get("complete")),
             "summary": inventory.get("summary") or {},
             "read_only": True,
+            "items": inventory.get("items") or [],
+            "total_items": int(inventory.get("total_items") or 0),
+            "truncated": bool(inventory.get("truncated")),
+            "pending_bytes": int(inventory.get("pending_bytes") or 0),
+            "unknown_bytes": int(inventory.get("unknown_bytes") or 0),
+            "safe_bytes": int(inventory.get("safe_bytes") or 0),
+            "protected_bytes": int(inventory.get("protected_bytes") or 0),
+            "pending_reclaim_estimate_bytes": int(inventory.get("pending_reclaim_estimate_bytes") or 0),
+            "pending_reclaim_estimate_complete": bool(inventory.get("pending_reclaim_estimate_complete", True)),
         }
 
     cache_out = {
@@ -2800,6 +3507,16 @@ def _build_status(
         "governance_available": cache_status is not None,
         "generated_at": (cache_status or {}).get("generated_at"),
         "stale": bool((cache_status or {}).get("stale", True)),
+        "fresh": bool((cache_status or {}).get("fresh", False)),
+        "status_source": (cache_status or {}).get("source") or "none",
+        "status_publish": (cache_status or {}).get("status_publish"),
+        "telemetry": {
+            "present": bool(telemetry.get("present")),
+            "ready": bool(telemetry.get("ready")),
+            "mode": telemetry.get("mode"),
+            "owned_by_data_owner": bool(telemetry.get("owned_by_data_owner")),
+            "reason": telemetry.get("reason") or "",
+        },
         "high_watermark_bytes": (cache_status or {}).get("high_watermark_bytes") or policy.cache_soft_bytes,
         "low_watermark_bytes": (cache_status or {}).get("low_watermark_bytes") or int(policy.cache_soft_bytes * 4 // 5),
         "active_leases": (cache_status or {}).get("active_leases"),
@@ -2829,9 +3546,26 @@ def _build_status(
         "thresholds": thresholds,
         "filesystem": fs,
         "managed": {
-            "total_bytes": managed_total,
+            "total_bytes": known_total,
             "known_total_bytes": known_total,
+            "known_total_allocated_bytes": known_total_allocated,
             "budget_bytes": policy.managed_overhead_soft_bytes,
+            "components": {
+                "files_bytes": ledger_files_bytes,
+                "files_allocated_bytes": ledger_files_allocated,
+                "image_estimate_bytes": image_estimate_bytes,
+                "container_log_bytes": container_log_bytes,
+                "backups_bytes": all_backup_bytes,
+                "cache_bytes": ctx["cache_bytes"],
+                "app_logs_bytes": ctx["app_logs_bytes"],
+                "staging_bytes": ctx["staging"]["bytes"],
+                "audit_bytes": ctx["audit_bytes"],
+                "managed_sum_bytes": managed_total,
+                "protected_legacy_bytes": int((ledger or {}).get("protected_legacy_bytes") or 0),
+                "unknown_bytes": int((ledger or {}).get("unknown_bytes") or 0),
+                "unmeasured": ["library_media"],
+                "note": "known total = measured files (ledger) + Docker image unique-size estimate + container logs",
+            },
             "ledger": ledger_out,
             "images": {
                 "available": inv.available,
@@ -3032,6 +3766,14 @@ def run_maintenance(
     elif state_dir.exists():
         _check_private_dir(state_dir)
     try:
+        telemetry_result: dict[str, Any] | None = None
+        if apply:
+            # Apply runs as the operator/root: make sure the app-owned cache
+            # telemetry directory exists (never touches data/runtime itself).
+            try:
+                telemetry_result = ensure_cache_telemetry_dir(data_dir)
+            except Exception as exc:  # pragma: no cover - defensive
+                telemetry_result = {"ok": False, "created": False, "error": type(exc).__name__}
         ctx = _collect(
             docker=docker,
             compose=compose,
@@ -3202,6 +3944,7 @@ def run_maintenance(
             "status": status,
             "status_path": str(status_path),
             "audit_path": str(audit_path),
+            "cache_telemetry": telemetry_result,
             **({"error": write_error} if write_error else {}),
         }
     finally:

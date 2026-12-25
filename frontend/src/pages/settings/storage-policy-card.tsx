@@ -118,6 +118,8 @@ const REASON_LABELS: Record<string, string> = {
   compose_selected: "编排文件选中",
   untagged_unknown: "无标签镜像",
   maintenance_incomplete: "上次维护未完整完成",
+  cache_telemetry_not_ready: "缓存遥测目录未就绪",
+  cache_status_publish_failed: "缓存状态发布失败",
 };
 
 const MODE_LABELS: Record<string, string> = {
@@ -169,12 +171,39 @@ const INVENTORY_CLASS_LABELS: Record<string, string> = {
   unknown: "未知",
 };
 
+const INVENTORY_REASON_LABELS: Record<string, string> = {
+  legacy_root_requires_manual_decision: "旧备份目录，需人工确认",
+  historical_logs_rotation_pending: "历史日志，轮转待确认",
+  protected_restore_material: "受保护的恢复材料",
+  verified_set_within_retention: "保留期内的已验证集合",
+  verified_db_only_set_outside_retention: "超出保留期的已验证集合",
+  legacy_backup_without_manifest: "旧格式备份，缺少清单",
+  orphan_sidecar_without_database: "无对应数据库的附属文件",
+  unrecognized_file: "未识别的文件",
+  no_matching_verified_set: "没有匹配的已验证集合",
+  unrecognized_file_in_legacy_root: "旧目录中的未识别文件",
+};
+
+const TELEMETRY_REASON_LABELS: Record<string, string> = {
+  missing: "目录不存在",
+  not_dir: "不是目录",
+  not_writable_by_app: "应用用户不可写",
+  runtime_missing: "上级 runtime 目录不存在",
+  runtime_not_traversable: "应用用户无法进入上级目录",
+  data_dir_missing: "数据目录不存在",
+};
+
 function reasonLabel(code: string): string {
   return REASON_LABELS[code] ?? code;
 }
 
 function stateMeta(state: string): { label: string; tone: Tone } {
   return STATE_META[state] ?? { label: state, tone: "neutral" };
+}
+
+function numField(record: Record<string, unknown> | null | undefined, key: string): number | null {
+  const value = record?.[key];
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
 function bypassText(reasons: Record<string, number> | null | undefined): string {
@@ -205,6 +234,17 @@ function summaryText(policy: StoragePolicy): string {
           "，受保护旧数据 " + fmtBytes(s.managed.ledger.protected_legacy_bytes) +
           "，未知 " + fmtBytes(s.managed.ledger.unknown_bytes) +
           (s.managed.ledger.over_budget ? "（已知超预算，不代表可回收）" : "")
+      );
+    }
+    const comp = s.managed.components as Record<string, unknown> | undefined;
+    if (comp) {
+      lines.push(
+        "已知占用构成：文件 " + fmtBytes(numField(comp, "files_bytes")) +
+          " · 镜像估算 " + fmtBytes(numField(comp, "image_estimate_bytes") ?? 0) +
+          " · 容器日志 " + fmtBytes(numField(comp, "container_log_bytes") ?? 0) +
+          " · 受保护旧数据 " + fmtBytes(numField(comp, "protected_legacy_bytes") ?? 0) +
+          " · 未知 " + fmtBytes(numField(comp, "unknown_bytes") ?? 0) +
+          "（镜像与容器日志为估算，媒体库未计入）"
       );
     }
     lines.push("镜像：" + (s.managed.images.count ?? "未知") + " / 目标 " + s.managed.images.target);
@@ -241,6 +281,12 @@ function summaryText(policy: StoragePolicy): string {
         .map(([name, item]) => (INVENTORY_CLASS_LABELS[name] ?? name) + " " + item.files + " 个/" + fmtBytes(item.logical_bytes))
         .join("，");
       lines.push("旧数据只读清单：" + (inv.complete ? "完整" : "不完整") + (cls ? "；" + cls : ""));
+      if (inv.total_items) {
+        lines.push(
+          "待人工确认 " + inv.total_items + " 项，估算可回收 " + fmtBytes(inv.pending_reclaim_estimate_bytes) +
+            (inv.truncated ? "（列表已截断）" : "") + "；仅只读清单，不自动删除"
+        );
+      }
     }
     if (s.last_run?.outcome) {
       lines.push(
@@ -271,6 +317,7 @@ export function StoragePolicyCard({ policy, loading }: { policy?: StoragePolicy;
   const inventoryEntries = Object.entries(inventory?.summary ?? {});
   const knownTotal = managed?.known_total_bytes ?? managed?.total_bytes ?? null;
   const budgetBytes = managed?.budget_bytes ?? thresholds?.managed_overhead_soft_bytes ?? null;
+  const components = managed?.components as Record<string, unknown> | undefined;
   const overBudget = ledger ? ledger.over_budget : false;
 
   return (
@@ -351,6 +398,11 @@ export function StoragePolicyCard({ policy, loading }: { policy?: StoragePolicy;
                     ) : (
                       <dd className="mt-0.5 break-words text-[10px] text-fg-subtle">账本不可用，已知占用可能不完整</dd>
                     )}
+                    {components ? (
+                      <dd className="mt-0.5 break-words font-mono text-[10px] text-fg-subtle">
+                        构成：文件 {fmtBytes(numField(components, "files_bytes"))} · 镜像估算 {fmtBytes(numField(components, "image_estimate_bytes") ?? 0)} · 容器日志 {fmtBytes(numField(components, "container_log_bytes") ?? 0)}（媒体库未计入）
+                      </dd>
+                    ) : null}
                     <dd className="mt-0.5 break-words font-mono text-[10px] text-fg-subtle">
                       镜像 {fmtBytes(images.unique_bytes)} · 备份 {fmtBytes(backups.managed_bytes)} · 缓存 {fmtBytes(cache.bytes)} · 日志 {fmtBytes(logs.total_bytes)}
                     </dd>
@@ -448,6 +500,15 @@ export function StoragePolicyCard({ policy, loading }: { policy?: StoragePolicy;
                             旁路原因：{bypassText(cache.bypass_reasons)}
                           </dd>
                         ) : null}
+                        {cache.telemetry ? (
+                          <dd className="mt-0.5 break-words font-mono text-[10px] text-fg-subtle">
+                            遥测目录 {cache.telemetry.ready ? "就绪" : "未就绪（" + (TELEMETRY_REASON_LABELS[cache.telemetry.reason] ?? (cache.telemetry.reason || "未知")) + "）"} · 状态来源{" "}
+                            {cache.status_source === "telemetry" ? "遥测目录" : cache.status_source === "legacy" ? "旧位置（兼容读取）" : "无"}
+                            {cache.status_publish
+                              ? " · 发布代次 " + cache.status_publish.generation + (cache.status_publish.ok ? "" : " · 发布失败 " + (cache.status_publish.last_error_code ?? "未知"))
+                              : ""}
+                          </dd>
+                        ) : null}
                       </>
                     ) : null}
                   </div>
@@ -471,6 +532,22 @@ export function StoragePolicyCard({ policy, loading }: { policy?: StoragePolicy;
                         ? inventoryEntries.map(([name, item]) => (INVENTORY_CLASS_LABELS[name] ?? name) + " " + item.files + " 个 / " + fmtBytes(item.logical_bytes)).join("；")
                         : "无项目"}
                     </p>
+                    {inventory.items && inventory.items.length ? (
+                      <ul className="mt-1 space-y-0.5 font-mono text-[10px] text-fg-subtle">
+                        {inventory.items.slice(0, 5).map((item) => (
+                          <li key={item.id} className="break-all">
+                            {item.relative_path || item.id} · {fmtBytes(item.logical_bytes)} · {item.age_days} 天 · {INVENTORY_REASON_LABELS[item.reason] ?? (item.reason || "未分类")}
+                            {item.reclaim_estimate_bytes ? " · 估算可回收 " + fmtBytes(item.reclaim_estimate_bytes) : ""}
+                          </li>
+                        ))}
+                        {inventory.total_items > 5 ? <li>… 其余 {inventory.total_items - 5} 项见快照</li> : null}
+                      </ul>
+                    ) : null}
+                    {inventory.total_items ? (
+                      <p className="mt-0.5 break-words text-[10px] text-fg-subtle">
+                        待人工确认 {inventory.total_items} 项{inventory.truncated ? "（快照仅保留前 40 项）" : ""} · 估算可回收 {fmtBytes(inventory.pending_reclaim_estimate_bytes)} · 仅只读清单，不自动删除
+                      </p>
+                    ) : null}
                     <p className="mt-0.5 break-words text-[10px] text-fg-subtle">
                       仅汇总，不提供删除入口；逐项确认后由运维按批准清单处理
                     </p>

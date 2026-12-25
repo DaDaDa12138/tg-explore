@@ -4,11 +4,12 @@ from __future__ import annotations
 import logging
 import shutil
 from datetime import timedelta
-from typing import Any
+from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
-from sqlalchemy import and_, case, func, or_, select
+from sqlalchemy import and_, case, func, literal, or_, select
+from sqlalchemy.orm import selectinload
 
 from app.api.deps import current_user, get_app_config, get_box, get_db, get_login, get_runtimes
 from app.api.schemas import (
@@ -19,9 +20,10 @@ from app.api.schemas import (
     OkOut,
     QrLoginOut,
     SensitiveContentOut,
+    SourceIssuePageOut,
 )
 from app.config import Settings
-from app.db.models import Account, Delivery, Route, Source
+from app.db.models import Account, Delivery, Folder, FolderSource, Route, Source
 from app.db.session import Database
 from app.security.crypto import SecretBox
 from app.telegram.health import delivery_event, source_issue, success_event
@@ -634,6 +636,368 @@ async def list_accounts(
                 }
             )
         return payload
+
+
+def _escape_like(value: str) -> str:
+    """Make user text literal inside an ILIKE pattern (ESCAPE '\\')."""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+SOURCE_ISSUE_SCHEMA = "tgcopy-source-issues-1"
+
+# Same ordered classification as app.telegram.health.source_issue, expressed in
+# SQL so the reason filter and pagination stay in the database. Rows are still
+# classified by source_issue() itself; tests pin the two together.
+def _source_error_reason_expr():
+    err = func.trim(Source.last_error)
+    colon = func.instr(err, ":")
+    candidate = func.substr(err, 1, colon - 1)
+    code = case(
+        (
+            and_(
+                colon > 1,
+                func.length(candidate) <= 41,
+                candidate.op("NOT GLOB")("*[^A-Z0-9_]*"),
+                func.substr(err, 1, 1).op("GLOB")("[A-Z]"),
+            ),
+            candidate,
+        ),
+        else_=literal("unknown"),
+    )
+    return case(
+        (err.is_(None), literal("catchup_failed")),
+        (err == "", literal("catchup_failed")),
+        (code.in_(("FLOOD_WAIT", "FLOOD")), literal("rate_limit")),
+        (code == "SLOW_MODE", literal("slow_mode")),
+        (code.in_(("CHANNEL_PRIVATE", "CHANNEL_INVALID")), literal("channel_unavailable")),
+        (code.in_(("CHAT_WRITE_FORBIDDEN", "CHAT_ADMIN_REQUIRED")), literal("permission")),
+        (code.in_(("SESSION_REVOKED", "SESSION_DUPLICATED")), literal("session")),
+        (code.in_(("NETWORK", "TIMEOUT")), literal("network")),
+        (code == "FILTERED", literal("filtered")),
+        (code == "PROTECTED", literal("protected")),
+        (err.like("%慢速模式%"), literal("slow_mode")),
+        (or_(err.like("%限流%"), err.like("%需等待%")), literal("rate_limit")),
+        (or_(err.like("%频道不可访问%"), err.like("%已退出或被封%")), literal("channel_unavailable")),
+        (
+            or_(
+                err.like("%没有该频道的发帖权限%"),
+                err.like("%需要管理员权限%"),
+                err.like("%权限不足%"),
+            ),
+            literal("permission"),
+        ),
+        (
+            or_(err.like("%登录状态%"), err.like("%会话在另一台主机%"), err.like("%重新登录%")),
+            literal("session"),
+        ),
+        (or_(err.like("%网络错误%"), err.like("%连接超时%")), literal("network")),
+        (err.like("%禁止转发%"), literal("protected")),
+        else_=literal("catchup_failed"),
+    )
+
+
+def _has_source_error():
+    # Empty / whitespace-only text is not an error: the row classifier treats it
+    # as "no last_error" and returns no error code for it.
+    return and_(Source.last_error.is_not(None), func.trim(Source.last_error) != "")
+
+
+def _source_issue_scope(category: str):
+    has_issue = or_(Source.unreadable.is_(True), _has_source_error())
+    if category == "active":
+        return and_(Source.enabled.is_(True), has_issue)
+    if category == "unreadable":
+        return and_(Source.enabled.is_(True), Source.unreadable.is_(True))
+    if category == "read_error":
+        return and_(
+            Source.enabled.is_(True),
+            Source.unreadable.is_(False),
+            _has_source_error(),
+        )
+    if category == "disabled":
+        return and_(Source.enabled.is_(False), has_issue)
+    return has_issue
+
+
+def _source_issue_kind(source: Source) -> tuple[str, str]:
+    if source.unreadable:
+        return "unreadable", "频道历史不可读"
+    if source.last_error:
+        return source_issue(source.last_error)
+    return "disabled", "已禁用"
+
+
+def _source_read_state(source: Source) -> str:
+    """Cursor-level read state; last_error is a separate axis (code/label)."""
+    if not source.enabled:
+        return "disabled"
+    if source.unreadable:
+        return "unreadable"
+    if source.last_synced_at is None:
+        return "unknown"
+    if int(source.head_msg_id or 0) > int(source.last_msg_id or 0):
+        return "behind"
+    return "caught_up"
+
+
+@router.get("/{account_id}/source-issues", response_model=SourceIssuePageOut)
+async def list_source_issues(
+    account_id: int,
+    category: Literal["active", "unreadable", "read_error", "disabled", "all"] = "active",
+    q: str = Query("", max_length=100),
+    folder: int | None = None,
+    reason: Literal[
+        "unreadable",
+        "rate_limit",
+        "slow_mode",
+        "channel_unavailable",
+        "permission",
+        "session",
+        "network",
+        "filtered",
+        "protected",
+        "catchup_failed",
+    ]
+    | None = None,
+    limit: int = Query(25, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    db: Database = Depends(get_db),
+    _user=Depends(current_user),
+):
+    """Bounded, read-only exception workbench for one account.
+
+    The account list stays light: the UI only asks for this page when the
+    operator opens the anomaly entry. Everything here is a database read in one
+    session, so the summary, the filtered count and the page share a snapshot.
+    No RPC, no worker wake-up, no Source mutation.
+    """
+    term = q.strip()
+    async with db.read() as session:
+        account = await session.get(Account, account_id)
+        if account is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "account not found")
+        if folder is not None:
+            folder_row = await session.get(Folder, folder)
+            if folder_row is None or folder_row.account_id != account_id:
+                raise HTTPException(status.HTTP_404_NOT_FOUND, "folder not found")
+
+        filters = [Source.account_id == account_id, _source_issue_scope(category)]
+        if folder is not None:
+            filters.append(
+                Source.id.in_(select(FolderSource.source_id).where(FolderSource.folder_id == folder))
+            )
+        if term:
+            pattern = f"%{_escape_like(term)}%"
+            filters.append(
+                or_(
+                    Source.title.ilike(pattern, escape="\\"),
+                    Source.username.ilike(pattern, escape="\\"),
+                )
+            )
+        if reason is not None:
+            if reason == "unreadable":
+                filters.append(Source.unreadable.is_(True))
+            else:
+                filters.append(and_(_has_source_error(), _source_error_reason_expr() == reason))
+
+        total = int((await session.scalar(select(func.count(Source.id)).where(*filters))) or 0)
+        sources = list(
+            (
+                await session.scalars(
+                    select(Source)
+                    .where(*filters)
+                    .options(selectinload(Source.folders))
+                    .order_by(Source.id.asc())
+                    .limit(limit)
+                    .offset(offset)
+                )
+            ).all()
+        )
+
+        # Account-wide, unfiltered counts for the tabs. The two health numbers
+        # (sources_with_errors, unreadable_sources) use exactly the definitions
+        # of GET /api/accounts so the entry point and this page cannot disagree.
+        summary_row = (
+            await session.execute(
+                select(
+                    func.count(Source.id),
+                    func.sum(
+                        case(
+                            (and_(Source.enabled.is_(True), Source.unreadable.is_(True)), 1),
+                            else_=0,
+                        )
+                    ),
+                    func.sum(
+                        case(
+                            (
+                                and_(
+                                    Source.enabled.is_(True),
+                                    Source.unreadable.is_(False),
+                                    Source.last_error.is_not(None),
+                                ),
+                                1,
+                            ),
+                            else_=0,
+                        )
+                    ),
+                    func.sum(
+                        case(
+                            (
+                                and_(
+                                    Source.enabled.is_(False),
+                                    or_(Source.unreadable.is_(True), Source.last_error.is_not(None)),
+                                ),
+                                1,
+                            ),
+                            else_=0,
+                        )
+                    ),
+                    func.sum(
+                        case(
+                            (and_(Source.enabled.is_(True), Source.last_error.is_not(None)), 1),
+                            else_=0,
+                        )
+                    ),
+                ).where(Source.account_id == account_id)
+            )
+        ).one()
+        sources_total = int(summary_row[0] or 0)
+        unreadable_count = int(summary_row[1] or 0)
+        read_error_count = int(summary_row[2] or 0)
+        disabled_count = int(summary_row[3] or 0)
+        sources_with_errors = int(summary_row[4] or 0)
+
+        # One query for the account's enabled routes. The relationships are
+        # joined-eager on the model, so destination/folder titles cost nothing
+        # per row. Resolution mirrors Ingestor.routes_for exactly: source routes
+        # override folder routes per destination; a disabled route is not in play.
+        routes = list(
+            (
+                await session.scalars(
+                    select(Route)
+                    .where(Route.account_id == account_id, Route.enabled.is_(True))
+                    .order_by(Route.id.asc())
+                )
+            )
+            .unique()
+            .all()
+        )
+        direct_routes: dict[int, list[Route]] = {}
+        folder_routes: dict[int, list[Route]] = {}
+        for route in routes:
+            if route.source_id is not None:
+                direct_routes.setdefault(route.source_id, []).append(route)
+            elif route.folder_id is not None:
+                folder_routes.setdefault(route.folder_id, []).append(route)
+
+        def effective_routes(source: Source) -> list[Route]:
+            candidates = list(direct_routes.get(source.id, ()))
+            for item in source.folders:
+                candidates.extend(folder_routes.get(item.id, ()))
+            candidates.sort(key=lambda route: (route.source_id is None, route.id))
+            by_destination: dict[int, Route] = {}
+            for route in candidates:
+                current = by_destination.get(route.destination_id)
+                if current is None or (current.source_id is None and route.source_id == source.id):
+                    by_destination[route.destination_id] = route
+            return list(by_destination.values())
+
+        items = []
+        for source in sources:
+            error_code: str | None = None
+            error_label: str | None = None
+            if source.last_error:
+                error_code, error_label = source_issue(source.last_error)
+            kind, label = _source_issue_kind(source)
+            block_code: str | None = None
+            block_label: str | None = None
+            if source.block_reason:
+                block_code, block_label = source_issue(source.block_reason)
+                if block_code == "catchup_failed":
+                    # block_reason is Telegram's free-form restriction sentence,
+                    # not a read error; classify it without echoing the text.
+                    block_code, block_label = "restricted", "频道受限（原因未分类）"
+            effective = effective_routes(source)
+            rules_payload = []
+            for route in effective[:3]:
+                destination = route.destination
+                rules_payload.append(
+                    {
+                        "id": route.id,
+                        "mode": route.mode,
+                        "scope": "source" if route.source_id is not None else "folder",
+                        "folder_title": route.folder.title if route.folder is not None else None,
+                        "destination_id": route.destination_id,
+                        "destination_channel_id": int(destination.channel_id) if destination is not None else 0,
+                        "destination_title": destination.title if destination is not None else "",
+                        "destination_username": destination.username if destination is not None else None,
+                    }
+                )
+            if not source.enabled:
+                row_category = "disabled"
+            elif source.unreadable:
+                row_category = "unreadable"
+            else:
+                row_category = "read_error"
+            items.append(
+                {
+                    "id": source.id,
+                    "channel_id": source.channel_id,
+                    "title": source.title,
+                    "username": source.username,
+                    "kind": source.kind,
+                    "category": row_category,
+                    "code": kind,
+                    "label": label,
+                    "error_code": error_code,
+                    "error_label": error_label,
+                    "enabled": bool(source.enabled),
+                    "unreadable": bool(source.unreadable),
+                    "can_read": bool(source.can_read),
+                    "is_member": bool(source.is_member),
+                    "block_code": block_code,
+                    "block_label": block_label,
+                    "record_updated_at": utc_iso(source.updated_at),
+                    "last_synced_at": utc_iso(source.last_synced_at),
+                    "last_msg_id": int(source.last_msg_id or 0),
+                    "head_msg_id": int(source.head_msg_id or 0),
+                    "lag": max(0, int(source.head_msg_id or 0) - int(source.last_msg_id or 0)),
+                    "read_state": _source_read_state(source),
+                    "folders": [
+                        {"id": item.id, "folder_id": item.folder_id, "title": item.title}
+                        for item in sorted(source.folders, key=lambda item: item.id)
+                    ],
+                    "rule_count": len(effective),
+                    "rules": rules_payload,
+                    "rules_truncated": len(effective) > 3,
+                }
+            )
+
+        active_count = unreadable_count + read_error_count
+        return {
+            "schema_version": SOURCE_ISSUE_SCHEMA,
+            "generated_at": utc_iso(now()),
+            "account_id": account_id,
+            "category": category,
+            "q": term,
+            "folder": folder,
+            "reason": reason,
+            "limit": limit,
+            "offset": offset,
+            "total": total,
+            "has_more": offset + len(items) < total,
+            "summary": {
+                "sources_total": sources_total,
+                "active": active_count,
+                "unreadable": unreadable_count,
+                "read_error": read_error_count,
+                "disabled": disabled_count,
+                "all": active_count + disabled_count,
+                "sources_with_errors": sources_with_errors,
+                "unreadable_sources": unreadable_count,
+            },
+            "items": items,
+        }
 
 
 @router.post("/login/start", response_model=LoginStartOut)

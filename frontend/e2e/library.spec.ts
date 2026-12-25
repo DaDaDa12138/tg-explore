@@ -58,6 +58,8 @@ type MockState = {
   inventoryMode: "data" | "empty" | "error" | "stale";
   inventoryRequests: URLSearchParams[];
   entry3Storage: Record<string, unknown> | null;
+  sourceIssueMode: "off" | "data" | "empty" | "paged" | "sameName" | "forbidden" | "notfound" | "invalid";
+  sourceIssueRequests: URLSearchParams[];
   storageMode:
     | "normal"
     | "warn"
@@ -69,7 +71,8 @@ type MockState = {
     | "partial"
     | "unknown"
     | "failed"
-    | "protected";
+    | "protected"
+    | "telemetry";
 };
 const state: MockState = {
   authenticated: true,
@@ -87,6 +90,8 @@ const state: MockState = {
   inventoryMode: "data",
   inventoryRequests: [],
   entry3Storage: null,
+  sourceIssueMode: "off",
+  sourceIssueRequests: [],
   storageMode: "normal",
 };
 
@@ -961,6 +966,278 @@ const HEALTH_B = {
   generated_at: "2026-12-23T10:00:01Z",
 };
 
+
+// Iteration 070: read-issue workbench fixtures. Rows cover the four distinct
+// reasons (unreadable, rate limit, channel unavailable, disabled slow mode),
+// unknown record times, empty folders and multiple effective rules.
+const ISSUE_SOURCE_11 = {
+  id: 11,
+  channel_id: 900000011,
+  title: "合成异常源 A",
+  username: "synth_issue_a",
+  kind: "channel",
+  is_member: true,
+  can_read: false,
+  noforwards: false,
+  restricted: false,
+  unreadable: true,
+  block_reason: "CHANNEL_PRIVATE",
+  enabled: true,
+  last_msg_id: 10,
+  head_msg_id: 20,
+  lag: 10,
+  last_synced_at: "2026-12-23T08:00:00Z",
+  last_error: "CHANNEL_PRIVATE: raw channel 900000011",
+};
+const ISSUE_SOURCE_12 = {
+  ...ISSUE_SOURCE_11,
+  id: 12,
+  channel_id: 900000012,
+  title: "合成异常源 B",
+  username: null,
+  can_read: true,
+  unreadable: false,
+  block_reason: null,
+  last_msg_id: 100,
+  head_msg_id: 150,
+  lag: 50,
+  last_error: "FLOOD_WAIT: raw 900000012",
+};
+const ISSUE_SOURCE_13 = {
+  ...ISSUE_SOURCE_12,
+  id: 13,
+  channel_id: 900000013,
+  title: "合成异常源 C",
+  username: "synth_issue_c",
+  last_msg_id: 0,
+  head_msg_id: 0,
+  lag: 0,
+  last_synced_at: null,
+  last_error: "CHANNEL_INVALID: raw 900000013",
+};
+const ISSUE_SOURCE_14 = {
+  ...ISSUE_SOURCE_13,
+  id: 14,
+  channel_id: 900000014,
+  title: "合成异常源 D",
+  username: null,
+  enabled: false,
+  last_synced_at: "2026-12-23T08:40:00Z",
+  last_error: "SLOW_MODE: raw 900000014",
+};
+
+const ISSUE_RULE_7 = {
+  id: 7,
+  mode: "forward",
+  scope: "source" as const,
+  folder_title: null,
+  destination_id: 10,
+  destination_channel_id: 9001,
+  destination_title: "测试频道",
+  destination_username: null,
+};
+const ISSUE_RULE_8 = {
+  id: 8,
+  mode: "copy",
+  scope: "folder" as const,
+  folder_title: "合成分组",
+  destination_id: 11,
+  destination_channel_id: 9002,
+  destination_title: "测试频道二",
+  destination_username: null,
+};
+
+const ISSUE_ROW_11 = {
+  id: 11,
+  channel_id: 900000011,
+  title: "合成异常源 A",
+  username: "synth_issue_a",
+  kind: "channel",
+  category: "unreadable",
+  code: "unreadable",
+  label: "频道历史不可读",
+  error_code: null,
+  error_label: null,
+  enabled: true,
+  unreadable: true,
+  can_read: false,
+  is_member: true,
+  block_code: "restricted",
+  block_label: "频道受限（原因未分类）",
+  record_updated_at: "2026-12-23T09:00:00Z",
+  last_synced_at: "2026-12-23T08:00:00Z",
+  last_msg_id: 10,
+  head_msg_id: 20,
+  lag: 10,
+  read_state: "unreadable",
+  folders: [{ id: 10, folder_id: 100, title: "合成分组" }],
+  rule_count: 2,
+  rules: [ISSUE_RULE_7, ISSUE_RULE_8],
+  rules_truncated: false,
+};
+const ISSUE_ROW_12 = {
+  id: 12,
+  channel_id: 900000012,
+  title: "合成异常源 B",
+  username: null,
+  kind: "channel",
+  category: "read_error",
+  code: "rate_limit",
+  label: "Telegram 限流",
+  error_code: "rate_limit",
+  error_label: "Telegram 限流",
+  enabled: true,
+  unreadable: false,
+  can_read: true,
+  is_member: true,
+  block_code: null,
+  block_label: null,
+  record_updated_at: null,
+  last_synced_at: "2026-12-23T08:30:00Z",
+  last_msg_id: 100,
+  head_msg_id: 150,
+  lag: 50,
+  read_state: "behind",
+  folders: [{ id: 10, folder_id: 100, title: "合成分组" }],
+  rule_count: 0,
+  rules: [],
+  rules_truncated: false,
+};
+const ISSUE_ROW_13 = {
+  id: 13,
+  channel_id: 900000013,
+  title: "合成异常源 C",
+  username: "synth_issue_c",
+  kind: "channel",
+  category: "read_error",
+  code: "channel_unavailable",
+  label: "频道不可访问",
+  error_code: "channel_unavailable",
+  error_label: "频道不可访问",
+  enabled: true,
+  unreadable: false,
+  can_read: true,
+  is_member: true,
+  block_code: null,
+  block_label: null,
+  record_updated_at: "2026-12-23T09:10:00Z",
+  last_synced_at: null,
+  last_msg_id: 0,
+  head_msg_id: 0,
+  lag: 0,
+  read_state: "unknown",
+  folders: [],
+  rule_count: 0,
+  rules: [],
+  rules_truncated: false,
+};
+const ISSUE_ROW_14 = {
+  id: 14,
+  channel_id: 900000014,
+  title: "合成异常源 D",
+  username: null,
+  kind: "channel",
+  category: "disabled",
+  code: "slow_mode",
+  label: "目标频道慢速模式",
+  error_code: "slow_mode",
+  error_label: "目标频道慢速模式",
+  enabled: false,
+  unreadable: false,
+  can_read: true,
+  is_member: true,
+  block_code: null,
+  block_label: null,
+  record_updated_at: "2026-12-23T09:20:00Z",
+  last_synced_at: "2026-12-23T08:40:00Z",
+  last_msg_id: 0,
+  head_msg_id: 0,
+  lag: 0,
+  read_state: "disabled",
+  folders: [{ id: 10, folder_id: 100, title: "合成分组" }],
+  rule_count: 0,
+  rules: [],
+  rules_truncated: false,
+};
+const ISSUE_ROWS_A = [ISSUE_ROW_11, ISSUE_ROW_12, ISSUE_ROW_13, ISSUE_ROW_14];
+const ISSUE_ROWS_SAME_NAME_B = [
+  {
+    ...ISSUE_ROW_11,
+    id: 21,
+    channel_id: 900000021,
+    username: "synth_issue_b2",
+    folders: [{ id: 20, folder_id: 200, title: "B 分组" }],
+    rule_count: 0,
+    rules: [],
+  },
+];
+const ISSUE_ROWS_PAGED_A = [
+  ...ISSUE_ROWS_A,
+  ...Array.from({ length: 26 }, (_, index) => ({
+    ...ISSUE_ROW_12,
+    id: 1001 + index,
+    channel_id: 900001001 + index,
+    title: `合成分页源 ${String(index + 1).padStart(2, "0")}`,
+    username: null,
+    record_updated_at: "2026-12-23T09:30:00Z",
+    folders: [],
+    rule_count: 0,
+    rules: [],
+  })),
+];
+
+const ISSUE_HEALTH_A = {
+  ...HEALTH_A,
+  state: "degraded",
+  label: "存在读取异常",
+  catchup: {
+    unreadable_sources: 1,
+    sources_with_errors: 3,
+    last_failure_at: "2026-12-23T09:20:00Z",
+    code: "channel_unavailable",
+    label: "频道不可访问",
+    source: "database",
+  },
+  history: {
+    ...HEALTH_A.history,
+    failed: 10,
+    exhausted: 4,
+    permanent: 3,
+    history_failed: 2,
+    actionable: 10,
+    label: "有 10 条历史失败待处理",
+  },
+};
+const ISSUE_HEALTH_EMPTY = { ...HEALTH_B, state: "ok", label: "当前投递正常" };
+
+const ISSUE_FOLDER = {
+  id: 10,
+  folder_id: 100,
+  kind: "custom",
+  title: "合成分组",
+  emoticon: null,
+  peer_count: 2,
+  synced_at: "2026-12-23T08:00:00Z",
+  channels: [ISSUE_SOURCE_11, ISSUE_SOURCE_12, ISSUE_SOURCE_14],
+};
+
+function issueRoute(id: number, overrides: Record<string, unknown>) {
+  return {
+    ...ROUTE_DETAIL.route,
+    id,
+    ...overrides,
+  };
+}
+const ISSUE_ROUTES = [
+  issueRoute(7, { source: { id: 11, title: "合成异常源 A" } }),
+  issueRoute(8, {
+    source: null,
+    folder: { id: 10, folder_id: 100, title: "合成分组" },
+    mode: "copy",
+  }),
+  issueRoute(9, { source: { id: 12, title: "合成异常源 B" } }),
+];
+
 function lifecyclePayload(jobId: number) {
   const at = "2026-01-02T03:00:00Z";
   const confirmed = (key: string, evidence: string) => ({
@@ -1016,19 +1293,21 @@ function lifecyclePayload(jobId: number) {
 
 
 function storageSnapshot(
-  mode: "normal" | "warn" | "blocked" | "partial" | "unknown" | "failed" | "protected",
+  mode: "normal" | "warn" | "blocked" | "partial" | "unknown" | "failed" | "protected" | "telemetry",
 ) {
   const now = new Date();
   const total = 64 * 1024 ** 3;
   const base =
-    mode === "warn" || mode === "partial" || mode === "unknown"
+    mode === "warn" || mode === "partial" || mode === "unknown" || mode === "telemetry"
       ? "warn"
       : mode === "blocked" || mode === "failed"
         ? "blocked"
         : "normal";
   const free = base === "blocked" ? 4 * 1024 ** 3 : base === "warn" ? 13 * 1024 ** 3 : 20 * 1024 ** 3;
   const reasons =
-    mode === "warn"
+    mode === "telemetry"
+      ? ["cache_telemetry_not_ready", "cache_status_publish_failed"]
+      : mode === "warn"
       ? ["managed_overhead_over_budget", "cache_over_budget"]
       : mode === "blocked"
         ? ["host_free_below_hard", "backup_sets_below_minimum"]
@@ -1129,6 +1408,73 @@ function storageSnapshot(
   const managedBytes = knownTotal - protectedLegacy;
   const unknownBytes = mode === "unknown" ? 512 * 1024 ** 2 : 0;
   const known = mode === "unknown";
+  const imageEstimate = 520 * 1024 ** 2;
+  const containerLogBytes = 7 * 1024 ** 2;
+  const ledgerFiles = knownTotal - imageEstimate - containerLogBytes;
+  const businessBytes = 120 * 1024 ** 2;
+  const persistentBytes = 31 * 1024 ** 2;
+  const rebuildableBytes = 1.9 * 1024 ** 3;
+  const pendingItems = known
+    ? []
+    : [
+        {
+          id: "old:tgcopy-pre-deploy-20261220-000000.db",
+          root: "old",
+          relative_path: "old/tgcopy-pre-deploy-20261220-000000.db",
+          type: "database",
+          classification: "manual_pending",
+          action: "manual_review",
+          reason: "legacy_root_requires_manual_decision",
+          logical_bytes: 200 * 1024 ** 2,
+          allocated_bytes: 200 * 1024 ** 2,
+          age_days: 12,
+          mode: "0600",
+          set: null,
+          version: null,
+          revision: null,
+          duplicate_of: null,
+          reclaim_estimate_bytes: 200 * 1024 ** 2,
+          reversible: false,
+        },
+        {
+          id: "logs:tgcopy.log.1",
+          root: "logs",
+          relative_path: "logs/tgcopy.log.1",
+          type: "log",
+          classification: "manual_pending",
+          action: "manual_review",
+          reason: "historical_logs_rotation_pending",
+          logical_bytes: 100 * 1024 ** 2,
+          allocated_bytes: 100 * 1024 ** 2,
+          age_days: 30,
+          mode: "0640",
+          set: null,
+          version: null,
+          revision: null,
+          duplicate_of: null,
+          reclaim_estimate_bytes: 100 * 1024 ** 2,
+          reversible: false,
+        },
+        {
+          id: "app:tgcopy-pre.db-wal",
+          root: "app",
+          relative_path: "app/tgcopy-pre.db-wal",
+          type: "sqlite-wal",
+          classification: "manual_pending",
+          action: "manual_review",
+          reason: "orphan_sidecar_without_database",
+          logical_bytes: 100 * 1024 ** 2,
+          allocated_bytes: 100 * 1024 ** 2,
+          age_days: 20,
+          mode: "0640",
+          set: null,
+          version: null,
+          revision: null,
+          duplicate_of: null,
+          reclaim_estimate_bytes: 100 * 1024 ** 2,
+          reversible: false,
+        },
+      ];
   const completeSets = known ? null : mode === "blocked" || mode === "failed" ? 1 : 3;
   const materialVerified = known ? null : mode === "blocked" || mode === "failed" ? 1 : 3;
   const materialUnverified = known ? null : mode === "blocked" || mode === "failed" ? 2 : 0;
@@ -1156,6 +1502,16 @@ function storageSnapshot(
         last_action_at: null,
         last_action_bytes: null,
         skip_reason: "",
+        fresh: false,
+        status_source: "none",
+        status_publish: null,
+        telemetry: {
+          present: true,
+          ready: false,
+          mode: 0o750,
+          owned_by_data_owner: false,
+          reason: "not_writable_by_app",
+        },
       }
     : {
         mode: "enforce",
@@ -1179,6 +1535,44 @@ function storageSnapshot(
         last_action_at: now.toISOString(),
         last_action_bytes: mode === "warn" || mode === "partial" ? 64 * 1024 ** 2 : 0,
         skip_reason: mode === "protected" ? "all_pinned" : "",
+        fresh: mode !== "telemetry",
+        status_source: "telemetry",
+        status_publish:
+          mode === "telemetry"
+            ? {
+                ok: false,
+                generation: 7,
+                last_attempt_at: now.toISOString(),
+                last_success_at: new Date(now.getTime() - 3600 * 1000).toISOString(),
+                last_error_code: "permission_denied",
+                last_error_at: now.toISOString(),
+                failures: 3,
+              }
+            : {
+                ok: true,
+                generation: 7,
+                last_attempt_at: now.toISOString(),
+                last_success_at: now.toISOString(),
+                last_error_code: null,
+                last_error_at: null,
+                failures: 0,
+              },
+        telemetry:
+          mode === "telemetry"
+            ? {
+                present: true,
+                ready: false,
+                mode: 0o750,
+                owned_by_data_owner: false,
+                reason: "not_writable_by_app",
+              }
+            : {
+                present: true,
+                ready: true,
+                mode: 0o750,
+                owned_by_data_owner: true,
+                reason: "",
+              },
       };
   return {
     schema: "tgcopy-storage-status-1",
@@ -1207,22 +1601,55 @@ function storageSnapshot(
       inodes_free: 3_600_000,
     },
     managed: {
-      total_bytes: mode === "warn" || mode === "partial" ? 6 * 1024 ** 3 : 4 * 1024 ** 3,
+      total_bytes: knownTotal,
       known_total_bytes: knownTotal,
+      known_total_allocated_bytes: knownTotal,
       budget_bytes: budget,
+      components: {
+        files_bytes: ledgerFiles,
+        files_allocated_bytes: ledgerFiles,
+        image_estimate_bytes: imageEstimate,
+        container_log_bytes: containerLogBytes,
+        backups_bytes: 400 * 1024 ** 2,
+        cache_bytes: 1.9 * 1024 ** 3,
+        app_logs_bytes: 28 * 1024 ** 2,
+        staging_bytes: 0,
+        audit_bytes: 2048,
+        managed_sum_bytes: knownTotal,
+        protected_legacy_bytes: protectedLegacy,
+        unknown_bytes: unknownBytes,
+        unmeasured: ["library_media"],
+        note: "镜像与容器日志为估算，媒体库未计入",
+      },
       ledger: {
-        schema: "tgcopy-storage-ledger-1",
+        schema: "tgcopy-storage-ledger-2",
         generated_at: now.toISOString(),
         budget_bytes: budget,
         known_total_bytes: knownTotal,
+        files_bytes: ledgerFiles,
+        files_allocated_bytes: ledgerFiles,
+        image_estimate_bytes: imageEstimate,
+        container_log_bytes: containerLogBytes,
         over_budget: knownTotal > budget,
         managed_bytes: managedBytes,
         managed_allocated_bytes: managedBytes,
         protected_legacy_bytes: protectedLegacy,
         protected_legacy_allocated_bytes: protectedLegacy,
         unknown_bytes: unknownBytes,
+        unknown_allocated_bytes: unknownBytes,
+        business_bytes: businessBytes,
+        persistent_bytes: persistentBytes,
+        rebuildable_bytes: rebuildableBytes,
         complete: !known,
         reclaimable_bytes: null,
+        categories: {
+          managed: { logical_bytes: managedBytes, allocated_bytes: managedBytes, files: 12, items: 6, complete: true },
+          rebuildable: { logical_bytes: rebuildableBytes, allocated_bytes: rebuildableBytes, files: 8, items: 2, complete: true },
+          persistent: { logical_bytes: persistentBytes, allocated_bytes: persistentBytes, files: 3, items: 2, complete: true },
+          business: { logical_bytes: businessBytes, allocated_bytes: businessBytes, files: 5, items: 1, complete: true },
+          protected_legacy: { logical_bytes: protectedLegacy, allocated_bytes: protectedLegacy, files: 9, items: 1, complete: true },
+          unknown: { logical_bytes: unknownBytes, allocated_bytes: unknownBytes, files: known ? 2 : 0, items: known ? 1 : 0, complete: !known },
+        },
         groups: {
           managed: {
             logical_bytes: managedBytes,
@@ -1237,6 +1664,7 @@ function storageSnapshot(
                 allocated_bytes: 300 * 1024 ** 2,
                 files: 4,
                 complete: true,
+                category: "managed",
               },
             ],
           },
@@ -1277,7 +1705,7 @@ function storageSnapshot(
         restore_drill_verified_sets: restoreDrill,
         restore_sets_target: 3,
         latest_recoverable_at: known ? null : new Date(now.getTime() - 3 * 3600 * 1000).toISOString(),
-        latest_recoverable_version: known ? null : "0.1.55",
+        latest_recoverable_version: known ? null : "0.1.56",
         rpo_age_seconds: known ? null : 3 * 3600,
         rpo_exceeded: known ? null : false,
         deployment_sets: mode === "blocked" || mode === "failed" ? 1 : 2,
@@ -1347,6 +1775,15 @@ function storageSnapshot(
               manual_pending: { files: 3, logical_bytes: 400 * 1024 ** 2, allocated_bytes: 400 * 1024 ** 2 },
               unknown: { files: 0, logical_bytes: 0, allocated_bytes: 0 },
             },
+        items: pendingItems,
+        total_items: pendingItems.length,
+        truncated: false,
+        pending_bytes: 400 * 1024 ** 2,
+        unknown_bytes: 0,
+        safe_bytes: 1.2 * 1024 ** 3,
+        protected_bytes: 200 * 1024 ** 2,
+        pending_reclaim_estimate_bytes: 400 * 1024 ** 2,
+        pending_reclaim_estimate_complete: true,
       },
     },
     last_run: lastRun,
@@ -1412,9 +1849,16 @@ function storagePayload(mode: MockState["storageMode"]) {
     unknown: "存储占用需要关注",
     failed: "存储门禁已阻断新的维护操作",
     protected: "存储占用在预算内",
+    telemetry: "存储占用需要关注",
   };
   const state =
-    mode === "partial" || mode === "unknown" ? "warn" : mode === "failed" ? "blocked" : mode === "protected" ? "normal" : mode;
+    mode === "partial" || mode === "unknown" || mode === "telemetry"
+      ? "warn"
+      : mode === "failed"
+        ? "blocked"
+        : mode === "protected"
+          ? "normal"
+          : mode;
   return {
     state,
     message: messages[mode],
@@ -1450,6 +1894,10 @@ async function installApi(page: Page) {
       return json(route, { detail: "unauthorized" }, 401);
     }
     if (path === "/api/accounts") {
+      const issueMode = state.sourceIssueMode;
+      const healthA =
+        issueMode === "off" ? HEALTH_A : issueMode === "empty" ? ISSUE_HEALTH_EMPTY : ISSUE_HEALTH_A;
+      const healthB = issueMode === "off" ? HEALTH_B : ISSUE_HEALTH_EMPTY;
       const accounts: Record<string, unknown>[] = [
         {
           ...ACCOUNT,
@@ -1457,7 +1905,7 @@ async function installApi(page: Page) {
           paused: false,
           last_error: "SECRET: raw exception with channel 100 and message 200",
           unreadable_sources: 0,
-          health: state.accountHealthMode ? HEALTH_A : null,
+          health: state.accountHealthMode ? healthA : null,
         },
       ];
       if (state.accountHealthMode) {
@@ -1470,10 +1918,73 @@ async function installApi(page: Page) {
           paused: false,
           last_error: null,
           unreadable_sources: 0,
-          health: HEALTH_B,
+          health: healthB,
         });
       }
       return json(route, accounts);
+    }
+    const sourceIssuesMatch = path.match(/^\/api\/accounts\/(\d+)\/source-issues$/);
+    if (sourceIssuesMatch) {
+      state.sourceIssueRequests.push(url.searchParams);
+      const accountId = Number(sourceIssuesMatch[1]);
+      const mode = state.sourceIssueMode;
+      if (mode === "forbidden") return json(route, { detail: "forbidden" }, 403);
+      if (mode === "notfound") return json(route, { detail: "not found" }, 404);
+      if (mode === "invalid") return json(route, { detail: "invalid" }, 422);
+      const category = url.searchParams.get("category") ?? "active";
+      const q = (url.searchParams.get("q") ?? "").toLowerCase();
+      const reason = url.searchParams.get("reason") ?? "";
+      const folder = url.searchParams.get("folder") ?? "";
+      const limit = Number(url.searchParams.get("limit") ?? "25");
+      const offset = Number(url.searchParams.get("offset") ?? "0");
+      let allRows: Record<string, unknown>[] =
+        accountId === 1 ? ISSUE_ROWS_A : mode === "sameName" ? ISSUE_ROWS_SAME_NAME_B : [];
+      if (accountId === 1 && mode === "paged") allRows = ISSUE_ROWS_PAGED_A;
+      if (mode === "empty") allRows = [];
+      const inCategory = (row: Record<string, unknown>) => {
+        const rowCategory = String(row.category);
+        if (category === "all") return true;
+        if (category === "active") return rowCategory !== "disabled";
+        return rowCategory === category;
+      };
+      const activeCount = allRows.filter((row) => row.category !== "disabled").length;
+      const unreadableCount = allRows.filter((row) => row.category === "unreadable").length;
+      const summary = {
+        sources_total: accountId === 1 ? 10 : 2,
+        active: activeCount,
+        unreadable: unreadableCount,
+        read_error: allRows.filter((row) => row.category === "read_error").length,
+        disabled: allRows.filter((row) => row.category === "disabled").length,
+        all: allRows.length,
+        sources_with_errors: activeCount,
+        unreadable_sources: unreadableCount,
+      };
+      const matched = allRows.filter(
+        (row) =>
+          inCategory(row) &&
+          (!q ||
+            String(row.title).toLowerCase().includes(q) ||
+            String(row.username ?? "").toLowerCase().includes(q)) &&
+          (!reason || row.code === reason) &&
+          (!folder ||
+            (row.folders as { id: number }[]).some((item) => String(item.id) === folder)),
+      );
+      const items = matched.slice(offset, offset + limit);
+      return json(route, {
+        schema_version: "tgcopy-source-issues-1",
+        generated_at: "2026-12-23T10:00:01Z",
+        account_id: accountId,
+        category,
+        q: url.searchParams.get("q") ?? "",
+        folder: folder ? Number(folder) : null,
+        reason: reason || null,
+        limit,
+        offset,
+        total: matched.length,
+        has_more: offset + items.length < matched.length,
+        summary,
+        items,
+      });
     }
     if (path === "/api/stats") {
       return json(route, {
@@ -1977,6 +2488,21 @@ async function installApi(page: Page) {
     if (path === "/api/deliveries/reasons") {
       return json(route, { days: 7, total: 0, items: [] });
     }
+    if (path === "/api/folders") {
+      const accountId = url.searchParams.get("account_id");
+      return json(route, accountId === "1" ? [ISSUE_FOLDER] : []);
+    }
+    if (path === "/api/sources") {
+      const accountId = url.searchParams.get("account_id");
+      return json(route, accountId === "1" ? [ISSUE_SOURCE_11, ISSUE_SOURCE_12, ISSUE_SOURCE_14] : []);
+    }
+    if (path === "/api/routes") {
+      const accountId = url.searchParams.get("account_id");
+      return json(route, accountId === "1" ? ISSUE_ROUTES : []);
+    }
+    if (path === "/api/backfills") {
+      return json(route, { items: [] });
+    }
     if (path === "/api/destinations") {
       return json(route, [
         {
@@ -2116,6 +2642,8 @@ test.beforeEach(async ({ page }) => {
   state.deliveryRequests = [];
   state.deliveryListRequests = [];
   state.entry3Storage = null;
+  state.sourceIssueMode = "off";
+  state.sourceIssueRequests = [];
   state.storageMode = "normal";
   state.failed24h = 0;
   state.accountStatus = "online";
@@ -3108,6 +3636,15 @@ test("storage policy card shows normal, warn and blocked snapshots without overf
   await expect(card).toContainText("轮转合规");
   await expect(card).toContainText("已执行");
   await expect(card).toContainText("媒体库未计入");
+  await expect(card).toContainText("构成：文件 ");
+  await expect(card).toContainText("镜像估算 520 MiB");
+  await expect(card).toContainText("容器日志 7.0 MiB（媒体库未计入）");
+  await expect(card).toContainText("遥测目录 就绪 · 状态来源 遥测目录 · 发布代次 7");
+  await expect(card).toContainText(
+    "old/tgcopy-pre-deploy-20261220-000000.db · 200 MiB · 12 天 · 旧备份目录，需人工确认 · 估算可回收 200 MiB",
+  );
+  await expect(card).toContainText("logs/tgcopy.log.1 · 100 MiB · 30 天 · 历史日志，轮转待确认");
+  await expect(card).toContainText("待人工确认 3 项 · 估算可回收 400 MiB · 仅只读清单，不自动删除");
   await expect(card.getByRole("button", { name: /删除/ })).toHaveCount(0);
 
   await card.getByRole("button", { name: "复制摘要" }).click();
@@ -3120,6 +3657,10 @@ test("storage policy card shows normal, warn and blocked snapshots without overf
   expect(await copied()).toContain("主机恢复集合：完整可恢复 3 组；材料已验证 3 组；材料未验证 0 组；演练已验证 0 组");
   expect(await copied()).toContain("项目已知占用：4.0 GiB / 软预算 5.0 GiB");
   expect(await copied()).toContain("受保护旧数据 2.5 GiB");
+  expect(await copied()).toContain("已知占用构成：文件 ");
+  expect(await copied()).toContain("镜像估算 520 MiB");
+  expect(await copied()).toContain("（镜像与容器日志为估算，媒体库未计入）");
+  expect(await copied()).toContain("待人工确认 3 项，估算可回收 400 MiB");
   await page.screenshot({ path: testInfo.outputPath("storage-policy-normal-1440.png"), fullPage: true });
 
   await page.setViewportSize({ width: 390, height: 900 });
@@ -3240,4 +3781,289 @@ test("storage governance shows partial, unknown, failed and protected states hon
   await expect(card).toContainText("旁路原因：全部被占用 3");
   await expect(card.getByRole("button", { name: /删除/ })).toHaveCount(0);
   await page.screenshot({ path: testInfo.outputPath("storage-policy-protected-1440.png"), fullPage: true });
+
+  state.storageMode = "telemetry";
+  await page.reload();
+  await expect(card).toContainText("需关注");
+  await expect(card).toContainText("缓存遥测目录未就绪");
+  await expect(card).toContainText("缓存状态发布失败");
+  await expect(card).toContainText("遥测目录 未就绪（应用用户不可写） · 状态来源 遥测目录 · 发布代次 7 · 发布失败 permission_denied");
+  await page.screenshot({ path: testInfo.outputPath("storage-policy-telemetry-1440.png"), fullPage: true });
+  await page.setViewportSize({ width: 320, height: 760 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
+  await page.screenshot({ path: testInfo.outputPath("storage-policy-telemetry-320.png"), fullPage: true });
+});
+
+test("account read-issue workbench lists distinct reasons and filters without leaking raw errors", async ({ page }, testInfo) => {
+  state.accountHealthMode = true;
+  state.sourceIssueMode = "data";
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/accounts");
+  const cardA = page.getByTestId("account-card").first();
+  await expect(cardA).toContainText("读取异常 3 个源");
+  await expect(cardA).toContainText("其中 1 个不可读");
+  await expect(cardA).toContainText("确认时点");
+  await expect(cardA).toContainText("历史失败 · 有 10 条历史失败待处理");
+  await expect(cardA).toContainText("失败 10（耗尽 4 · 永久 3 · 可重试 2）· 历史项不会自动清除");
+  await expect(cardA.getByRole("link", { name: "有 10 条历史失败待处理" })).toHaveAttribute(
+    "href",
+    "/deliveries?account=1&status=failed",
+  );
+  await cardA.getByRole("link", { name: "查看账号读取异常源（3 个）" }).click();
+  await expect(page).toHaveURL(/\/accounts\?account=1&issues=active$/);
+  const panel = page.getByTestId("source-issues-panel");
+  await expect(panel).toBeVisible();
+  await expect(panel).toContainText("读取异常 3 个源（其中 1 个不可读）");
+  await expect(panel).toContainText("全部异常 4（启用 3 · 已禁用 1）");
+  await expect(panel).toContainText("快照");
+  await expect(panel).toContainText("不等同于频道被封、无权限或已删除");
+  await expect(panel).toContainText("「记录更新时间」是本系统最后写入该来源记录的时间，不是失败发生时间");
+  await expect(panel).not.toContainText("raw channel");
+  await expect(panel).not.toContainText("FLOOD_WAIT");
+  await expect(panel).not.toContainText("CHANNEL_INVALID");
+  await expect(panel).not.toContainText("CHANNEL_PRIVATE");
+  expect(state.sourceIssueRequests.at(-1)?.get("category")).toBe("active");
+  expect(state.sourceIssueRequests.at(-1)?.get("limit")).toBe("25");
+  expect(state.sourceIssueRequests.at(-1)?.get("offset")).toBe("0");
+
+  const row11 = page.getByTestId("source-issue-row-11");
+  const row12 = page.getByTestId("source-issue-row-12");
+  const row13 = page.getByTestId("source-issue-row-13");
+  await expect(page.getByTestId("source-issue-row-14")).toHaveCount(0);
+  await expect(row11).toContainText("合成异常源 A");
+  await expect(row11).toContainText("来源 #11 · 频道 ID 900000011 · @synth_issue_a");
+  await expect(row11).toContainText("读取结果：频道历史不可读");
+  await expect(row11).toContainText("读取进度：频道历史不可读");
+  await expect(row11).toContainText("频道标记：频道受限（原因未分类）（restricted）");
+  await expect(row11).toContainText("记录更新时间：");
+  await expect(row11).toContainText("受影响规则：");
+  await expect(row11).toContainText("规则 #7（单频道 → 测试频道）");
+  await expect(row11).toContainText("规则 #8（分组 合成分组 → 测试频道二）");
+  await expect(row11.getByRole("link", { name: "打开频道" })).toHaveAttribute(
+    "href",
+    "/sources?account=1&folder=10&source=11",
+  );
+  await expect(row11.getByRole("link", { name: "查看规则（2）" })).toHaveAttribute(
+    "href",
+    "/routes?account=1&source=11",
+  );
+  await expect(row11.getByRole("link", { name: "投递记录" })).toHaveAttribute(
+    "href",
+    "/deliveries?account=1&status=failed&route=7",
+  );
+  await expect(row11.getByRole("link", { name: "规则 #7" })).toHaveAttribute("href", "/routes/7");
+
+  await expect(row12).toContainText("合成异常源 B");
+  await expect(row12).toContainText("读取结果：Telegram 限流（rate_limit）");
+  await expect(row12).toContainText("读取进度：落后 50 条");
+  await expect(row12).toContainText("记录更新时间：未知");
+  await expect(row12).toContainText("当前没有启用的规则会投递这个来源");
+  await expect(row12.getByRole("link", { name: "查看规则" })).toHaveAttribute(
+    "href",
+    "/routes?account=1&source=12",
+  );
+  await expect(row12.getByRole("link", { name: "投递记录" })).toHaveAttribute(
+    "href",
+    "/deliveries?account=1&status=failed",
+  );
+
+  await expect(row13).toContainText("合成异常源 C");
+  await expect(row13).toContainText("读取结果：频道不可访问（channel_unavailable）");
+  await expect(row13).toContainText("读取进度：读取进度未知（尚未同步）");
+  await expect(row13).toContainText("分组：未归入任何分组");
+  await page.screenshot({ path: testInfo.outputPath("account-issues-1440.png"), fullPage: true });
+
+  // Tabs partition the same snapshot.
+  await panel.getByRole("tab", { name: /^不可读/ }).click();
+  await expect(page).toHaveURL(/issues=unreadable/);
+  await expect(page.getByTestId("source-issue-row-11")).toBeVisible();
+  await expect(page.getByTestId("source-issue-row-12")).toHaveCount(0);
+  await panel.getByRole("tab", { name: /^已禁用或仅历史/ }).click();
+  await expect(page).toHaveURL(/issues=disabled/);
+  const row14 = page.getByTestId("source-issue-row-14");
+  await expect(row14).toContainText("合成异常源 D");
+  await expect(row14).toContainText("已禁用");
+  await expect(row14).toContainText("读取结果：目标频道慢速模式（slow_mode）");
+  await expect(row14).toContainText("读取进度：已禁用");
+  await expect(row14).toContainText("分组：合成分组");
+  await expect(page.getByTestId("source-issue-row-11")).toHaveCount(0);
+  await page.screenshot({ path: testInfo.outputPath("account-issues-disabled-1440.png"), fullPage: true });
+  await panel.getByRole("tab", { name: /^全部/ }).click();
+  await expect(page).toHaveURL(/issues=all/);
+  await expect(page.getByTestId("source-issue-row-11")).toBeVisible();
+  await expect(page.getByTestId("source-issue-row-14")).toBeVisible();
+
+  // Search writes the URL after a pause and filters server-side.
+  await panel.getByRole("tab", { name: /^异常源/ }).click();
+  await panel.getByLabel("搜索来源频道").fill("合成异常源 B");
+  await expect(page).toHaveURL(/iq=/);
+  await expect(page.getByTestId("source-issue-row-12")).toBeVisible();
+  await expect(page.getByTestId("source-issue-row-11")).toHaveCount(0);
+  expect(state.sourceIssueRequests.at(-1)?.get("q")).toBe("合成异常源 B");
+  await panel.getByRole("button", { name: "重置", exact: true }).click();
+  await expect(page).not.toHaveURL(/iq=/);
+  await expect(page.getByTestId("source-issue-row-11")).toBeVisible();
+
+  // Folder and reason filters also round-trip through the URL.
+  await panel.getByLabel("按分组筛选").selectOption("10");
+  await expect(page).toHaveURL(/ifolder=10/);
+  await expect(page.getByTestId("source-issue-row-13")).toHaveCount(0);
+  await expect(page.getByTestId("source-issue-row-11")).toBeVisible();
+  await panel.getByRole("button", { name: "重置", exact: true }).click();
+  await expect(page).not.toHaveURL(/ifolder=10/);
+  await panel.getByLabel("按原因筛选").selectOption("channel_unavailable");
+  await expect(page).toHaveURL(/ireason=channel_unavailable/);
+  await expect(page.getByTestId("source-issue-row-13")).toBeVisible();
+  await expect(page.getByTestId("source-issue-row-11")).toHaveCount(0);
+  await panel.getByRole("button", { name: "重置", exact: true }).click();
+  await expect(page).not.toHaveURL(/ireason=channel_unavailable/);
+
+  // Switching to a normal account must not show the previous account's rows.
+  await page.goto("/accounts?account=2&issues=active");
+  await expect(page.getByTestId("source-issues-panel")).toBeVisible();
+  await expect(page.getByTestId("source-issues-panel")).toContainText("读取异常 0 个源");
+  await expect(page.getByTestId("source-issues-panel")).toContainText("没有读取异常的来源");
+  await expect(page.getByTestId("source-issue-row-11")).toHaveCount(0);
+  expect(state.sourceIssueRequests.at(-1)?.get("category")).toBe("active");
+});
+
+test("source issues deep links land on the exact channel, effective rules and failed delivery history", async ({ page }, testInfo) => {
+  state.accountHealthMode = true;
+  state.sourceIssueMode = "data";
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/accounts?account=1&issues=active");
+  const panel = page.getByTestId("source-issues-panel");
+  await expect(panel).toBeVisible();
+  const row11 = page.getByTestId("source-issue-row-11");
+
+  await row11.getByRole("link", { name: "打开频道" }).click();
+  await expect(page).toHaveURL(/\/sources\?account=1&folder=10&source=11$/);
+  await expect(page.getByTestId("source-deep-link-banner")).toContainText(
+    "已定位来源 #11：合成异常源 A（@synth_issue_a）",
+  );
+  await expect(page.locator('[data-source-id="11"][data-highlighted="true"]:visible')).toHaveCount(1);
+  await expect(page.locator('[data-source-id="12"][data-highlighted="true"]')).toHaveCount(0);
+  await page.screenshot({ path: testInfo.outputPath("account-issues-source-highlight-1440.png"), fullPage: true });
+  await page.getByTestId("source-deep-link-banner").getByRole("link", { name: "返回异常清单" }).click();
+  await expect(page).toHaveURL(/\/accounts\?account=1&issues=active$/);
+  await expect(page.getByTestId("source-issues-panel")).toBeVisible();
+
+  await page.getByTestId("source-issue-row-11").getByRole("link", { name: "查看规则（2）" }).click();
+  await expect(page).toHaveURL(/\/routes\?account=1&source=11$/);
+  await expect(page.getByTestId("route-source-banner")).toContainText("仅显示会投递来源 #11 的启用规则");
+  await expect(page.getByText("合成异常源 A").first()).toBeVisible();
+  await expect(page.getByText("合成分组").first()).toBeVisible();
+  await expect(page.getByText("合成异常源 B")).toHaveCount(0);
+  await page.screenshot({ path: testInfo.outputPath("account-issues-routes-1440.png"), fullPage: true });
+  await page.getByRole("button", { name: "查看全部规则" }).click();
+  await expect(page).not.toHaveURL(/source=11/);
+  await expect(page.getByText("合成异常源 B")).toBeVisible();
+  await page.goto("/routes?account=1&source=11");
+  await page.getByTestId("route-source-banner").getByRole("link", { name: "返回异常清单" }).click();
+  await expect(page).toHaveURL(/\/accounts\?account=1&issues=active$/);
+
+  await page.getByTestId("source-issue-row-11").getByRole("link", { name: "规则 #7" }).click();
+  await expect(page).toHaveURL(/\/routes\/7$/);
+  await expect(page.locator("#main").getByRole("heading", { name: "测试频道" })).toBeVisible();
+  await page.screenshot({ path: testInfo.outputPath("account-issues-rule-detail-1440.png"), fullPage: true });
+
+  await page.goto("/accounts?account=1&issues=active");
+  await page.getByTestId("source-issue-row-11").getByRole("link", { name: "投递记录" }).click();
+  await expect(page).toHaveURL(/\/deliveries\?account=1&status=failed&route=7$/);
+  const banner = page.getByTestId("failed-history-banner");
+  await expect(banner).toContainText("历史失败");
+  await expect(banner).toContainText("该账号共 10 条（耗尽 4 · 永久 3 · 可重试 2 · 未分类 1）");
+  await expect(banner).toContainText("历史失败不会自动清除，也不代表当前都可重试");
+  await expect(banner).toContainText("当前按规则 #7 筛选");
+  expect(
+    state.deliveryListRequests.some(
+      (q) => q.get("route_id") === "7" && q.get("status_filter") === "failed" && q.get("account_id") === "1",
+    ),
+  ).toBe(true);
+  await expect(page.getByText("测试投递").first()).toBeVisible();
+  await page.screenshot({ path: testInfo.outputPath("failed-history-1440.png"), fullPage: true });
+  await page.getByRole("button", { name: "清除规则筛选" }).click();
+  await expect(page).not.toHaveURL(/route=7/);
+  await expect(page.getByTestId("failed-history-banner")).toContainText("历史失败");
+
+  // Normal account: zero anomalies, confirmation time and a path to all sources.
+  await page.goto("/accounts?account=2");
+  const cardB = page.getByTestId("account-card").nth(1);
+  await expect(cardB).toContainText("读取异常 0 个源");
+  await expect(cardB).toContainText("确认时点");
+  await expect(cardB).not.toContainText("其中");
+  await cardB.getByRole("link", { name: "查看全部来源" }).click();
+  await expect(page).toHaveURL(/\/sources\?account=2$/);
+  await expect(page.getByText("还没有分组数据")).toBeVisible();
+});
+
+test("source issues errors are explicit and an invalid account link requests nothing", async ({ page }, testInfo) => {
+  state.accountHealthMode = true;
+  state.sourceIssueMode = "forbidden";
+  await page.goto("/accounts?account=1&issues=active");
+  await expect(page.getByRole("alert")).toContainText("当前会话无权查看该账号的异常源。");
+  await page.screenshot({ path: testInfo.outputPath("account-issues-error-1440.png"), fullPage: true });
+
+  state.sourceIssueMode = "notfound";
+  await page.reload();
+  await expect(page.getByRole("alert")).toContainText("账号或分组不存在，可能已被移除。");
+
+  state.sourceIssueMode = "invalid";
+  await page.goto("/accounts?account=1&issues=active&iq=x&ireason=network");
+  await expect(page.getByRole("alert")).toContainText("筛选参数无效，请重置筛选后重试。");
+  await page.getByRole("button", { name: "重试" }).click();
+  await expect(page).not.toHaveURL(/iq=x/);
+  await expect(page).not.toHaveURL(/ireason=network/);
+
+  state.sourceIssueRequests = [];
+  await page.goto("/accounts?account=999&issues=active");
+  await expect(page.getByText("链接中的账号 #999 不存在或已移除，请从下面选择一个账号。")).toBeVisible();
+  await expect(page.getByTestId("source-issues-panel")).toHaveCount(0);
+  expect(state.sourceIssueRequests).toHaveLength(0);
+});
+
+test("source issues pagination is stable, URL-backed and fits 390 and 320 widths", async ({ page }, testInfo) => {
+  state.accountHealthMode = true;
+  state.sourceIssueMode = "paged";
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/accounts?account=1&issues=active");
+  const panel = page.getByTestId("source-issues-panel");
+  await expect(panel).toContainText("第 1–25 条 · 共 29 条");
+  await expect(panel).toContainText("第 1 页");
+  await expect(page.getByTestId("source-issue-row-1022")).toBeVisible();
+  await expect(page.getByTestId("source-issue-row-1023")).toHaveCount(0);
+  await panel.getByRole("button", { name: "下一页" }).click();
+  await expect(page).toHaveURL(/ipage=1/);
+  await expect(panel).toContainText("第 26–29 条 · 共 29 条");
+  await expect(panel).toContainText("第 2 页");
+  await expect(page.getByTestId("source-issue-row-1023")).toBeVisible();
+  await expect(panel.getByRole("button", { name: "下一页" })).toBeDisabled();
+  expect(state.sourceIssueRequests.at(-1)?.get("offset")).toBe("25");
+  expect(state.sourceIssueRequests.at(-1)?.get("limit")).toBe("25");
+
+  await page.reload();
+  await expect(page.getByTestId("source-issues-panel")).toContainText("第 26–29 条 · 共 29 条");
+  await expect(page.getByTestId("source-issue-row-1026")).toBeVisible();
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
+  await page.screenshot({ path: testInfo.outputPath("account-issues-390.png"), fullPage: true });
+  await page.setViewportSize({ width: 320, height: 760 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
+  await page.screenshot({ path: testInfo.outputPath("account-issues-320.png"), fullPage: true });
+});
+
+test("same channel name across accounts stays scoped to the linked account", async ({ page }) => {
+  state.accountHealthMode = true;
+  state.sourceIssueMode = "sameName";
+  await page.goto("/accounts?account=2&issues=active");
+  const panel = page.getByTestId("source-issues-panel");
+  await expect(panel).toContainText("读取异常 1 个源");
+  await expect(page.getByTestId("source-issue-row-21")).toContainText("合成异常源 A");
+  await expect(page.getByTestId("source-issue-row-21")).toContainText("B 分组");
+  await expect(page.getByTestId("source-issue-row-11")).toHaveCount(0);
+
+  await page.goto("/accounts?account=1&issues=active");
+  await expect(page.getByTestId("source-issue-row-11")).toBeVisible();
+  await expect(page.getByTestId("source-issue-row-21")).toHaveCount(0);
 });

@@ -10,6 +10,7 @@
   "DELETE /api/system/backups/{name}": "BackupDeleteOut",
   "GET /api/accounts": "AccountOut[]",
   "GET /api/accounts/login/qr/{login_id}": "QrLoginOut",
+  "GET /api/accounts/{account_id}/source-issues": "SourceIssuePageOut",
   "GET /api/auth/me": "MeOut",
   "GET /api/auth/state": "AuthStateOut",
   "GET /api/auth/totp": "TotpStatusOut",

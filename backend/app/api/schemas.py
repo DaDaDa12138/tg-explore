@@ -345,6 +345,101 @@ class AccountOut(BaseModel):
     health: AccountHealthOut | None = None
 
 
+class SourceIssueFolderOut(BaseModel):
+    """A Telegram folder the problem source belongs to."""
+
+    id: int
+    folder_id: int
+    title: str
+
+
+class SourceIssueRuleOut(BaseModel):
+    """An enabled rule that currently applies to this source.
+
+    Mirrors the ingest resolution: a source-specific route wins over a folder
+    route for the same destination; folder routes are the fallback.
+    """
+
+    id: int
+    mode: str
+    scope: Literal["source", "folder"]
+    folder_title: str | None
+    destination_id: int
+    destination_channel_id: int
+    destination_title: str
+    destination_username: str | None
+
+
+class SourceIssueRowOut(BaseModel):
+    """One source with a recorded read problem.
+
+    Raw last_error text is never returned: the persisted sentence can carry
+    arbitrary Telegram details. Only the whitelisted classification, flags and
+    timestamps leave the server. record_updated_at is the row's updated_at
+    (when the record last changed), not when a read failed.
+    """
+
+    id: int
+    channel_id: int
+    title: str
+    username: str | None
+    kind: str
+    category: Literal["unreadable", "read_error", "disabled"]
+    code: str
+    label: str
+    error_code: str | None
+    error_label: str | None
+    enabled: bool
+    unreadable: bool
+    can_read: bool
+    is_member: bool
+    # block_reason is raw Telegram text; only its whitelisted classification
+    # leaves the server, same as last_error.
+    block_code: str | None
+    block_label: str | None
+    record_updated_at: str | None
+    last_synced_at: str | None
+    last_msg_id: int
+    head_msg_id: int
+    lag: int
+    read_state: Literal["unreadable", "read_error", "disabled", "unknown", "behind", "caught_up"]
+    folders: list[SourceIssueFolderOut]
+    rule_count: int
+    rules: list[SourceIssueRuleOut]
+    rules_truncated: bool
+
+
+class SourceIssueSummaryOut(BaseModel):
+    """Account-wide exception counts; categories partition the rows."""
+
+    sources_total: int
+    active: int
+    unreadable: int
+    read_error: int
+    disabled: int
+    all: int
+    sources_with_errors: int
+    unreadable_sources: int
+
+
+class SourceIssuePageOut(BaseModel):
+    """GET /api/accounts/{id}/source-issues — bounded, SQL-filtered page."""
+
+    schema_version: str
+    generated_at: str
+    account_id: int
+    category: str
+    q: str
+    folder: int | None
+    reason: str | None
+    limit: int
+    offset: int
+    total: int
+    has_more: bool
+    summary: SourceIssueSummaryOut
+    items: list[SourceIssueRowOut]
+
+
 class DestinationStatsOut(BaseModel):
     routes: int
     sent_24h: int
@@ -843,6 +938,24 @@ class StorageBackupsOut(BaseModel):
     protected_count: int | None = Field(default=None, ge=0)
 
 
+class StorageCachePublishOut(BaseModel):
+    ok: bool = False
+    generation: int = Field(default=0, ge=0)
+    last_attempt_at: str | None = None
+    last_success_at: str | None = None
+    last_error_code: str | None = None
+    last_error_at: str | None = None
+    failures: int = Field(default=0, ge=0)
+
+
+class StorageCacheTelemetryOut(BaseModel):
+    present: bool = False
+    ready: bool = False
+    mode: str | None = None
+    owned_by_data_owner: bool = False
+    reason: str = ""
+
+
 class StorageCacheOut(BaseModel):
     bytes: int | None = Field(default=None, ge=0)
     budget_bytes: int = Field(ge=0)
@@ -852,6 +965,10 @@ class StorageCacheOut(BaseModel):
     governance_available: bool = False
     generated_at: str | None = None
     stale: bool = True
+    fresh: bool = False
+    status_source: str = "none"
+    status_publish: StorageCachePublishOut | None = None
+    telemetry: StorageCacheTelemetryOut = Field(default_factory=StorageCacheTelemetryOut)
     high_watermark_bytes: int | None = Field(default=None, ge=0)
     low_watermark_bytes: int | None = Field(default=None, ge=0)
     active_leases: int | None = Field(default=None, ge=0)
@@ -903,6 +1020,7 @@ class StorageAuditOut(BaseModel):
 class StorageLedgerItemOut(BaseModel):
     id: str
     state: str = ""
+    category: str = ""
     logical_bytes: int = Field(default=0, ge=0)
     allocated_bytes: int = Field(default=0, ge=0)
     files: int = Field(default=0, ge=0)
@@ -917,19 +1035,36 @@ class StorageLedgerGroupOut(BaseModel):
     items: list[StorageLedgerItemOut] = Field(default_factory=list)
 
 
+class StorageLedgerCategoryOut(BaseModel):
+    logical_bytes: int = Field(default=0, ge=0)
+    allocated_bytes: int = Field(default=0, ge=0)
+    files: int = Field(default=0, ge=0)
+    items: int = Field(default=0, ge=0)
+    complete: bool = True
+
+
 class StorageLedgerOut(BaseModel):
     schema_version: str = Field(default="", alias="schema")
     generated_at: str | None = None
     budget_bytes: int = Field(default=0, ge=0)
     known_total_bytes: int = Field(default=0, ge=0)
+    files_bytes: int | None = Field(default=None, ge=0)
+    files_allocated_bytes: int | None = Field(default=None, ge=0)
+    image_estimate_bytes: int = Field(default=0, ge=0)
+    container_log_bytes: int = Field(default=0, ge=0)
     over_budget: bool = False
     managed_bytes: int = Field(default=0, ge=0)
     managed_allocated_bytes: int = Field(default=0, ge=0)
     protected_legacy_bytes: int = Field(default=0, ge=0)
     protected_legacy_allocated_bytes: int = Field(default=0, ge=0)
     unknown_bytes: int = Field(default=0, ge=0)
+    unknown_allocated_bytes: int = Field(default=0, ge=0)
+    business_bytes: int = Field(default=0, ge=0)
+    persistent_bytes: int = Field(default=0, ge=0)
+    rebuildable_bytes: int = Field(default=0, ge=0)
     complete: bool = True
     reclaimable_bytes: int | None = None
+    categories: dict[str, StorageLedgerCategoryOut] = Field(default_factory=dict)
     groups: dict[str, StorageLedgerGroupOut] = Field(default_factory=dict)
     business_media: dict[str, Any] = Field(default_factory=dict)
 
@@ -940,16 +1075,49 @@ class StorageInventoryClassOut(BaseModel):
     allocated_bytes: int = Field(default=0, ge=0)
 
 
+class StoragePendingItemOut(BaseModel):
+    """One bounded, masked entry of the read-only pending-approval list."""
+
+    id: str
+    root: str = ""
+    relative_path: str = ""
+    type: str = ""
+    classification: str = ""
+    action: str = "none"
+    reason: str = ""
+    logical_bytes: int = Field(default=0, ge=0)
+    allocated_bytes: int = Field(default=0, ge=0)
+    age_days: int = Field(default=0, ge=0)
+    mode: str = ""
+    set: str | None = None
+    version: str | None = None
+    revision: str | None = None
+    duplicate_of: str | None = None
+    reclaim_estimate_bytes: int = Field(default=0, ge=0)
+    reversible: bool = False
+
+
 class StorageInventoryOut(BaseModel):
     complete: bool = True
     read_only: bool = True
     summary: dict[str, StorageInventoryClassOut] = Field(default_factory=dict)
+    items: list[StoragePendingItemOut] = Field(default_factory=list)
+    total_items: int = Field(default=0, ge=0)
+    truncated: bool = False
+    pending_bytes: int = Field(default=0, ge=0)
+    unknown_bytes: int = Field(default=0, ge=0)
+    safe_bytes: int = Field(default=0, ge=0)
+    protected_bytes: int = Field(default=0, ge=0)
+    pending_reclaim_estimate_bytes: int = Field(default=0, ge=0)
+    pending_reclaim_estimate_complete: bool = True
 
 
 class StorageManagedOut(BaseModel):
     total_bytes: int | None = Field(default=None, ge=0)
     known_total_bytes: int | None = Field(default=None, ge=0)
+    known_total_allocated_bytes: int | None = Field(default=None, ge=0)
     budget_bytes: int | None = Field(default=None, ge=0)
+    components: dict[str, Any] = Field(default_factory=dict)
     ledger: StorageLedgerOut | None = None
     images: StorageImagesOut
     backups: StorageBackupsOut

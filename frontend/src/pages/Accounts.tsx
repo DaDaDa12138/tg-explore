@@ -1,23 +1,51 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { LogIn, UserRound } from "lucide-react";
 import { api, errorMessage } from "../api";
 import { useAccount } from "../providers/account-provider";
 import { Button } from "../components/ui/button";
 import { Card } from "../components/ui/card";
-import { ConfirmDialog } from "../components/ui/dialog";
+import { ConfirmDialog, Drawer } from "../components/ui/dialog";
+import { useClearUrlState, useUrlPatch, useUrlState } from "../lib/use-url-state";
 import { EmptyState, Spinner } from "../components/ui/feedback";
 import { PageHeader } from "../components/ui/page-header";
 import { toast } from "../components/ui/toast";
 import { AccountCard } from "./accounts/account-card";
 import { LoginDrawer } from "./accounts/login-drawer";
-import type { Account, HideUnreadableResult, SensitiveContentResult } from "../types";
+import { SOURCE_ISSUE_CATEGORIES, SourceIssuesPanel } from "./accounts/source-issues-panel";
+import type { Account, HideUnreadableResult, SensitiveContentResult, SourceIssueCategory } from "../types";
 
 export default function AccountsPage() {
   const { accounts, selectedId, select, loading } = useAccount();
   const queryClient = useQueryClient();
   const [loginOpen, setLoginOpen] = useState(false);
   const [confirm, setConfirm] = useState<Account | null>(null);
+
+  // Deep links: ?account=ID selects the account; ?issues=<category> opens the
+  // read-issue workbench for it. Everything inside the drawer is URL state too,
+  // so a filtered list survives reload and can be shared.
+  const [accountParam, setAccountParam] = useUrlState("account");
+  const [issuesParam] = useUrlState("issues");
+  const patchUrl = useUrlPatch();
+  const clearIssueParams = useClearUrlState(["issues", "iq", "ifolder", "ireason", "ipage"]);
+  const accountParamId = accountParam ? Number(accountParam) : undefined;
+  const accountParamValid =
+    accountParamId !== undefined &&
+    Number.isInteger(accountParamId) &&
+    accounts.some((item) => item.id === accountParamId);
+  const accountParamInvalid = Boolean(accountParam) && !loading && accounts.length > 0 && !accountParamValid;
+  const drawerAccountId = accountParamValid ? accountParamId : selectedId;
+  const drawerAccount = drawerAccountId ? accounts.find((item) => item.id === drawerAccountId) : undefined;
+  const issuesCategory: SourceIssueCategory = SOURCE_ISSUE_CATEGORIES.includes(issuesParam as SourceIssueCategory)
+    ? (issuesParam as SourceIssueCategory)
+    : "active";
+  const drawerOpen = Boolean(issuesParam) && !accountParamInvalid && Boolean(drawerAccount);
+
+  useEffect(() => {
+    if (accountParamValid && accountParamId !== undefined && accountParamId !== selectedId) {
+      select(accountParamId);
+    }
+  }, [accountParamValid, accountParamId, selectedId, select]);
 
   async function reconnect(id: number) {
     try {
@@ -120,7 +148,10 @@ export default function AccountsPage() {
               key={account.id}
               account={account}
               active={account.id === selectedId}
-              onSelect={() => select(account.id)}
+              onSelect={() => {
+                if (accountParam) setAccountParam("");
+                select(account.id);
+              }}
               onReconnect={() => void reconnect(account.id)}
               onEnableSensitive={() => void enableSensitive(account.id)}
               onHideUnreadable={() => void hideUnreadable(account.id)}
@@ -132,6 +163,33 @@ export default function AccountsPage() {
           ))}
         </div>
       )}
+
+      {accountParamInvalid ? (
+        <div
+          role="status"
+          className="rounded-control border border-warn/30 bg-warn/10 px-3 py-2 text-xs text-warn"
+        >
+          链接中的账号 #{accountParam} 不存在或已移除，请从下面选择一个账号。
+        </div>
+      ) : null}
+
+      <Drawer
+        open={drawerOpen}
+        onClose={() => {
+          clearIssueParams();
+        }}
+        width="lg"
+        title={drawerAccount ? `读取异常 · ${drawerAccount.display_name || drawerAccount.phone}` : "读取异常"}
+        description="按来源查看最近记录的读取结果；点击行内链接进入频道、规则或投递记录。"
+      >
+        {drawerAccount ? (
+          <SourceIssuesPanel
+            account={drawerAccount}
+            category={issuesCategory}
+            onCategoryChange={(next) => patchUrl({ issues: next, ipage: "" })}
+          />
+        ) : null}
+      </Drawer>
 
       <LoginDrawer open={loginOpen} onClose={() => setLoginOpen(false)} />
 
