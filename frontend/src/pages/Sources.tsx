@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router";
 import {
@@ -51,7 +51,7 @@ function telegramLink(channel: Source): string {
 }
 
 export default function SourcesPage() {
-  const { selectedId, selected } = useAccount();
+  const { accounts, selectedId, selected, select, loading: accountsLoading } = useAccount();
   const queryClient = useQueryClient();
   const { data: folders, isLoading, error, refetch } = useFolders(selectedId);
   // Folder, search, tab and sort are in the URL so a link reopens the same view.
@@ -59,15 +59,59 @@ export default function SourcesPage() {
   const [query, setQuery] = useUrlState("q");
   const [filterParam, setFilterParam] = useUrlState("filter", "all");
   const [sortParam, setSortParam] = useUrlState("sort", "lag");
+  // Deep links from the account read-issue workbench: ?account=ID&source=ID.
+  const [accountParam] = useUrlState("account");
+  const [sourceParam, setSourceParam] = useUrlState("source");
+  const accountParamId = accountParam ? Number(accountParam) : undefined;
+  const accountParamValid =
+    accountParamId !== undefined &&
+    Number.isInteger(accountParamId) &&
+    accounts.some((item) => item.id === accountParamId);
+  const accountParamInvalid = Boolean(accountParam) && !accountsLoading && accounts.length > 0 && !accountParamValid;
+  const effectiveAccountId = accountParamValid ? accountParamId : selectedId;
+  const sourceId = sourceParam ? Number(sourceParam) : undefined;
   const activeFolder = folderParam ? Number(folderParam) : null;
   const filter = FILTERS.includes(filterParam as Filter) ? (filterParam as Filter) : "all";
   const sort = SORTS.includes(sortParam as Sort) ? (sortParam as Sort) : "lag";
   const [picked, setPicked] = useState<number[]>([]);
 
+  useEffect(() => {
+    if (accountParamValid && accountParamId !== undefined && accountParamId !== selectedId) {
+      select(accountParamId);
+    }
+  }, [accountParamValid, accountParamId, selectedId, select]);
+
   const folder = useMemo(() => {
     if (!folders?.length) return undefined;
     return folders.find((item) => item.id === activeFolder) ?? folders[0];
   }, [folders, activeFolder]);
+
+  // The source named in the URL may live in a different folder than the one
+  // currently shown; switch to its folder once so the row is on screen.
+  const sourceFolder = useMemo(() => {
+    if (sourceId === undefined || !folders) return undefined;
+    return folders.find((item) => item.channels.some((channel) => channel.id === sourceId));
+  }, [folders, sourceId]);
+  const sourceChannel = sourceFolder?.channels.find((channel) => channel.id === sourceId);
+  const appliedSourceRef = useRef("");
+  useEffect(() => {
+    if (!sourceId || !sourceFolder) return;
+    const key = `${sourceId}:${sourceFolder.id}`;
+    if (appliedSourceRef.current === key) return;
+    appliedSourceRef.current = key;
+    if (folderParam !== String(sourceFolder.id)) setFolderParam(String(sourceFolder.id));
+  }, [sourceId, sourceFolder, folderParam, setFolderParam]);
+
+  // Bring the highlighted row into view once it has rendered.
+  useEffect(() => {
+    if (!sourceId || !folder?.channels.some((channel) => channel.id === sourceId)) return;
+    const timer = window.setTimeout(() => {
+      document
+        .querySelector(`[data-source-id="${sourceId}"]`)
+        ?.scrollIntoView({ block: "center", behavior: "smooth" });
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [sourceId, folder]);
 
   const channels = useMemo(() => {
     const list = folder?.channels ?? [];
@@ -183,6 +227,48 @@ export default function SourcesPage() {
         </div>
       ) : null}
 
+      {accountParamInvalid ? (
+        <div role="status" className="mb-4 rounded-control border border-warn/30 bg-warn/10 px-3 py-2 text-xs text-warn">
+          链接中的账号 #{accountParam} 不存在或已移除。
+        </div>
+      ) : null}
+
+      {sourceParam && !isLoading && !error ? (
+        sourceChannel ? (
+          <div
+            data-testid="source-deep-link-banner"
+            className="mb-4 flex flex-wrap items-center gap-2 rounded-control border border-primary/30 bg-primary/5 px-3 py-2 text-xs text-fg"
+          >
+            <span className="min-w-0 break-words">
+              已定位来源 #{sourceChannel.id}：{sourceChannel.title}
+              {sourceChannel.username ? `（@${sourceChannel.username}）` : ""}
+            </span>
+            <Link
+              className="ml-auto shrink-0 text-primary underline-offset-2 hover:underline"
+              to={`/accounts?account=${effectiveAccountId}&issues=active`}
+            >
+              返回异常清单
+            </Link>
+          </div>
+        ) : (
+          <div
+            data-testid="source-deep-link-missing"
+            role="status"
+            className="mb-4 flex flex-wrap items-center gap-2 rounded-control border border-warn/30 bg-warn/10 px-3 py-2 text-xs text-warn"
+          >
+            <span className="min-w-0 break-words">
+              未找到来源 #{sourceParam}（可能已移除、不属于该账号，或未归入任何已同步分组）。
+            </span>
+            <Link
+              className="ml-auto shrink-0 text-primary underline-offset-2 hover:underline"
+              to={`/accounts?account=${effectiveAccountId}&issues=active`}
+            >
+              返回异常清单
+            </Link>
+          </div>
+        )
+      ) : null}
+
       {error ? <ErrorState message={errorMessage(error)} onRetry={() => void refetch()} /> : null}
 
       {isLoading ? (
@@ -215,6 +301,7 @@ export default function SourcesPage() {
                     type="button"
                     onClick={() => {
                       setFolderParam(String(item.id));
+                      if (sourceParam) setSourceParam("");
                       setPicked([]);
                     }}
                     className={cn(
@@ -317,7 +404,16 @@ export default function SourcesPage() {
               <>
                 <ul className="divide-y divide-line sm:hidden">
                   {channels.map((channel) => (
-                    <li key={channel.id} className={cn("flex items-start gap-3 px-3 py-3", !channel.enabled && "opacity-70")}>
+                    <li
+                      key={channel.id}
+                      data-source-id={channel.id}
+                      data-highlighted={channel.id === sourceId ? "true" : undefined}
+                      className={cn(
+                        "flex items-start gap-3 px-3 py-3",
+                        !channel.enabled && "opacity-70",
+                        channel.id === sourceId && "bg-primary/5 ring-1 ring-inset ring-primary/40"
+                      )}
+                    >
                       <input
                         type="checkbox"
                         aria-label={`选择 ${channel.title}`}
@@ -380,7 +476,15 @@ export default function SourcesPage() {
                 </thead>
                 <tbody>
                   {channels.map((channel) => (
-                    <Tr key={channel.id} className={cn(!channel.enabled && "opacity-70")}>
+                    <Tr
+                      key={channel.id}
+                      data-source-id={channel.id}
+                      data-highlighted={channel.id === sourceId ? "true" : undefined}
+                      className={cn(
+                        !channel.enabled && "opacity-70",
+                        channel.id === sourceId && "bg-primary/5 ring-1 ring-inset ring-primary/40"
+                      )}
+                    >
                       <Td>
                         <input
                           type="checkbox"

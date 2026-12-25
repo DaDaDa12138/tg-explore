@@ -565,7 +565,11 @@ class Settings(BaseSettings):
     def library_cache_status_file(self) -> Path:
         if self.library_cache_status_path:
             return Path(self.library_cache_status_path).expanduser()
-        return self.data_dir / "runtime" / "library-cache-status.json"
+        # Dedicated app-owned telemetry directory.  data/runtime itself is
+        # shared with host-side tools (the qBittorrent progress monitor chowns
+        # it to root:amane 0750), which is why the cache status lives one level
+        # below in a directory the installer/deploy creates for the app user.
+        return self.data_dir / "runtime" / "telemetry" / "library-cache-status.json"
 
     @property
     def library_manifest_dir(self) -> Path:

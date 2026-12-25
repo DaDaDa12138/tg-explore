@@ -113,7 +113,8 @@ export default function DeliveriesPage() {
   const [reason, setReason] = useUrlState("reason");
   const [deliveryParam, setDeliveryParam] = useUrlState("delivery");
   const [accountParam, setAccountParam] = useUrlState("account");
-  const clearFilters = useClearUrlState(["status", "destination", "origin", "q", "reason"]);
+  const [routeParam, setRouteParam] = useUrlState("route");
+  const clearFilters = useClearUrlState(["status", "destination", "origin", "q", "reason", "route"]);
   const [selected, setSelected] = useState<number[]>([]);
   const [detail, setDetail] = useState<Delivery | null>(null);
   const [detailAccountId, setDetailAccountId] = useState<number | undefined>(undefined);
@@ -141,9 +142,10 @@ export default function DeliveriesPage() {
       origin: origin || undefined,
       q: search.trim() || undefined,
       reason: reason || undefined,
+      route_id: routeParam ? Number(routeParam) : undefined,
       account_id: targetAccountId ?? undefined,
     }),
-    [status, destinationId, origin, search, reason, targetAccountId]
+    [status, destinationId, origin, search, reason, routeParam, targetAccountId]
   );
 
   const deliveries = useDeliveries(filters);
@@ -261,7 +263,12 @@ export default function DeliveriesPage() {
     setDetailError(null);
   }
 
-  const activeFilters = Boolean(status || destinationId || origin || search.trim() || reason);
+  const activeFilters = Boolean(status || destinationId || origin || search.trim() || reason || routeParam);
+  const failedAccount =
+    status === "failed" && targetAccountId !== undefined
+      ? accounts.find((item) => item.id === targetAccountId)
+      : undefined;
+  const failedHistory = failedAccount?.health?.history;
 
   /** The CSV endpoint takes the same filters, so an export always matches the view. */
   const csvHref = useMemo(() => {
@@ -272,10 +279,11 @@ export default function DeliveriesPage() {
     if (origin) params.set("origin", origin);
     if (search.trim()) params.set("q", search.trim());
     if (reason) params.set("reason", reason);
+    if (routeParam) params.set("route_id", routeParam);
     if (targetAccountId) params.set("account_id", String(targetAccountId));
     const query = params.toString();
     return `/api/deliveries.csv${query ? `?${query}` : ""}`;
-  }, [status, destinationId, origin, search, reason, targetAccountId]);
+  }, [status, destinationId, origin, search, reason, routeParam, targetAccountId]);
 
   function toggle(id: number) {
     setSelected((current) =>
@@ -362,6 +370,31 @@ export default function DeliveriesPage() {
             <button type="button" className="shrink-0 underline" onClick={closeDetail}>
               关闭
             </button>
+          ) : null}
+        </div>
+      ) : null}
+
+      {status === "failed" ? (
+        <div
+          data-testid="failed-history-banner"
+          className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-control border border-line bg-surface px-3 py-2 text-xs text-fg-muted"
+        >
+          <span className="font-medium text-fg">历史失败</span>
+          {failedHistory ? (
+            <span>
+              该账号共 {failedHistory.failed} 条（耗尽 {failedHistory.exhausted} · 永久 {failedHistory.permanent} · 可重试{" "}
+              {failedHistory.history_failed} · 未分类{" "}
+              {Math.max(0, failedHistory.failed - failedHistory.exhausted - failedHistory.permanent - failedHistory.history_failed)}）
+            </span>
+          ) : null}
+          <span>历史失败不会自动清除，也不代表当前都可重试；是否可重试以记录详情为准。</span>
+          {routeParam ? (
+            <span className="flex items-center gap-1">
+              当前按规则 #{routeParam} 筛选
+              <Button variant="ghost" size="sm" icon={X} onClick={() => setRouteParam("")}>
+                清除规则筛选
+              </Button>
+            </span>
           ) : null}
         </div>
       ) : null}

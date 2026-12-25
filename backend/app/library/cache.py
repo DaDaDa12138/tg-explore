@@ -11,6 +11,7 @@ The database and Telegram remain the source of truth.
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import json
 import logging
@@ -44,7 +45,24 @@ CACHE_STATUS_SCHEMA = "tgcopy-cache-governance-1"
 DEFAULT_CACHE_TTL_SECONDS = 14 * 24 * 3600
 INODE_FLOOR = 2048
 STATUS_INTERVAL_SECONDS = 15.0
+# Idle heartbeat: republish the snapshot even without cache traffic so the host
+# sees a fresh generated_at (host stale threshold is 900 s).
+STATUS_HEARTBEAT_SECONDS = 20.0
+STATUS_LOG_INTERVAL_SECONDS = 60.0
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+def status_error_code(exc: OSError) -> str:
+    """Bounded short code for a failed status publish (no paths, no errno text)."""
+    code = exc.errno
+    if code in (errno.EACCES, errno.EPERM):
+        return "permission_denied"
+    if code == errno.ENOTDIR:
+        return "not_dir"
+    if code == errno.ENOSPC:
+        return "no_space"
+    if code == errno.EROFS:
+        return "read_only"
+    return "io_error"
 _CHUNK_RE = re.compile(r"^\d+\.bin$")
 _NAMESPACE_RE = re.compile(r"^[0-9a-f]{32}$")
 
@@ -121,6 +139,17 @@ class ChunkCache:
         self._last_action_bytes = 0
         self._skip_reason = ""
         self._last_status_at = 0.0
+        # Status publish state (iteration 070): the snapshot is published from a
+        # worker thread and failures are recorded instead of swallowed.
+        self._status_generation = 0
+        self._status_last_success_at: str | None = None
+        self._status_last_attempt_at: str | None = None
+        self._status_error_code: str | None = None
+        self._status_error_at: str | None = None
+        self._status_failures = 0
+        self._status_log_at = 0.0
+        self._status_event: asyncio.Event | None = None
+        self._status_task: asyncio.Task | None = None
 
     def path_for(
         self,
@@ -248,7 +277,7 @@ class ChunkCache:
             # A cache that fills the disk takes the database down with it. Drop
             # disposable chunks first; a read from Telegram is slower, not fatal.
             async with self._budget_lock:
-                await asyncio.to_thread(self.evict_until_free)
+                await self._await_thread(self.evict_until_free)
             self._note_bypass("disk_low")
             if observer is not None:
                 observer.cache_bypass()
@@ -292,7 +321,7 @@ class ChunkCache:
             data = self._checked(await loader(), expected)
             try:
                 async with self._budget_lock:
-                    if not await asyncio.to_thread(self._install_budget, len(data)):
+                    if not await self._await_thread(self._install_budget, len(data)):
                         # _install_budget records the specific bypass reason.
                         if observer is not None:
                             observer.cache_bypass()
@@ -305,7 +334,7 @@ class ChunkCache:
                     if self._index is not None:
                         old = self._index.get(path)
                         old_size = int(old[1]) if old is not None else 0
-                    await asyncio.to_thread(self._store, path, data)
+                    await self._await_thread(self._store, path, data)
                     if self._usage_bytes is not None:
                         self._usage_bytes += len(data) - old_size
                     if self._index is not None:
@@ -315,7 +344,7 @@ class ChunkCache:
                         observer.cache_miss()
                     self._writes += 1
                     if self._usage_bytes is not None and self._usage_bytes > self.soft_bytes:
-                        await asyncio.to_thread(self.evict)
+                        await self._await_thread(self.evict)
             except OSError as exc:
                 # A full/read-only cache is disposable: serve this read from
                 # memory and let the next request retry the cache.
@@ -456,63 +485,58 @@ class ChunkCache:
             log.info("library cache ttl evicted %d chunks (%d bytes)", removed, removed_bytes)
         return removed
 
-    def _maybe_write_status(self) -> None:
-        if self.status_path is None:
-            return
-        now_mono = time.monotonic()
-        if now_mono - self._last_status_at < self.status_interval_seconds:
-            return
-        self._last_status_at = now_mono
-        try:
-            self.write_status()
-        except OSError:
-            pass
+    async def _await_thread(self, fn, *args):
+        """Run a blocking cache mutation and keep the budget lock until it ends.
 
-    def write_status(self) -> None:
-        """Atomically publish the app-owned cache governance snapshot."""
-        if self.status_path is None:
-            return
-        payload = self._status_payload()
-        self.status_path.parent.mkdir(parents=True, exist_ok=True)
-        temp = self.status_path.with_name(
-            f".{self.status_path.name}.{os.getpid()}.{time.monotonic_ns()}.tmp"
-        )
-        try:
-            temp.write_text(json.dumps(payload, ensure_ascii=False, sort_keys=True), encoding="utf-8")
-            os.chmod(temp, 0o640)
-            os.replace(temp, self.status_path)
-        finally:
+        Cancelling a task that awaits ``asyncio.to_thread`` does not stop the
+        worker thread.  If the lock were released on cancellation, the next
+        task could enter ``_install_budget``/``_store``/``evict`` while the
+        abandoned thread is still mutating the usage counters.  Wait for the
+        thread to finish, then propagate the cancellation.
+        """
+        task = asyncio.ensure_future(asyncio.to_thread(fn, *args))
+        cancelled = False
+        while True:
             try:
-                temp.unlink()
-            except OSError:
-                pass
+                result = await asyncio.shield(task)
+                break
+            except asyncio.CancelledError:
+                if task.done() and task.cancelled():
+                    raise
+                cancelled = True
+                continue
+            except BaseException:
+                if cancelled:
+                    raise asyncio.CancelledError from None
+                raise
+        if cancelled:
+            raise asyncio.CancelledError
+        return result
 
-    def _status_payload(self) -> dict:
-        valid = self._valid_files()
-        all_files = self._files()
-        valid_paths = {path for _mtime, _size, path in valid}
-        temp = [
-            (mtime, size, path)
-            for mtime, size, path in all_files
-            if path not in valid_paths and path.name.startswith(".")
-        ]
-        active_leases, pinned_bytes = self.lease_counts()
+    def _publish_state(self) -> dict:
         return {
-            "schema": CACHE_STATUS_SCHEMA,
-            "generated_at": self._now_iso(),
+            "ok": self._status_error_code is None and self._status_last_success_at is not None,
+            "generation": self._status_generation,
+            "last_attempt_at": self._status_last_attempt_at,
+            "last_success_at": self._status_last_success_at,
+            "last_error_code": self._status_error_code,
+            "last_error_at": self._status_error_at,
+            "failures": self._status_failures,
+        }
+
+    def _status_snapshot(self) -> dict:
+        """Counter snapshot taken on the event loop; no directory walking."""
+        active, pinned = self.lease_counts()
+        return {
+            "captured_at": self._now_iso(),
             "mode": self.mode,
             "high_watermark_bytes": self.high_watermark_bytes,
             "low_watermark_bytes": self.low_watermark_bytes,
             "max_bytes": self.max_bytes,
             "soft_bytes": self.soft_bytes,
-            "bytes": sum(size for _mtime, size, _path in valid),
-            "chunks": len(valid),
-            "temp_chunks": len(temp),
-            "temp_bytes": sum(size for _mtime, size, _path in temp),
-            "active_leases": active_leases,
-            "pinned_bytes": pinned_bytes,
+            "active_leases": active,
+            "pinned_bytes": pinned,
             "ttl_seconds": self.ttl_seconds,
-            "expired_chunks": self._expired_count(),
             "hits": self.hits,
             "misses": self.misses,
             "evictions": self.evictions,
@@ -525,6 +549,160 @@ class ChunkCache:
             "last_action_bytes": self._last_action_bytes,
             "skip_reason": self._skip_reason,
         }
+
+    def _maybe_write_status(self) -> None:
+        if self.status_path is None:
+            return
+        now_mono = time.monotonic()
+        if now_mono - self._last_status_at < self.status_interval_seconds:
+            return
+        self._last_status_at = now_mono
+        event = self._status_event
+        if event is not None:
+            # A publisher task owns the writes: wake it and let it run the
+            # directory walk in a worker thread.
+            event.set()
+            return
+        try:
+            self.write_status()
+        except Exception:
+            log.warning("library cache status publish failed unexpectedly", exc_info=True)
+
+    def _status_payload(self, snapshot: dict | None = None) -> dict:
+        snap = snapshot if snapshot is not None else self._status_snapshot()
+        valid = self._valid_files()
+        all_files = self._files()
+        valid_paths = {path for _mtime, _size, path in valid}
+        temp = [
+            (mtime, size, path)
+            for mtime, size, path in all_files
+            if path not in valid_paths and path.name.startswith(".")
+        ]
+        ttl = int(snap["ttl_seconds"])
+        expired = 0
+        if ttl > 0:
+            cutoff_ns = int((time.time() - ttl) * 1_000_000_000)
+            expired = sum(1 for mtime, _size, _path in valid if mtime < cutoff_ns)
+        return {
+            "schema": CACHE_STATUS_SCHEMA,
+            "generated_at": snap["captured_at"],
+            "published_at": self._now_iso(),
+            "pid": os.getpid(),
+            "mode": snap["mode"],
+            "high_watermark_bytes": snap["high_watermark_bytes"],
+            "low_watermark_bytes": snap["low_watermark_bytes"],
+            "max_bytes": snap["max_bytes"],
+            "soft_bytes": snap["soft_bytes"],
+            "bytes": sum(size for _mtime, size, _path in valid),
+            "chunks": len(valid),
+            "temp_chunks": len(temp),
+            "temp_bytes": sum(size for _mtime, size, _path in temp),
+            "active_leases": snap["active_leases"],
+            "pinned_bytes": snap["pinned_bytes"],
+            "ttl_seconds": ttl,
+            "expired_chunks": expired,
+            "hits": snap["hits"],
+            "misses": snap["misses"],
+            "evictions": snap["evictions"],
+            "evictions_bytes": snap["evictions_bytes"],
+            "bypasses": snap["bypasses"],
+            "bypass_reasons": snap["bypass_reasons"],
+            "would_evict_bytes": snap["would_evict_bytes"],
+            "last_action": snap["last_action"],
+            "last_action_at": snap["last_action_at"],
+            "last_action_bytes": snap["last_action_bytes"],
+            "skip_reason": snap["skip_reason"],
+            "publish": self._publish_state(),
+        }
+
+    def _write_status(self, snapshot: dict) -> bool:
+        """Build and atomically publish one snapshot; never raises OSError."""
+        if self.status_path is None:
+            return True
+        attempt_at = self._now_iso()
+        self._status_last_attempt_at = attempt_at
+        next_generation = self._status_generation + 1
+        payload = self._status_payload(snapshot)
+        payload["publish"] = {
+            "ok": True,
+            "generation": next_generation,
+            "last_attempt_at": attempt_at,
+            "last_success_at": attempt_at,
+            "last_error_code": None,
+            "last_error_at": self._status_error_at,
+            "failures": 0,
+        }
+        temp = self.status_path.with_name(
+            f".{self.status_path.name}.{os.getpid()}.{time.monotonic_ns()}.tmp"
+        )
+        try:
+            self.status_path.parent.mkdir(parents=True, exist_ok=True)
+            temp.write_text(json.dumps(payload, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+            os.chmod(temp, 0o640)
+            os.replace(temp, self.status_path)
+        except OSError as exc:
+            code = status_error_code(exc)
+            self._status_failures += 1
+            self._status_error_code = code
+            self._status_error_at = attempt_at
+            now_mono = time.monotonic()
+            if now_mono - self._status_log_at >= STATUS_LOG_INTERVAL_SECONDS:
+                self._status_log_at = now_mono
+                log.warning(
+                    "library cache status publish failed: code=%s failures=%d target=%s error=%s",
+                    code, self._status_failures, self.status_path, exc,
+                )
+            return False
+        finally:
+            try:
+                temp.unlink()
+            except OSError:
+                pass
+        self._status_generation = next_generation
+        self._status_last_success_at = attempt_at
+        self._status_error_code = None
+        self._status_failures = 0
+        return True
+
+    def write_status(self) -> bool:
+        """Synchronous publish (boot path, scripts, fallback without a publisher)."""
+        if self.status_path is None:
+            return True
+        return self._write_status(self._status_snapshot())
+
+    async def publish_status(self) -> bool:
+        """Publish off the event loop with an event-loop-side counter snapshot."""
+        if self.status_path is None:
+            return True
+        snapshot = self._status_snapshot()
+        return await asyncio.to_thread(self._write_status, snapshot)
+
+    def start_status_publisher(self, heartbeat_seconds: float = STATUS_HEARTBEAT_SECONDS) -> None:
+        if self.status_path is None or self._status_task is not None:
+            return
+        self._status_event = asyncio.Event()
+        self._status_task = asyncio.create_task(self._status_loop(max(0.5, float(heartbeat_seconds))))
+
+    def stop_status_publisher(self) -> None:
+        task = self._status_task
+        self._status_task = None
+        self._status_event = None
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def _status_loop(self, heartbeat_seconds: float) -> None:
+        while True:
+            event = self._status_event
+            try:
+                if event is not None:
+                    await asyncio.wait_for(event.wait(), timeout=heartbeat_seconds)
+                else:
+                    await asyncio.sleep(heartbeat_seconds)
+            except asyncio.TimeoutError:
+                pass
+            if event is not None:
+                event.clear()
+            await self.publish_status()
 
     @staticmethod
     def _checked(data: bytes, expected: int | None) -> bytes:
@@ -827,6 +1005,8 @@ class ChunkCache:
             "last_action_at": self._last_action_at,
             "last_action_bytes": self._last_action_bytes,
             "skip_reason": self._skip_reason,
+            "status_configured": self.status_path is not None,
+            "status_publish": self._publish_state(),
         }
 
 

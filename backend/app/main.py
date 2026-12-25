@@ -151,11 +151,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         status_path=settings.library_cache_status_file,
     )
     # Publish the governance snapshot once at boot so the read-only storage
-    # policy card can show mode/watermarks before the first cache write.
-    try:
-        library_cache.write_status()
-    except OSError:
-        pass
+    # policy card can show mode/watermarks before the first cache write.  The
+    # publisher task then refreshes it off the event loop on an idle heartbeat
+    # (and when cache events set the wake flag), so a permission failure is
+    # recorded in stats()/the payload instead of silently swallowed.
+    library_cache.write_status()
     read_diagnostics = ReadDiagnostics()
     library_streamer = LibraryStreamer(
         db=db,
@@ -201,6 +201,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # The worker needs a connected client, so it starts after the runtimes and
         # stops before they do. Its jobs live in SQLite, not in the task.
         library_worker.start()
+        library_cache.start_status_publisher()
         # Login flows must use the same proxy as the accounts, otherwise a network
         # that needs the proxy cannot log in at all.
         login.proxy = runtimes.proxy
@@ -210,6 +211,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             yield
         finally:
+            library_cache.stop_status_publisher()
             await library_worker.stop()
             await warmer.stop()
             await runtimes.stop_all()

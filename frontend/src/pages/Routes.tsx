@@ -1,7 +1,7 @@
-import { useMemo, useState } from "react";
-import { useNavigate } from "react-router";
+import { useEffect, useMemo, useState } from "react";
+import { Link, useNavigate } from "react-router";
 import { useQueryClient } from "@tanstack/react-query";
-import { Plus, Radio } from "lucide-react";
+import { Plus, Radio, X } from "lucide-react";
 import { api, errorMessage } from "../api";
 import { useAccount } from "../providers/account-provider";
 import { useBackfills, useDestinations, useFolders, useRoutes, useSources } from "../data/queries";
@@ -24,17 +24,53 @@ import { ConfirmDialog } from "../components/ui/dialog";
 import { EmptyState, SkeletonList } from "../components/ui/feedback";
 import { PageHeader } from "../components/ui/page-header";
 import { toast } from "../components/ui/toast";
+import { useUrlState } from "../lib/use-url-state";
 import type { BackfillCancelResult, BackfillJob, BackfillStartResult, Route as RouteModel } from "../types";
 
 export default function RoutesPage() {
   const navigate = useNavigate();
-  const { selectedId, selected } = useAccount();
+  const { accounts, selectedId, selected, select, loading: accountsLoading } = useAccount();
   const queryClient = useQueryClient();
   const routes = useRoutes(selectedId);
   const folders = useFolders(selectedId);
   const destinations = useDestinations(selectedId);
   const sources = useSources(selectedId);
   const backfills = useBackfills(selectedId);
+
+  // Deep links from the account read-issue workbench: ?account=ID&source=ID.
+  const [accountParam] = useUrlState("account");
+  const [sourceParam, setSourceParam] = useUrlState("source");
+  const accountParamId = accountParam ? Number(accountParam) : undefined;
+  const accountParamValid =
+    accountParamId !== undefined &&
+    Number.isInteger(accountParamId) &&
+    accounts.some((item) => item.id === accountParamId);
+  const accountParamInvalid = Boolean(accountParam) && !accountsLoading && accounts.length > 0 && !accountParamValid;
+  const effectiveAccountId = accountParamValid ? accountParamId : selectedId;
+  const sourceId = sourceParam ? Number(sourceParam) : undefined;
+
+  useEffect(() => {
+    if (accountParamValid && accountParamId !== undefined && accountParamId !== selectedId) {
+      select(accountParamId);
+    }
+  }, [accountParamValid, accountParamId, selectedId, select]);
+
+  // A folder-wide route applies to every channel in that folder, so the
+  // source's folders are resolved from the same folder data the Sources page uses.
+  const sourceFolders = useMemo(() => {
+    if (sourceId === undefined || !folders.data) return [];
+    return folders.data.filter((item) => item.channels.some((channel) => channel.id === sourceId));
+  }, [folders.data, sourceId]);
+  const visibleRoutes = useMemo(() => {
+    if (!routes.data) return [];
+    if (sourceId === undefined) return routes.data;
+    const folderIds = new Set(sourceFolders.map((item) => item.id));
+    return routes.data.filter(
+      (route) =>
+        route.enabled &&
+        (route.source?.id === sourceId || (!route.source && route.folder !== null && folderIds.has(route.folder.id)))
+    );
+  }, [routes.data, sourceId, sourceFolders]);
 
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState<RouteModel | null>(null);
@@ -288,6 +324,32 @@ export default function RoutesPage() {
         }
       />
 
+      {accountParamInvalid ? (
+        <div role="status" className="rounded-control border border-warn/30 bg-warn/10 px-3 py-2 text-xs text-warn">
+          链接中的账号 #{accountParam} 不存在或已移除。
+        </div>
+      ) : null}
+
+      {sourceId !== undefined ? (
+        <div
+          data-testid="route-source-banner"
+          className="flex flex-wrap items-center gap-2 rounded-control border border-primary/30 bg-primary/5 px-3 py-2 text-xs text-fg"
+        >
+          <span className="min-w-0 break-words">
+            仅显示会投递来源 #{sourceId} 的启用规则（单频道规则优先于分组规则，同一目标只生效一条）
+          </span>
+          <Button size="sm" variant="ghost" icon={X} onClick={() => setSourceParam("")}>
+            查看全部规则
+          </Button>
+          <Link
+            className="ml-auto shrink-0 text-primary underline-offset-2 hover:underline"
+            to={`/accounts?account=${effectiveAccountId}&issues=active`}
+          >
+            返回异常清单
+          </Link>
+        </div>
+      ) : null}
+
       {!destinations.data?.length && !destinations.isLoading ? (
         <div className="rounded-control border border-warn/30 bg-warn/5 px-3 py-2 text-xs text-warn">
           还没有目标频道，请先到「目标频道」页面添加。
@@ -312,9 +374,25 @@ export default function RoutesPage() {
             action={<Button size="sm" icon={Plus} onClick={openCreate} disabled={!destinations.data?.length}>新建规则</Button>}
           />
         </Card>
+      ) : sourceId !== undefined && !visibleRoutes.length ? (
+        <Card>
+          <EmptyState
+            icon={Radio}
+            title="没有规则会投递这个来源"
+            description={`来源 #${sourceId} 当前没有启用的单频道规则，也不属于任何有启用规则的分组。`}
+            action={
+              <Link
+                className="text-xs font-medium text-primary underline-offset-2 hover:underline"
+                to={`/accounts?account=${effectiveAccountId}&issues=active`}
+              >
+                返回异常清单
+              </Link>
+            }
+          />
+        </Card>
       ) : (
         <div className="grid gap-2.5 xl:grid-cols-2">
-          {routes.data.map((route) => {
+          {visibleRoutes.map((route) => {
             const job = jobsByRoute.get(route.id);
             return (
               <RouteCard

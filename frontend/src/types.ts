@@ -264,6 +264,24 @@ export type BackupList = Omit<components["schemas"]["BackupListOut"], "state"> &
 
 export type StoragePolicy = components["schemas"]["StoragePolicyOut"];
 
+export type SourceIssuePage = components["schemas"]["SourceIssuePageOut"];
+export type SourceIssueRow = components["schemas"]["SourceIssueRowOut"];
+export type SourceIssueSummary = components["schemas"]["SourceIssueSummaryOut"];
+export type SourceIssueRule = components["schemas"]["SourceIssueRuleOut"];
+export type SourceIssueFolder = components["schemas"]["SourceIssueFolderOut"];
+export type SourceIssueCategory = "active" | "unreadable" | "read_error" | "disabled" | "all";
+export type SourceIssueReason =
+  | "unreadable"
+  | "rate_limit"
+  | "slow_mode"
+  | "channel_unavailable"
+  | "permission"
+  | "session"
+  | "network"
+  | "filtered"
+  | "protected"
+  | "catchup_failed";
+
 export type BackfillJobStatus = "running" | "finished" | "failed" | "cancelled";
 
 export type BackfillJob = Omit<components["schemas"]["BackfillJobOut"], "status"> & {

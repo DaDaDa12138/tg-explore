@@ -4,10 +4,15 @@
 Two read-only views used by the host storage maintenance and by operators:
 
 * `collect_ledger` walks every project-owned root (state, backups, cache,
-  runtime, logs, deploy staging, old legacy roots) and reports logical vs
-  allocated bytes. Hardlinks are counted once; symlinks are never followed.
-  The 5 GiB project budget covers managed + protected legacy bytes, because a
-  legacy root still occupies the same filesystem.
+  runtime, logs, thumbs, RSS assets, library metadata, deploy staging, old
+  legacy roots, top-level data files) and reports logical vs allocated bytes.
+  Hardlinks are counted once across items (shared dev/inode set); symlinks are
+  never followed. Items carry a group (managed/business/persistent/
+  protected_legacy/unknown) and a category (managed/rebuildable/persistent/
+  business/protected_legacy/unknown). The 5 GiB project budget covers every
+  measured group including unclassified bytes, because they all occupy the
+  same filesystem; library media roots are not measured and are listed as
+  unmeasured.
 * `inventory_backups` lists every backup-related file with a classification
   (safe managed disposable / protected required / manual pending / unknown).
   It never deletes anything; each item carries the evidence behind its class.
@@ -25,7 +30,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-SCHEMA = "tgcopy-storage-ledger-1"
+SCHEMA = "tgcopy-storage-ledger-2"
 INVENTORY_SCHEMA = "tgcopy-backup-inventory-1"
 MIB = 1024 * 1024
 GIB = 1024 * 1024 * 1024
@@ -62,8 +67,17 @@ def _parse_iso(value: Any) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
-def scan_tree(root: Path, *, exclude: set[Path] | None = None) -> dict[str, Any]:
-    """Logical/allocated size of a directory tree without following symlinks."""
+def scan_tree(
+    root: Path,
+    *,
+    exclude: set[Path] | None = None,
+    seen: set[tuple[int, int]] | None = None,
+) -> dict[str, Any]:
+    """Logical/allocated size of a directory tree without following symlinks.
+
+    `seen` is a shared dev/inode set so hardlinked files are counted once
+    across every item of one ledger pass.
+    """
     result: dict[str, Any] = {
         "logical_bytes": 0,
         "allocated_bytes": 0,
@@ -89,7 +103,8 @@ def scan_tree(root: Path, *, exclude: set[Path] | None = None) -> dict[str, Any]
         return result
     result["exists"] = True
     excluded = {Path(item).absolute() for item in (exclude or set())}
-    seen: set[tuple[int, int]] = set()
+    if seen is None:
+        seen = set()
     stack: list[Path] = [root]
     while stack:
         current = stack.pop()
@@ -140,6 +155,8 @@ def _item(
     exclude: set[Path] | None = None,
     kind: str = "directory",
     note: str = "",
+    category: str = "managed",
+    seen: set[tuple[int, int]] | None = None,
 ) -> dict[str, Any]:
     if path.is_file() and not path.is_symlink():
         try:
@@ -155,15 +172,25 @@ def _item(
                 "hardlinked_bytes": 0,
                 "sparse_files": 0,
             }
+            if st.st_nlink > 1 and seen is not None:
+                key = (st.st_dev, st.st_ino)
+                if key in seen:
+                    scan["hardlinked_files"] = 1
+                    scan["hardlinked_bytes"] = st.st_size
+                    scan["logical_bytes"] = 0
+                    scan["allocated_bytes"] = 0
+                else:
+                    seen.add(key)
         except OSError:
             scan = {"logical_bytes": 0, "allocated_bytes": 0, "files": 0, "complete": False, "exists": False}
     else:
-        scan = scan_tree(path, exclude=exclude)
+        scan = scan_tree(path, exclude=exclude, seen=seen)
     return {
         "id": item_id,
         "label": label,
         "group": group,
         "kind": kind,
+        "category": category,
         "state": "present" if scan.get("exists") else "absent",
         "logical_bytes": int(scan.get("logical_bytes") or 0),
         "allocated_bytes": int(scan.get("allocated_bytes") or 0),
@@ -190,6 +217,7 @@ def collect_ledger(
     backup_dir = Path(backup_dir)
     compose_dir = Path(compose_dir) if compose_dir else None
     items: list[dict[str, Any]] = []
+    seen: set[tuple[int, int]] = set()
 
     backup_inside_state = _is_inside(backup_dir, state_dir)
     items.append(
@@ -200,19 +228,64 @@ def collect_ledger(
             state_dir,
             exclude={backup_dir} if backup_inside_state else None,
             note="operator state (lock, status, audit, ledger)",
+            category="managed",
+            seen=seen,
         )
     )
     items.append(
-        _item("managed.backups", "state/backups", "managed", backup_dir, note="managed restore sets")
+        _item(
+            "managed.backups",
+            "state/backups",
+            "managed",
+            backup_dir,
+            note="managed restore sets",
+            category="managed",
+            seen=seen,
+        )
     )
     items.append(
-        _item("managed.cache", "data/cache", "managed", data_dir / "cache", note="app-owned chunk cache")
+        _item(
+            "managed.cache",
+            "data/cache",
+            "managed",
+            data_dir / "cache",
+            note="app-owned chunk cache; rebuildable and governed by the cache budget",
+            category="rebuildable",
+            seen=seen,
+        )
     )
     items.append(
-        _item("managed.runtime", "data/runtime", "managed", data_dir / "runtime", note="app runtime staging/status")
+        _item(
+            "managed.thumbs",
+            "data/thumbs",
+            "managed",
+            data_dir / "thumbs",
+            note="Telegram thumbnails; rebuildable, pruned by thumb_retention_days",
+            category="rebuildable",
+            seen=seen,
+        )
     )
     items.append(
-        _item("managed.logs", "data/logs", "managed", data_dir / "logs", note="app logs (historical deploy logs)")
+        _item(
+            "managed.runtime",
+            "data/runtime",
+            "managed",
+            data_dir / "runtime",
+            note="app runtime staging/status",
+            category="managed",
+            seen=seen,
+        )
+    )
+    items.append(
+        _item(
+            "managed.logs",
+            "data/logs",
+            "managed",
+            data_dir / "logs",
+            note="app logs (historical deploy logs)",
+            category="managed",
+            seen=seen,
+        )
     )
     app_backup_dir = data_dir / "backups"
     if not _is_inside(app_backup_dir, backup_dir) and app_backup_dir.resolve() != backup_dir.resolve():
@@ -223,8 +296,32 @@ def collect_ledger(
                 "managed",
                 app_backup_dir,
                 note="application auto backups",
+                category="managed",
+                seen=seen,
             )
         )
+    items.append(
+        _item(
+            "managed.library",
+            "data/library",
+            "persistent",
+            data_dir / "library",
+            note="library metadata/manifests; library media roots are not measured",
+            category="persistent",
+            seen=seen,
+        )
+    )
+    items.append(
+        _item(
+            "managed.rss",
+            "data/rss",
+            "business",
+            data_dir / "rss",
+            note="RSS asset store with its own retention cap (rss_original_days / max bytes)",
+            category="business",
+            seen=seen,
+        )
+    )
 
     # Deploy artifacts in the compose directory (temp tarballs, compose .bak).
     if compose_dir is not None and compose_dir.is_dir():
@@ -259,6 +356,7 @@ def collect_ledger(
                 "label": "compose/temp tarballs",
                 "group": "managed",
                 "kind": "files",
+                "category": "managed",
                 "state": "present" if artifact_bytes["files"] else "absent",
                 "logical_bytes": artifact_bytes["logical"],
                 "allocated_bytes": artifact_bytes["allocated"],
@@ -273,6 +371,7 @@ def collect_ledger(
                 "label": "compose backups",
                 "group": "protected_legacy",
                 "kind": "files",
+                "category": "protected_legacy",
                 "state": "present" if compose_bak["files"] else "absent",
                 "logical_bytes": compose_bak["logical"],
                 "allocated_bytes": compose_bak["allocated"],
@@ -305,13 +404,15 @@ def collect_ledger(
                 "protected_legacy",
                 root,
                 note="known old backup root; requires manual decision per object",
+                category="protected_legacy",
+                seen=seen,
             )
         )
 
     # Unclassified data-dir siblings (never business media, which is excluded).
     try:
         known = {
-            "cache", "runtime", "logs", "backups", "media",
+            "cache", "runtime", "logs", "backups", "media", "thumbs", "rss", "library",
         }
         with os.scandir(data_dir) as entries:
             for entry in entries:
@@ -328,10 +429,98 @@ def collect_ledger(
                         "unknown",
                         Path(entry.path),
                         note="unclassified data directory; not counted as reclaimable",
+                        category="unknown",
+                        seen=seen,
                     )
                 )
     except OSError:
         pass
+
+    # Top-level files in the data dir: persistent database/metadata vs
+    # unclassified legacy artifacts. Hardlinks are deduped via the shared seen set.
+    db_files = {"tgcopy.db", "tgcopy.db-wal", "tgcopy.db-shm"}
+    meta_files = {"secret.key", ".instance.lock", "amane-marker.state.json"}
+    file_buckets: dict[str, dict[str, Any]] = {
+        "db": {"logical": 0, "allocated": 0, "files": 0, "complete": True},
+        "meta": {"logical": 0, "allocated": 0, "files": 0, "complete": True},
+        "other": {"logical": 0, "allocated": 0, "files": 0, "complete": True},
+    }
+    try:
+        with os.scandir(data_dir) as entries:
+            for entry in entries:
+                try:
+                    if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                        continue
+                    info = entry.stat(follow_symlinks=False)
+                except OSError:
+                    file_buckets["other"]["complete"] = False
+                    continue
+                if entry.name in db_files:
+                    bucket = file_buckets["db"]
+                elif entry.name in meta_files:
+                    bucket = file_buckets["meta"]
+                else:
+                    bucket = file_buckets["other"]
+                logical = info.st_size
+                allocated = int(getattr(info, "st_blocks", 0) or 0) * 512
+                if info.st_nlink > 1:
+                    key = (info.st_dev, info.st_ino)
+                    if key in seen:
+                        logical = 0
+                        allocated = 0
+                    else:
+                        seen.add(key)
+                bucket["files"] += 1
+                bucket["logical"] += logical
+                bucket["allocated"] += allocated
+    except OSError:
+        for bucket in file_buckets.values():
+            bucket["complete"] = False
+    items.append(
+        {
+            "id": "managed.data_db",
+            "label": "data/database",
+            "group": "persistent",
+            "kind": "files",
+            "category": "persistent",
+            "state": "present" if file_buckets["db"]["files"] else "absent",
+            "logical_bytes": file_buckets["db"]["logical"],
+            "allocated_bytes": file_buckets["db"]["allocated"],
+            "files": file_buckets["db"]["files"],
+            "complete": file_buckets["db"]["complete"],
+            "note": "SQLite database, WAL and SHM (tgcopy.db*)",
+        }
+    )
+    items.append(
+        {
+            "id": "managed.data_meta",
+            "label": "data/metadata",
+            "group": "persistent",
+            "kind": "files",
+            "category": "persistent",
+            "state": "present" if file_buckets["meta"]["files"] else "absent",
+            "logical_bytes": file_buckets["meta"]["logical"],
+            "allocated_bytes": file_buckets["meta"]["allocated"],
+            "files": file_buckets["meta"]["files"],
+            "complete": file_buckets["meta"]["complete"],
+            "note": "secret key, instance lock, Amane marker state (contents never read)",
+        }
+    )
+    items.append(
+        {
+            "id": "unknown.data_files",
+            "label": "data/top-level files",
+            "group": "unknown",
+            "kind": "files",
+            "category": "unknown",
+            "state": "present" if file_buckets["other"]["files"] else "absent",
+            "logical_bytes": file_buckets["other"]["logical"],
+            "allocated_bytes": file_buckets["other"]["allocated"],
+            "files": file_buckets["other"]["files"],
+            "complete": file_buckets["other"]["complete"],
+            "note": "unclassified top-level files in the data dir (legacy artifacts); not counted as reclaimable",
+        }
+    )
 
     groups: dict[str, dict[str, Any]] = {
         group: {
@@ -341,8 +530,9 @@ def collect_ledger(
             "items": [],
             "complete": True,
         }
-        for group in ("managed", "protected_legacy", "unknown")
+        for group in ("managed", "business", "persistent", "protected_legacy", "unknown")
     }
+    categories: dict[str, dict[str, Any]] = {}
     for item in items:
         bucket = groups.setdefault(
             item["group"],
@@ -353,31 +543,65 @@ def collect_ledger(
         bucket["files"] += item["files"]
         bucket["complete"] = bucket["complete"] and item["complete"]
         bucket["items"].append(item)
+        cat = str(item.get("category") or item["group"])
+        cat_bucket = categories.setdefault(
+            cat,
+            {"logical_bytes": 0, "allocated_bytes": 0, "files": 0, "items": 0, "complete": True},
+        )
+        cat_bucket["logical_bytes"] += item["logical_bytes"]
+        cat_bucket["allocated_bytes"] += item["allocated_bytes"]
+        cat_bucket["files"] += item["files"]
+        cat_bucket["items"] += 1
+        cat_bucket["complete"] = cat_bucket["complete"] and item["complete"]
 
     managed = groups["managed"]
+    business = groups["business"]
+    persistent = groups["persistent"]
     legacy = groups["protected_legacy"]
     unknown = groups["unknown"]
-    known_total = managed["logical_bytes"] + legacy["logical_bytes"]
-    complete = managed["complete"] and legacy["complete"] and unknown["complete"]
+    known_total = (
+        managed["logical_bytes"]
+        + business["logical_bytes"]
+        + persistent["logical_bytes"]
+        + legacy["logical_bytes"]
+        + unknown["logical_bytes"]
+    )
+    known_allocated = (
+        managed["allocated_bytes"]
+        + business["allocated_bytes"]
+        + persistent["allocated_bytes"]
+        + legacy["allocated_bytes"]
+        + unknown["allocated_bytes"]
+    )
+    complete = all(group["complete"] for group in groups.values())
     return {
         "schema": SCHEMA,
         "generated_at": _iso(now),
         "budget_bytes": int(budget_bytes),
         "known_total_bytes": int(known_total),
+        "known_total_allocated_bytes": int(known_allocated),
         "over_budget": bool(known_total > budget_bytes),
         "managed_bytes": int(managed["logical_bytes"]),
         "managed_allocated_bytes": int(managed["allocated_bytes"]),
+        "business_bytes": int(business["logical_bytes"]),
+        "business_allocated_bytes": int(business["allocated_bytes"]),
+        "persistent_bytes": int(persistent["logical_bytes"]),
+        "persistent_allocated_bytes": int(persistent["allocated_bytes"]),
+        "rebuildable_bytes": int(categories.get("rebuildable", {}).get("logical_bytes", 0)),
         "protected_legacy_bytes": int(legacy["logical_bytes"]),
         "protected_legacy_allocated_bytes": int(legacy["allocated_bytes"]),
         "unknown_bytes": int(unknown["logical_bytes"]),
+        "unknown_allocated_bytes": int(unknown["allocated_bytes"]),
         "complete": bool(complete),
         "groups": groups,
+        "categories": categories,
         "business_media": {
             "measured": False,
-            "note": "business media is excluded from the project overhead budget",
+            "note": "library media lives on separate library roots and is not measured; RSS assets are counted in the business category",
+            "rss_bytes": int(business["logical_bytes"]),
         },
         "reclaimable_bytes": None,
-        "reclaimable_note": "known over budget does not mean reclaimable; see maintenance plan",
+        "reclaimable_note": "known over budget does not mean reclaimable; see pending approval list and maintenance plan",
     }
 
 

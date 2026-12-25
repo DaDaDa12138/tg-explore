@@ -174,6 +174,10 @@ def deploy(
             storage_maintenance._ensure_state_dir(backup_dir, gid=app_gid)
         except storage_maintenance.StorageError:
             raise
+        try:
+            cache_telemetry = storage_maintenance.ensure_cache_telemetry_dir(db.parent)
+        except Exception as exc:  # pragma: no cover - defensive
+            cache_telemetry = {"ok": False, "created": False, "error": type(exc).__name__}
         candidate = _inspect_image(image, service, dry_run=dry_run)
         if expected_image_id and not dry_run and candidate["id"] != expected_image_id:
             raise RuntimeError(
@@ -307,6 +311,7 @@ def deploy(
             "dry_run": dry_run,
             "state_dir": str(state_dir),
             "candidate_image": candidate,
+            "cache_telemetry": cache_telemetry,
         }
     finally:
         storage_maintenance.release_state_lock(lock_fd)

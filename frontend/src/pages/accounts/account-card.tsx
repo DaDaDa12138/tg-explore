@@ -1,3 +1,4 @@
+import { Link } from "react-router";
 import { EyeOff, LogIn, RefreshCw, ShieldCheck, Trash2 } from "lucide-react";
 import { fmtAgo, fmtBytes, fmtDate, fmtDuration } from "../../lib/format";
 import { Avatar } from "../../components/ui/avatar";
@@ -244,17 +245,40 @@ export function AccountCard({
                   ? ` · 当时报 ${health.flood.last_observed_seconds}s`
                   : ""}
               </span>
-              <span className="col-span-2">
-                读取异常 {health.catchup.sources_with_errors} 个源
-                {health.catchup.unreadable_sources
-                  ? `（其中 ${health.catchup.unreadable_sources} 个不可读）`
-                  : ""}
-                {health.catchup.label ? ` · ${health.catchup.label}` : ""}
-              </span>
+              <div className="col-span-2 flex flex-wrap items-center gap-x-2 gap-y-1">
+                <Link
+                  to={`/accounts?account=${account.id}&issues=active`}
+                  className="font-medium text-primary underline-offset-2 hover:underline"
+                  aria-label={`查看账号读取异常源（${health.catchup.sources_with_errors} 个）`}
+                >
+                  读取异常 {health.catchup.sources_with_errors} 个源
+                </Link>
+                {health.catchup.unreadable_sources ? (
+                  <span>其中 {health.catchup.unreadable_sources} 个不可读</span>
+                ) : null}
+                {health.catchup.label ? <span>· {health.catchup.label}</span> : null}
+                <span className="text-fg-subtle">· 确认时点 {fmtDate(health.generated_at)}</span>
+                {health.catchup.sources_with_errors === 0 ? (
+                  <Link
+                    to={`/sources?account=${account.id}`}
+                    className="text-primary underline-offset-2 hover:underline"
+                  >
+                    查看全部来源
+                  </Link>
+                ) : null}
+              </div>
             </div>
             {history ? (
               <div className="rounded-control border border-line bg-surface px-2 py-1.5 text-[11px] text-fg-muted">
-                <p className="font-medium text-fg">历史失败 · {history.label}</p>
+                <p className="font-medium text-fg">
+                  历史失败 ·{" "}
+                  <Link
+                    to={`/deliveries?account=${account.id}&status=failed`}
+                    className="text-primary underline-offset-2 hover:underline"
+                  >
+                    {history.label}
+                  </Link>
+                </p>
                 <p className="mt-0.5">
                   失败 {history.failed}（耗尽 {history.exhausted} · 永久 {history.permanent} · 可重试 {history.history_failed}）· 历史项不会自动清除
                 </p>

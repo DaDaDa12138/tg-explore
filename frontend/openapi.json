@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "TG Copy",
-    "version": "0.1.55"
+    "version": "0.1.56"
   },
   "paths": {
     "/healthz": {
@@ -313,6 +313,144 @@
                   },
                   "type": "array",
                   "title": "Response List Accounts Api Accounts Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/accounts/{account_id}/source-issues": {
+      "get": {
+        "tags": [
+          "accounts"
+        ],
+        "summary": "List Source Issues",
+        "description": "Bounded, read-only exception workbench for one account.\n\nThe account list stays light: the UI only asks for this page when the\noperator opens the anomaly entry. Everything here is a database read in one\nsession, so the summary, the filtered count and the page share a snapshot.\nNo RPC, no worker wake-up, no Source mutation.",
+        "operationId": "list_source_issues_api_accounts__account_id__source_issues_get",
+        "parameters": [
+          {
+            "name": "account_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Account Id"
+            }
+          },
+          {
+            "name": "category",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "active",
+                "unreadable",
+                "read_error",
+                "disabled",
+                "all"
+              ],
+              "type": "string",
+              "default": "active",
+              "title": "Category"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 100,
+              "default": "",
+              "title": "Q"
+            }
+          },
+          {
+            "name": "folder",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Folder"
+            }
+          },
+          {
+            "name": "reason",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "unreadable",
+                    "rate_limit",
+                    "slow_mode",
+                    "channel_unavailable",
+                    "permission",
+                    "session",
+                    "network",
+                    "filtered",
+                    "protected",
+                    "catchup_failed"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Reason"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100,
+              "minimum": 1,
+              "default": 25,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Offset"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceIssuePageOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             }
@@ -19139,6 +19277,443 @@
         ],
         "title": "SetupRequest"
       },
+      "SourceIssueFolderOut": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "folder_id": {
+            "type": "integer",
+            "title": "Folder Id"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "folder_id",
+          "title"
+        ],
+        "title": "SourceIssueFolderOut",
+        "description": "A Telegram folder the problem source belongs to."
+      },
+      "SourceIssuePageOut": {
+        "properties": {
+          "schema_version": {
+            "type": "string",
+            "title": "Schema Version"
+          },
+          "generated_at": {
+            "type": "string",
+            "title": "Generated At"
+          },
+          "account_id": {
+            "type": "integer",
+            "title": "Account Id"
+          },
+          "category": {
+            "type": "string",
+            "title": "Category"
+          },
+          "q": {
+            "type": "string",
+            "title": "Q"
+          },
+          "folder": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Folder"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "limit": {
+            "type": "integer",
+            "title": "Limit"
+          },
+          "offset": {
+            "type": "integer",
+            "title": "Offset"
+          },
+          "total": {
+            "type": "integer",
+            "title": "Total"
+          },
+          "has_more": {
+            "type": "boolean",
+            "title": "Has More"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/SourceIssueSummaryOut"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/SourceIssueRowOut"
+            },
+            "type": "array",
+            "title": "Items"
+          }
+        },
+        "type": "object",
+        "required": [
+          "schema_version",
+          "generated_at",
+          "account_id",
+          "category",
+          "q",
+          "folder",
+          "reason",
+          "limit",
+          "offset",
+          "total",
+          "has_more",
+          "summary",
+          "items"
+        ],
+        "title": "SourceIssuePageOut",
+        "description": "GET /api/accounts/{id}/source-issues — bounded, SQL-filtered page."
+      },
+      "SourceIssueRowOut": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "channel_id": {
+            "type": "integer",
+            "title": "Channel Id"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "username": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Username"
+          },
+          "kind": {
+            "type": "string",
+            "title": "Kind"
+          },
+          "category": {
+            "type": "string",
+            "enum": [
+              "unreadable",
+              "read_error",
+              "disabled"
+            ],
+            "title": "Category"
+          },
+          "code": {
+            "type": "string",
+            "title": "Code"
+          },
+          "label": {
+            "type": "string",
+            "title": "Label"
+          },
+          "error_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Code"
+          },
+          "error_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Label"
+          },
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled"
+          },
+          "unreadable": {
+            "type": "boolean",
+            "title": "Unreadable"
+          },
+          "can_read": {
+            "type": "boolean",
+            "title": "Can Read"
+          },
+          "is_member": {
+            "type": "boolean",
+            "title": "Is Member"
+          },
+          "block_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Block Code"
+          },
+          "block_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Block Label"
+          },
+          "record_updated_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Record Updated At"
+          },
+          "last_synced_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Synced At"
+          },
+          "last_msg_id": {
+            "type": "integer",
+            "title": "Last Msg Id"
+          },
+          "head_msg_id": {
+            "type": "integer",
+            "title": "Head Msg Id"
+          },
+          "lag": {
+            "type": "integer",
+            "title": "Lag"
+          },
+          "read_state": {
+            "type": "string",
+            "enum": [
+              "unreadable",
+              "read_error",
+              "disabled",
+              "unknown",
+              "behind",
+              "caught_up"
+            ],
+            "title": "Read State"
+          },
+          "folders": {
+            "items": {
+              "$ref": "#/components/schemas/SourceIssueFolderOut"
+            },
+            "type": "array",
+            "title": "Folders"
+          },
+          "rule_count": {
+            "type": "integer",
+            "title": "Rule Count"
+          },
+          "rules": {
+            "items": {
+              "$ref": "#/components/schemas/SourceIssueRuleOut"
+            },
+            "type": "array",
+            "title": "Rules"
+          },
+          "rules_truncated": {
+            "type": "boolean",
+            "title": "Rules Truncated"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "channel_id",
+          "title",
+          "username",
+          "kind",
+          "category",
+          "code",
+          "label",
+          "error_code",
+          "error_label",
+          "enabled",
+          "unreadable",
+          "can_read",
+          "is_member",
+          "block_code",
+          "block_label",
+          "record_updated_at",
+          "last_synced_at",
+          "last_msg_id",
+          "head_msg_id",
+          "lag",
+          "read_state",
+          "folders",
+          "rule_count",
+          "rules",
+          "rules_truncated"
+        ],
+        "title": "SourceIssueRowOut",
+        "description": "One source with a recorded read problem.\n\nRaw last_error text is never returned: the persisted sentence can carry\narbitrary Telegram details. Only the whitelisted classification, flags and\ntimestamps leave the server. record_updated_at is the row's updated_at\n(when the record last changed), not when a read failed."
+      },
+      "SourceIssueRuleOut": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "mode": {
+            "type": "string",
+            "title": "Mode"
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "source",
+              "folder"
+            ],
+            "title": "Scope"
+          },
+          "folder_title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Folder Title"
+          },
+          "destination_id": {
+            "type": "integer",
+            "title": "Destination Id"
+          },
+          "destination_channel_id": {
+            "type": "integer",
+            "title": "Destination Channel Id"
+          },
+          "destination_title": {
+            "type": "string",
+            "title": "Destination Title"
+          },
+          "destination_username": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Destination Username"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "mode",
+          "scope",
+          "folder_title",
+          "destination_id",
+          "destination_channel_id",
+          "destination_title",
+          "destination_username"
+        ],
+        "title": "SourceIssueRuleOut",
+        "description": "An enabled rule that currently applies to this source.\n\nMirrors the ingest resolution: a source-specific route wins over a folder\nroute for the same destination; folder routes are the fallback."
+      },
+      "SourceIssueSummaryOut": {
+        "properties": {
+          "sources_total": {
+            "type": "integer",
+            "title": "Sources Total"
+          },
+          "active": {
+            "type": "integer",
+            "title": "Active"
+          },
+          "unreadable": {
+            "type": "integer",
+            "title": "Unreadable"
+          },
+          "read_error": {
+            "type": "integer",
+            "title": "Read Error"
+          },
+          "disabled": {
+            "type": "integer",
+            "title": "Disabled"
+          },
+          "all": {
+            "type": "integer",
+            "title": "All"
+          },
+          "sources_with_errors": {
+            "type": "integer",
+            "title": "Sources With Errors"
+          },
+          "unreadable_sources": {
+            "type": "integer",
+            "title": "Unreadable Sources"
+          }
+        },
+        "type": "object",
+        "required": [
+          "sources_total",
+          "active",
+          "unreadable",
+          "read_error",
+          "disabled",
+          "all",
+          "sources_with_errors",
+          "unreadable_sources"
+        ],
+        "title": "SourceIssueSummaryOut",
+        "description": "Account-wide exception counts; categories partition the rows."
+      },
       "SourceOut": {
         "properties": {
           "id": {
@@ -19702,6 +20277,29 @@
             "title": "Stale",
             "default": true
           },
+          "fresh": {
+            "type": "boolean",
+            "title": "Fresh",
+            "default": false
+          },
+          "status_source": {
+            "type": "string",
+            "title": "Status Source",
+            "default": "none"
+          },
+          "status_publish": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StorageCachePublishOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "telemetry": {
+            "$ref": "#/components/schemas/StorageCacheTelemetryOut"
+          },
           "high_watermark_bytes": {
             "anyOf": [
               {
@@ -19887,6 +20485,110 @@
           "managed_by_app"
         ],
         "title": "StorageCacheOut"
+      },
+      "StorageCachePublishOut": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "title": "Ok",
+            "default": false
+          },
+          "generation": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Generation",
+            "default": 0
+          },
+          "last_attempt_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Attempt At"
+          },
+          "last_success_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Success At"
+          },
+          "last_error_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Error Code"
+          },
+          "last_error_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Error At"
+          },
+          "failures": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Failures",
+            "default": 0
+          }
+        },
+        "type": "object",
+        "title": "StorageCachePublishOut"
+      },
+      "StorageCacheTelemetryOut": {
+        "properties": {
+          "present": {
+            "type": "boolean",
+            "title": "Present",
+            "default": false
+          },
+          "ready": {
+            "type": "boolean",
+            "title": "Ready",
+            "default": false
+          },
+          "mode": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mode"
+          },
+          "owned_by_data_owner": {
+            "type": "boolean",
+            "title": "Owned By Data Owner",
+            "default": false
+          },
+          "reason": {
+            "type": "string",
+            "title": "Reason",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "StorageCacheTelemetryOut"
       },
       "StorageExternalBackupsOut": {
         "properties": {
@@ -20132,6 +20834,59 @@
             },
             "type": "object",
             "title": "Summary"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/StoragePendingItemOut"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "total_items": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Total Items",
+            "default": 0
+          },
+          "truncated": {
+            "type": "boolean",
+            "title": "Truncated",
+            "default": false
+          },
+          "pending_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Pending Bytes",
+            "default": 0
+          },
+          "unknown_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Unknown Bytes",
+            "default": 0
+          },
+          "safe_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Safe Bytes",
+            "default": 0
+          },
+          "protected_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Protected Bytes",
+            "default": 0
+          },
+          "pending_reclaim_estimate_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Pending Reclaim Estimate Bytes",
+            "default": 0
+          },
+          "pending_reclaim_estimate_complete": {
+            "type": "boolean",
+            "title": "Pending Reclaim Estimate Complete",
+            "default": true
           }
         },
         "type": "object",
@@ -20275,6 +21030,41 @@
         ],
         "title": "StorageLastRunOut"
       },
+      "StorageLedgerCategoryOut": {
+        "properties": {
+          "logical_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Logical Bytes",
+            "default": 0
+          },
+          "allocated_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Allocated Bytes",
+            "default": 0
+          },
+          "files": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Files",
+            "default": 0
+          },
+          "items": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Items",
+            "default": 0
+          },
+          "complete": {
+            "type": "boolean",
+            "title": "Complete",
+            "default": true
+          }
+        },
+        "type": "object",
+        "title": "StorageLedgerCategoryOut"
+      },
       "StorageLedgerGroupOut": {
         "properties": {
           "logical_bytes": {
@@ -20320,6 +21110,11 @@
           "state": {
             "type": "string",
             "title": "State",
+            "default": ""
+          },
+          "category": {
+            "type": "string",
+            "title": "Category",
             "default": ""
           },
           "logical_bytes": {
@@ -20382,6 +21177,42 @@
             "title": "Known Total Bytes",
             "default": 0
           },
+          "files_bytes": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Files Bytes"
+          },
+          "files_allocated_bytes": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Files Allocated Bytes"
+          },
+          "image_estimate_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Image Estimate Bytes",
+            "default": 0
+          },
+          "container_log_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Container Log Bytes",
+            "default": 0
+          },
           "over_budget": {
             "type": "boolean",
             "title": "Over Budget",
@@ -20417,6 +21248,30 @@
             "title": "Unknown Bytes",
             "default": 0
           },
+          "unknown_allocated_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Unknown Allocated Bytes",
+            "default": 0
+          },
+          "business_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Business Bytes",
+            "default": 0
+          },
+          "persistent_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Persistent Bytes",
+            "default": 0
+          },
+          "rebuildable_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Rebuildable Bytes",
+            "default": 0
+          },
           "complete": {
             "type": "boolean",
             "title": "Complete",
@@ -20432,6 +21287,13 @@
               }
             ],
             "title": "Reclaimable Bytes"
+          },
+          "categories": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/StorageLedgerCategoryOut"
+            },
+            "type": "object",
+            "title": "Categories"
           },
           "groups": {
             "additionalProperties": {
@@ -20593,6 +21455,18 @@
             ],
             "title": "Known Total Bytes"
           },
+          "known_total_allocated_bytes": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Known Total Allocated Bytes"
+          },
           "budget_bytes": {
             "anyOf": [
               {
@@ -20604,6 +21478,11 @@
               }
             ],
             "title": "Budget Bytes"
+          },
+          "components": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Components"
           },
           "ledger": {
             "anyOf": [
@@ -20679,6 +21558,128 @@
           "reason"
         ],
         "title": "StoragePendingConfirmationOut"
+      },
+      "StoragePendingItemOut": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "root": {
+            "type": "string",
+            "title": "Root",
+            "default": ""
+          },
+          "relative_path": {
+            "type": "string",
+            "title": "Relative Path",
+            "default": ""
+          },
+          "type": {
+            "type": "string",
+            "title": "Type",
+            "default": ""
+          },
+          "classification": {
+            "type": "string",
+            "title": "Classification",
+            "default": ""
+          },
+          "action": {
+            "type": "string",
+            "title": "Action",
+            "default": "none"
+          },
+          "reason": {
+            "type": "string",
+            "title": "Reason",
+            "default": ""
+          },
+          "logical_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Logical Bytes",
+            "default": 0
+          },
+          "allocated_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Allocated Bytes",
+            "default": 0
+          },
+          "age_days": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Age Days",
+            "default": 0
+          },
+          "mode": {
+            "type": "string",
+            "title": "Mode",
+            "default": ""
+          },
+          "set": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Set"
+          },
+          "version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Version"
+          },
+          "revision": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Revision"
+          },
+          "duplicate_of": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duplicate Of"
+          },
+          "reclaim_estimate_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Reclaim Estimate Bytes",
+            "default": 0
+          },
+          "reversible": {
+            "type": "boolean",
+            "title": "Reversible",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "id"
+        ],
+        "title": "StoragePendingItemOut",
+        "description": "One bounded, masked entry of the read-only pending-approval list."
       },
       "StoragePersistentOut": {
         "properties": {

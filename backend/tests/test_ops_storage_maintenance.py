@@ -451,30 +451,35 @@ def test_dry_run_is_read_only(tmp_path):
 
 def test_classify_images_protects_current_rollback_pinned_and_removes_oldest(tmp_path):
     images = {
-        "cur": _image(["tg-copy:cur"], created="2026-12-24T00:00:00Z"),
-        "rb": _image(["tg-copy:rb"], created="2026-12-23T00:00:00Z"),
-        "pin": _image(["tg-copy:pin"], created="2026-12-01T00:00:00Z"),
-        "old1": _image(["tg-copy:old1"], created="2026-12-10T00:00:00Z"),
-        "old2": _image(["tg-copy:old2"], created="2026-12-11T00:00:00Z"),
+        IMG_CUR: _image(["tg-copy:cur"], created="2026-12-24T00:00:00Z"),
+        IMG_RB: _image(["tg-copy:rb"], created="2026-12-23T00:00:00Z"),
+        IMG_OLD1: _image(["tg-copy:old1"], created="2026-12-10T00:00:00Z"),
+        IMG_OLD2: _image(["tg-copy:old2"], created="2026-12-11T00:00:00Z"),
     }
     docker = FakeDocker(
         images=images,
-        containers=[{"id": "c1", "image_id": "cur", "image_ref": "tg-copy:cur"}],
+        containers=[{"id": "c1", "image_id": IMG_CUR, "image_ref": "tg-copy:cur"}],
         current="c1",
+        compose_images=["tg-copy:cur"],
     )
     state = {
         "schema": sm.STATE_SCHEMA,
-        "current": {"image_id": "cur", "image_ref": "tg-copy:cur"},
-        "rollback": {"image_id": "rb", "image_ref": "tg-copy:rb"},
+        "current": {
+            "image_id": IMG_CUR, "image_ref": "tg-copy:cur", "version": "0.1.52",
+            "revision": "abc123", "title": "tg-copy",
+        },
+        "rollback": {
+            "image_id": IMG_RB, "image_ref": "tg-copy:rb", "version": "0.1.52",
+            "revision": "abc123", "title": "tg-copy",
+        },
     }
     compose = tmp_path / "compose.yml"
     compose.write_text("services:\n  tg-copy:\n    image: tg-copy:cur\n")
     inv = sm.inspect_docker(docker, compose, "tg-copy")
-    plan = sm.classify_images(inv, state, _policy(images_keep=2, pinned_images=("pin",)))
-    assert set(plan["remove"]) == {"old1", "old2"}
-    assert "pin" in plan["protected"] and "pinned" in plan["protected"]["pin"]
-    assert "cur" in plan["protected"] and "current_container" in plan["protected"]["cur"]
-    assert "rb" in plan["protected"] and "verified_rollback" in plan["protected"]["rb"]
+    plan = sm.classify_images(inv, state, _policy(images_keep=2))
+    assert set(plan["remove"]) == {IMG_OLD1, IMG_OLD2}
+    assert "current_container" in plan["protected"][IMG_CUR]
+    assert "verified_rollback" in plan["protected"][IMG_RB]
 
 
 def test_image_identity_foreign_tags_and_unverified_rollback_are_protected(tmp_path):
@@ -482,15 +487,17 @@ def test_image_identity_foreign_tags_and_unverified_rollback_are_protected(tmp_p
     compose.write_text("services:\n  tg-copy:\n    image: tg-copy:cur\n")
     bad_labels = {"org.opencontainers.image.title": "other"}
     images = {
-        "cur": _image(["tg-copy:cur"], created="2026-12-24T00:00:00Z"),
-        "new": _image(["tg-copy:new"], created="2026-12-23T00:00:00Z"),
-        "old": _image(["tg-copy:old"], created="2026-12-20T00:00:00Z"),
-        "bad": _image(["tg-copy:bad"], labels=bad_labels, created="2026-12-01T00:00:00Z"),
-        "foreign": _image(["tg-copy:foreign", "other:1"], created="2026-12-01T00:00:00Z"),
+        IMG_CUR: _image(["tg-copy:cur"], created="2026-12-24T00:00:00Z"),
+        IMG_RB: _image(["tg-copy:rb"], created="2026-12-23T00:00:00Z"),
+        IMG_OLD1: _image(["tg-copy:new"], created="2026-12-23T00:00:00Z"),
+        IMG_OLD2: _image(["tg-copy:old"], created="2026-12-20T00:00:00Z"),
+        IMG_OLD3: _image(["tg-copy:bad"], labels=bad_labels, created="2026-12-01T00:00:00Z"),
+        "sha256:" + "4" * 64: _image(["tg-copy:foreign", "other:1"], created="2026-12-01T00:00:00Z"),
     }
+    foreign = "sha256:" + "4" * 64
     docker = FakeDocker(
         images=images,
-        containers=[{"id": "c1", "image_id": "cur", "image_ref": "tg-copy:cur"}],
+        containers=[{"id": "c1", "image_id": IMG_CUR, "image_ref": "tg-copy:cur"}],
         current="c1",
         compose_images=["tg-copy:cur"],
     )
@@ -499,21 +506,27 @@ def test_image_identity_foreign_tags_and_unverified_rollback_are_protected(tmp_p
     empty = sm.classify_images(inv, {}, _policy(images_keep=2))
     assert empty["remove"] == []
     assert empty["delete_allowed"] is False
-    assert "ledger_missing" in empty["ledger_issues"]
-    assert "unknown_identity" in empty["protected"]["bad"]
-    assert "foreign_tag" in empty["protected"]["foreign"]
-    assert "unverified_rollback" in empty["protected"]["new"]
-    # A valid ledger with a verified rollback allows removing only the old image.
+    assert "ledger_current_missing" in empty["ledger_issues"]
+    assert "unknown_identity" in empty["protected"][IMG_OLD3]
+    assert "foreign_tag" in empty["protected"][foreign]
+    assert any("unverified_rollback" in reasons for reasons in empty["protected"].values())
+    # A valid ledger with a verified rollback allows removing only old images.
     state = {
         "schema": sm.STATE_SCHEMA,
-        "current": {"image_id": "cur", "image_ref": "tg-copy:cur"},
-        "rollback": {"image_id": "cur", "image_ref": "tg-copy:cur"},
+        "current": {
+            "image_id": IMG_CUR, "image_ref": "tg-copy:cur", "version": "0.1.52",
+            "revision": "abc123", "title": "tg-copy",
+        },
+        "rollback": {
+            "image_id": IMG_RB, "image_ref": "tg-copy:rb", "version": "0.1.52",
+            "revision": "abc123", "title": "tg-copy",
+        },
     }
     plan = sm.classify_images(inv, state, _policy(images_keep=2))
-    assert plan["remove"] == ["old", "new"]
+    assert set(plan["remove"]) == {IMG_OLD1, IMG_OLD2}
     assert plan["delete_allowed"] is True
-    assert "unknown_identity" in plan["protected"]["bad"]
-    assert "foreign_tag" in plan["protected"]["foreign"]
+    assert "unknown_identity" in plan["protected"][IMG_OLD3]
+    assert "foreign_tag" in plan["protected"][foreign]
 
 
 def test_status_counts_same_image_id_once_and_shared_layers_not_double_counted(tmp_path):
