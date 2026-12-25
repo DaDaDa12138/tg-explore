@@ -32,6 +32,7 @@ from app.api import (
     routes_routes,
     routes_runtime,
     routes_settings,
+    routes_sources,
     routes_stats,
     routes_system,
     routes_traffic,
@@ -276,6 +277,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(routes_auth.router)
     app.include_router(routes_accounts.router)
     app.include_router(routes_folders.router)
+    app.include_router(routes_sources.router)
     app.include_router(routes_destinations.router)
     app.include_router(routes_routes.router)
     app.include_router(routes_backfills.router)

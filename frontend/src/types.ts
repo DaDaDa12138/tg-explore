@@ -270,6 +270,16 @@ export type SourceIssueSummary = components["schemas"]["SourceIssueSummaryOut"];
 export type SourceIssueRule = components["schemas"]["SourceIssueRuleOut"];
 export type SourceIssueFolder = components["schemas"]["SourceIssueFolderOut"];
 export type SourceIssueCategory = "active" | "unreadable" | "read_error" | "disabled" | "all";
+
+/** Server-paged source management views (all / unassigned / one Telegram folder). */
+export type SourceListPage = components["schemas"]["SourceListPageOut"];
+export type SourceListRow = components["schemas"]["SourceListRowOut"];
+export type SourceListSummary = components["schemas"]["SourceListSummaryOut"];
+export type SourceListFolder = components["schemas"]["SourceListFolderOut"];
+export type SourceListRule = components["schemas"]["SourceListRuleOut"];
+export type SourceDetail = components["schemas"]["SourceDetailOut"];
+export type SourceConfiguredRule = components["schemas"]["SourceConfiguredRuleOut"];
+export type SourceDeliveryCounts = components["schemas"]["SourceDeliveryCountsOut"];
 export type SourceIssueReason =
   | "unreadable"
   | "rate_limit"

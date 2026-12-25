@@ -11,6 +11,8 @@
   "GET /api/accounts": "AccountOut[]",
   "GET /api/accounts/login/qr/{login_id}": "QrLoginOut",
   "GET /api/accounts/{account_id}/source-issues": "SourceIssuePageOut",
+  "GET /api/accounts/{account_id}/sources": "SourceListPageOut",
+  "GET /api/accounts/{account_id}/sources/{source_id}": "SourceDetailOut",
   "GET /api/auth/me": "MeOut",
   "GET /api/auth/state": "AuthStateOut",
   "GET /api/auth/totp": "TotpStatusOut",

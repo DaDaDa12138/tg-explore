@@ -27,17 +27,17 @@ export function Tabs({ items, value, onChange, variant = "underline", className,
   const label = rest["aria-label"] ?? "视图切换";
   if (variant === "segmented") {
     return (
-      <RadixTabs.Root value={value} onValueChange={onChange} className={className}>
+      <RadixTabs.Root value={value} onValueChange={onChange} className={cn("min-w-0 max-w-full", className)}>
         <RadixTabs.List
           aria-label={label}
-          className="inline-flex items-center gap-1 rounded-control border border-line bg-surface-2 p-1"
+          className="inline-flex max-w-full items-center gap-1 overflow-x-auto rounded-control border border-line bg-surface-2 p-1 no-scrollbar"
         >
           {items.map((item) => (
             <RadixTabs.Trigger
               key={item.value}
               value={item.value}
               className={cn(
-                "inline-flex items-center gap-1.5 rounded-[7px] px-2.5 py-1 text-xs font-medium transition",
+                "inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-[7px] px-2.5 py-1 text-xs font-medium transition",
                 "text-fg-muted hover:text-fg",
                 "data-[state=active]:bg-surface data-[state=active]:text-fg data-[state=active]:shadow-xs"
               )}
@@ -57,10 +57,10 @@ export function Tabs({ items, value, onChange, variant = "underline", className,
   }
 
   return (
-    <RadixTabs.Root value={value} onValueChange={onChange} className={className}>
+    <RadixTabs.Root value={value} onValueChange={onChange} className={cn("min-w-0 max-w-full", className)}>
       <RadixTabs.List
         aria-label={label}
-        className="flex gap-1 overflow-x-auto border-b border-line no-scrollbar"
+        className="flex max-w-full gap-1 overflow-x-auto border-b border-line no-scrollbar"
       >
         {items.map((item) => (
           <RadixTabs.Trigger

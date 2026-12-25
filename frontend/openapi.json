@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "TG Copy",
-    "version": "0.1.56"
+    "version": "0.1.57"
   },
   "paths": {
     "/healthz": {
@@ -1328,6 +1328,201 @@
         }
       }
     },
+    "/api/accounts/{account_id}/sources": {
+      "get": {
+        "tags": [
+          "sources"
+        ],
+        "summary": "List Account Sources",
+        "description": "One bounded page of an account's sources: all, unassigned or one folder.\n\nCounts in the summary are account-wide; q/status only narrow the page and\nits total. Nothing here reads Telegram or writes any row.",
+        "operationId": "list_account_sources_api_accounts__account_id__sources_get",
+        "parameters": [
+          {
+            "name": "account_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Account Id"
+            }
+          },
+          {
+            "name": "view",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "all",
+                "unassigned",
+                "folder"
+              ],
+              "type": "string",
+              "default": "all",
+              "title": "View"
+            }
+          },
+          {
+            "name": "folder",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Folder"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 100,
+              "default": "",
+              "title": "Q"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "all",
+                "enabled",
+                "off",
+                "unreadable",
+                "read_error",
+                "not_joined"
+              ],
+              "type": "string",
+              "default": "all",
+              "title": "Status"
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "title",
+                "id",
+                "updated",
+                "synced",
+                "lag"
+              ],
+              "type": "string",
+              "default": "title",
+              "title": "Sort"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100,
+              "minimum": 1,
+              "default": 25,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Offset"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceListPageOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/accounts/{account_id}/sources/{source_id}": {
+      "get": {
+        "tags": [
+          "sources"
+        ],
+        "summary": "Get Account Source",
+        "description": "O(1) account-scoped source detail: the locate target for deep links.",
+        "operationId": "get_account_source_api_accounts__account_id__sources__source_id__get",
+        "parameters": [
+          {
+            "name": "account_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Account Id"
+            }
+          },
+          {
+            "name": "source_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Source Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceDetailOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/destinations": {
       "get": {
         "tags": [
@@ -2225,7 +2420,7 @@
           "stats"
         ],
         "summary": "List Deliveries",
-        "description": "Newest first, cursor paginated. Returns {\"items\": [...], \"has_more\": bool}.",
+        "description": "Newest first, cursor paginated. Returns items, has_more and the filter total.",
         "operationId": "list_deliveries_api_deliveries_get",
         "parameters": [
           {
@@ -2354,6 +2549,22 @@
                 }
               ],
               "title": "Reason"
+            }
+          },
+          {
+            "name": "source_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Source Id"
             }
           },
           {
@@ -2715,6 +2926,22 @@
                 }
               ],
               "title": "Reason"
+            }
+          },
+          {
+            "name": "source_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Source Id"
             }
           }
         ],
@@ -10090,12 +10317,17 @@
           "has_more": {
             "type": "boolean",
             "title": "Has More"
+          },
+          "total": {
+            "type": "integer",
+            "title": "Total"
           }
         },
         "type": "object",
         "required": [
           "items",
-          "has_more"
+          "has_more",
+          "total"
         ],
         "title": "DeliveryPageOut"
       },
@@ -19277,6 +19509,207 @@
         ],
         "title": "SetupRequest"
       },
+      "SourceConfiguredRuleOut": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "mode": {
+            "type": "string",
+            "title": "Mode"
+          },
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled"
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "source",
+              "folder"
+            ],
+            "title": "Scope"
+          },
+          "folder_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Folder Id"
+          },
+          "folder_title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Folder Title"
+          },
+          "destination_id": {
+            "type": "integer",
+            "title": "Destination Id"
+          },
+          "destination_channel_id": {
+            "type": "integer",
+            "title": "Destination Channel Id"
+          },
+          "destination_title": {
+            "type": "string",
+            "title": "Destination Title"
+          },
+          "destination_username": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Destination Username"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "effective",
+              "overridden",
+              "disabled",
+              "not_effective"
+            ],
+            "title": "Status"
+          },
+          "reason": {
+            "type": "string",
+            "title": "Reason"
+          },
+          "winner_rule_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Winner Rule Id"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "mode",
+          "enabled",
+          "scope",
+          "folder_id",
+          "folder_title",
+          "destination_id",
+          "destination_channel_id",
+          "destination_title",
+          "destination_username",
+          "status",
+          "reason",
+          "winner_rule_id"
+        ],
+        "title": "SourceConfiguredRuleOut",
+        "description": "A configured route touching this source and whether ingest uses it."
+      },
+      "SourceDeliveryCountsOut": {
+        "properties": {
+          "total": {
+            "type": "integer",
+            "title": "Total"
+          },
+          "sent": {
+            "type": "integer",
+            "title": "Sent"
+          },
+          "failed": {
+            "type": "integer",
+            "title": "Failed"
+          },
+          "pending": {
+            "type": "integer",
+            "title": "Pending"
+          },
+          "skipped": {
+            "type": "integer",
+            "title": "Skipped"
+          }
+        },
+        "type": "object",
+        "required": [
+          "total",
+          "sent",
+          "failed",
+          "pending",
+          "skipped"
+        ],
+        "title": "SourceDeliveryCountsOut",
+        "description": "Historical deliveries attributed to this Source.id (not account-wide)."
+      },
+      "SourceDetailOut": {
+        "properties": {
+          "schema_version": {
+            "type": "string",
+            "title": "Schema Version"
+          },
+          "generated_at": {
+            "type": "string",
+            "title": "Generated At"
+          },
+          "account_id": {
+            "type": "integer",
+            "title": "Account Id"
+          },
+          "item": {
+            "$ref": "#/components/schemas/SourceListRowOut"
+          },
+          "configured_rules": {
+            "items": {
+              "$ref": "#/components/schemas/SourceConfiguredRuleOut"
+            },
+            "type": "array",
+            "title": "Configured Rules"
+          },
+          "effective_rule_count": {
+            "type": "integer",
+            "title": "Effective Rule Count"
+          },
+          "overridden_rule_count": {
+            "type": "integer",
+            "title": "Overridden Rule Count"
+          },
+          "disabled_rule_count": {
+            "type": "integer",
+            "title": "Disabled Rule Count"
+          },
+          "delivery_counts": {
+            "$ref": "#/components/schemas/SourceDeliveryCountsOut"
+          }
+        },
+        "type": "object",
+        "required": [
+          "schema_version",
+          "generated_at",
+          "account_id",
+          "item",
+          "configured_rules",
+          "effective_rule_count",
+          "overridden_rule_count",
+          "disabled_rule_count",
+          "delivery_counts"
+        ],
+        "title": "SourceDetailOut",
+        "description": "GET /api/accounts/{id}/sources/{source_id} — account-scoped O(1) detail."
+      },
       "SourceIssueFolderOut": {
         "properties": {
           "id": {
@@ -19713,6 +20146,451 @@
         ],
         "title": "SourceIssueSummaryOut",
         "description": "Account-wide exception counts; categories partition the rows."
+      },
+      "SourceListFolderOut": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "folder_id": {
+            "type": "integer",
+            "title": "Folder Id"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "emoticon": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Emoticon"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "folder_id",
+          "title",
+          "emoticon"
+        ],
+        "title": "SourceListFolderOut",
+        "description": "Minimal folder metadata for selectors and row labels."
+      },
+      "SourceListPageOut": {
+        "properties": {
+          "schema_version": {
+            "type": "string",
+            "title": "Schema Version"
+          },
+          "generated_at": {
+            "type": "string",
+            "title": "Generated At"
+          },
+          "account_id": {
+            "type": "integer",
+            "title": "Account Id"
+          },
+          "view": {
+            "type": "string",
+            "title": "View"
+          },
+          "folder": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Folder"
+          },
+          "q": {
+            "type": "string",
+            "title": "Q"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "sort": {
+            "type": "string",
+            "title": "Sort"
+          },
+          "limit": {
+            "type": "integer",
+            "title": "Limit"
+          },
+          "offset": {
+            "type": "integer",
+            "title": "Offset"
+          },
+          "total": {
+            "type": "integer",
+            "title": "Total"
+          },
+          "has_more": {
+            "type": "boolean",
+            "title": "Has More"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/SourceListSummaryOut"
+          },
+          "folders": {
+            "items": {
+              "$ref": "#/components/schemas/SourceListFolderOut"
+            },
+            "type": "array",
+            "title": "Folders"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/SourceListRowOut"
+            },
+            "type": "array",
+            "title": "Items"
+          }
+        },
+        "type": "object",
+        "required": [
+          "schema_version",
+          "generated_at",
+          "account_id",
+          "view",
+          "folder",
+          "q",
+          "status",
+          "sort",
+          "limit",
+          "offset",
+          "total",
+          "has_more",
+          "summary",
+          "folders",
+          "items"
+        ],
+        "title": "SourceListPageOut",
+        "description": "GET /api/accounts/{id}/sources — bounded, SQL-filtered source page."
+      },
+      "SourceListRowOut": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "channel_id": {
+            "type": "integer",
+            "title": "Channel Id"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "username": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Username"
+          },
+          "kind": {
+            "type": "string",
+            "title": "Kind"
+          },
+          "is_member": {
+            "type": "boolean",
+            "title": "Is Member"
+          },
+          "can_read": {
+            "type": "boolean",
+            "title": "Can Read"
+          },
+          "noforwards": {
+            "type": "boolean",
+            "title": "Noforwards"
+          },
+          "restricted": {
+            "type": "boolean",
+            "title": "Restricted"
+          },
+          "unreadable": {
+            "type": "boolean",
+            "title": "Unreadable"
+          },
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled"
+          },
+          "error_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Code"
+          },
+          "error_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Label"
+          },
+          "block_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Block Code"
+          },
+          "block_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Block Label"
+          },
+          "last_msg_id": {
+            "type": "integer",
+            "title": "Last Msg Id"
+          },
+          "head_msg_id": {
+            "type": "integer",
+            "title": "Head Msg Id"
+          },
+          "lag": {
+            "type": "integer",
+            "title": "Lag"
+          },
+          "read_state": {
+            "type": "string",
+            "enum": [
+              "unreadable",
+              "read_error",
+              "disabled",
+              "unknown",
+              "behind",
+              "caught_up"
+            ],
+            "title": "Read State"
+          },
+          "record_updated_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Record Updated At"
+          },
+          "last_synced_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Synced At"
+          },
+          "folders": {
+            "items": {
+              "$ref": "#/components/schemas/SourceIssueFolderOut"
+            },
+            "type": "array",
+            "title": "Folders"
+          },
+          "rule_count": {
+            "type": "integer",
+            "title": "Rule Count"
+          },
+          "rules": {
+            "items": {
+              "$ref": "#/components/schemas/SourceListRuleOut"
+            },
+            "type": "array",
+            "title": "Rules"
+          },
+          "rules_truncated": {
+            "type": "boolean",
+            "title": "Rules Truncated"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "channel_id",
+          "title",
+          "username",
+          "kind",
+          "is_member",
+          "can_read",
+          "noforwards",
+          "restricted",
+          "unreadable",
+          "enabled",
+          "error_code",
+          "error_label",
+          "block_code",
+          "block_label",
+          "last_msg_id",
+          "head_msg_id",
+          "lag",
+          "read_state",
+          "record_updated_at",
+          "last_synced_at",
+          "folders",
+          "rule_count",
+          "rules",
+          "rules_truncated"
+        ],
+        "title": "SourceListRowOut",
+        "description": "A source as the management list/detail shows it.\n\nRaw last_error and block_reason text never leaves the server; only the\nwhitelisted classification, flags and timestamps are returned."
+      },
+      "SourceListRuleOut": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "mode": {
+            "type": "string",
+            "title": "Mode"
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "source",
+              "folder"
+            ],
+            "title": "Scope"
+          },
+          "folder_title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Folder Title"
+          },
+          "destination_id": {
+            "type": "integer",
+            "title": "Destination Id"
+          },
+          "destination_channel_id": {
+            "type": "integer",
+            "title": "Destination Channel Id"
+          },
+          "destination_title": {
+            "type": "string",
+            "title": "Destination Title"
+          },
+          "destination_username": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Destination Username"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "mode",
+          "scope",
+          "folder_title",
+          "destination_id",
+          "destination_channel_id",
+          "destination_title",
+          "destination_username"
+        ],
+        "title": "SourceListRuleOut",
+        "description": "One route ingest would actually use for this source."
+      },
+      "SourceListSummaryOut": {
+        "properties": {
+          "sources_total": {
+            "type": "integer",
+            "title": "Sources Total"
+          },
+          "unassigned": {
+            "type": "integer",
+            "title": "Unassigned"
+          },
+          "enabled": {
+            "type": "integer",
+            "title": "Enabled"
+          },
+          "disabled": {
+            "type": "integer",
+            "title": "Disabled"
+          },
+          "unreadable": {
+            "type": "integer",
+            "title": "Unreadable"
+          },
+          "read_error": {
+            "type": "integer",
+            "title": "Read Error"
+          },
+          "not_joined": {
+            "type": "integer",
+            "title": "Not Joined"
+          },
+          "folders": {
+            "type": "integer",
+            "title": "Folders"
+          }
+        },
+        "type": "object",
+        "required": [
+          "sources_total",
+          "unassigned",
+          "enabled",
+          "disabled",
+          "unreadable",
+          "read_error",
+          "not_joined",
+          "folders"
+        ],
+        "title": "SourceListSummaryOut",
+        "description": "Account-wide counts, independent of the current page filters."
       },
       "SourceOut": {
         "properties": {

@@ -350,6 +350,59 @@ def collect_ledger(
                     target["allocated"] += int(getattr(info, "st_blocks", 0) or 0) * 512
         except OSError:
             artifact_bytes["complete"] = False
+        script_backups = {
+            "logical": 0, "allocated": 0, "files": 0, "complete": True, "entries": 0,
+        }
+        scripts_dir = compose_dir / "scripts"
+        try:
+            if scripts_dir.is_dir():
+                with os.scandir(scripts_dir) as entries:
+                    for entry in entries:
+                        if not entry.name.startswith(".backup-iter"):
+                            continue
+                        path = Path(entry.path)
+                        if entry.is_symlink():
+                            script_backups["complete"] = False
+                            continue
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                scan = scan_tree(path, seen=seen)
+                            elif entry.is_file(follow_symlinks=False):
+                                info = entry.stat(follow_symlinks=False)
+                                scan = {
+                                    "logical_bytes": info.st_size,
+                                    "allocated_bytes": int(getattr(info, "st_blocks", 0) or 0) * 512,
+                                    "files": 1,
+                                    "complete": True,
+                                }
+                            else:
+                                continue
+                        except OSError:
+                            script_backups["complete"] = False
+                            continue
+                        script_backups["entries"] += 1
+                        script_backups["logical"] += int(scan.get("logical_bytes") or 0)
+                        script_backups["allocated"] += int(scan.get("allocated_bytes") or 0)
+                        script_backups["files"] += int(scan.get("files") or 0)
+                        if not scan.get("complete", True):
+                            script_backups["complete"] = False
+        except OSError:
+            script_backups["complete"] = False
+        items.append(
+            {
+                "id": "legacy.script_backups",
+                "label": "script backups",
+                "group": "protected_legacy",
+                "kind": "directory",
+                "category": "protected_legacy",
+                "state": "present" if script_backups["entries"] else "absent",
+                "logical_bytes": script_backups["logical"],
+                "allocated_bytes": script_backups["allocated"],
+                "files": script_backups["files"],
+                "complete": script_backups["complete"],
+                "note": "scripts/.backup-iter* deploy script backups; operator-managed, never auto-deleted",
+            }
+        )
         items.append(
             {
                 "id": "managed.deploy_artifacts",

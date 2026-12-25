@@ -443,7 +443,9 @@ def test_deploy_creates_app_owned_telemetry_dir(tmp_path, monkeypatch):
     db, data_dir, runtime, compose, docker = _integration_fixture(tmp_path)
     calls: list[list[str]] = []
     monkeypatch.setattr(
-        deploy_app, "_run", _deploy_run_switching_container(calls, docker, images="tg-copy:new")
+        deploy_app,
+        "_run",
+        _deploy_run_switching_container(calls, docker, db=db, images="tg-copy:new"),
     )
     monkeypatch.setattr(deploy_app, "_RunDocker", lambda *, dry_run: docker)
     result = deploy_app.deploy(

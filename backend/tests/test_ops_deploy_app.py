@@ -83,13 +83,38 @@ class _DeployFakeDocker(FakeDocker):
                     if container["id"] == self.current and image_id:
                         container["image_id"] = image_id
                         container["image_ref"] = ref
-                        container["labels"] = dict(self.images[image_id]["labels"])
+                        container["labels"] = {
+                            **dict(self.images[image_id]["labels"]),
+                            **_COMPOSE_LABELS,
+                        }
             return 0, "", ""
         return super().run_result(args, timeout=timeout)
 
 
-def _deploy_run_switching_container(calls, docker, image="tg-copy:new", **kwargs):
-    """_fake_run wrapper: `compose up` restarts the container on the new image."""
+_COMPOSE_LABELS = {
+    "com.docker.compose.project": "tg-copy",
+    "com.docker.compose.service": "tg-copy",
+}
+
+
+def _tick_db(db: Path, name: str) -> None:
+    """Simulate a live service writing to its database."""
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute("create table if not exists _deploy_ticks(name text)")
+        conn.execute("insert into _deploy_ticks(name) values (?)", (name,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _deploy_run_switching_container(calls, docker, image="tg-copy:new", db=None, **kwargs):
+    """_fake_run wrapper: `compose up` restarts the container on the new image.
+
+    Docker Compose keeps its project/service labels across a recreate; a live
+    service also keeps writing to its database after the restart, so the
+    post-deploy backup sees different bytes than the pre-deploy one.
+    """
     base = _fake_run(calls, **kwargs)
 
     def run(command, *, dry_run=False):
@@ -100,7 +125,12 @@ def _deploy_run_switching_container(calls, docker, image="tg-copy:new", **kwargs
                 if container["id"] == docker.current and image_id:
                     container["image_id"] = image_id
                     container["image_ref"] = image
-                    container["labels"] = dict(docker.images[image_id]["labels"])
+                    container["labels"] = {
+                        **dict(docker.images[image_id]["labels"]),
+                        **_COMPOSE_LABELS,
+                    }
+            if db is not None:
+                _tick_db(db, "compose-up")
         return result
 
     return run
@@ -315,6 +345,7 @@ def _integration_fixture(tmp_path):
                     "org.opencontainers.image.title": "tg-copy",
                     "org.opencontainers.image.version": "0.1.51",
                     "org.opencontainers.image.revision": "oldrev",
+                    **_COMPOSE_LABELS,
                 },
             }
         ],
@@ -328,7 +359,9 @@ def test_deploy_writes_manifest_state_and_runs_post_deploy_maintenance(tmp_path,
     db, data_dir, runtime, compose, docker = _integration_fixture(tmp_path)
     calls: list[list[str]] = []
     monkeypatch.setattr(
-        deploy_app, "_run", _deploy_run_switching_container(calls, docker, images="tg-copy:new")
+        deploy_app,
+        "_run",
+        _deploy_run_switching_container(calls, docker, db=db, images="tg-copy:new"),
     )
     monkeypatch.setattr(deploy_app, "_RunDocker", lambda *, dry_run: docker)
 

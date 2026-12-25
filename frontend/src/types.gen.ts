@@ -577,6 +577,49 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/accounts/{account_id}/sources": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Account Sources
+         * @description One bounded page of an account's sources: all, unassigned or one folder.
+         *
+         *     Counts in the summary are account-wide; q/status only narrow the page and
+         *     its total. Nothing here reads Telegram or writes any row.
+         */
+        get: operations["list_account_sources_api_accounts__account_id__sources_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/accounts/{account_id}/sources/{source_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Account Source
+         * @description O(1) account-scoped source detail: the locate target for deep links.
+         */
+        get: operations["get_account_source_api_accounts__account_id__sources__source_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/destinations": {
         parameters: {
             query?: never;
@@ -875,7 +918,7 @@ export interface paths {
         };
         /**
          * List Deliveries
-         * @description Newest first, cursor paginated. Returns {"items": [...], "has_more": bool}.
+         * @description Newest first, cursor paginated. Returns items, has_more and the filter total.
          */
         get: operations["list_deliveries_api_deliveries_get"];
         put?: never;
@@ -3340,6 +3383,8 @@ export interface components {
             items: components["schemas"]["DeliveryOut"][];
             /** Has More */
             has_more: boolean;
+            /** Total */
+            total: number;
         };
         /**
          * DeliveryReasonOut
@@ -6628,6 +6673,82 @@ export interface components {
             password: string;
         };
         /**
+         * SourceConfiguredRuleOut
+         * @description A configured route touching this source and whether ingest uses it.
+         */
+        SourceConfiguredRuleOut: {
+            /** Id */
+            id: number;
+            /** Mode */
+            mode: string;
+            /** Enabled */
+            enabled: boolean;
+            /**
+             * Scope
+             * @enum {string}
+             */
+            scope: "source" | "folder";
+            /** Folder Id */
+            folder_id: number | null;
+            /** Folder Title */
+            folder_title: string | null;
+            /** Destination Id */
+            destination_id: number;
+            /** Destination Channel Id */
+            destination_channel_id: number;
+            /** Destination Title */
+            destination_title: string;
+            /** Destination Username */
+            destination_username: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "effective" | "overridden" | "disabled" | "not_effective";
+            /** Reason */
+            reason: string;
+            /** Winner Rule Id */
+            winner_rule_id: number | null;
+        };
+        /**
+         * SourceDeliveryCountsOut
+         * @description Historical deliveries attributed to this Source.id (not account-wide).
+         */
+        SourceDeliveryCountsOut: {
+            /** Total */
+            total: number;
+            /** Sent */
+            sent: number;
+            /** Failed */
+            failed: number;
+            /** Pending */
+            pending: number;
+            /** Skipped */
+            skipped: number;
+        };
+        /**
+         * SourceDetailOut
+         * @description GET /api/accounts/{id}/sources/{source_id} — account-scoped O(1) detail.
+         */
+        SourceDetailOut: {
+            /** Schema Version */
+            schema_version: string;
+            /** Generated At */
+            generated_at: string;
+            /** Account Id */
+            account_id: number;
+            item: components["schemas"]["SourceListRowOut"];
+            /** Configured Rules */
+            configured_rules: components["schemas"]["SourceConfiguredRuleOut"][];
+            /** Effective Rule Count */
+            effective_rule_count: number;
+            /** Overridden Rule Count */
+            overridden_rule_count: number;
+            /** Disabled Rule Count */
+            disabled_rule_count: number;
+            delivery_counts: components["schemas"]["SourceDeliveryCountsOut"];
+        };
+        /**
          * SourceIssueFolderOut
          * @description A Telegram folder the problem source belongs to.
          */
@@ -6788,6 +6909,164 @@ export interface components {
             sources_with_errors: number;
             /** Unreadable Sources */
             unreadable_sources: number;
+        };
+        /**
+         * SourceListFolderOut
+         * @description Minimal folder metadata for selectors and row labels.
+         */
+        SourceListFolderOut: {
+            /** Id */
+            id: number;
+            /** Folder Id */
+            folder_id: number;
+            /** Title */
+            title: string;
+            /** Emoticon */
+            emoticon: string | null;
+        };
+        /**
+         * SourceListPageOut
+         * @description GET /api/accounts/{id}/sources — bounded, SQL-filtered source page.
+         */
+        SourceListPageOut: {
+            /** Schema Version */
+            schema_version: string;
+            /** Generated At */
+            generated_at: string;
+            /** Account Id */
+            account_id: number;
+            /** View */
+            view: string;
+            /** Folder */
+            folder: number | null;
+            /** Q */
+            q: string;
+            /** Status */
+            status: string;
+            /** Sort */
+            sort: string;
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Total */
+            total: number;
+            /** Has More */
+            has_more: boolean;
+            summary: components["schemas"]["SourceListSummaryOut"];
+            /** Folders */
+            folders: components["schemas"]["SourceListFolderOut"][];
+            /** Items */
+            items: components["schemas"]["SourceListRowOut"][];
+        };
+        /**
+         * SourceListRowOut
+         * @description A source as the management list/detail shows it.
+         *
+         *     Raw last_error and block_reason text never leaves the server; only the
+         *     whitelisted classification, flags and timestamps are returned.
+         */
+        SourceListRowOut: {
+            /** Id */
+            id: number;
+            /** Channel Id */
+            channel_id: number;
+            /** Title */
+            title: string;
+            /** Username */
+            username: string | null;
+            /** Kind */
+            kind: string;
+            /** Is Member */
+            is_member: boolean;
+            /** Can Read */
+            can_read: boolean;
+            /** Noforwards */
+            noforwards: boolean;
+            /** Restricted */
+            restricted: boolean;
+            /** Unreadable */
+            unreadable: boolean;
+            /** Enabled */
+            enabled: boolean;
+            /** Error Code */
+            error_code: string | null;
+            /** Error Label */
+            error_label: string | null;
+            /** Block Code */
+            block_code: string | null;
+            /** Block Label */
+            block_label: string | null;
+            /** Last Msg Id */
+            last_msg_id: number;
+            /** Head Msg Id */
+            head_msg_id: number;
+            /** Lag */
+            lag: number;
+            /**
+             * Read State
+             * @enum {string}
+             */
+            read_state: "unreadable" | "read_error" | "disabled" | "unknown" | "behind" | "caught_up";
+            /** Record Updated At */
+            record_updated_at: string | null;
+            /** Last Synced At */
+            last_synced_at: string | null;
+            /** Folders */
+            folders: components["schemas"]["SourceIssueFolderOut"][];
+            /** Rule Count */
+            rule_count: number;
+            /** Rules */
+            rules: components["schemas"]["SourceListRuleOut"][];
+            /** Rules Truncated */
+            rules_truncated: boolean;
+        };
+        /**
+         * SourceListRuleOut
+         * @description One route ingest would actually use for this source.
+         */
+        SourceListRuleOut: {
+            /** Id */
+            id: number;
+            /** Mode */
+            mode: string;
+            /**
+             * Scope
+             * @enum {string}
+             */
+            scope: "source" | "folder";
+            /** Folder Title */
+            folder_title: string | null;
+            /** Destination Id */
+            destination_id: number;
+            /** Destination Channel Id */
+            destination_channel_id: number;
+            /** Destination Title */
+            destination_title: string;
+            /** Destination Username */
+            destination_username: string | null;
+        };
+        /**
+         * SourceListSummaryOut
+         * @description Account-wide counts, independent of the current page filters.
+         */
+        SourceListSummaryOut: {
+            /** Sources Total */
+            sources_total: number;
+            /** Unassigned */
+            unassigned: number;
+            /** Enabled */
+            enabled: number;
+            /** Disabled */
+            disabled: number;
+            /** Unreadable */
+            unreadable: number;
+            /** Read Error */
+            read_error: number;
+            /** Not Joined */
+            not_joined: number;
+            /** Folders */
+            folders: number;
         };
         /**
          * SourceOut
@@ -9099,6 +9378,77 @@ export interface operations {
             };
         };
     };
+    list_account_sources_api_accounts__account_id__sources_get: {
+        parameters: {
+            query?: {
+                view?: "all" | "unassigned" | "folder";
+                folder?: number | null;
+                q?: string;
+                status?: "all" | "enabled" | "off" | "unreadable" | "read_error" | "not_joined";
+                sort?: "title" | "id" | "updated" | "synced" | "lag";
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path: {
+                account_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceListPageOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_account_source_api_accounts__account_id__sources__source_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                account_id: number;
+                source_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceDetailOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_destinations_api_destinations_get: {
         parameters: {
             query: {
@@ -9717,6 +10067,7 @@ export interface operations {
                 before_id?: number | null;
                 account_id?: number | null;
                 reason?: string | null;
+                source_id?: number | null;
                 limit?: number;
             };
             header?: never;
@@ -9882,6 +10233,7 @@ export interface operations {
                 q?: string | null;
                 account_id?: number | null;
                 reason?: string | null;
+                source_id?: number | null;
             };
             header?: never;
             path?: never;

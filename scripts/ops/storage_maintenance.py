@@ -60,6 +60,8 @@ class DockerError(StorageError):
 @dataclass(frozen=True)
 class Policy:
     service: str = "tg-copy"
+    # Compose project name; the current container must carry both labels.
+    project: str = "tg-copy"
     images_keep: int = 2
     backup_keep: int = 3
     backup_min_restore_sets: int = 2
@@ -101,6 +103,8 @@ class Policy:
 
         if not isinstance(self.service, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,62}", self.service):
             raise StorageError("policy service must be a non-empty container service name")
+        if not isinstance(self.project, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,62}", self.project):
+            raise StorageError("policy project must be a non-empty compose project name")
         integer("images_keep", minimum=1, maximum=32)
         integer("backup_keep", minimum=1, maximum=100)
         integer("backup_min_restore_sets", minimum=0, maximum=100)
@@ -814,10 +818,20 @@ def classify_images(
     else:
         if current_container.state != "running":
             ledger_issues.append("current_container_not_running")
-        if str(current_container.health or "none") not in ("healthy", "none"):
-            ledger_issues.append("current_container_unhealthy")
+        # A missing healthcheck is not a healthy container: fail closed until the
+        # operator provides positive evidence that health is actually reported.
+        health = str(current_container.health or "").strip()
+        if health != "healthy":
+            ledger_issues.append(
+                "current_container_healthcheck_missing" if health in ("", "none") else "current_container_unhealthy"
+            )
         if not _is_full_image_id(current_id):
             ledger_issues.append("current_container_image_id_invalid")
+        labels = current_container.labels or {}
+        if labels.get("com.docker.compose.project") != policy.project:
+            ledger_issues.append("current_container_compose_project_mismatch")
+        if labels.get("com.docker.compose.service") != policy.service:
+            ledger_issues.append("current_container_compose_service_mismatch")
     if current_id:
         protect(current_id, "current_container")
     for container in inv.containers:
@@ -827,8 +841,22 @@ def classify_images(
         protect(image_id, "compose_selected")
     if not inv.compose_images:
         ledger_issues.append("compose_selection_missing")
-    elif current_id and current_id not in compose_ids:
-        ledger_issues.append("compose_current_mismatch")
+    else:
+        # Every image reference the compose file resolves to must resolve to
+        # exactly one local image, and that image must be the running current
+        # one. An unresolved or ambiguous extra service selection blocks the
+        # whole plan instead of being ignored.
+        resolved_compose: set[str] = set()
+        for ref in inv.compose_images:
+            matched = _image_refs_to_ids(inv, [ref])
+            if not matched:
+                ledger_issues.append("compose_image_unresolved")
+            elif len(matched) > 1:
+                ledger_issues.append("compose_image_ambiguous")
+            else:
+                resolved_compose.add(next(iter(matched)))
+        if current_id and (len(resolved_compose) != 1 or current_id not in resolved_compose):
+            ledger_issues.append("compose_current_mismatch")
 
     current_state = state.get("current") or {}
     rollback_state = state.get("rollback") or {}
@@ -1464,6 +1492,9 @@ def _verify_manifest(backup_path: Path, manifest: Any) -> tuple[bool, str]:
         source = manifest.get("source_deployment")
         if not isinstance(source, dict) or not str(source.get("image_id") or "").startswith("sha256:"):
             return False, "manifest_source_deployment"
+        expected_set_id = _restore_set_id(str(manifest.get("sha256") or ""), str(source.get("image_id") or ""))
+        if str(manifest.get("restore_set_id") or "") != expected_set_id:
+            return False, "manifest_restore_set_id_mismatch"
         binding = manifest.get("compose_binding")
         if not isinstance(binding, dict) or not str(binding.get("service") or ""):
             return False, "manifest_compose_binding"
@@ -1726,51 +1757,225 @@ def _backup_protection_reasons(
     return reasons
 
 
+def _restore_set_image_refs(item: dict[str, Any]) -> set[str]:
+    manifest = item.get("manifest") or {}
+    refs: set[str] = set()
+    source = str(manifest.get("source_image_id") or "")
+    if not source:
+        source = str((manifest.get("source_deployment") or {}).get("image_id") or "")
+    if source:
+        refs.add(source)
+    rollback = str((manifest.get("target_rollback") or {}).get("image_id") or "")
+    if rollback:
+        refs.add(rollback)
+    return refs
+
+
+def _retention_allowed_images(
+    inv: DockerInventory | None, state: dict[str, Any], policy: Policy
+) -> set[str]:
+    """Images an ordinary retained restore set may reference: current, LKG
+    rollback and pinned images.  Anything else would pin an extra generation."""
+    allowed: set[str] = set()
+    for key in ("current", "rollback"):
+        image_id = str((state.get(key) or {}).get("image_id") or "")
+        if image_id:
+            allowed.add(image_id)
+    pinned = {str(value) for value in policy.pinned_images}
+    allowed.update(pinned)
+    if inv is not None and inv.available:
+        for image_id, info in inv.images.items():
+            if image_id in allowed:
+                continue
+            tags = {str(tag) for tag in (info.tags or ())}
+            if tags & pinned:
+                allowed.add(image_id)
+    return allowed
+
+
+def _retention_selection(
+    verified: list[dict[str, Any]],
+    restore_sets: list[dict[str, Any]],
+    *,
+    state: dict[str, Any],
+    policy: Policy,
+    current_revision: str | None,
+    allowed_images: set[str],
+    extra_sets: int = 0,
+) -> dict[str, Any]:
+    """Bounded retention selection over host-trusted restore sets.
+
+    Mandatory reasons keep every set with an explicit protection reason plus
+    one newest representative per rollback generation (deployment history).
+    Remaining target slots are filled only with *qualified* sets whose image
+    references stay inside current / LKG rollback / pinned images, so ordinary
+    auto-rotation converges to the image target instead of pinning every old
+    generation.  When the minimum cannot be met with qualified sets the
+    fallback is kept and reported in ``blocked_by_restore_set`` instead of
+    being hidden.  ``extra_sets`` projects sets that are about to be created
+    (they reference current + rollback only).
+    """
+    reasons_by_name: dict[str, list[str]] = {}
+    for item in verified:
+        reasons = [
+            reason
+            for reason in _backup_protection_reasons(
+                item, verified=verified, state=state, policy=policy, current_revision=current_revision
+            )
+            if reason != "rollback_compatible"
+        ]
+        if reasons:
+            reasons_by_name[item["name"]] = sorted(set(reasons))
+    rollback_id = str((state.get("rollback") or {}).get("image_id") or "")
+    if rollback_id:
+        same_generation = [
+            item for item in verified
+            if (item.get("manifest") or {}).get("source_image_id") == rollback_id
+        ]
+        if same_generation:
+            newest = same_generation[0]["name"]
+            reasons_by_name[newest] = sorted(
+                set(reasons_by_name.get(newest, []) + ["rollback_generation"])
+            )
+
+    current_id = str((state.get("current") or {}).get("image_id") or "")
+    projected: list[dict[str, Any]] = []
+    for index in range(max(0, int(extra_sets or 0))):
+        projected.append(
+            {
+                "name": f"__projected_restore_set_{index}__",
+                "bytes": 0,
+                "created_at": "",
+                "restore_complete": True,
+                "projected": True,
+                "manifest": {
+                    "source_image_id": current_id,
+                    "source_deployment": {"image_id": current_id},
+                    "target_rollback": {"image_id": rollback_id},
+                },
+            }
+        )
+    ordered = projected + list(restore_sets)
+    ordered_names = {item["name"] for item in ordered}
+
+    def qualified(item: dict[str, Any]) -> bool:
+        return _restore_set_image_refs(item) <= allowed_images
+
+    retained: dict[str, list[str]] = {
+        name: reasons for name, reasons in reasons_by_name.items() if name in ordered_names
+    }
+    for item in verified:
+        # Non-complete verified sets keep their reasons; they are never removable.
+        if item["name"] in reasons_by_name and item["name"] not in retained:
+            retained[item["name"]] = reasons_by_name[item["name"]]
+
+    complete_retained = [item for item in ordered if item["name"] in retained]
+    need_min = max(0, policy.backup_min_restore_sets - len(complete_retained))
+    if need_min:
+        for item in ordered:
+            if need_min == 0:
+                break
+            if item["name"] in retained or not qualified(item):
+                continue
+            retained[item["name"]] = ["minimum_restore_sets"]
+            need_min -= 1
+        if need_min:
+            for item in ordered:
+                if need_min == 0:
+                    break
+                if item["name"] in retained:
+                    continue
+                retained[item["name"]] = ["minimum_restore_sets"]
+                need_min -= 1
+    # Target slots: the newest ``backup_keep`` sets are kept when they are
+    # qualified; a mandatory protection outside that window is kept in
+    # addition (it never consumes a target slot).
+    for item in ordered[: policy.backup_keep]:
+        if item["name"] in retained or not qualified(item):
+            continue
+        retained[item["name"]] = ["recent_restore_set"]
+
+    images: set[str] = set()
+    blocked: list[dict[str, Any]] = []
+    qualified_retained = 0
+    for item in ordered:
+        if item["name"] not in retained:
+            continue
+        refs = _restore_set_image_refs(item)
+        images.update(refs)
+        if qualified(item):
+            qualified_retained += 1
+        else:
+            blocked.append(
+                {
+                    "name": item["name"],
+                    "bytes": int(item.get("bytes") or 0),
+                    "images": sorted(refs - allowed_images),
+                    "reasons": retained[item["name"]],
+                }
+            )
+    removable = [item["name"] for item in ordered if item["name"] not in retained]
+    return {
+        "retained": retained,
+        "removable": removable,
+        "images": images,
+        "qualified_retained": qualified_retained,
+        "blocked_by_restore_set": blocked,
+        "graph": [
+            {
+                "name": item["name"],
+                "bytes": int(item.get("bytes") or 0),
+                "retained": item["name"] in retained,
+                "reasons": retained.get(item["name"], []),
+                "images": sorted(_restore_set_image_refs(item)),
+                "qualified": qualified(item),
+                "projected": bool(item.get("projected")),
+            }
+            for item in ordered
+        ],
+    }
+
+
 def plan_backup_removals(
-    backups: dict[str, Any], *, state: dict[str, Any], policy: Policy, current_revision: str | None
+    backups: dict[str, Any],
+    *,
+    state: dict[str, Any],
+    policy: Policy,
+    current_revision: str | None,
+    allowed_images: set[str] | None = None,
+    extra_sets: int = 0,
 ) -> dict[str, Any]:
     verified = backups["verified"]
-    keep = verified[: policy.backup_keep]
-    older = verified[policy.backup_keep :]
-    protected: dict[str, list[str]] = {}
-    for item in verified:
-        reasons = _backup_protection_reasons(
-            item, verified=verified, state=state, policy=policy, current_revision=current_revision
-        )
-        if reasons:
-            protected[item["name"]] = reasons
-    remove: list[dict[str, Any]] = []
-    for item in older:
-        reasons = _backup_protection_reasons(
-            item, verified=verified, state=state, policy=policy, current_revision=current_revision
-        )
-        if reasons:
-            protected[item["name"]] = sorted(set(protected.get(item["name"], []) + reasons))
-            continue
-        remove.append(item)
-    # Independent barrier: never drop below the minimum number of material
-    # restore sets (DB + paired secret + pinned compose + verified image).
-    restorable = [item for item in verified if item.get("restore_complete")]
-    allowed_remove = max(0, len(restorable) - policy.backup_min_restore_sets)
-    kept_remove: list[dict[str, Any]] = []
-    removed_complete = 0
-    for item in remove:
-        if item.get("restore_complete"):
-            if removed_complete >= allowed_remove:
-                protected[item["name"]] = sorted(
-                    set(protected.get(item["name"], []) + ["minimum_restore_sets"])
-                )
-                continue
-            removed_complete += 1
-        kept_remove.append(item)
-    remove = kept_remove
+    conflicts = _restore_set_conflicts(backups)
+    _all, restore_sets, _images = _restore_set_facts(backups, None)
+    if allowed_images is None:
+        allowed_images = _retention_allowed_images(None, state, policy)
+    selection = _retention_selection(
+        verified,
+        restore_sets,
+        state=state,
+        policy=policy,
+        current_revision=current_revision,
+        allowed_images=allowed_images,
+        extra_sets=extra_sets,
+    )
+    protected: dict[str, list[str]] = {
+        name: list(reasons) for name, reasons in selection["retained"].items()
+    }
+    for name in conflicts:
+        protected[name] = sorted(set(protected.get(name, []) + ["restore_identity_conflict"]))
+    removable = set(selection["removable"]) - set(conflicts)
+    remove = [item for item in verified if item["name"] in removable]
     return {
-        "keep": [item["name"] for item in keep],
-        "older": [item["name"] for item in older],
+        "keep": [item["name"] for item in restore_sets[: policy.backup_keep]],
+        "older": [item["name"] for item in restore_sets[policy.backup_keep :]],
         "remove": remove,
         "protected": protected,
         "remove_bytes": sum(item["bytes"] for item in remove),
-        "material_restore_sets": len(restorable),
+        "material_restore_sets": len(restore_sets),
+        "qualified_restore_sets": selection["qualified_retained"],
+        "retention_graph": selection["graph"],
+        "blocked_by_restore_set": selection["blocked_by_restore_set"],
     }
 
 
@@ -1865,6 +2070,63 @@ def _log_compliance(log_config: dict[str, Any] | None, policy: Policy) -> dict[s
     }
 
 
+def _container_log_usage(log_path: str | None) -> dict[str, Any]:
+    """Measure the live container json log plus its rotated siblings.
+
+    Docker's json-file driver names rotated files <base>.<n>; any unreadable
+    entry leaves the measurement incomplete so the status reports it instead
+    of silently undercounting.
+    """
+    result: dict[str, Any] = {
+        "bytes": 0,
+        "files": 0,
+        "rotated_files": 0,
+        "rotated_bytes": 0,
+        "complete": True,
+    }
+    if not log_path:
+        return result
+    path = Path(log_path)
+    base = path.name
+    directory = path.parent
+    try:
+        st = os.lstat(path)
+        if stat.S_ISREG(st.st_mode):
+            result["bytes"] += st.st_size
+            result["files"] += 1
+        else:
+            result["complete"] = False
+    except FileNotFoundError:
+        result["complete"] = False
+    except OSError:
+        result["complete"] = False
+    try:
+        entries = list(os.scandir(directory))
+    except OSError:
+        result["complete"] = False
+        return result
+    for entry in entries:
+        name = entry.name
+        if name == base or not name.startswith(base + "."):
+            continue
+        suffix = name[len(base) + 1:]
+        if not suffix.isdigit():
+            continue
+        try:
+            st = entry.stat(follow_symlinks=False)
+        except OSError:
+            result["complete"] = False
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            result["complete"] = False
+            continue
+        result["bytes"] += st.st_size
+        result["files"] += 1
+        result["rotated_files"] += 1
+        result["rotated_bytes"] += st.st_size
+    return result
+
+
 def _safe_unlink_dir(directory: Path, name: str, expected: dict[str, Any] | None = None) -> bool:
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     dir_fd = os.open(directory, flags)
@@ -1888,6 +2150,28 @@ def _safe_unlink_dir(directory: Path, name: str, expected: dict[str, Any] | None
                 raise StorageError(f"device changed before delete: {name}")
             if expected.get("uid") is not None and int(expected["uid"]) != st.st_uid:
                 raise StorageError(f"owner changed before delete: {name}")
+            expected_sha = expected.get("sha256")
+            if expected_sha:
+                fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dir_fd)
+                try:
+                    current = os.fstat(fd)
+                    if (
+                        current.st_ino != st.st_ino
+                        or current.st_dev != st.st_dev
+                        or current.st_size != st.st_size
+                        or current.st_mtime_ns != st.st_mtime_ns
+                    ):
+                        raise StorageError(f"file changed before delete: {name}")
+                    digest = hashlib.sha256()
+                    while True:
+                        chunk = os.read(fd, 1024 * 1024)
+                        if not chunk:
+                            break
+                        digest.update(chunk)
+                finally:
+                    os.close(fd)
+                if digest.hexdigest() != str(expected_sha):
+                    raise StorageError(f"content changed before delete: {name}")
         os.unlink(name, dir_fd=dir_fd)
         return True
     finally:
@@ -2460,23 +2744,23 @@ def _cache_action(status: dict[str, Any] | None, cache_bytes: int, policy: Polic
 
 
 def _dedupe_backup_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Count each physical material set once.
+    """Count each physical material set once for inventory/accounting.
 
-    The key combines restore_set_id, content hash and file identity so a copy
-    of the same file (same dev/inode) is counted once, while distinct backup
-    files that happen to carry identical database bytes remain distinct sets.
+    A set is identified by its restore_set_id + content digest when both exist;
+    otherwise by content digest, then by physical file identity. Different
+    inodes or names do not create a second copy of the same set here.
     """
     seen: set[tuple[Any, ...]] = set()
     unique: list[dict[str, Any]] = []
     for item in records:
         restore_set_id = str(item.get("restore_set_id") or "")
         digest = str(item.get("sha256") or "")
-        if item.get("dev") is not None and item.get("inode") is not None:
-            key: tuple[Any, ...] = (
-                "file", int(item["dev"]), int(item["inode"]), restore_set_id, digest
-            )
-        elif restore_set_id or digest:
-            key = ("set", restore_set_id, digest)
+        if restore_set_id and digest:
+            key: tuple[Any, ...] = ("set", restore_set_id, digest)
+        elif digest:
+            key = ("digest", digest)
+        elif item.get("dev") is not None and item.get("inode") is not None:
+            key = ("file", int(item["dev"]), int(item["inode"]))
         else:
             key = ("name", str(item.get("name") or ""))
         if key in seen:
@@ -2486,14 +2770,109 @@ def _dedupe_backup_records(records: list[dict[str, Any]]) -> list[dict[str, Any]
     return unique
 
 
+def _validated_restore_records(
+    records: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, list[str]]]:
+    """Independent restore points and identity conflicts, fail closed.
+
+    A restore set counts only when it is host-trusted, complete, its claimed
+    restore_set_id equals the canonical _restore_set_id(sha256, source image),
+    and no conflicting record claims the same id with different material.
+    Same database bytes under different claimed ids are one recovery point,
+    not two; the same physical file is one point regardless of metadata.
+    """
+    conflicts: dict[str, list[str]] = {}
+
+    def conflict(item: dict[str, Any], reason: str) -> None:
+        conflicts.setdefault(str(item.get("name") or ""), []).append(reason)
+
+    candidates: list[tuple[dict[str, Any], str, str, str]] = []
+    for item in records:
+        if not item.get("restore_complete") or item.get("trusted") is not True:
+            continue
+        digest = str(item.get("sha256") or "")
+        set_id = str(item.get("restore_set_id") or "")
+        manifest = item.get("manifest") or {}
+        source = manifest.get("source_deployment") or {}
+        image = str(source.get("image_id") or manifest.get("source_image_id") or "")
+        if not digest or not image:
+            conflict(item, "restore_identity_incomplete")
+            continue
+        expected = _restore_set_id(digest, image)
+        if set_id != expected:
+            conflict(item, "restore_set_id_mismatch")
+            continue
+        candidates.append((item, set_id, digest, image))
+
+    by_set: dict[str, set[tuple[str, str]]] = {}
+    for _item, set_id, digest, image in candidates:
+        by_set.setdefault(set_id, set()).add((digest, image))
+    conflicted_sets = {set_id for set_id, values in by_set.items() if len(values) > 1}
+
+    ordered = sorted(
+        candidates,
+        key=lambda entry: (str(entry[0].get("created_at") or ""), str(entry[0].get("name") or "")),
+        reverse=True,
+    )
+    seen_sets: set[str] = set()
+    seen_digests: set[str] = set()
+    seen_files: set[tuple[int, int]] = set()
+    unique: list[dict[str, Any]] = []
+    for item, set_id, digest, _image in ordered:
+        if set_id in conflicted_sets:
+            conflict(item, "restore_set_id_conflict")
+            continue
+        file_key: tuple[int, int] | None = None
+        if item.get("dev") is not None and item.get("inode") is not None:
+            file_key = (int(item["dev"]), int(item["inode"]))
+        if set_id in seen_sets or digest in seen_digests or (file_key is not None and file_key in seen_files):
+            continue
+        seen_sets.add(set_id)
+        seen_digests.add(digest)
+        if file_key is not None:
+            seen_files.add(file_key)
+        unique.append(item)
+    return unique, conflicts
+
+
+def _restore_set_conflicts(backups: dict[str, Any]) -> dict[str, list[str]]:
+    _unique, conflicts = _validated_restore_records(list(backups.get("verified") or []))
+    # A manifest that fails identity validation never reaches `verified`. A
+    # claimed restore_set_id that contradicts its own material is still an
+    # identity conflict: the gate must fail closed instead of writing the file
+    # off as junk and deleting around it.
+    claimed: dict[str, list[tuple[str, str, str]]] = {}
+    for item in list(backups.get("sets") or []):
+        manifest = item.get("manifest")
+        if not isinstance(manifest, dict):
+            continue
+        set_id = str(manifest.get("restore_set_id") or "")
+        digest = str(manifest.get("sha256") or "")
+        source = manifest.get("source_deployment") or {}
+        image = str(source.get("image_id") or manifest.get("source_image_id") or "")
+        if not set_id or not digest or not image:
+            continue
+        name = str(item.get("name") or "")
+        if set_id != _restore_set_id(digest, image):
+            conflicts.setdefault(name, []).append("restore_set_id_mismatch")
+            continue
+        claimed.setdefault(set_id, []).append((name, digest, image))
+    for entries in claimed.values():
+        if len({(digest, image) for _name, digest, image in entries}) > 1:
+            for name, _digest, _image in entries:
+                conflicts.setdefault(name, []).append("restore_set_id_conflict")
+    return conflicts
+
+
 def _restore_set_facts(
     backups: dict[str, Any], external: dict[str, Any] | None
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[str]]:
     """Separate the host's private material sets from the app-writable cohort.
 
-    Only host-private, trusted, material-verified sets count as restore sets
-    or contribute protected source/rollback images.  Duplicate copies of the
-    same restore_set_id, file identity, or content hash count once.
+    Only host-private, trusted, material-verified, identity-validated sets
+    count as independent restore points or contribute protected source/rollback
+    images. Duplicate copies of the same set id, content digest, or physical
+    file count once; conflicting identities are excluded and the gate blocks.
     """
     external = external or {}
     host_verified = _dedupe_backup_records(list(backups.get("verified") or []))
@@ -2515,11 +2894,7 @@ def _restore_set_facts(
         )
     ]
     all_verified = host_verified + app_verified
-    restore_sets = [
-        item
-        for item in host_verified
-        if item.get("restore_complete") and item.get("trusted", True)
-    ]
+    restore_sets, _conflicts = _validated_restore_records(list(backups.get("verified") or []))
     restore_sets.sort(key=lambda item: (str(item.get("created_at")), item["name"]), reverse=True)
     images: set[str] = set()
     for item in restore_sets:
@@ -2687,14 +3062,8 @@ def _collect(
     app_logs_bytes, app_logs_complete = _dir_size(data_dir / "logs")
     log_cfg = inv.current_log_config
     log_info = _log_compliance(log_cfg, policy)
-    container_log_bytes = 0
-    if inv.current_log_path:
-        try:
-            st = os.lstat(inv.current_log_path)
-            if stat.S_ISREG(st.st_mode):
-                container_log_bytes = st.st_size
-        except OSError:
-            container_log_bytes = 0
+    container_log_usage = _container_log_usage(inv.current_log_path)
+    container_log_bytes = container_log_usage["bytes"]
     staging = _scan_staging(backup_dir, [runtime_dir, state_dir], policy, now)
     audit_path = state_dir / "storage-audit.json"
     audit_bytes = 0
@@ -2753,6 +3122,7 @@ def _collect(
         "app_logs_bytes": app_logs_bytes,
         "app_logs_complete": app_logs_complete,
         "container_log_bytes": container_log_bytes,
+        "container_log_usage": container_log_usage,
         "log_info": log_info,
         "staging": staging,
         "backup_dir": backup_dir,
@@ -2816,6 +3186,8 @@ def _deletion_gate(
         block("ledger_unavailable")
 
     all_verified, restore_sets, restore_images = _restore_set_facts(backups, external)
+    if _restore_set_conflicts(backups):
+        block("restore_set_identity_conflict")
     if len(restore_sets) < policy.backup_min_restore_sets:
         block("restore_sets_below_minimum")
     newest = max((str(item.get("created_at") or "") for item in restore_sets), default="")
@@ -2850,7 +3222,19 @@ def _plan(ctx: dict[str, Any], policy: Policy) -> dict[str, Any]:
     external = ctx.get("external_backups") or {}
     all_verified, restore_sets, restore_images = _restore_set_facts(backups, external)
     complete_count = len(restore_sets)
-    need_restore = max(0, policy.backup_min_restore_sets - complete_count)
+    allowed_images = _retention_allowed_images(inv, ctx["state"], policy)
+    selection = _retention_selection(
+        backups["verified"],
+        restore_sets,
+        state=ctx["state"],
+        policy=policy,
+        current_revision=ctx["revision"],
+        allowed_images=allowed_images,
+    )
+    qualified_count = selection["qualified_retained"]
+    # Only genuinely independent, qualified recovery points count toward the
+    # minimum: a set whose manifest pins a third image generation does not.
+    need_restore = max(0, policy.backup_min_restore_sets - qualified_count)
     newest_restore = max((item.get("created_at") or "" for item in restore_sets), default="")
     newest_dt = _parse_iso(newest_restore) if newest_restore else None
     fresh_due = newest_dt is None or (ctx["now"] - newest_dt).total_seconds() >= 20 * 3600
@@ -2858,7 +3242,12 @@ def _plan(ctx: dict[str, Any], policy: Policy) -> dict[str, Any]:
         # RPO: create one fresh material-verified set per day even when full.
         need_restore = 1
     backup_plan = plan_backup_removals(
-        backups, state=ctx["state"], policy=policy, current_revision=ctx["revision"]
+        backups,
+        state=ctx["state"],
+        policy=policy,
+        current_revision=ctx["revision"],
+        allowed_images=allowed_images,
+        extra_sets=need_restore,
     )
     gate = _deletion_gate(
         inv=inv,
@@ -2883,6 +3272,24 @@ def _plan(ctx: dict[str, Any], policy: Policy) -> dict[str, Any]:
     if deletion_blocked:
         image_plan = {**image_plan, "remove": [], "delete_allowed": False}
         backup_plan = {**backup_plan, "remove": [], "remove_bytes": 0}
+    else:
+        # Project the retention graph *after* the planned creation: a fresh
+        # set references current + rollback only, which is what makes the
+        # old generation's image and sets auto-rotation material.
+        projected = _retention_selection(
+            backups["verified"],
+            restore_sets,
+            state=ctx["state"],
+            policy=policy,
+            current_revision=ctx["revision"],
+            allowed_images=allowed_images,
+            extra_sets=need_restore,
+        )
+        projected_plan = classify_images(
+            inv, ctx["state"], policy, restore_source_images=projected["images"]
+        )
+        if projected_plan.get("delete_allowed"):
+            image_plan = projected_plan
     return {
         "images": image_plan,
         "backups": backup_plan,
@@ -2894,9 +3301,12 @@ def _plan(ctx: dict[str, Any], policy: Policy) -> dict[str, Any]:
             "action": ctx.get("cache_action") or "unknown",
         },
         "restore_sets": complete_count,
+        "qualified_restore_sets": qualified_count,
         "restore_drill_verified": sum(1 for item in all_verified if item.get("restore_drill_verified")),
         "material_unverified_sets": len(all_verified) - complete_count,
         "deletion_blocked": deletion_blocked,
+        "blocked_by_restore_set": backup_plan.get("blocked_by_restore_set", []),
+        "retention_graph": backup_plan.get("retention_graph", []),
     }
 
 
@@ -2959,7 +3369,12 @@ def _execute_plan(
         summary["closed_reason"] = reason
 
     def fresh_gate() -> dict[str, Any] | None:
-        """Re-read state/inventory/materials and apply the shared gate."""
+        """Re-read state/inventory/materials and apply the shared gate.
+
+        The gate uses the current UTC time and a freshly collected ledger: a
+        permission computed from an earlier snapshot is never reused for a
+        later destructive action.
+        """
         try:
             state = fresh_state()
         except Exception as exc:
@@ -2970,23 +3385,35 @@ def _execute_plan(
             fail(f"image_inventory_failed: {str(inv.error)[:120]}")
             return None
         backups, external = fresh_scan()
+        gate_now = _now()
         staging = _scan_staging(
-            backup_dir, [data_dir / "runtime", ctx["state_dir"]], policy, now
+            backup_dir, [data_dir / "runtime", ctx["state_dir"]], policy, gate_now
         )
+        try:
+            fresh_ledger = storage_ledger.collect_ledger(
+                state_dir=ctx["state_dir"],
+                data_dir=data_dir,
+                backup_dir=backup_dir,
+                compose_dir=Path(compose).parent,
+                now=gate_now,
+                budget_bytes=policy.managed_overhead_soft_bytes,
+            )
+        except Exception:
+            fresh_ledger = None
         gate = _deletion_gate(
             inv=inv,
             state=state,
             backups=backups,
             external=external,
             policy=policy,
-            now=now,
+            now=gate_now,
             staging=staging,
             lock_ok=_state_lock_held(ctx["state_dir"]),
             require_lock=True,
             state_path=ctx["state_path"],
             backup_dir=backup_dir,
             external_dir=ctx.get("external_dir"),
-            ledger_available=ctx.get("ledger") is not None,
+            ledger_available=fresh_ledger is not None,
         )
         if not gate["ok"]:
             for reason in gate["reasons"]:
@@ -3064,7 +3491,11 @@ def _execute_plan(
     # category: an incomplete restore inventory never licenses a deletion.
     state = fresh_state()
     create_failed = False
+    previous_qualified = int(plan.get("qualified_restore_sets") or 0)
+    deficit = max(0, policy.backup_min_restore_sets - previous_qualified)
     for _ in range(plan["create_restore_sets"]):
+        if deficit and previous_qualified >= policy.backup_min_restore_sets:
+            break
         try:
             create_backup_set(
                 db=db,
@@ -3082,6 +3513,31 @@ def _execute_plan(
             create_failed = True
             fail(f"backup_create_failed: {str(exc)[:160]}")
             break
+        if deficit:
+            # A created copy only helps the minimum-restore-set barrier if it
+            # is a genuinely independent recovery point whose image references
+            # stay inside current/LKG/pinned. Copies of the same database bytes
+            # with a different name/id are not.
+            try:
+                scanned, scanned_external = fresh_scan()
+                _all, sets_now, _images = _restore_set_facts(scanned, scanned_external)
+                selection_now = _retention_selection(
+                    scanned["verified"],
+                    sets_now,
+                    state=state,
+                    policy=policy,
+                    current_revision=ctx["revision"],
+                    allowed_images=_retention_allowed_images(ctx["inv"], state, policy),
+                )
+            except Exception as exc:
+                create_failed = True
+                fail(f"backup_rescan_failed: {str(exc)[:160]}")
+                break
+            if selection_now["qualified_retained"] <= previous_qualified:
+                fail("restore_set_not_independent")
+                summary["restore_set_not_independent"] = True
+                break
+            previous_qualified = selection_now["qualified_retained"]
     if create_failed:
         summary["backup_create_failed"] = True
         close_destructive("backup_create_failed")
@@ -3152,10 +3608,23 @@ def _execute_plan(
                 fail(f"backup_removal_no_longer_allowed: {item['name']}")
                 close_destructive("post_delete_gate_failed")
                 break
+            # Pair the manifest and its sidecars with the *fresh* candidate after
+            # the second gate: an older read must never license deleting a file
+            # that has been replaced in between.
+            manifest = _read_json_file(_manifest_path(fresh_item["path"]), max_bytes=256 * 1024)
+            ok, why = _verify_manifest(fresh_item["path"], manifest)
+            if not ok or not isinstance(manifest, dict):
+                fail(f"backup_manifest_changed: {fresh_item['name']}: {why if not ok else 'not_object'}")
+                close_destructive("backup_reverify_failed")
+                break
+            sidecars = backup_sidecars(fresh_item, manifest)
+            if sidecars is None:
+                close_destructive("backup_sidecar_unsafe")
+                break
             expected = {
                 "inode": fresh_item["inode"], "mtime_ns": fresh_item["mtime_ns"],
                 "bytes": fresh_item["bytes"], "dev": fresh_item.get("dev"),
-                "uid": fresh_item.get("uid"),
+                "uid": fresh_item.get("uid"), "sha256": fresh_item.get("sha256") or None,
             }
             before = _safe_dir(backup_dir)
             if not before or not _safe_unlink_dir(backup_dir, fresh_item["name"], expected):
@@ -3174,6 +3643,10 @@ def _execute_plan(
                         "bytes": side_st.st_size, "dev": side_st.st_dev,
                         "uid": side_st.st_uid,
                     }
+                    if side == manifest.get("secret_copy_file"):
+                        side_expected["sha256"] = manifest.get("secret_copy_sha256") or None
+                    elif side == manifest.get("compose_copy_file"):
+                        side_expected["sha256"] = manifest.get("compose_copy_sha256") or None
                     if not _safe_unlink_dir(backup_dir, side, side_expected):
                         fail(f"backup_sidecar_refused: {side}")
                         close_destructive("backup_sidecar_refused")
@@ -3244,21 +3717,40 @@ def _execute_plan(
         else:
             for item in snapshot["staging"]["files"]:
                 try:
-                    directory = Path(item["dir"])
+                    # Every staging file gets its own fresh gate and fresh scan:
+                    # age, owner, link count and identity are re-checked right
+                    # before its unlink, not inherited from the batch snapshot.
+                    snapshot_item = fresh_gate()
+                    if snapshot_item is None:
+                        close_destructive("staging_gate_failed")
+                        break
+                    fresh_item = next(
+                        (
+                            candidate
+                            for candidate in snapshot_item["staging"]["files"]
+                            if candidate.get("name") == item["name"] and candidate.get("dir") == item["dir"]
+                        ),
+                        None,
+                    )
+                    if fresh_item is None:
+                        fail(f"temp_no_longer_allowed: {item['name']}")
+                        close_destructive("temp_no_longer_allowed")
+                        break
+                    directory = Path(fresh_item["dir"])
                     if not _safe_dir(directory):
-                        fail(f"temp_unsafe_dir: {item['dir']}")
+                        fail(f"temp_unsafe_dir: {fresh_item['dir']}")
                         close_destructive("temp_unsafe_dir")
                         break
                     expected = {
-                        "inode": item["inode"], "mtime_ns": item["mtime_ns"],
-                        "bytes": item["bytes"], "dev": item.get("dev"),
-                        "uid": item.get("uid"),
+                        "inode": fresh_item["inode"], "mtime_ns": fresh_item["mtime_ns"],
+                        "bytes": fresh_item["bytes"], "dev": fresh_item.get("dev"),
+                        "uid": fresh_item.get("uid"),
                     }
-                    if _safe_unlink_dir(directory, item["name"], expected):
+                    if _safe_unlink_dir(directory, fresh_item["name"], expected):
                         summary["removed_temp_files"] += 1
-                        summary["reclaimed_file_bytes"] += item["bytes"]
+                        summary["reclaimed_file_bytes"] += fresh_item["bytes"]
                     else:
-                        fail(f"temp_unlink_refused: {item['name']}")
+                        fail(f"temp_unlink_refused: {fresh_item['name']}")
                         close_destructive("temp_unlink_refused")
                         break
                 except Exception as exc:
@@ -3291,7 +3783,17 @@ def _build_status(
     fs = ctx["fs"]
     thresholds = ctx["thresholds"]
     state = ctx["state"]
-    all_verified, restore_sets, restore_images = _restore_set_facts(backups, external)
+    all_verified, restore_sets, _all_restore_images = _restore_set_facts(backups, external)
+    allowed_images = _retention_allowed_images(inv, state, policy)
+    selection = _retention_selection(
+        backups["verified"],
+        restore_sets,
+        state=state,
+        policy=policy,
+        current_revision=ctx["revision"],
+        allowed_images=allowed_images,
+    )
+    restore_images = selection["images"]
     image_plan = classify_images(inv, state, policy, restore_source_images=restore_images)
     tgcopy_ids = image_plan["tgcopy_ids"]
     protected = image_plan["protected"]
@@ -3355,14 +3857,10 @@ def _build_status(
             "complete": bool(item.get("restore_complete")),
             "material_status": item.get("material_status") or "db_verified",
             "source": item.get("source", "manifest"),
-            "reasons": _backup_protection_reasons(
-                item, verified=verified, state=state, policy=policy, current_revision=ctx["revision"]
-            ),
+            "reasons": selection["retained"][item["name"]],
         }
         for item in verified
-        if _backup_protection_reasons(
-            item, verified=verified, state=state, policy=policy, current_revision=ctx["revision"]
-        )
+        if item["name"] in selection["retained"]
     ]
 
     blocked: list[str] = list(blocked_extra)
@@ -3400,6 +3898,8 @@ def _build_status(
     log_info = ctx["log_info"]
     if not log_info["known"]:
         partial.append("container_log_unknown")
+    if not ctx["container_log_usage"]["complete"]:
+        partial.append("container_log_rotated_unknown")
     elif not log_info["compliant"]:
         warnings.append("log_config_noncompliant")
     if not inv.available:
@@ -3555,6 +4055,7 @@ def _build_status(
                 "files_allocated_bytes": ledger_files_allocated,
                 "image_estimate_bytes": image_estimate_bytes,
                 "container_log_bytes": container_log_bytes,
+                "container_log_rotated_bytes": ctx["container_log_usage"]["rotated_bytes"],
                 "backups_bytes": all_backup_bytes,
                 "cache_bytes": ctx["cache_bytes"],
                 "app_logs_bytes": ctx["app_logs_bytes"],
@@ -3603,6 +4104,14 @@ def _build_status(
                 "budget_bytes": policy.backup_soft_bytes,
                 "keep": policy.backup_keep,
                 "min_restore_sets": policy.backup_min_restore_sets,
+                "qualified_restore_sets": selection["qualified_retained"],
+                "blocked_by_restore_set": selection["blocked_by_restore_set"],
+                "retention_graph": selection["graph"],
+                "retention_exit_condition": (
+                    "need current/LKG-compatible independent restore sets >= "
+                    f"{policy.backup_min_restore_sets}; a retained set pinning an image outside "
+                    "current/LKG/pinned is reported in blocked_by_restore_set and needs explicit approval"
+                ),
                 "external": {
                     "verified_sets": len(ext_verified),
                     "complete_restore_sets": ext_complete,
@@ -3623,6 +4132,10 @@ def _build_status(
             "cache": cache_out,
             "logs": {
                 "container_bytes": ctx["container_log_bytes"],
+                "container_rotated_files": ctx["container_log_usage"]["rotated_files"],
+                "container_rotated_bytes": ctx["container_log_usage"]["rotated_bytes"],
+                "container_files": ctx["container_log_usage"]["files"],
+                "container_complete": ctx["container_log_usage"]["complete"],
                 "app_bytes": ctx["app_logs_bytes"],
                 "total_bytes": logs_total,
                 "driver": log_info["driver"],
@@ -3819,6 +4332,9 @@ def run_maintenance(
                     "remove_images_protected": plan["images"].get("protected", {}),
                     "backup_protected": plan["backups"].get("protected", {}),
                     "restore_sets": plan["restore_sets"],
+                    "qualified_restore_sets": plan.get("qualified_restore_sets", 0),
+                    "blocked_by_restore_set": plan.get("blocked_by_restore_set", []),
+                    "retention_graph": plan.get("retention_graph", []),
                     "restore_drill_verified": plan["restore_drill_verified"],
                     "material_unverified_sets": plan["material_unverified_sets"],
                     "deletion_blocked": plan["deletion_blocked"],
