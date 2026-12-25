@@ -9,12 +9,10 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-import pytest
-
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts" / "ops"))
 import storage_maintenance as sm
-from test_ops_storage_maintenance import (  # noqa: F401
+from test_ops_storage_maintenance import (
     IMG_CUR,
     IMG_OLD1,
     IMG_OLD2,

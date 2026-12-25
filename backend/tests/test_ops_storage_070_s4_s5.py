@@ -18,14 +18,13 @@ from app.library.cache import ChunkCache, status_error_code
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts" / "ops"))
-import storage_ledger  # noqa: E402
-import storage_maintenance as sm  # noqa: E402
-from test_ops_storage_maintenance import (  # noqa: F401
+import storage_ledger
+import storage_maintenance as sm
+from test_ops_storage_maintenance import (
     _material_env,
     _policy,
     _run,
 )
-
 
 # --------------------------------------------------------------------------
 # S4: ledger categories, cross-item dedupe, combined budget
