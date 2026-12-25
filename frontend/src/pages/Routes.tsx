@@ -4,7 +4,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { Plus, Radio, X } from "lucide-react";
 import { api, errorMessage } from "../api";
 import { useAccount } from "../providers/account-provider";
-import { useBackfills, useDestinations, useFolders, useRoutes, useSources } from "../data/queries";
+import { useBackfills, useDestinations, useFolders, useRoutes, useSourceDetail, useSources } from "../data/queries";
 import { RoutePreviewDialog } from "../components/route-preview-dialog";
 import { RouteCard } from "../components/routes/route-card";
 import { RouteFormDialog, type RouteFormTab } from "../components/routes/route-form";
@@ -55,22 +55,21 @@ export default function RoutesPage() {
     }
   }, [accountParamValid, accountParamId, selectedId, select]);
 
-  // A folder-wide route applies to every channel in that folder, so the
-  // source's folders are resolved from the same folder data the Sources page uses.
-  const sourceFolders = useMemo(() => {
-    if (sourceId === undefined || !folders.data) return [];
-    return folders.data.filter((item) => item.channels.some((channel) => channel.id === sourceId));
-  }, [folders.data, sourceId]);
+  // Effective rules come from the same resolver ingest uses: a source rule
+  // overrides a folder rule for the same destination and only one route per
+  // destination delivers. Deriving this from folder membership would disagree
+  // with what actually gets delivered.
+  const sourceDetail = useSourceDetail(effectiveAccountId, sourceId);
+  const configuredRules = useMemo(() => sourceDetail.data?.configured_rules ?? [], [sourceDetail.data]);
+  const effectiveRouteIds = useMemo(
+    () => new Set(configuredRules.filter((rule) => rule.status === "effective").map((rule) => rule.id)),
+    [configuredRules]
+  );
   const visibleRoutes = useMemo(() => {
     if (!routes.data) return [];
     if (sourceId === undefined) return routes.data;
-    const folderIds = new Set(sourceFolders.map((item) => item.id));
-    return routes.data.filter(
-      (route) =>
-        route.enabled &&
-        (route.source?.id === sourceId || (!route.source && route.folder !== null && folderIds.has(route.folder.id)))
-    );
-  }, [routes.data, sourceId, sourceFolders]);
+    return routes.data.filter((route) => effectiveRouteIds.has(route.id));
+  }, [routes.data, sourceId, effectiveRouteIds]);
 
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState<RouteModel | null>(null);
@@ -336,7 +335,13 @@ export default function RoutesPage() {
           className="flex flex-wrap items-center gap-2 rounded-control border border-primary/30 bg-primary/5 px-3 py-2 text-xs text-fg"
         >
           <span className="min-w-0 break-words">
-            仅显示会投递来源 #{sourceId} 的启用规则（单频道规则优先于分组规则，同一目标只生效一条）
+            仅显示会投递来源 #{sourceId} 的生效规则（单频道规则覆盖同目标的分组规则，同一目标只生效一条）
+            {sourceDetail.data ? (
+              <>
+                {" "}· 生效 {sourceDetail.data.effective_rule_count} · 被覆盖 {sourceDetail.data.overridden_rule_count} · 已停用{" "}
+                {sourceDetail.data.disabled_rule_count}
+              </>
+            ) : null}
           </span>
           <Button size="sm" variant="ghost" icon={X} onClick={() => setSourceParam("")}>
             查看全部规则
@@ -374,12 +379,31 @@ export default function RoutesPage() {
             action={<Button size="sm" icon={Plus} onClick={openCreate} disabled={!destinations.data?.length}>新建规则</Button>}
           />
         </Card>
+      ) : sourceId !== undefined && sourceDetail.isLoading ? (
+        <SkeletonList rows={2} />
+      ) : sourceId !== undefined && sourceDetail.error ? (
+        <Card>
+          <EmptyState
+            icon={Radio}
+            title={
+              (sourceDetail.error as { status?: number }).status === 404
+                ? "来源不存在或不属于该账号"
+                : "加载来源的生效规则失败"
+            }
+            description={errorMessage(sourceDetail.error)}
+            action={
+              <Button size="sm" variant="secondary" onClick={() => void sourceDetail.refetch()}>
+                重试
+              </Button>
+            }
+          />
+        </Card>
       ) : sourceId !== undefined && !visibleRoutes.length ? (
         <Card>
           <EmptyState
             icon={Radio}
             title="没有规则会投递这个来源"
-            description={`来源 #${sourceId} 当前没有启用的单频道规则，也不属于任何有启用规则的分组。`}
+            description={`来源 #${sourceId} 当前没有生效规则会投递它（已停用、被同目标规则覆盖或不满足条件的规则不会出现在这里）。`}
             action={
               <Link
                 className="text-xs font-medium text-primary underline-offset-2 hover:underline"

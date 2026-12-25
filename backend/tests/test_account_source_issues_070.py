@@ -339,12 +339,13 @@ def test_effective_rules_mirror_ingest_resolution(client, admin):
 
     # Source 1: direct route 2 overrides folder route 1 for dest 1; the disabled
     # direct route 4 does not hide folder route 5 for dest 3; two folder routes
-    # for dest 4 keep the lower id; the fourth effective rule is truncated.
+    # for dest 4 keep the lower id; all four effective rules are returned (071:
+    # the workbench no longer truncates at three).
     row1 = rows[1]
     assert row1["rule_count"] == 4
-    assert row1["rules_truncated"] is True
-    assert [rule["id"] for rule in row1["rules"]] == [2, 3, 5]
-    assert [rule["scope"] for rule in row1["rules"]] == ["source", "folder", "folder"]
+    assert row1["rules_truncated"] is False
+    assert [rule["id"] for rule in row1["rules"]] == [2, 3, 5, 6]
+    assert [rule["scope"] for rule in row1["rules"]] == ["source", "folder", "folder", "folder"]
     assert row1["rules"][0]["destination_title"] == "目标一"
     assert row1["rules"][0]["destination_username"] == "dest_one"
     assert row1["rules"][0]["folder_title"] is None

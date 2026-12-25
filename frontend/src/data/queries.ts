@@ -22,9 +22,11 @@ import type {
   RuntimeSummary,
   SettingsSummary,
   Source,
+  SourceDetail,
   SourceIssueCategory,
   SourceIssuePage,
   SourceIssueReason,
+  SourceListPage,
   Stats,
   StoragePolicy,
   SystemInfo,
@@ -119,6 +121,8 @@ export interface DeliveryFilters {
   q?: string;
   /** Prefix of the error text, e.g. PROTECTED or FILTERED. */
   reason?: string;
+  /** Local Source.id; only rows whose recorded source matches are returned. */
+  source_id?: number;
   account_id?: number;
 }
 
@@ -145,6 +149,7 @@ export function useDeliveries(filters: DeliveryFilters) {
           origin: filters.origin,
           q: filters.q,
           reason: filters.reason,
+          source_id: filters.source_id,
           // Deliveries only carry channel ids, which two accounts can share.
           account_id: filters.account_id,
           before_id: pageParam,
@@ -186,6 +191,58 @@ export function useSourceIssues(accountId: number | undefined, filters: SourceIs
         signal,
       }),
     // 404/422 are answers, not transient failures: retrying would only hide them.
+    retry: (count, err) => {
+      const status = (err as { status?: number }).status;
+      return count < 1 && status !== 403 && status !== 404 && status !== 422;
+    },
+  });
+}
+
+export type SourceListView = "all" | "unassigned" | "folder";
+
+export interface SourceListFilters {
+  view: SourceListView;
+  folder?: number;
+  q?: string;
+  status?: string;
+  sort?: string;
+  limit: number;
+  offset: number;
+}
+
+/** One server-filtered page of an account's sources (distinct Source rows). */
+export function useSourceList(accountId: number | undefined, filters: SourceListFilters, enabled = true) {
+  return useQuery({
+    queryKey: ["source-list", accountId, filters],
+    enabled: Boolean(accountId) && enabled,
+    queryFn: ({ signal }) =>
+      api<SourceListPage>(`/api/accounts/${accountId}/sources`, {
+        query: {
+          view: filters.view,
+          folder: filters.view === "folder" ? filters.folder : undefined,
+          q: filters.q || undefined,
+          status: filters.status && filters.status !== "all" ? filters.status : undefined,
+          sort: filters.sort,
+          limit: filters.limit,
+          offset: filters.offset,
+        },
+        signal,
+      }),
+    // 403/404/422 are answers (missing account/folder, bad params), not transient.
+    retry: (count, err) => {
+      const status = (err as { status?: number }).status;
+      return count < 1 && status !== 403 && status !== 404 && status !== 422;
+    },
+  });
+}
+
+/** Account-scoped single source detail: effective + configured rules and delivery counts. */
+export function useSourceDetail(accountId: number | undefined, sourceId: number | undefined) {
+  return useQuery({
+    queryKey: ["source-detail", accountId, sourceId],
+    enabled: Boolean(accountId) && Boolean(sourceId),
+    queryFn: ({ signal }) =>
+      api<SourceDetail>(`/api/accounts/${accountId}/sources/${sourceId}`, { signal }),
     retry: (count, err) => {
       const status = (err as { status?: number }).status;
       return count < 1 && status !== 403 && status !== 404 && status !== 422;

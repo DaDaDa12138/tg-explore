@@ -96,6 +96,7 @@ class DeliveryOut(BaseModel):
 class DeliveryPageOut(BaseModel):
     items: list[DeliveryOut]
     has_more: bool
+    total: int
 
 
 class QueueCountsOut(BaseModel):
@@ -438,6 +439,137 @@ class SourceIssuePageOut(BaseModel):
     has_more: bool
     summary: SourceIssueSummaryOut
     items: list[SourceIssueRowOut]
+
+
+class SourceListFolderOut(BaseModel):
+    """Minimal folder metadata for selectors and row labels."""
+
+    id: int
+    folder_id: int
+    title: str
+    emoticon: str | None
+
+
+class SourceListRuleOut(BaseModel):
+    """One route ingest would actually use for this source."""
+
+    id: int
+    mode: str
+    scope: Literal["source", "folder"]
+    folder_title: str | None
+    destination_id: int
+    destination_channel_id: int
+    destination_title: str
+    destination_username: str | None
+
+
+class SourceListRowOut(BaseModel):
+    """A source as the management list/detail shows it.
+
+    Raw last_error and block_reason text never leaves the server; only the
+    whitelisted classification, flags and timestamps are returned.
+    """
+
+    id: int
+    channel_id: int
+    title: str
+    username: str | None
+    kind: str
+    is_member: bool
+    can_read: bool
+    noforwards: bool
+    restricted: bool
+    unreadable: bool
+    enabled: bool
+    error_code: str | None
+    error_label: str | None
+    block_code: str | None
+    block_label: str | None
+    last_msg_id: int
+    head_msg_id: int
+    lag: int
+    read_state: Literal["unreadable", "read_error", "disabled", "unknown", "behind", "caught_up"]
+    record_updated_at: str | None
+    last_synced_at: str | None
+    folders: list[SourceIssueFolderOut]
+    rule_count: int
+    rules: list[SourceListRuleOut]
+    rules_truncated: bool
+
+
+class SourceListSummaryOut(BaseModel):
+    """Account-wide counts, independent of the current page filters."""
+
+    sources_total: int
+    unassigned: int
+    enabled: int
+    disabled: int
+    unreadable: int
+    read_error: int
+    not_joined: int
+    folders: int
+
+
+class SourceListPageOut(BaseModel):
+    """GET /api/accounts/{id}/sources — bounded, SQL-filtered source page."""
+
+    schema_version: str
+    generated_at: str
+    account_id: int
+    view: str
+    folder: int | None
+    q: str
+    status: str
+    sort: str
+    limit: int
+    offset: int
+    total: int
+    has_more: bool
+    summary: SourceListSummaryOut
+    folders: list[SourceListFolderOut]
+    items: list[SourceListRowOut]
+
+
+class SourceConfiguredRuleOut(BaseModel):
+    """A configured route touching this source and whether ingest uses it."""
+
+    id: int
+    mode: str
+    enabled: bool
+    scope: Literal["source", "folder"]
+    folder_id: int | None
+    folder_title: str | None
+    destination_id: int
+    destination_channel_id: int
+    destination_title: str
+    destination_username: str | None
+    status: Literal["effective", "overridden", "disabled", "not_effective"]
+    reason: str
+    winner_rule_id: int | None
+
+
+class SourceDeliveryCountsOut(BaseModel):
+    """Historical deliveries attributed to this Source.id (not account-wide)."""
+
+    total: int
+    sent: int
+    failed: int
+    pending: int
+    skipped: int
+
+
+class SourceDetailOut(BaseModel):
+    """GET /api/accounts/{id}/sources/{source_id} — account-scoped O(1) detail."""
+
+    schema_version: str
+    generated_at: str
+    account_id: int
+    item: SourceListRowOut
+    configured_rules: list[SourceConfiguredRuleOut]
+    effective_rule_count: int
+    overridden_rule_count: int
+    disabled_rule_count: int
+    delivery_counts: SourceDeliveryCountsOut
 
 
 class DestinationStatsOut(BaseModel):

@@ -366,6 +366,7 @@ async def _filtered_deliveries(
     before_id: int | None,
     account_id: int | None = None,
     reason: str | None = None,
+    source_id: int | None = None,
 ):
     """Shared filter set for the list view and the CSV export."""
     query = select(Delivery).order_by(Delivery.id.desc())
@@ -376,6 +377,11 @@ async def _filtered_deliveries(
         query = query.where(Delivery.status == status_filter)
     if route_id is not None:
         query = query.where(Delivery.route_id == route_id)
+    if source_id is not None:
+        # Historical fact, not derived from today's effective routes: the row
+        # carries the Source.id it was enqueued for. Rows from before that
+        # column existed (NULL) stay in the account-wide history only.
+        query = query.where(Delivery.source_id == source_id)
     if origin:
         query = query.where(Delivery.origin == origin)
     if before_id:
@@ -439,13 +445,20 @@ async def list_deliveries(
     before_id: int | None = None,
     account_id: int | None = None,
     reason: str | None = None,
+    source_id: int | None = None,
     limit: int = 50,
     db: Database = Depends(get_db),
     _user=Depends(current_user),
 ):
-    """Newest first, cursor paginated. Returns {"items": [...], "has_more": bool}."""
+    """Newest first, cursor paginated. Returns items, has_more and the filter total."""
     limit = max(1, min(limit, 200))
     async with db.read() as session:
+        if source_id is not None:
+            source = await session.get(Source, source_id)
+            if source is None or (account_id is not None and source.account_id != account_id):
+                raise HTTPException(status_code=404, detail="source not found")
+            if account_id is None:
+                account_id = source.account_id
         query = await _filtered_deliveries(
             session,
             status_filter=status_filter,
@@ -456,9 +469,13 @@ async def list_deliveries(
             before_id=before_id,
             account_id=account_id,
             reason=reason,
+            source_id=source_id,
         )
         if query is None:
-            return {"items": [], "has_more": False}
+            return {"items": [], "has_more": False, "total": 0}
+        total = int(
+            (await session.scalar(select(func.count()).select_from(query.order_by(None).subquery()))) or 0
+        )
         rows = (await session.scalars(query.limit(limit + 1))).all()
         has_more = len(rows) > limit
         rows = rows[:limit]
@@ -469,6 +486,7 @@ async def list_deliveries(
                 _serialise_delivery(row, source_titles, destinations, route_account) for row in rows
             ],
             "has_more": has_more,
+            "total": total,
         }
 
 
@@ -590,6 +608,7 @@ async def export_deliveries(
     q: str | None = None,
     account_id: int | None = None,
     reason: str | None = None,
+    source_id: int | None = None,
     db: Database = Depends(get_db),
     _user=Depends(current_user),
 ):
@@ -598,6 +617,12 @@ async def export_deliveries(
     Written with a BOM so Excel opens the Chinese headers instead of mojibake.
     """
     async with db.read() as session:
+        if source_id is not None:
+            source = await session.get(Source, source_id)
+            if source is None or (account_id is not None and source.account_id != account_id):
+                raise HTTPException(status_code=404, detail="source not found")
+            if account_id is None:
+                account_id = source.account_id
         query = await _filtered_deliveries(
             session,
             status_filter=status_filter,
@@ -608,6 +633,7 @@ async def export_deliveries(
             before_id=None,
             account_id=account_id,
             reason=reason,
+            source_id=source_id,
         )
         if query is None:
             rows: list[Delivery] = []

@@ -66,6 +66,14 @@ const READ_STATE_LABEL: Record<SourceIssueRow["read_state"], string> = {
 
 const LINK = "text-xs font-medium text-primary underline-offset-2 hover:underline";
 
+/** A caught-up cursor with an error recorded is not proof the latest is readable. */
+function readStateLabel(row: SourceIssueRow): string {
+  if (row.read_state === "caught_up" && (row.error_code || row.error_label)) {
+    return "已记录游标无差距，当前读取状态异常，无法确认最新";
+  }
+  return READ_STATE_LABEL[row.read_state];
+}
+
 function ruleScope(rule: SourceIssueRule): string {
   if (rule.scope === "source") return "单频道";
   return rule.folder_title ? `分组 ${rule.folder_title}` : "分组";
@@ -82,9 +90,9 @@ function IssueRowView({ row, accountId }: { row: SourceIssueRow; accountId: numb
     ? `/sources?account=${accountId}&folder=${folder.id}&source=${row.id}`
     : `/sources?account=${accountId}&source=${row.id}`;
   const rulesHref = `/routes?account=${accountId}&source=${row.id}`;
-  const deliveriesHref = row.rules[0]
-    ? `/deliveries?account=${accountId}&status=failed&route=${row.rules[0].id}`
-    : `/deliveries?account=${accountId}&status=failed`;
+  // Deliveries are filtered by the recorded Source.id, never by the rule that
+  // happens to apply today: a rule change must not move old history.
+  const deliveriesHref = `/deliveries?account=${accountId}&source=${row.id}&status=failed`;
 
   return (
     <li
@@ -117,7 +125,7 @@ function IssueRowView({ row, accountId }: { row: SourceIssueRow; accountId: numb
         <div className="min-w-0 break-words">
           <dt className="inline text-fg-subtle">读取进度：</dt>
           <dd className="inline">
-            {READ_STATE_LABEL[row.read_state]}
+            {readStateLabel(row)}
             {row.read_state === "behind" ? ` ${row.lag} 条` : ""}
           </dd>
         </div>
@@ -161,7 +169,7 @@ function IssueRowView({ row, accountId }: { row: SourceIssueRow; accountId: numb
       </dl>
 
       <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1">
-        <Link className={LINK} to={sourceHref}>
+        <Link className={LINK} to={sourceHref} state={{ openSource: true }}>
           打开频道
         </Link>
         <Link className={LINK} to={rulesHref}>

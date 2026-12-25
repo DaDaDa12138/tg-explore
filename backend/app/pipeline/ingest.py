@@ -5,7 +5,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Sequence
 
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import select, update
 from telethon.tl import types
 
 from app.db.models import D_PENDING, D_SKIPPED, Dedupe, Delivery, FolderSource, Route, Source
@@ -13,6 +13,7 @@ from app.db.session import Database
 from app.db.upsert import insert_ignore
 from app.pipeline import spam
 from app.pipeline.dedupe import fingerprints
+from app.pipeline.source_rules import resolve_effective_routes
 from app.pipeline.transform import (
     filter_reason,
     item_filter_reason,
@@ -104,35 +105,20 @@ class Ingestor:
         self.bus = bus
 
     async def routes_for(self, session, source: Source) -> list[Route]:
-        folder_ids = select(FolderSource.folder_id).where(FolderSource.source_id == source.id)
-        stmt = select(Route).where(
-            Route.account_id == self.account_id,
-            Route.enabled.is_(True),
-            or_(
-                Route.source_id == source.id,
-                and_(Route.source_id.is_(None), Route.folder_id.in_(folder_ids)),
-            ),
+        folder_ids = set(
+            (await session.scalars(select(FolderSource.folder_id).where(FolderSource.source_id == source.id))).all()
         )
-        routes = list((await session.scalars(stmt)).unique())
-        # A source-specific route wins over a folder route for the same destination.
-        # Two folder routes that both cover this source are ambiguous; the API rejects
-        # new overlaps, and the id order makes the remaining legacy pairs stable.
-        routes.sort(key=lambda route: (route.source_id is None, route.id))
-        by_destination: dict[int, Route] = {}
-        for route in routes:
-            current = by_destination.get(route.destination_id)
-            if current is not None and current.source_id is None and route.source_id is None:
-                log.warning(
-                    "source %s: routes %s and %s both cover it for destination %s; using %s",
-                    source.id,
-                    current.id,
-                    route.id,
-                    route.destination_id,
-                    current.id,
+        routes = list(
+            (
+                await session.scalars(
+                    select(Route).where(Route.account_id == self.account_id, Route.enabled.is_(True))
                 )
-            if current is None or (current.source_id is None and route.source_id == source.id):
-                by_destination[route.destination_id] = route
-        return list(by_destination.values())
+            ).unique()
+        )
+        # Shared with the read-only source views: source-specific routes win over
+        # folder routes per destination, disabled routes never apply, and the id
+        # order keeps legacy duplicate folder routes stable.
+        return resolve_effective_routes(routes, source_id=source.id, folder_ids=folder_ids)
 
     async def enqueue(self, source: Source, messages: Sequence[types.Message], origin: str = "live") -> dict:
         messages = [m for m in messages if m is not None]

@@ -127,7 +127,14 @@ class FakeDocker:
             "Image": item["image_id"],
             "Config": {
                 "Image": item.get("image_ref", ""),
-                "Labels": item.get("labels", {}),
+                "Labels": (
+                    item["labels"]
+                    if "labels" in item
+                    else {
+                        "com.docker.compose.project": "tg-copy",
+                        "com.docker.compose.service": "tg-copy",
+                    }
+                ),
             },
             "State": {
                 "Status": item.get("state", "running"),
@@ -262,6 +269,20 @@ def _write_backup(
 ):
     destination = backup_dir / name
     result = sm.backup_sqlite.backup(db, destination)
+    # A live production database changes between backups, so two real
+    # snapshots have different bytes. Static fixtures would otherwise produce
+    # identical database digests for every snapshot, which (correctly) count
+    # as a single recovery point. Add a per-backup marker row so fixtures that
+    # intend independent restore points actually have distinct content.
+    marker = sqlite3.connect(destination)
+    try:
+        marker.execute("create table if not exists _backup_marker(name text primary key)")
+        marker.execute("insert or replace into _backup_marker(name) values (?)", (name,))
+        marker.commit()
+    finally:
+        marker.close()
+    result["bytes"] = destination.stat().st_size
+    result["sha256"] = sm._sha256(destination)
     if not write_manifest:
         return destination, None
     sha = sha_override or result["sha256"]
@@ -612,12 +633,31 @@ def test_pinned_old_backup_is_protected_even_over_budget(tmp_path):
     assert "backup_budget_over_budget" in result["status"]["reasons"]
 
 
-def test_apply_creates_restore_sets_when_below_minimum(tmp_path):
+def test_apply_creates_restore_sets_when_below_minimum(tmp_path, monkeypatch):
     db, data_dir, backup_dir, runtime, compose, docker = _material_env(tmp_path)
     _write_backup(backup_dir, db, "tgcopy-one.db", created="2026-12-20T00:00:00Z")
+    real_create = sm.create_backup_set
+    ticks = {"n": 0}
+
+    def live_create(**kwargs):
+        # A live service keeps writing between snapshots; without new bytes
+        # the second copy would not be an independent recovery point.
+        ticks["n"] += 1
+        conn = sqlite3.connect(db)
+        try:
+            conn.execute("create table if not exists _live_tick(n integer)")
+            conn.execute("insert into _live_tick(n) values (?)", (ticks["n"],))
+            conn.commit()
+        finally:
+            conn.close()
+        return real_create(**kwargs)
+
+    monkeypatch.setattr(sm, "create_backup_set", live_create)
     result = _run(docker, db, data_dir, backup_dir, compose, apply=True, policy=_policy(backup_min_restore_sets=2))
     assert result["summary"]["created_backup_sets"] == 2
+    assert result["summary"]["errors"] == []
     assert result["status"]["managed"]["backups"]["verified_sets"] == 3
+    assert result["status"]["managed"]["backups"]["complete_restore_sets"] == 2
     assert (backup_dir / "tgcopy-one.db").exists()
     manifests = list(backup_dir.glob("*.manifest.json"))
     assert len(manifests) == 3
@@ -625,6 +665,24 @@ def test_apply_creates_restore_sets_when_below_minimum(tmp_path):
         manifest = json.loads(manifest_path.read_text())
         assert manifest["schema"] == sm.MANIFEST_SCHEMA
         assert manifest["integrity"] == "ok"
+
+
+def test_apply_stops_when_new_restore_set_not_independent(tmp_path):
+    db, data_dir, backup_dir, runtime, compose, docker = _material_env(tmp_path)
+    _write_backup(backup_dir, db, "tgcopy-one.db", created="2026-12-20T00:00:00Z")
+    before = {path.name for path in backup_dir.glob("*.db")}
+    result = _run(docker, db, data_dir, backup_dir, compose, apply=True, policy=_policy(backup_min_restore_sets=2))
+    assert result["summary"]["restore_set_not_independent"] is True
+    assert "restore_set_not_independent" in result["summary"]["errors"]
+    assert result["status"]["managed"]["backups"]["complete_restore_sets"] == 1
+    assert result["summary"]["removed_backup_sets"] == 0
+    assert result["summary"]["removed_images"] == 0
+    assert result["summary"]["outcome"] != "completed"
+    # The already existing backup is untouched, and the duplicate copy does
+    # not unlock any deletion.
+    for name in before:
+        assert (backup_dir / name).exists()
+    assert "backup_sets_below_minimum" in result["status"]["reasons"]
 
 
 def test_backup_creation_failure_blocks_removal_and_reports_blocked(tmp_path, monkeypatch):

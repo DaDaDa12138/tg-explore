@@ -25,6 +25,7 @@ from app.api.schemas import (
 from app.config import Settings
 from app.db.models import Account, Delivery, Folder, FolderSource, Route, Source
 from app.db.session import Database
+from app.pipeline.source_rules import resolve_effective_routes
 from app.security.crypto import SecretBox
 from app.telegram.health import delivery_event, source_issue, success_event
 from app.telegram.login import LoginError, LoginManager
@@ -882,26 +883,6 @@ async def list_source_issues(
             .unique()
             .all()
         )
-        direct_routes: dict[int, list[Route]] = {}
-        folder_routes: dict[int, list[Route]] = {}
-        for route in routes:
-            if route.source_id is not None:
-                direct_routes.setdefault(route.source_id, []).append(route)
-            elif route.folder_id is not None:
-                folder_routes.setdefault(route.folder_id, []).append(route)
-
-        def effective_routes(source: Source) -> list[Route]:
-            candidates = list(direct_routes.get(source.id, ()))
-            for item in source.folders:
-                candidates.extend(folder_routes.get(item.id, ()))
-            candidates.sort(key=lambda route: (route.source_id is None, route.id))
-            by_destination: dict[int, Route] = {}
-            for route in candidates:
-                current = by_destination.get(route.destination_id)
-                if current is None or (current.source_id is None and route.source_id == source.id):
-                    by_destination[route.destination_id] = route
-            return list(by_destination.values())
-
         items = []
         for source in sources:
             error_code: str | None = None
@@ -917,9 +898,10 @@ async def list_source_issues(
                     # block_reason is Telegram's free-form restriction sentence,
                     # not a read error; classify it without echoing the text.
                     block_code, block_label = "restricted", "频道受限（原因未分类）"
-            effective = effective_routes(source)
+            folder_ids = {item.id for item in source.folders if item.account_id == account_id}
+            effective = resolve_effective_routes(routes, source_id=source.id, folder_ids=folder_ids)
             rules_payload = []
-            for route in effective[:3]:
+            for route in effective:
                 destination = route.destination
                 rules_payload.append(
                     {
@@ -969,7 +951,7 @@ async def list_source_issues(
                     ],
                     "rule_count": len(effective),
                     "rules": rules_payload,
-                    "rules_truncated": len(effective) > 3,
+                    "rules_truncated": False,
                 }
             )
 

@@ -60,6 +60,8 @@ type MockState = {
   entry3Storage: Record<string, unknown> | null;
   sourceIssueMode: "off" | "data" | "empty" | "paged" | "sameName" | "forbidden" | "notfound" | "invalid";
   sourceIssueRequests: URLSearchParams[];
+  sourceListRequests: URLSearchParams[];
+  sourceDetailRequests: URLSearchParams[];
   storageMode:
     | "normal"
     | "warn"
@@ -92,6 +94,8 @@ const state: MockState = {
   entry3Storage: null,
   sourceIssueMode: "off",
   sourceIssueRequests: [],
+  sourceListRequests: [],
+  sourceDetailRequests: [],
   storageMode: "normal",
 };
 
@@ -1186,6 +1190,146 @@ const ISSUE_ROWS_PAGED_A = [
   })),
 ];
 
+// Iteration 071: source list / detail fixtures. The list reuses the issue rows
+// above so both pages describe the same sources; the detail fixture covers all
+// four configured-rule classifications (effective/overridden/disabled/not_effective).
+type SourceFixtureRow = (typeof ISSUE_ROWS_A)[number];
+
+function sourceListRow(row: SourceFixtureRow) {
+  return {
+    id: row.id,
+    channel_id: row.channel_id,
+    title: row.title,
+    username: row.username,
+    kind: row.kind,
+    is_member: row.is_member,
+    can_read: row.can_read,
+    noforwards: false,
+    restricted: false,
+    unreadable: row.unreadable,
+    enabled: row.enabled,
+    error_code: row.error_code,
+    error_label: row.error_label,
+    block_code: row.block_code,
+    block_label: row.block_label,
+    last_msg_id: row.last_msg_id,
+    head_msg_id: row.head_msg_id,
+    lag: row.lag,
+    read_state: row.read_state,
+    record_updated_at: row.record_updated_at,
+    last_synced_at: row.last_synced_at,
+    folders: row.folders,
+    rule_count: row.rule_count,
+    rules: row.rules,
+    rules_truncated: row.rules_truncated,
+  };
+}
+
+const SOURCE_11_CONFIGURED_RULES = [
+  {
+    id: 7,
+    mode: "forward",
+    enabled: true,
+    scope: "source",
+    folder_id: null,
+    folder_title: null,
+    destination_id: 10,
+    destination_channel_id: 9001,
+    destination_title: "测试频道",
+    destination_username: null,
+    status: "effective",
+    reason: "effective",
+    winner_rule_id: null,
+  },
+  {
+    id: 8,
+    mode: "copy",
+    enabled: true,
+    scope: "folder",
+    folder_id: 10,
+    folder_title: "合成分组",
+    destination_id: 11,
+    destination_channel_id: 9002,
+    destination_title: "测试频道二",
+    destination_username: null,
+    status: "effective",
+    reason: "effective",
+    winner_rule_id: null,
+  },
+  {
+    id: 20,
+    mode: "forward",
+    enabled: true,
+    scope: "folder",
+    folder_id: 10,
+    folder_title: "合成分组",
+    destination_id: 10,
+    destination_channel_id: 9001,
+    destination_title: "测试频道",
+    destination_username: null,
+    status: "overridden",
+    reason: "overridden_by_source_route",
+    winner_rule_id: 7,
+  },
+  {
+    id: 21,
+    mode: "forward",
+    enabled: false,
+    scope: "source",
+    folder_id: null,
+    folder_title: null,
+    destination_id: 12,
+    destination_channel_id: 9003,
+    destination_title: "测试频道三",
+    destination_username: null,
+    status: "disabled",
+    reason: "route_disabled",
+    winner_rule_id: null,
+  },
+  {
+    id: 22,
+    mode: "forward",
+    enabled: true,
+    scope: "folder",
+    folder_id: 10,
+    folder_title: "合成分组",
+    destination_id: 13,
+    destination_channel_id: 9004,
+    destination_title: "测试频道四",
+    destination_username: null,
+    status: "not_effective",
+    reason: "not_effective",
+    winner_rule_id: null,
+  },
+];
+
+function sourceDetailPayload(accountId: number, row: SourceFixtureRow) {
+  const configured = row.id === 11 ? SOURCE_11_CONFIGURED_RULES : [];
+  const count = (status: string) => configured.filter((rule) => rule.status === status).length;
+  return {
+    schema_version: "tgcopy-source-detail-1",
+    generated_at: "2026-12-23T10:00:01Z",
+    account_id: accountId,
+    item: sourceListRow(row),
+    configured_rules: configured,
+    effective_rule_count: count("effective"),
+    overridden_rule_count: count("overridden"),
+    disabled_rule_count: count("disabled"),
+    delivery_counts:
+      row.id === 11
+        ? { total: 3, sent: 1, failed: 2, pending: 0, skipped: 0 }
+        : { total: 0, sent: 0, failed: 0, pending: 0, skipped: 0 },
+  };
+}
+
+function sourceFixtureRows(accountId: number, mode: MockState["sourceIssueMode"]) {
+  if (accountId === 1) {
+    if (mode === "empty") return [];
+    return mode === "paged" ? ISSUE_ROWS_PAGED_A : ISSUE_ROWS_A;
+  }
+  return mode === "sameName" ? ISSUE_ROWS_SAME_NAME_B : [];
+}
+
 const ISSUE_HEALTH_A = {
   ...HEALTH_A,
   state: "degraded",
@@ -1986,6 +2130,84 @@ async function installApi(page: Page) {
         items,
       });
     }
+    const sourceDetailMatch = path.match(/^\/api\/accounts\/(\d+)\/sources\/(\d+)$/);
+    if (sourceDetailMatch) {
+      state.sourceDetailRequests.push(url.searchParams);
+      const accountId = Number(sourceDetailMatch[1]);
+      const sourceId = Number(sourceDetailMatch[2]);
+      const row = sourceFixtureRows(accountId, state.sourceIssueMode).find((item) => item.id === sourceId);
+      if (!row) return json(route, { detail: "source not found" }, 404);
+      return json(route, sourceDetailPayload(accountId, row));
+    }
+    const sourceListMatch = path.match(/^\/api\/accounts\/(\d+)\/sources$/);
+    if (sourceListMatch) {
+      state.sourceListRequests.push(url.searchParams);
+      const accountId = Number(sourceListMatch[1]);
+      const view = url.searchParams.get("view") ?? "all";
+      const folder = Number(url.searchParams.get("folder") ?? "0");
+      const status = url.searchParams.get("status") ?? "all";
+      const q = (url.searchParams.get("q") ?? "").trim().toLowerCase();
+      const sort = url.searchParams.get("sort") ?? "title";
+      const limit = Math.min(100, Number(url.searchParams.get("limit") ?? "25"));
+      const offset = Number(url.searchParams.get("offset") ?? "0");
+      const all = sourceFixtureRows(accountId, state.sourceIssueMode).map(sourceListRow);
+      const summary = {
+        sources_total: all.length,
+        unassigned: all.filter((row) => row.folders.length === 0).length,
+        enabled: all.filter((row) => row.enabled).length,
+        disabled: all.filter((row) => !row.enabled).length,
+        unreadable: all.filter((row) => row.enabled && row.unreadable).length,
+        read_error: all.filter((row) => row.enabled && !row.unreadable && row.error_code).length,
+        not_joined: all.filter((row) => !row.is_member).length,
+        folders: accountId === 1 ? 1 : 0,
+      };
+      let matched = all;
+      if (view === "unassigned") matched = matched.filter((row) => row.folders.length === 0);
+      if (view === "folder") matched = matched.filter((row) => row.folders.some((item) => item.id === folder));
+      if (status === "enabled") matched = matched.filter((row) => row.enabled);
+      if (status === "off") matched = matched.filter((row) => !row.enabled);
+      if (status === "unreadable") matched = matched.filter((row) => row.enabled && row.unreadable);
+      if (status === "read_error") matched = matched.filter((row) => row.enabled && !row.unreadable && row.error_code);
+      if (status === "not_joined") matched = matched.filter((row) => !row.is_member);
+      if (q) {
+        matched = matched.filter(
+          (row) =>
+            String(row.id) === q ||
+            row.title.toLowerCase().includes(q) ||
+            (row.username ?? "").toLowerCase().includes(q),
+        );
+      }
+      const sorted = [...matched];
+      if (sort === "id") sorted.sort((a, b) => a.id - b.id);
+      else if (sort === "lag") sorted.sort((a, b) => b.lag - a.lag || a.id - b.id);
+      else if (sort === "updated") {
+        sorted.sort(
+          (a, b) => String(b.record_updated_at ?? "").localeCompare(String(a.record_updated_at ?? "")) || a.id - b.id,
+        );
+      } else if (sort === "synced") {
+        sorted.sort(
+          (a, b) => String(b.last_synced_at ?? "").localeCompare(String(a.last_synced_at ?? "")) || a.id - b.id,
+        );
+      } else sorted.sort((a, b) => a.title.localeCompare(b.title, "zh") || a.id - b.id);
+      const items = sorted.slice(offset, offset + limit);
+      return json(route, {
+        schema_version: "tgcopy-source-list-1",
+        generated_at: "2026-12-23T10:00:01Z",
+        account_id: accountId,
+        view,
+        folder: view === "folder" ? folder : null,
+        q: url.searchParams.get("q") ?? "",
+        status,
+        sort,
+        limit,
+        offset,
+        total: matched.length,
+        has_more: offset + items.length < matched.length,
+        summary,
+        folders: accountId === 1 ? [{ id: 10, folder_id: 100, title: "合成分组", emoticon: null }] : [],
+        items,
+      });
+    }
     if (path === "/api/stats") {
       return json(route, {
         queue: { pending: 3, sending: 0, sent: 0, failed: 0, skipped: 0 },
@@ -2468,7 +2690,12 @@ async function installApi(page: Page) {
     if (path === "/api/deliveries") {
       state.deliveryListRequests.push(url.searchParams);
       const accountId = url.searchParams.get("account_id");
-      return json(route, { items: accountId === "2" ? [DELIVERY_B] : [DELIVERY], has_more: false });
+      const sourceId = url.searchParams.get("source_id");
+      // Source filtering is pushed down server-side; legacy rows without a
+      // recorded source stay in the account-wide history, not in this list.
+      let items = accountId === "2" ? [DELIVERY_B] : [DELIVERY];
+      if (sourceId && !(accountId === "1" && sourceId === "11")) items = [];
+      return json(route, { items, has_more: false, total: items.length });
     }
     const deliveryMatch = path.match(/^\/api\/deliveries\/(\d+)$/);
     if (deliveryMatch) {
@@ -2644,6 +2871,8 @@ test.beforeEach(async ({ page }) => {
   state.entry3Storage = null;
   state.sourceIssueMode = "off";
   state.sourceIssueRequests = [];
+  state.sourceListRequests = [];
+  state.sourceDetailRequests = [];
   state.storageMode = "normal";
   state.failed24h = 0;
   state.accountStatus = "online";
@@ -3849,7 +4078,7 @@ test("account read-issue workbench lists distinct reasons and filters without le
   );
   await expect(row11.getByRole("link", { name: "投递记录" })).toHaveAttribute(
     "href",
-    "/deliveries?account=1&status=failed&route=7",
+    "/deliveries?account=1&source=11&status=failed",
   );
   await expect(row11.getByRole("link", { name: "规则 #7" })).toHaveAttribute("href", "/routes/7");
 
@@ -3864,7 +4093,7 @@ test("account read-issue workbench lists distinct reasons and filters without le
   );
   await expect(row12.getByRole("link", { name: "投递记录" })).toHaveAttribute(
     "href",
-    "/deliveries?account=1&status=failed",
+    "/deliveries?account=1&source=12&status=failed",
   );
 
   await expect(row13).toContainText("合成异常源 C");
@@ -3943,14 +4172,17 @@ test("source issues deep links land on the exact channel, effective rules and fa
   );
   await expect(page.locator('[data-source-id="11"][data-highlighted="true"]:visible')).toHaveCount(1);
   await expect(page.locator('[data-source-id="12"][data-highlighted="true"]')).toHaveCount(0);
+  const sourceDrawer = page.getByRole("dialog");
+  await expect(sourceDrawer).toContainText("来源 #11");
+  await expect(sourceDrawer).toContainText("当前生效规则（2）");
   await page.screenshot({ path: testInfo.outputPath("account-issues-source-highlight-1440.png"), fullPage: true });
-  await page.getByTestId("source-deep-link-banner").getByRole("link", { name: "返回异常清单" }).click();
+  await sourceDrawer.getByRole("link", { name: "返回异常清单" }).click();
   await expect(page).toHaveURL(/\/accounts\?account=1&issues=active$/);
   await expect(page.getByTestId("source-issues-panel")).toBeVisible();
 
   await page.getByTestId("source-issue-row-11").getByRole("link", { name: "查看规则（2）" }).click();
   await expect(page).toHaveURL(/\/routes\?account=1&source=11$/);
-  await expect(page.getByTestId("route-source-banner")).toContainText("仅显示会投递来源 #11 的启用规则");
+  await expect(page.getByTestId("route-source-banner")).toContainText("仅显示会投递来源 #11 的生效规则");
   await expect(page.getByText("合成异常源 A").first()).toBeVisible();
   await expect(page.getByText("合成分组").first()).toBeVisible();
   await expect(page.getByText("合成异常源 B")).toHaveCount(0);
@@ -3969,21 +4201,22 @@ test("source issues deep links land on the exact channel, effective rules and fa
 
   await page.goto("/accounts?account=1&issues=active");
   await page.getByTestId("source-issue-row-11").getByRole("link", { name: "投递记录" }).click();
-  await expect(page).toHaveURL(/\/deliveries\?account=1&status=failed&route=7$/);
+  await expect(page).toHaveURL(/\/deliveries\?account=1&source=11&status=failed$/);
   const banner = page.getByTestId("failed-history-banner");
   await expect(banner).toContainText("历史失败");
-  await expect(banner).toContainText("该账号共 10 条（耗尽 4 · 永久 3 · 可重试 2 · 未分类 1）");
+  await expect(banner).toContainText("账号全部历史失败（不限于当前筛选）共 10 条（耗尽 4 · 永久 3 · 可重试 2 · 未分类 1）");
   await expect(banner).toContainText("历史失败不会自动清除，也不代表当前都可重试");
-  await expect(banner).toContainText("当前按规则 #7 筛选");
+  await expect(banner).toContainText("当前按来源 #11 筛选");
   expect(
     state.deliveryListRequests.some(
-      (q) => q.get("route_id") === "7" && q.get("status_filter") === "failed" && q.get("account_id") === "1",
+      (q) => q.get("source_id") === "11" && q.get("status_filter") === "failed" && q.get("account_id") === "1",
     ),
   ).toBe(true);
+  await expect(page.getByTestId("source-filter-banner")).toContainText("当前按来源 #11 筛选");
   await expect(page.getByText("测试投递").first()).toBeVisible();
   await page.screenshot({ path: testInfo.outputPath("failed-history-1440.png"), fullPage: true });
-  await page.getByRole("button", { name: "清除规则筛选" }).click();
-  await expect(page).not.toHaveURL(/route=7/);
+  await page.getByRole("button", { name: "清除来源筛选" }).first().click();
+  await expect(page).not.toHaveURL(/source=11/);
   await expect(page.getByTestId("failed-history-banner")).toContainText("历史失败");
 
   // Normal account: zero anomalies, confirmation time and a path to all sources.
@@ -3994,7 +4227,8 @@ test("source issues deep links land on the exact channel, effective rules and fa
   await expect(cardB).not.toContainText("其中");
   await cardB.getByRole("link", { name: "查看全部来源" }).click();
   await expect(page).toHaveURL(/\/sources\?account=2$/);
-  await expect(page.getByText("还没有分组数据")).toBeVisible();
+  await expect(page.getByText("还没有来源")).toBeVisible();
+  await expect(page.getByText("先在「账号」页面同步分组或添加来源")).toBeVisible();
 });
 
 test("source issues errors are explicit and an invalid account link requests nothing", async ({ page }, testInfo) => {
@@ -4066,4 +4300,182 @@ test("same channel name across accounts stays scoped to the linked account", asy
   await page.goto("/accounts?account=1&issues=active");
   await expect(page.getByTestId("source-issue-row-11")).toBeVisible();
   await expect(page.getByTestId("source-issue-row-21")).toHaveCount(0);
+});
+
+
+test("source list views, status filters, search and sort stay server-backed and URL-visible", async ({ page }, testInfo) => {
+  state.accountHealthMode = true;
+  state.sourceIssueMode = "data";
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/sources?account=1");
+  const viewTabs = page.getByRole("tablist", { name: "来源视图" });
+  await expect(viewTabs.getByRole("tab", { name: /^全部频道/ })).toContainText("4");
+  await expect(viewTabs.getByRole("tab", { name: /^未分组/ })).toContainText("1");
+  await expect(viewTabs.getByRole("tab", { name: /^Telegram 分组/ })).toContainText("1");
+  await expect(page.getByText("计数为账号范围；多分组来源只计一次")).toBeVisible();
+  await expect(page.locator("[data-source-id]:visible")).toHaveCount(4);
+  // Default sort is by lag, so the row that is furthest behind comes first.
+  await expect(page.locator("[data-source-id]:visible").first()).toHaveAttribute("data-source-id", "12");
+  await expect(page.locator('[data-source-id="12"]:visible')).toContainText("读取异常");
+  await expect(page.locator('[data-source-id="11"]:visible')).toContainText("规则 2");
+  await expect(page.locator('[data-source-id="11"]:visible')).toContainText("合成分组");
+  await expect(page.locator('[data-source-id="14"]:visible')).toContainText("已停用");
+  expect(state.sourceListRequests.at(-1)?.get("view")).toBe("all");
+  expect(state.sourceListRequests.at(-1)?.get("sort")).toBe("lag");
+  await page.screenshot({ path: testInfo.outputPath("source-list-all-1440.png"), fullPage: true });
+
+  await page.getByLabel("排序").selectOption("id");
+  await expect(page).toHaveURL(/sort=id/);
+  await expect(page.locator("[data-source-id]:visible").first()).toHaveAttribute("data-source-id", "11");
+  expect(state.sourceListRequests.at(-1)?.get("sort")).toBe("id");
+
+  await page.getByPlaceholder("搜索名称、@用户名或来源 ID").fill("合成异常源 B");
+  await expect(page).toHaveURL(/q=/);
+  await expect(page.locator('[data-source-id="12"]:visible')).toHaveCount(1);
+  await expect(page.locator('[data-source-id="11"]')).toHaveCount(0);
+  expect(state.sourceListRequests.at(-1)?.get("q")).toBe("合成异常源 B");
+  await page.getByPlaceholder("搜索名称、@用户名或来源 ID").fill("");
+  await expect(page).not.toHaveURL(/q=/);
+  await expect(page.locator("[data-source-id]:visible")).toHaveCount(4);
+
+  const statusTabs = page.getByRole("tablist", { name: "视图切换" });
+  await statusTabs.getByRole("tab", { name: /^已停用/ }).click();
+  await expect(page).toHaveURL(/filter=off/);
+  await expect(page.locator("[data-source-id]:visible")).toHaveCount(1);
+  await expect(page.locator('[data-source-id="14"]:visible')).toHaveCount(1);
+  await expect(page.locator('[data-source-id="11"]')).toHaveCount(0);
+  await statusTabs.getByRole("tab", { name: /^全部/ }).click();
+  await expect(page).not.toHaveURL(/filter=off/);
+
+  await viewTabs.getByRole("tab", { name: /^未分组/ }).click();
+  await expect(page).toHaveURL(/view=unassigned/);
+  await expect(page.locator("[data-source-id]:visible")).toHaveCount(1);
+  await expect(page.locator('[data-source-id="13"]:visible')).toHaveCount(1);
+  await expect(page.getByText("未归入任何 Telegram 分组的来源；未分组不等于删除、封禁或读取异常")).toBeVisible();
+  await page.screenshot({ path: testInfo.outputPath("source-list-unassigned-1440.png"), fullPage: true });
+
+  await viewTabs.getByRole("tab", { name: /^Telegram 分组/ }).click();
+  await expect(page).toHaveURL(/view=folder/);
+  await expect(page).toHaveURL(/folder=10/);
+  await expect(page.locator("[data-source-id]:visible")).toHaveCount(3);
+  await expect(page.locator('[data-source-id="13"]')).toHaveCount(0);
+  await expect(page.locator('[data-source-id="11"]:visible')).toHaveCount(1);
+  await page.screenshot({ path: testInfo.outputPath("source-list-folder-1440.png"), fullPage: true });
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
+  await page.screenshot({ path: testInfo.outputPath("source-list-folder-390.png"), fullPage: true });
+  await page.setViewportSize({ width: 320, height: 760 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
+  await page.screenshot({ path: testInfo.outputPath("source-list-folder-320.png"), fullPage: true });
+});
+
+test("source list pagination is URL-stable and a deep link outside the page can be located", async ({ page }, testInfo) => {
+  state.accountHealthMode = true;
+  state.sourceIssueMode = "paged";
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/sources?account=1&sort=id");
+  await expect(page.getByText("第 1 / 2 页 · 共 30 个来源")).toBeVisible();
+  await expect(page.locator('[data-source-id="11"]:visible')).toHaveCount(1);
+  await expect(page.locator('[data-source-id="1022"]')).toHaveCount(0);
+  await page.getByRole("button", { name: "下一页" }).click();
+  await expect(page).toHaveURL(/page=2/);
+  await expect(page.getByText("第 2 / 2 页 · 共 30 个来源")).toBeVisible();
+  await expect(page.locator('[data-source-id="1022"]:visible')).toHaveCount(1);
+  await expect(page.locator('[data-source-id="11"]')).toHaveCount(0);
+  expect(state.sourceListRequests.at(-1)?.get("offset")).toBe("25");
+  expect(state.sourceListRequests.at(-1)?.get("limit")).toBe("25");
+  await page.reload();
+  await expect(page.getByText("第 2 / 2 页 · 共 30 个来源")).toBeVisible();
+  await expect(page.locator('[data-source-id="1022"]:visible')).toHaveCount(1);
+  await page.getByRole("button", { name: "上一页" }).click();
+  await expect(page).not.toHaveURL(/page=2/);
+  await expect(page.locator('[data-source-id="11"]:visible')).toHaveCount(1);
+
+  // Deep link to a source that lives on page 2 of the unassigned view.
+  await page.goto("/sources?account=1&sort=id&source=1026");
+  const banner = page.getByTestId("source-deep-link-banner");
+  await expect(banner).toContainText("已定位来源 #1026");
+  await expect(banner).toContainText("当前筛选/分页未显示该行");
+  await expect(page).toHaveURL(/view=unassigned/);
+  await banner.getByRole("button", { name: "在列表中显示" }).click();
+  await expect(banner).not.toContainText("当前筛选/分页未显示该行");
+  await expect(page.locator('[data-source-id="1026"][data-highlighted="true"]:visible')).toHaveCount(1);
+  expect(state.sourceListRequests.at(-1)?.get("q")).toBe("1026");
+  await page.screenshot({ path: testInfo.outputPath("source-list-deep-link-located-1440.png"), fullPage: true });
+});
+
+test("source detail explains every configured rule and links delivery history by source", async ({ page }, testInfo) => {
+  state.accountHealthMode = true;
+  state.sourceIssueMode = "data";
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/sources?account=1&folder=10");
+  await expect(page.locator('[data-source-id="11"]:visible')).toHaveCount(1);
+  await page.locator('[data-source-id="11"]:visible').getByRole("button", { name: "打开频道" }).click();
+  await expect(page).toHaveURL(/source=11/);
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("来源 #11");
+  await expect(dialog).toContainText("合成异常源 A（@synth_issue_a）");
+  await expect(dialog).toContainText("当前生效规则（2）");
+  await expect(dialog).toContainText("已配置规则（5）");
+  await expect(dialog).toContainText("生效 2");
+  await expect(dialog).toContainText("被覆盖 1");
+  await expect(dialog).toContainText("已停用 1");
+  await expect(dialog).toContainText("不生效 1");
+  await expect(dialog).toContainText("同一目标有单频道规则，单频道规则优先");
+  await expect(dialog).toContainText("由规则 #7 生效");
+  await expect(dialog).toContainText("规则已停用，不参与投递");
+  await expect(dialog).toContainText("不满足该来源的投递条件");
+  await expect(dialog).toContainText("读取状态：频道历史不可读");
+  await expect(dialog).toContainText("全部 3");
+  await expect(dialog).toContainText("失败 2");
+  await expect(dialog.getByRole("link", { name: "该频道失败投递" })).toHaveAttribute(
+    "href",
+    "/deliveries?account=1&source=11&status=failed",
+  );
+  await expect(dialog.getByRole("link", { name: "该频道全部投递" })).toHaveAttribute(
+    "href",
+    "/deliveries?account=1&source=11",
+  );
+  await expect(dialog.getByRole("link", { name: "该账号全部历史失败" })).toHaveAttribute(
+    "href",
+    "/deliveries?account=1&status=failed",
+  );
+  await expect(dialog.getByRole("link", { name: "在规则页查看该来源" })).toHaveAttribute(
+    "href",
+    "/routes?account=1&source=11",
+  );
+  await page.screenshot({ path: testInfo.outputPath("source-detail-1440.png"), fullPage: true });
+  await dialog.getByRole("link", { name: "该频道失败投递" }).click();
+  await expect(page).toHaveURL(/\/deliveries\?account=1&source=11&status=failed$/);
+  await expect(page.getByTestId("source-filter-banner")).toContainText("当前按来源 #11 筛选");
+  expect(state.deliveryListRequests.some((q) => q.get("source_id") === "11" && q.get("status_filter") === "failed")).toBe(
+    true,
+  );
+  await page.screenshot({ path: testInfo.outputPath("source-delivery-filter-1440.png"), fullPage: true });
+});
+
+test("source deep links report missing and cross-account sources without falling back", async ({ page }, testInfo) => {
+  state.accountHealthMode = true;
+  state.sourceIssueMode = "sameName";
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/sources?account=2&source=11");
+  await expect(page.getByTestId("source-deep-link-missing")).toContainText("未找到来源 #11（不存在或不属于该账号）。");
+  await expect(page.getByTestId("source-deep-link-banner")).toHaveCount(0);
+  await expect(page.locator('[data-highlighted="true"]')).toHaveCount(0);
+  await expect(page.locator('[data-source-id="21"]:visible')).toHaveCount(1);
+  await page.screenshot({ path: testInfo.outputPath("source-deep-link-missing-1440.png"), fullPage: true });
+
+  await page.goto("/sources?account=2&source=21");
+  await expect(page.getByTestId("source-deep-link-banner")).toContainText("已定位来源 #21");
+  await expect(page.locator('[data-source-id="21"][data-highlighted="true"]:visible')).toHaveCount(1);
+
+  // Same channel name in another account is not a match either.
+  await page.goto("/sources?account=1&source=21");
+  await expect(page.getByTestId("source-deep-link-missing")).toContainText("未找到来源 #21（不存在或不属于该账号）。");
+
+  await page.goto("/sources?account=999&source=11");
+  await expect(page.getByText("链接中的账号 #999 不存在或已移除；未加载任何账号数据。")).toBeVisible();
+  await expect(page.getByRole("tablist", { name: "来源视图" })).toHaveCount(0);
+  await expect(page.getByTestId("source-deep-link-banner")).toHaveCount(0);
 });
